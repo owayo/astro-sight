@@ -504,6 +504,10 @@ pub(super) fn static_layout(
     project
         .macros_may_export_tokens
         .get_or_init(|| generates_macros || open || external_macros);
+    // doctest のソース、木の外の path 依存、生成されるマクロには別のコンパイル先があり得る。
+    project
+        .binary_source_inputs_known
+        .get_or_init(|| !open && !generates_macros);
     let macros = !macro_definitions.is_empty() || generates_macros || open;
     Some((relocated, included, macros))
 }

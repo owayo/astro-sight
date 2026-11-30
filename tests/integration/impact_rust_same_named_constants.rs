@@ -81,6 +81,109 @@ fn line_of(source: &str, needle: &str) -> u64 {
 }
 
 #[test]
+fn private_constant_value_in_separate_binary_packages() {
+    let repo = TestRepo::new();
+    repo.write("Cargo.toml", "[workspace]\nmembers=['crates/*']\nresolver='3'\n[workspace.dependencies]\nengine={path='crates/engine'}\n");
+    for (name, dependencies) in [
+        ("ui", "engine.workspace=true"),
+        ("engine", "opaque={git='https://example.org/opaque.git'}"),
+        ("eval", "engine.workspace=true\nanyhow='1'"),
+    ] {
+        repo.create_dir_all(format!("crates/{name}/src"));
+        repo.write(format!("crates/{name}/Cargo.toml"), format!("[package]\nname='{name}'\nversion='1.0.0'\nedition='2024'\n[dependencies]\n{dependencies}\n"));
+    }
+    let changed = "crates/ui/src/models.rs";
+    let source = "const USAGE: &str = \"old\";\nmod child;\npub const HELP: &str = USAGE;\n";
+    let engine = "crates/engine/src/main.rs";
+    let eval = "crates/eval/src/options.rs";
+    repo.write("crates/ui/src/lib.rs", "pub mod models;\n");
+    repo.write(changed, source);
+    repo.create_dir_all("crates/ui/src/models");
+    let child = "crates/ui/src/models/child.rs";
+    repo.write(child, "pub const LEN: usize = super::USAGE.len();\n");
+    repo.write(
+        "crates/engine/src/lib.rs",
+        "pub mod exit { pub const USAGE: u8 = 64; }\n",
+    );
+    repo.write(engine, "use engine::exit;\nfn main() { let _ = match true { true => { eprintln!(\"usage\"); exit::USAGE }, false => 0 }; }\n");
+    repo.write("crates/eval/src/main.rs", "mod options;\nfn main() {}\n");
+    repo.write(eval, "use anyhow::bail;\nconst USAGE: &str = \"other\";\npub fn parse() -> anyhow::Result<()> { bail!(USAGE) }\n");
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write(changed, source.replace("\"old\"", "\"new\""));
+    let context = repo.run_json("context", &["--git"]);
+    assert_eq!(
+        caller_lines(&context, Some("impacted_callers"), child),
+        [0],
+        "{context}"
+    );
+    for path in [engine, eval] {
+        assert!(
+            caller_lines(&context, None, path).is_empty(),
+            "{path}: {context}"
+        );
+    }
+    let refs = repo.run_json("refs", &["--name", "USAGE"]);
+    for (path, line) in [(engine, 1), (eval, 2), (child, 0)] {
+        assert!(
+            refs["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["path"] == path && r["ln"] == line && r["kind"] == "ref"),
+            "{refs}"
+        );
+    }
+
+    // 開発依存は通常依存と逆向きにも張れる。ライブラリと共有するソースの
+    // マクロは、変更元で展開される可能性がある。
+    repo.write(changed, source);
+    repo.write("crates/engine/Cargo.toml", "[package]\nname='engine'\nversion='1.0.0'\nedition='2024'\n[target.'cfg(unix)'.dev-dependencies]\nui={path='../ui'}\n");
+    repo.write(engine, "#[cfg(all(test, unix))]\nconst LEN: usize = { use ui::models::HELP as USAGE; USAGE.len() };\nfn main() {}\n");
+    repo.write("crates/eval/src/lib.rs", "mod options;\n");
+    repo.commit_all("add reverse dev dependency and shared library module");
+    repo.write(changed, source.replace("\"old\"", "\"new\""));
+    let context = repo.run_json("context", &["--git"]);
+    for (path, line) in [(engine, 1), (eval, 2), (child, 0)] {
+        assert!(
+            caller_lines(&context, Some("impacted_callers"), path).contains(&line),
+            "{path}: {context}"
+        );
+    }
+
+    // バイナリしか持たない package のソースも、変更元の子に取り込める。
+    repo.remove_file("crates/eval/src/lib.rs");
+    repo.write(
+        "crates/eval/src/main.rs",
+        "const USAGE: &str = \"eval\";\nmod options;\nmod extra;\nfn main() {}\n",
+    );
+    let shared = "crates/eval/src/extra.rs";
+    repo.write(shared, "const LEN: usize = super::USAGE.len();\n");
+    let mounted = format!("{source}#[path = \"../../eval/src/extra.rs\"] mod embedded;\n");
+    repo.write(changed, &mounted);
+    repo.commit_all("mount binary source inside the changed module");
+    repo.write(changed, mounted.replace("\"old\"", "\"new\""));
+    let context = repo.run_json("context", &["--git"]);
+    assert_eq!(
+        caller_lines(&context, Some("impacted_callers"), shared),
+        [0],
+        "{context}"
+    );
+
+    // doc 属性で読み込んだコードは、バイナリの外の doctest としてコンパイルされる。
+    repo.write(changed, source);
+    repo.write("crates/ui/src/lib.rs", "pub mod models;\n#[doc = concat!(\"```rust\\nuse ui::models::HELP as USAGE;\\nmod inner {\\n\", include_str!(\"../../eval/src/extra.rs\"), \"}\\nfn main() {}\\n```\")]\npub struct Guide;\n");
+    repo.commit_all("compile the binary source as a library doctest");
+    repo.write(changed, source.replace("\"old\"", "\"new\""));
+    let context = repo.run_json("context", &["--git"]);
+    assert_eq!(
+        caller_lines(&context, Some("impacted_callers"), shared),
+        [0],
+        "{context}"
+    );
+}
+
+#[test]
 fn rust_constant_widening_separates_sibling_values_from_imports() {
     let repo = TestRepo::new();
     repo.create_dir_all("src");
