@@ -4,6 +4,56 @@
 use super::support::*;
 
 #[test]
+fn review_inline_declarations_follow_their_public_paths() {
+    for (visibility, export, returned, token_public, count_public) in [
+        ("", "", "u8", false, false),
+        ("pub ", "", "u8", true, true),
+        ("", "pub use internal::Token as Ticket;", "u8", true, false),
+        ("", "", "internal::Token", true, false),
+    ] {
+        let repo = TestRepo::new();
+        repo.create_dir_all("src");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let project = |fields: &str, values: &str, access: &str| {
+            let field = if returned == "u8" { ".value" } else { "" };
+            format!(
+                "{visibility}mod internal {{\n    pub struct Token {{ pub value: u8{fields} }}\n    {access} fn count() -> usize {{ 7 }}\n}}\n{export}\npub fn current() -> {returned} {{ internal::Token {{ value: 7{values} }}{field} }}\npub fn shown() -> usize {{ let _ = current(); internal::count() }}\n"
+            )
+        };
+        repo.write("src/lib.rs", project("", "", "pub"));
+        repo.init_git();
+        repo.commit_all("base");
+        repo.write(
+            "src/lib.rs",
+            project(", pub extra: bool", ", extra: true", "pub(crate)"),
+        );
+        let output = cargo_bin()
+            .args(["review", "--git", "--hook", "--dir"])
+            .arg(repo.root())
+            .output()
+            .unwrap();
+        let hook: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        let reported = |category: &str, name: &str| {
+            hook["api"][category]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|item| item["m"] == "internal" && item["n"] == name)
+        };
+        assert_eq!(reported("mod", "Token"), token_public, "{hook}");
+        assert_eq!(reported("rm", "count"), count_public, "{hook}");
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(token_public || count_public)),
+            "{hook}"
+        );
+    }
+}
+
+#[test]
 fn review_rust_cfg_reexports_require_module_activation_proof() {
     for (backend, child, resolved) in [
         (

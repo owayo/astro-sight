@@ -18,6 +18,8 @@ pub(crate) struct RustPubUseIndex {
     wildcard_by_target_module: std::collections::HashMap<Vec<String>, Vec<usize>>,
     signature_types: std::collections::HashSet<super::signature_types::TypeKey>,
     signature_unknown: bool,
+    /// 公開経路の収集が完了し、宣言とファイルを一意に対応できた inline module。
+    inline_locations: std::collections::HashMap<Vec<String>, ModuleLocation>,
 }
 
 /// 「ある module でこの名前がエクスポートされている」を表す key。固定点計算の単位。
@@ -28,6 +30,19 @@ pub(crate) struct RustExportKey {
 }
 
 impl RustPubUseIndex {
+    pub(super) fn inline_symbol_is_private(
+        &self,
+        info: &RustPrivateModuleInfo,
+        file: &std::path::Path,
+        inline: &[String],
+        name: &str,
+    ) -> bool {
+        self.inline_locations
+            .get(&info.module_segments)
+            .is_some_and(|location| location.file == file && location.inline == inline)
+            && !self.exposes_symbol(info, name)
+    }
+
     /// `info` の private module 配下の `symbol_name` が外部公開 API として到達可能かを返す。
     /// 削除シンボルを seed として live export 集合を固定点伝播し、
     /// live ∩ reachable_modules ≠ ∅ なら true。reachable_modules は `pub mod` 経路に
@@ -137,6 +152,12 @@ pub(crate) fn collect_rust_pub_use_index(
 ) -> Option<RustPubUseIndex> {
     let files = collect_rust_rs_files(source, dir, &info.src_root_rel)?;
     let module_tree = collect_all_modules(source, dir, info)?;
+    let scanned: std::collections::HashSet<_> = files.iter().collect();
+    let covers_modules = module_tree.pub_children.keys().all(|module| {
+        module_tree
+            .location(module)
+            .is_some_and(|location| scanned.contains(&info.src_root_rel.join(&location.file)))
+    });
     let mut collected: Vec<CollectedPubUseEdge> = Vec::new();
     let mut signatures = super::signature_types::SignatureTypes::default();
     let mut bindings = BindingProof::default();
@@ -226,6 +247,7 @@ pub(crate) fn collect_rust_pub_use_index(
         wildcard_by_target_module,
         signature_types: std::collections::HashSet::new(),
         signature_unknown: false,
+        inline_locations: Default::default(),
     };
     let aliases = read_rust_module_source(
         source,
@@ -234,6 +256,8 @@ pub(crate) fn collect_rust_pub_use_index(
         std::path::Path::new("lib.rs"),
     )
     .and_then(|source| global_self_aliases(&source));
+    let direct_exports =
+        covers_modules && signatures.direct_export_targets(&index.edges, &module_tree);
     let (types, unknown) = signatures.reachable(
         all_modules,
         &module_tree.unconditional,
@@ -243,6 +267,16 @@ pub(crate) fn collect_rust_pub_use_index(
     );
     index.signature_types = types;
     index.signature_unknown = unknown;
+    if direct_exports && !unknown {
+        index.inline_locations = module_tree
+            .locations
+            .into_iter()
+            .filter_map(|(module, location)| {
+                let location = location?;
+                (!location.inline.is_empty()).then_some((module, location))
+            })
+            .collect();
+    }
     Some(index)
 }
 
