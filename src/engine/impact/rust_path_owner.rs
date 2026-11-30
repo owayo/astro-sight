@@ -22,6 +22,7 @@ use crate::engine::{
 use crate::language::LangId;
 use crate::models::impact::DiffFile;
 
+mod binary_dependencies;
 mod enum_owner;
 mod format_owner;
 mod function_pointer;
@@ -212,6 +213,7 @@ pub(super) struct RustPathOwnerProjectProof {
     lockfile_unchanged: bool,
     callable_layout_stable: OnceLock<bool>,
     macros_may_export_tokens: OnceLock<bool>,
+    binary_source_inputs_known: OnceLock<bool>,
     macro_glob_names: Mutex<HashMap<PathBuf, Option<Arc<HashSet<String>>>>>,
     ordinary_files: Mutex<HashMap<RustModuleKey, Option<PathBuf>>>,
     macro_functions: macro_crate::FunctionFiles,
@@ -310,6 +312,7 @@ impl RustPathOwnerProjectProof {
             }),
             callable_layout_stable: OnceLock::new(),
             macros_may_export_tokens: OnceLock::new(),
+            binary_source_inputs_known: OnceLock::new(),
             macro_glob_names: Mutex::default(),
             ordinary_files: Mutex::default(),
             foreign_pointers: Default::default(),
@@ -1345,52 +1348,10 @@ impl RustPathOwnerProjectProof {
                 return None;
             }
             let manifest = self.alias_cache.manifest(&self.root, &directory)?;
-            let mut tables = Vec::new();
-            for kind in DEPENDENCY_TABLES {
-                tables.extend(manifest.get(kind));
-            }
-            if let Some(targets) = manifest.get("target") {
-                for platform in targets.as_table()?.values() {
-                    for kind in DEPENDENCY_TABLES {
-                        tables.extend(platform.as_table()?.get(kind));
-                    }
-                }
-            }
-            for table in tables {
+            for table in dependency_tables(&manifest)? {
                 for (name, spec) in table.as_table()? {
-                    let mut names = vec![name.as_str()];
-                    let (base, spec) = match spec {
-                        toml::Value::String(_) => (directory.clone(), spec),
-                        toml::Value::Table(fields) => {
-                            if fields.get("base").is_some() {
-                                return None;
-                            }
-                            names.extend(fields.get("package").and_then(toml::Value::as_str));
-                            if fields.get("workspace").and_then(toml::Value::as_bool) == Some(true)
-                            {
-                                let inherited = workspace
-                                    .get("workspace")?
-                                    .get("dependencies")?
-                                    .get(name.as_str())?;
-                                (PathBuf::new(), inherited)
-                            } else {
-                                (directory.clone(), spec)
-                            }
-                        }
-                        _ => return None,
-                    };
-                    let path = match spec {
-                        toml::Value::String(_) => None,
-                        toml::Value::Table(fields) => {
-                            if fields.get("base").is_some() {
-                                return None;
-                            }
-                            names.extend(fields.get("package").and_then(toml::Value::as_str));
-                            fields.get("path")
-                        }
-                        _ => return None,
-                    };
-                    let Some(path) = path else {
+                    let (base, spec) = dependency_spec(&workspace, &directory, name, spec)?;
+                    let Some(path) = spec.get("path") else {
                         // registry の依存は lock で固定した写しで、作業ツリーの変更は届かない。git の
                         // 依存は、その先の manifest の `path` が作業ツリーへ戻り得るので決めない。
                         if spec.get("git").is_some() {
@@ -1398,7 +1359,7 @@ impl RustPathOwnerProjectProof {
                         }
                         continue;
                     };
-                    let joined = lexical_join(&base, Path::new(path.as_str()?))?;
+                    let joined = lexical_join(base, Path::new(path.as_str()?))?;
                     // root の直下の `target`・`.git` は配置の走査が読まないので、そこの package は
                     // 別のクレートのファイルを取り込み得る。
                     if under_root_git_or_target(&joined) {
@@ -3222,15 +3183,43 @@ const CARGO_OUTPUTS: [&str; 6] = [
     "criterion",
 ];
 
+/// 継承した依存の path は workspace から、直接宣言した依存は package から解決する。
+fn dependency_spec<'a>(
+    workspace: &'a toml::Value,
+    directory: &'a Path,
+    name: &str,
+    spec: &'a toml::Value,
+) -> Option<(&'a Path, &'a toml::Value)> {
+    let (base, resolved) = match spec.get("workspace") {
+        None => (directory, spec),
+        Some(inherit) if inherit.as_bool() == Some(true) => (
+            Path::new(""),
+            workspace.get("workspace")?.get("dependencies")?.get(name)?,
+        ),
+        _ => return None,
+    };
+    (spec.get("base").is_none()
+        && resolved.get("base").is_none()
+        && (resolved.is_str() || resolved.is_table()))
+    .then_some((base, resolved))
+}
+
 /// manifest の依存の表 (`[dependencies]` などと `[target.<cfg>.dependencies]` など)。
 fn dependency_tables(manifest: &toml::Value) -> Option<Vec<&toml::Value>> {
+    named_dependency_tables(manifest, &DEPENDENCY_TABLES)
+}
+
+fn named_dependency_tables<'a>(
+    manifest: &'a toml::Value,
+    kinds: &[&str],
+) -> Option<Vec<&'a toml::Value>> {
     let mut tables = Vec::new();
-    for kind in DEPENDENCY_TABLES {
+    for &kind in kinds {
         tables.extend(manifest.get(kind));
     }
     if let Some(targets) = manifest.get("target") {
         for platform in targets.as_table()?.values() {
-            for kind in DEPENDENCY_TABLES {
+            for &kind in kinds {
                 tables.extend(platform.as_table()?.get(kind));
             }
         }

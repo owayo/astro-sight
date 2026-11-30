@@ -1829,6 +1829,7 @@ struct RefFileEvidence<'a> {
     /// 変更元ごとの、参照ファイルが変更元の非公開の関数を名指せない別のクレートにあるか
     /// ([`ImpactCollector::private_function_unreachable`])。
     rust_private_function_unreachable: HashMap<usize, bool>,
+    rust_private_constant_unreachable: HashMap<usize, bool>,
     /// 参照ファイルの `define_class!` が objc2 0.6 のものか ([`ImpactCollector::define_class_verified`])。
     rust_define_class: std::cell::OnceCell<bool>,
     outside_parent: HashMap<usize, bool>,
@@ -2102,6 +2103,7 @@ impl<'a> ImpactCollector<'a> {
             rust_explicit_widening_scope: HashMap::new(),
             rust_private_import_owners: HashMap::new(),
             rust_private_function_unreachable: HashMap::new(),
+            rust_private_constant_unreachable: HashMap::new(),
             rust_define_class: std::cell::OnceCell::new(),
             outside_parent: Default::default(),
             rust_ref_source: std::cell::OnceCell::new(),
@@ -2421,6 +2423,19 @@ impl<'a> ImpactCollector<'a> {
                 .or_insert_with(|| self.private_subtree_contains(source_path))
                 == &Some(false);
             if outside_subtree {
+                return None;
+            }
+            if self.rust_path_owner_enabled
+                && ctx.rust_value_only_constants.contains_key(name)
+                && *evidence
+                    .rust_private_constant_unreachable
+                    .entry(fc_ix)
+                    .or_insert_with(|| {
+                        self.rust_path_owner_project
+                            .independent_binary(Path::new(source_path), Path::new(self.path_str))
+                            .is_some()
+                    })
+            {
                 return None;
             }
             let rust_ref_source = &evidence.rust_ref_source;
