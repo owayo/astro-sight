@@ -48,7 +48,32 @@ pub(crate) fn rust_declaration_outside_public_api_surface(
         is_rust_new_symbol_outside_public_api_surface(dir, path, name, rust_public)
     };
     if !outside {
-        return false;
+        let Some(declaration) = context.filter(|decl| {
+            !decl.inline_module.is_empty()
+                && !decl.macro_attributes
+                && decl.container_header.is_empty()
+        }) else {
+            return false;
+        };
+        let Some(library) = rust_crates.library_versions(path) else {
+            return false;
+        };
+        let (krate, source) = if old {
+            (
+                &library.old,
+                super::RustSourceTree::Base { blobs: base_blobs },
+            )
+        } else {
+            (&library.new, super::RustSourceTree::Worktree)
+        };
+        return rust_public.inline_declaration_is_private(
+            source,
+            dir,
+            krate.root_path(),
+            path,
+            name,
+            declaration,
+        ) == Some(true);
     }
     let Some(context) = context.filter(|context| !context.owner.is_empty()) else {
         return true;

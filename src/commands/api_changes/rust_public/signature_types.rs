@@ -36,6 +36,45 @@ pub(super) struct SignatureTypes {
 }
 
 impl SignatureTypes {
+    /// 別名を経由する公開経路を、存在しない経路と取り違えない。
+    pub(super) fn direct_export_targets(
+        &self,
+        edges: &[RustPubUseEdge],
+        tree: &ModuleTree,
+    ) -> bool {
+        let mut aliases = HashSet::new();
+        let mut globs = HashSet::new();
+        for import in &self.imports {
+            match import {
+                RustPubUseEdge::Named {
+                    source_module,
+                    exported_name,
+                    ..
+                } => {
+                    aliases.insert((source_module, clean(exported_name)));
+                }
+                RustPubUseEdge::Wildcard { source_module, .. } => {
+                    globs.insert(source_module);
+                }
+            }
+        }
+        edges.iter().all(|edge| match edge {
+            RustPubUseEdge::Named {
+                target_module,
+                target_item,
+                ..
+            } => {
+                tree.is_unconditional_path(target_module)
+                    && clean(target_item).as_ref() == target_item
+                    && !aliases.contains(&(target_module, clean(target_item)))
+                    && !globs.contains(target_module)
+            }
+            RustPubUseEdge::Wildcard { target_module, .. } => {
+                tree.is_unconditional_path(target_module)
+            }
+        })
+    }
+
     fn observe_expansion(&mut self, item: Node<'_>, source: &[u8]) -> bool {
         match item.kind() {
             "attribute_item" | "inner_attribute_item" => {

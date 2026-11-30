@@ -384,6 +384,43 @@ pub(crate) struct RustPublicApiContext {
 }
 
 impl RustPublicApiContext {
+    /// 宣言を囲む inline module を、その版の lib のファイルと照合して公開経路を調べる。
+    fn inline_declaration_is_private(
+        &mut self,
+        source: RustSourceTree<'_>,
+        dir: &str,
+        library: &str,
+        path: &str,
+        name: &str,
+        declaration: &super::RustDeclarationContext,
+    ) -> Option<bool> {
+        use std::path::Path;
+        let library = Path::new(library);
+        if !library.ends_with("src/lib.rs")
+            || declaration.inline_public && library == Path::new(path)
+        {
+            return Some(false);
+        }
+        let src = library.parent()?;
+        let file = Path::new(path).strip_prefix(src).ok()?;
+        let inline: Vec<_> = declaration
+            .inline_module
+            .split("::")
+            .map(str::to_owned)
+            .collect();
+        let mut module_segments = module_path_segments(file);
+        module_segments.extend_from_slice(&inline);
+        let info = RustPrivateModuleInfo {
+            crate_root_rel: src.parent()?.to_owned(),
+            src_root_rel: src.to_owned(),
+            module_segments,
+        };
+        Some(
+            self.index_for(source, dir, &info)?
+                .inline_symbol_is_private(&info, file, &inline, name),
+        )
+    }
+
     fn index_for(
         &mut self,
         source: RustSourceTree<'_>,
