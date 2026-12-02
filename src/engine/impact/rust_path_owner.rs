@@ -150,7 +150,7 @@ pub(super) struct RustPathOwnerIndex {
     nominal_sites: std::cell::OnceCell<Option<nominal::NominalSites>>,
     local_inherent_sites: std::cell::OnceCell<HashSet<usize>>,
     format_environment: OnceLock<Option<format_owner::Environment>>,
-    primitive_closure_types: std::cell::OnceCell<bool>,
+    unshadowed_prelude_types: std::cell::OnceCell<bool>,
     /// スコープが名前を再束縛し得るかの判定の結果。同じスコープの中の参照ごとに部分木を
     /// 走査し直さない (大きな関数の本体で参照の数に比例して遅くならないように)。
     rebinds: RefCell<HashMap<(usize, Rebind, String), bool>>,
@@ -161,19 +161,19 @@ pub(super) struct RustPathOwnerIndex {
 }
 
 impl RustPathOwnerIndex {
-    /// `i32` などを型エイリアスや glob から取り込んでいない通常のモジュールだけで使う。
-    pub(in crate::engine::impact) fn primitive_closure_types(
+    /// `i32` や `Vec` などを型エイリアスや glob から取り込んでいない通常のモジュールだけで使う。
+    pub(in crate::engine::impact) fn unshadowed_prelude_types(
         &self,
         file: &Path,
         project: &RustPathOwnerProjectProof,
     ) -> bool {
         *self
-            .primitive_closure_types
-            .get_or_init(|| plain_closure_modules(file, project).is_some())
+            .unshadowed_prelude_types
+            .get_or_init(|| plain_prelude_modules(file, project).is_some())
     }
 }
 
-fn plain_closure_modules(file: &Path, project: &RustPathOwnerProjectProof) -> Option<()> {
+fn plain_prelude_modules(file: &Path, project: &RustPathOwnerProjectProof) -> Option<()> {
     project.alias_cache.collection_prelude(project, file)?;
     project.static_layout(false)?;
     if !project.callable_layout_stable() {
@@ -2478,7 +2478,7 @@ impl RustPathOwnerIndex {
             nominal_sites: Default::default(),
             local_inherent_sites: Default::default(),
             format_environment: OnceLock::new(),
-            primitive_closure_types: Default::default(),
+            unshadowed_prelude_types: Default::default(),
             rebinds: RefCell::new(HashMap::new()),
             verified_source: std::cell::Cell::new(None),
         }

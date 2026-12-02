@@ -3,6 +3,105 @@
 use super::support::*;
 
 #[test]
+fn rust_rebound_data_parameter_is_not_a_sibling_function_call() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("src");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname='data'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    repo.write("src/lib.rs", "mod source; mod reader; mod real;\n");
+    let before = "pub fn words(x: u32) -> u32 { x }\n";
+    repo.write("src/source.rs", before);
+    repo.write("src/real.rs", "fn actual() { crate::source::words(1); }\n");
+    repo.write(
+        "src/reader.rs",
+        r#"use super::*;
+fn collect(words: Vec<u32>) -> Vec<u32> {
+    let mut words: Vec<u32> = words;
+    words.sort_unstable();
+    words
+}
+fn text(words: String) -> String {
+    let r#words = words;
+    words
+}
+fn scalar(words: u32) -> u32 {
+    let words = words;
+    words
+}
+fn shadow(words: Vec<u32>, incoming: fn(u32) -> u32) -> u32 {
+    let words = incoming;
+    let words = words;
+    words(1)
+}
+"#,
+    );
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write(
+        "src/source.rs",
+        before.replace("x: u32)", "x: u32, _enabled: bool)"),
+    );
+    let context = repo.run_json("context", &["--git"]);
+    let rows = context["changes"][0]["impacted_callers"]
+        .as_array()
+        .unwrap();
+    let sites = rows
+        .iter()
+        .map(|r| (r["path"].as_str().unwrap(), r["line"].as_u64().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sites,
+        [
+            ("src/reader.rs", 16),
+            ("src/reader.rs", 17),
+            ("src/real.rs", 0)
+        ],
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn rust_rebound_parameter_preserves_a_glob_imported_vec_function_pointer() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("src");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname='aliases'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    repo.write(
+        "src/lib.rs",
+        "mod source; use source::{Vec, CALLBACK}; mod reader;\n",
+    );
+    let before = "pub fn words(x: u32) -> u32 { x }\npub type Vec<T> = fn(T) -> T;\npub const CALLBACK: Vec<u32> = words;\n";
+    repo.write("src/source.rs", before);
+    repo.write("src/reader.rs", "use super::*;\nfn call(words: Vec<u32>) -> u32 {\n    let words: Vec<u32> = words;\n    words(1)\n}\nfn use_callback() { call(CALLBACK); }\n");
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write(
+        "src/source.rs",
+        before
+            .replace("x: u32)", "x: u32, _enabled: bool)")
+            .replace("fn(T)", "fn(T, bool)"),
+    );
+    let context = repo.run_json("context", &["--git"]);
+    let rows = context["changes"][0]["impacted_callers"]
+        .as_array()
+        .unwrap();
+    assert!(
+        rows.iter().any(|r| r["path"] == "src/reader.rs"
+            && r["line"] == 3
+            && r["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == "words")),
+        "{rows:?}"
+    );
+}
+
+#[test]
 fn rust_captured_closure_keeps_function_values_and_shadowing_callers() {
     let repo = TestRepo::new();
     repo.create_dir_all("src");

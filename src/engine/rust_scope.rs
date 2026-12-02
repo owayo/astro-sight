@@ -60,6 +60,8 @@ pub(crate) struct RustScopeIndex {
     closure_patterns: HashSet<usize>,
     pattern_positions: HashSet<usize>,
     unknown_positions: HashSet<usize>,
+    /// 非修飾の同名引数から値を移した let と、その左辺の ID。
+    rebound_parameters: HashSet<usize>,
 }
 
 impl RustScopeIndex {
@@ -151,7 +153,9 @@ impl RustScopeIndex {
             closure_patterns: HashSet::new(),
             pattern_positions: HashSet::new(),
             unknown_positions: HashSet::new(),
+            rebound_parameters: HashSet::new(),
         };
+        let mut function_bodies = HashMap::new();
         let mut cursor = root.walk();
         loop {
             let node = cursor.node();
@@ -226,6 +230,9 @@ impl RustScopeIndex {
                 "block" => {
                     let facts = index.block_facts(node, source, data);
                     index.blocks.insert(node.id(), facts);
+                    if let Some(function) = function_bodies.remove(&node.id()) {
+                        index.record_parameter_rebindings(function, node, source);
+                    }
                 }
                 "for_expression" => {
                     if let Some(pattern) = node.child_by_field_name("pattern") {
@@ -236,6 +243,9 @@ impl RustScopeIndex {
                     }
                 }
                 "function_item" => {
+                    if let Some(body) = node.child_by_field_name("body") {
+                        function_bodies.insert(body.id(), node);
+                    }
                     let mut names = HashSet::new();
                     if let Some(parameters) = node.child_by_field_name("parameters") {
                         let mut cursor = parameters.walk();
@@ -276,6 +286,52 @@ impl RustScopeIndex {
                 if !cursor.goto_parent() {
                     return Some(index);
                 }
+            }
+        }
+    }
+
+    fn record_parameter_rebindings(&mut self, function: Node<'_>, body: Node<'_>, source: &[u8]) {
+        let Some(parameters) = function.child_by_field_name("parameters") else {
+            return;
+        };
+        let mut data_names = HashSet::new();
+        for parameter in parameters.named_children(&mut parameters.walk()) {
+            if parameter
+                .child_by_field_name("type")
+                .is_some_and(|ty| prelude_data_type(ty, source))
+                && let Some(pattern) = parameter.child_by_field_name("pattern")
+                && pattern.kind() == "identifier"
+                && let Ok(name) = pattern.utf8_text(source)
+            {
+                data_names.insert(binding_name(name));
+            }
+        }
+        if data_names.is_empty() {
+            return;
+        }
+        for statement in body.named_children(&mut body.walk()) {
+            if statement.kind() != "let_declaration" {
+                continue;
+            }
+            let (Some(pattern), Some(value)) = (
+                statement.child_by_field_name("pattern"),
+                statement.child_by_field_name("value"),
+            ) else {
+                continue;
+            };
+            if pattern.kind() != "identifier" || value.kind() != "identifier" {
+                continue;
+            }
+            let (Ok(left), Ok(right)) = (pattern.utf8_text(source), value.utf8_text(source)) else {
+                continue;
+            };
+            let name = binding_name(right);
+            if name == binding_name(left)
+                && data_names.contains(&name)
+                && self.receiver_binding(&name, value, &[function, body]) == Some(function.id())
+            {
+                self.rebound_parameters
+                    .extend([statement.id(), pattern.id()]);
             }
         }
     }
@@ -479,18 +535,21 @@ impl RustScopeIndex {
         if binding == LexicalBinding::RustValueBinding {
             return binding;
         }
-        match self.resolve_inner(node, source, true) {
+        let scoped = self.resolve_inner(node, source, true);
+        match scoped {
             LexicalBinding::RustValueBinding => LexicalBinding::RustScopedValue,
-            LexicalBinding::RustCapturedClosure => LexicalBinding::RustCapturedClosure,
+            LexicalBinding::RustCapturedClosure | LexicalBinding::RustReboundParameter => scoped,
             _ => binding,
         }
     }
 
     fn resolve_inner(&self, node: Node<'_>, source: &[u8], scoped: bool) -> LexicalBinding {
-        if self.unknown_positions.contains(&node.id()) {
+        let mut rebound_parameter = scoped && self.rebound_parameters.contains(&node.id());
+        if self.unknown_positions.contains(&node.id()) && !rebound_parameter {
             return LexicalBinding::Unknown;
         }
-        let pattern_position = self.pattern_positions.contains(&node.id())
+        let pattern_position = rebound_parameter
+            || self.pattern_positions.contains(&node.id())
             || (scoped && self.closure_patterns.contains(&node.id()));
         if !pattern_position && !is_rust_shadowable_value_identifier(node) {
             return LexicalBinding::Unknown;
@@ -649,7 +708,10 @@ impl RustScopeIndex {
                         && !(scoped && proven)
                     {
                         if !binding.proven {
-                            return LexicalBinding::Unknown;
+                            if !scoped || !self.rebound_parameters.contains(&binding.declaration) {
+                                return LexicalBinding::Unknown;
+                            }
+                            rebound_parameter = true;
                         }
                         immutable_closure = binding.immutable_closure;
                         proven = true;
@@ -668,6 +730,13 @@ impl RustScopeIndex {
                     if direct_call && proven {
                         return if immutable_closure && !requires_macro_validation {
                             LexicalBinding::RustCapturedClosure
+                        } else {
+                            LexicalBinding::Unknown
+                        };
+                    }
+                    if rebound_parameter {
+                        return if proven && !requires_macro_validation {
+                            LexicalBinding::RustReboundParameter
                         } else {
                             LexicalBinding::Unknown
                         };
@@ -791,6 +860,26 @@ fn field_contains(parent: Node<'_>, field: &str, node: Node<'_>) -> bool {
 
 fn binding_name(name: &str) -> std::borrow::Cow<'_, str> {
     crate::language::normalize_identifier(crate::language::LangId::Rust, name)
+}
+
+fn prelude_data_type(ty: Node<'_>, source: &[u8]) -> bool {
+    match ty.kind() {
+        "primitive_type" => true,
+        "type_identifier" => ty.utf8_text(source) == Ok("String"),
+        "generic_type" => {
+            ty.child_by_field_name("type").is_some_and(|name| {
+                name.kind() == "type_identifier" && name.utf8_text(source) == Ok("Vec")
+            }) && ty
+                .child_by_field_name("type_arguments")
+                .is_some_and(|args| {
+                    args.named_child_count() == 1
+                        && args
+                            .named_child(0)
+                            .is_some_and(|item| item.kind() == "primitive_type")
+                })
+        }
+        _ => false,
+    }
 }
 
 /// 外部の関数値や別名を本体で呼ぶ可能性があれば、捕捉した呼び出しを候補に残す。
