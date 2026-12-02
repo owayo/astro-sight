@@ -11,6 +11,8 @@ pub(crate) enum LexicalBinding {
     RustScopedValue,
     /// クロージャ引数のプリミティブ型名の解決を impact 側で確認する。
     RustCapturedClosure,
+    /// 同名のデータ引数をそのまま再束縛した let。型の由来は impact 側で確かめる。
+    RustReboundParameter,
     /// 標準マクロの再束縛検査が必要な値束縛候補。
     RustMacroValueBinding,
 }
