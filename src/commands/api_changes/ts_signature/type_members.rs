@@ -78,23 +78,24 @@ pub(crate) fn detect_type_members_compatible_mod(
     }
     let src = sources.get(site)?;
     let (old_tree, new_tree) = src.parse_pair(lang)?;
-    let change = optional_member_change(
+    let change = match optional_member_change(
         old_tree.root_node(),
         &src.old,
         new_tree.root_node(),
         &src.new,
         site.name,
-    )
-    .or_else(|| {
-        pick_intersection::classify(
+    ) {
+        Some(Ok(change)) => change,
+        Some(Err(())) => return Some(Err(())),
+        None => pick_intersection::classify(
             site,
             src,
             old_tree.root_node(),
             new_tree.root_node(),
             cache,
             diff_files,
-        )
-    })?;
+        )?,
+    };
     // 宣言ファイル用に隠す前の型も、同じ optional キーだけを追加した場合に限る。
     let same_source_change = || -> Option<bool> {
         if src.original_new() == src.new.as_ref() && src.original_old() == src.old.as_slice() {
@@ -108,7 +109,8 @@ pub(crate) fn detect_type_members_compatible_mod(
             new.root_node(),
             src.original_new(),
             site.name,
-        )?;
+        )?
+        .ok()?;
         Some(raw.retained.is_some() && raw.added == change.added)
     };
     let compatible = !public_name_differs
@@ -145,7 +147,7 @@ fn optional_member_change(
     new_root: Node<'_>,
     new_source: &[u8],
     name: &str,
-) -> Option<OptionalMemberChange> {
+) -> Option<Result<OptionalMemberChange, ()>> {
     if old_root.has_error() || new_root.has_error() {
         return None;
     }
@@ -156,6 +158,9 @@ fn optional_member_change(
     }
     let old_body = type_member_body(old_decl)?;
     let new_body = type_member_body(new_decl)?;
+    if has_invalid_member_modifier(new_body) {
+        return Some(Err(()));
+    }
     if normalized_prefix(old_outer, old_body, old_source)?
         != normalized_prefix(new_outer, new_body, new_source)?
         || normalized_suffix(old_outer, old_body, old_source)?
@@ -178,11 +183,98 @@ fn optional_member_change(
         && !new_decl
             .named_children(&mut new_decl.walk())
             .any(|child| child.kind() == "extends_type_clause");
-    Some(OptionalMemberChange {
+    Some(Ok(OptionalMemberChange {
         pick_intersection: false,
         retained: retained.filter(|_| plain),
         added,
+    }))
+}
+
+fn has_invalid_member_modifier(body: Node<'_>) -> bool {
+    use crate::engine::tree_walk::{Children, any_node};
+
+    any_node(body, Children::Named, |node| match node.kind() {
+        "interface_body" | "object_type" => node
+            .named_children(&mut node.walk())
+            .any(invalid_type_member),
+        "method_signature"
+        | "call_signature"
+        | "construct_signature"
+        | "function_type"
+        | "constructor_type" => node.child_by_field_name("parameters").is_none_or(|params| {
+            params
+                .named_children(&mut params.walk())
+                .filter(|n| !n.is_extra())
+                .any(invalid_type_parameter)
+        }),
+        _ => false,
     })
+}
+
+fn invalid_type_parameter(parameter: Node<'_>) -> bool {
+    // 型シグネチャでは束縛の前にコンストラクター用修飾子やデコレーターを置けず、初期値も指定できない。
+    let binding = parameter
+        .child_by_field_name("pattern")
+        .or_else(|| parameter.child_by_field_name("name"));
+    binding.is_none()
+        || parameter.child_by_field_name("value").is_some()
+        || parameter
+            .children(&mut parameter.walk())
+            .find(|node| !node.is_extra())
+            != binding
+}
+
+fn invalid_type_member(member: Node<'_>) -> bool {
+    if !matches!(member.kind(), "property_signature" | "method_signature") {
+        return false;
+    }
+    let Some(name) = member.child_by_field_name("name") else {
+        return true;
+    };
+    if name.kind() == "private_property_identifier" {
+        return true;
+    }
+    let mut cursor = member.walk();
+    let mut modifiers = member
+        .children(&mut cursor)
+        .filter(|child| !child.is_extra())
+        .take_while(|child| *child != name);
+    match (modifiers.next().map(|node| node.kind()), modifiers.next()) {
+        (None, _) => false,
+        (Some("readonly"), None) => member.kind() != "property_signature",
+        (Some(accessor @ ("get" | "set")), None) => !valid_type_accessor(member, accessor),
+        _ => true,
+    }
+}
+
+fn valid_type_accessor(member: Node<'_>, accessor: &str) -> bool {
+    if member.kind() != "method_signature"
+        || ts_property_signature_is_optional(member)
+        || member.child_by_field_name("type_parameters").is_some()
+    {
+        return false;
+    }
+    let Some(parameters) = member.child_by_field_name("parameters") else {
+        return false;
+    };
+    let mut cursor = parameters.walk();
+    let mut args = parameters
+        .named_children(&mut cursor)
+        .filter(|n| !n.is_extra());
+    if accessor == "get" {
+        return args.next().is_none();
+    }
+    member.child_by_field_name("return_type").is_none()
+        && args.next().is_some_and(|arg| {
+            arg.kind() == "required_parameter"
+                && arg.child_by_field_name("pattern").is_some_and(|pattern| {
+                    matches!(
+                        pattern.kind(),
+                        "identifier" | "object_pattern" | "array_pattern"
+                    )
+                })
+        })
+        && args.next().is_none()
 }
 
 fn unique_type_declaration<'a>(

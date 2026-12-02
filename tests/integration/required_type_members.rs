@@ -4,6 +4,89 @@
 use super::support::{TestRepo, cargo_bin};
 
 #[test]
+fn optional_type_members_require_valid_modifiers() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    let model = |member: &str| format!("export interface Entry {{ name: string; {member} }}\n");
+    let before = model("");
+    repo.write("model.ts", &before);
+    repo.write(
+        "reader.ts",
+        "import type { Entry } from './model';\nexport const saved: Entry = {name:'sample'};\n",
+    );
+    repo.commit_all("base");
+    for (member, valid) in [
+        ("pending?: boolean;", true),
+        ("readonly /* flag */ pending?: boolean;", true),
+        ("notify?<T>(item: T): void;", true),
+        ("private?: boolean; static?(): void;", true),
+        (
+            "pending?: { get value(): string; set value(v: string); };",
+            true,
+        ),
+        ("private pending?: boolean;", false),
+        ("public pending?: boolean;", false),
+        ("protected pending?: boolean;", false),
+        ("static pending?: boolean;", false),
+        ("override pending?: boolean;", false),
+        ("private notify?(): void;", false),
+        ("readonly notify?(): void;", false),
+        ("async notify?(): void;", false),
+        ("get pending?(): boolean;", false),
+        ("pending?: { private cache: string };", false),
+        ("notify?(private item: string): void;", false),
+        ("notify?(readonly item: string): void;", false),
+        ("notify?(override item: string): void;", false),
+        ("notify?(@dec item: string): void;", false),
+        ("notify?(item: string = 'x'): void;", false),
+        ("nested?: { #hidden: string; };", false),
+        ("nested?: { #update(): void; };", false),
+        ("nested?: { get value(arg: string): number; };", false),
+        ("nested?: { set value(arg: string): number; };", false),
+        ("nested?: { get value<T>(): number; };", false),
+        ("nested?: { set value(arg?: string); };", false),
+        ("nested?: { set value(...args: string[]); };", false),
+        ("nested?: { set value(this: string); };", false),
+        ("nested?: { (private value: string): void; };", false),
+        ("nested?: { new(readonly value: string): object; };", false),
+        ("nested?: (private value: string) => string;", false),
+        ("notify?(this: string, ...args: string[]): void;", true),
+        ("notify?(readonly: string, optional?: number): void;", true),
+        ("nested?: { set value({name}: { name: string }); };", true),
+    ] {
+        repo.write("model.ts", model(member));
+        repo.stage_all();
+        for staged in [false, true] {
+            let mut command = cargo_bin();
+            command
+                .args(["review", "--git", "--hook", "--dir"])
+                .arg(repo.root());
+            if staged {
+                repo.write("model.ts", &before);
+                command.arg("--staged");
+            }
+            let output = command.output().unwrap();
+            let hook: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(if valid { 0 } else { 1 }),
+                "{member} staged={staged}: {hook}"
+            );
+            let bucket = if valid { "mod_compat" } else { "mod" };
+            assert!(
+                hook["api"][bucket]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| {
+                        item["n"] == "Entry"
+                            && (!valid || item["reason"] == "optional_type_members")
+                    })),
+                "{member}: {hook}"
+            );
+        }
+    }
+}
+
+#[test]
 fn pick_intersection_checks_keys_dependencies_and_consumers() {
     let before = "interface Entry { name: string; id?: number }\nexport type SavedEntry = Pick<Entry, 'name'>;\n";
     let after = before.replace("'>;", "'> & { pending?: boolean };");

@@ -281,6 +281,8 @@ The inventory is limited to 512 TS/TSX files, 8 MiB across both versions, 100,00
 
 ### TypeScript optional properties on exported types
 
+An interface method with a parameter property such as `notify?(private value: string): void` stays blocking. The same check covers private names and getter or setter signatures inside optional object properties.
+
 Adding `emphasis?: boolean` to an exported type or interface leaves an existing `const item: Options = { label: "a" }` valid. It also adds `"emphasis"` to `keyof Options`, so a `Record<keyof Options, number>` with only a `label` entry is incomplete. Review reports the exported declaration under `api.mod` when it cannot verify a use of the key set or a module augmentation. This can include a projection that still type-checks.
 
 For a type alias such as `Pick<Entry, "name"> & { pending?: boolean }`, review checks that the original `Pick` and its type dependencies are unchanged. It accepts a new optional scalar property when its name is outside the selected string keys and the existing uses can be verified, including a top-level `const` arrow function that returns `entry.name`. Package dependencies can supply a different `Pick` through a replacement TypeScript library. Review keeps the change blocking when the default library or the package’s consumers cannot be established. The check also looks for installed `@types` and `@typescript` packages in the checkout and its ancestors, including nested `node_modules` directories. A property initializer that receives its type from the surrounding object can observe the added key through `this`. Object producers used by this proof must supply scalar literals.
