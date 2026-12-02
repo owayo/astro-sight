@@ -134,6 +134,8 @@ For a changed Rust free function, impact analysis checks which binding a bare na
 
 When a private Rust free function `collect` changes its parameters, a same-file call to `collect(3)` remains in the impact report. Calls to `iter.collect()`, `other::collect()`, and `other::Batch::collect()` are excluded when they resolve to independent methods or functions. If `other` re-exports the changed function, `other::collect(3)` remains a caller.
 
+If a Rust source file declares `mod brush;` or an inline `mod brush { ... }`, a call to `brush::render()` can resolve to the function declared in that child module. Changes to a different module's `render` then have no impact on that call. A local import that shadows `brush` or a child module that re-exports the changed function can still make the call an impact.
+
 For a module-level Rust function declared `pub(super)`, impact checks which module can reach the function and which declaration a qualified call resolves to. An unchanged `Type::collect`, `Self::collect`, or call to a nested function of the same name can be excluded when its binding is proven. Calls through an import alias remain in the result when they resolve to the changed function. An uncertain module layout or macro expansion keeps a possible caller in the result. A staged scan also keeps macro arguments when an omitted index entry prevents it from ruling out a replacement macro definition.
 
 In Rust, the value expression of a `match` can use an outer parameter or local binding; arm bindings do not enter that expression. Nonterminal components of a qualified path, such as `resolve` in `crate::resolve::Item`, are also distinguished from free functions. These exclusions preserve the ordinary `refs` occurrences.
