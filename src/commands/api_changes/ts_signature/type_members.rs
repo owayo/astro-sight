@@ -7,6 +7,7 @@ use tree_sitter::Node;
 
 mod addition;
 mod narrowing;
+mod pick_intersection;
 mod properties;
 mod removal;
 mod trailing_parameters;
@@ -69,6 +70,7 @@ pub(crate) fn detect_type_members_compatible_mod(
     sources: &mut SignatureSourceCache<'_>,
     cache: &mut OptionalRemovalCache,
     public_name_differs: bool,
+    diff_files: &[crate::models::impact::DiffFile],
 ) -> Option<Result<CompatibleApiModification, ()>> {
     let lang = site.lang_in(TS_ONLY_LANGS)?;
     if !matches!(site.kind, "type" | "trait" | "interface") {
@@ -82,7 +84,17 @@ pub(crate) fn detect_type_members_compatible_mod(
         new_tree.root_node(),
         &src.new,
         site.name,
-    )?;
+    )
+    .or_else(|| {
+        pick_intersection::classify(
+            site,
+            src,
+            old_tree.root_node(),
+            new_tree.root_node(),
+            cache,
+            diff_files,
+        )
+    })?;
     // 宣言ファイル用に隠す前の型も、同じ optional キーだけを追加した場合に限る。
     let same_source_change = || -> Option<bool> {
         if src.original_new() == src.new.as_ref() && src.original_old() == src.old.as_slice() {
@@ -110,6 +122,7 @@ pub(crate) fn detect_type_members_compatible_mod(
                 src.original_new(),
                 retained,
                 change.added,
+                change.pick_intersection,
             )
             .is_some()
         });
@@ -121,6 +134,7 @@ pub(crate) fn detect_type_members_compatible_mod(
 }
 
 struct OptionalMemberChange {
+    pick_intersection: bool,
     retained: Option<HashSet<String>>,
     added: HashSet<String>,
 }
@@ -165,6 +179,7 @@ fn optional_member_change(
             .named_children(&mut new_decl.walk())
             .any(|child| child.kind() == "extends_type_clause");
     Some(OptionalMemberChange {
+        pick_intersection: false,
         retained: retained.filter(|_| plain),
         added,
     })

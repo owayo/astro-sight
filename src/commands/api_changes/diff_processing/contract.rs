@@ -279,6 +279,7 @@ pub(super) fn compatible_modification(
         sources,
         &mut caches.optional_removal,
         public_name_differs,
+        diff_files,
     ) {
         return result.map(Some);
     }

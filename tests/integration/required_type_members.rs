@@ -4,12 +4,200 @@
 use super::support::{TestRepo, cargo_bin};
 
 #[test]
+fn pick_intersection_checks_keys_dependencies_and_consumers() {
+    let before = "interface Entry { name: string; id?: number }\nexport type SavedEntry = Pick<Entry, 'name'>;\n";
+    let after = before.replace("'>;", "'> & { pending?: boolean };");
+    let reader = "export const readName = (entry: SavedEntry): string => entry.name;";
+    let check = |before: &str,
+                 after: &str,
+                 usage: &str,
+                 extra: Option<(&str, &str)>,
+                 compatible: bool| {
+        let repo = TestRepo::new();
+        repo.init_git();
+        repo.write("snapshot.ts", before);
+        repo.write("reader.ts", format!(
+            "import type {{ SavedEntry }} from './snapshot';\n{usage}\nexport const saved: SavedEntry = {{ name: 'sample' }};\n"
+        ));
+        if let Some((path, source)) = extra {
+            repo.write(path, source);
+        }
+        repo.commit_all("base");
+        repo.write("snapshot.ts", after);
+        repo.stage_all();
+        check_pick_hook(&repo, "snapshot.ts", before, compatible);
+    };
+    check(before, &after, reader, None, true);
+    check(
+        &before.replace("'name'>", "'name' | 'id'>"),
+        &after
+            .replace("'name'>", "'name' | 'id'>")
+            .replace("boolean }", "boolean; note?: string }"),
+        reader,
+        None,
+        true,
+    );
+    for rejected in [
+        after.replace("pending?", "pending"),
+        after.replace("pending?", "name?"),
+        after.replace("'name'>", "'id'>"),
+        after.replace("name: string", "name: number"),
+        after.replace("pending?: boolean", "pending?: Missing"),
+        after.replace("pending?", "private pending?"),
+        after.replace("pending?", "static pending?"),
+    ] {
+        check(before, &rejected, reader, None, false);
+    }
+    for usage in [
+        "export const keys: Record<keyof SavedEntry, number> = { name: 1 };",
+        "const other = {name:'sample',pending:1}; export const value: SavedEntry = other;",
+    ] {
+        check(before, &after, usage, None, false);
+    }
+    let shadow = "type Pick<T, K> = {name: string; pending?: number};\n";
+    check(
+        &format!("{shadow}{before}"),
+        &format!("{shadow}{after}"),
+        reader,
+        None,
+        false,
+    );
+    check(
+        before,
+        &after,
+        reader,
+        Some((
+            "package.json",
+            r#"{"name":"library","exports":"./snapshot.ts"}"#,
+        )),
+        false,
+    );
+    for (file, content, compatible) in [
+        (
+            "package.json",
+            r#"{"private":true,"devDependencies":{"@typescript/lib-es5":"1.0.0"}}"#,
+            false,
+        ),
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"noLib":true}}"#,
+            false,
+        ),
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"lib":["dom"]}}"#,
+            false,
+        ),
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"strict":true,"lib":["es2022","dom"]}}"#,
+            true,
+        ),
+    ] {
+        check(before, &after, reader, Some((file, content)), compatible);
+    }
+}
+
+fn check_pick_hook(repo: &TestRepo, model: &str, before: &str, compatible: bool) {
+    for staged in [false, true] {
+        let mut command = cargo_bin();
+        command
+            .args(["review", "--git", "--hook", "--dir"])
+            .arg(repo.root());
+        if staged {
+            repo.write(model, before);
+            command.arg("--staged");
+        }
+        let output = command.output().unwrap();
+        let hook: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if compatible { 0 } else { 1 }),
+            "{model}: {hook}"
+        );
+        let bucket = if compatible { "mod_compat" } else { "mod" };
+        assert!(
+            hook["api"][bucket]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| {
+                    item["n"] == "SavedEntry"
+                        && (!compatible || item["reason"] == "optional_type_members")
+                })),
+            "{hook}"
+        );
+    }
+}
+
+#[test]
+fn pick_intersection_checks_ambient_packages_and_literal_producers() {
+    let before =
+        "interface Entry { name: string }\nexport type SavedEntry = Pick<Entry, 'name'>;\n";
+    let after = before.replace("'>;", "'> & { pending?: boolean };");
+    for (location, package, compatible) in [
+        ("root", "@types/host", false),
+        ("ancestor", "@types/host", false),
+        ("nested", "@types/host", false),
+        ("nested", "@typescript/lib-es5", false),
+        ("nested", "ordinary", true),
+    ] {
+        let parent = TestRepo::new();
+        let repo = TestRepo::new_in(parent.root());
+        repo.init_git();
+        repo.create_dir_all("src");
+        repo.write(".gitignore", "node_modules/\n");
+        repo.write("src/model.ts", before);
+        repo.write("src/read.ts", "import type { SavedEntry } from './model';\nexport const saved: SavedEntry = {name:'x'};\n");
+        repo.commit_all("base");
+        let (install, modules) = match location {
+            "ancestor" => (&parent, "node_modules"),
+            "nested" => (&repo, "src/node_modules"),
+            _ => (&repo, "node_modules"),
+        };
+        let installed = format!("{modules}/{package}");
+        install.create_dir_all(&installed);
+        install.write(
+            format!("{installed}/index.d.ts"),
+            "interface Object { pending: number }",
+        );
+        repo.write("src/model.ts", &after);
+        repo.stage_all();
+        check_pick_hook(&repo, "src/model.ts", before, compatible);
+    }
+    let before = before.replace("name: string", "name: () => void");
+    let after = before.replace("'>;", "'> & { pending?: boolean };");
+    let object =
+        "{ name: function() { const keys: Record<keyof typeof this, number> = {name:1}; } }";
+    for producer in [
+        format!("export const saved: SavedEntry = {object};"),
+        format!("export function make(): SavedEntry {{ return {object}; }}"),
+    ] {
+        let repo = TestRepo::new();
+        repo.init_git();
+        repo.write("model.ts", &before);
+        repo.write(
+            "read.ts",
+            format!("import type {{ SavedEntry }} from './model';\n{producer}\n"),
+        );
+        repo.commit_all("base");
+        repo.write("model.ts", &after);
+        repo.stage_all();
+        check_pick_hook(&repo, "model.ts", &before, false);
+    }
+}
+
+#[test]
 fn optional_type_members_verify_key_observers_and_module_augmentations() {
     let interface = "export interface Options { label: string; }";
     let alias = "export type Options = { label: string; };";
     let plain = "export const item: Options = {label:'a'};";
     let record = "export const keys: Record<keyof Options, number> = {label:1};";
     for (before, imported, usage, safe) in [
+        (
+            interface,
+            "Options",
+            "const label='a'; export const item: Options = {label};",
+            true,
+        ),
         (interface, "Options", record, false),
         (alias, "Options", record, false),
         (

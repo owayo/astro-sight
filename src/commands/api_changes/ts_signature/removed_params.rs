@@ -391,19 +391,36 @@ pub(crate) struct OptionalRemovalCache {
     /// 在庫の外を 1 回で読むために、検出の前に集めた語 (変えた関数の名前と、変えた TS 系の
     /// ファイルを指す名前)。ここに無い語は、必要になったときに読み直す。
     words: Vec<String>,
+    // index snapshot の外にインストールされた宣言も、元の checkout で確認する。
+    checkout: Option<String>,
+    installed_types_absent: Option<bool>,
     evidence: Option<Option<RemovalEvidence>>,
     /// 対象の名前と宣言のファイルごとの、基本の集合の外から加えるファイル。None は証明しない。
     outside_uses: HashMap<(String, String), Option<OutsideUses>>,
 }
 
 impl OptionalRemovalCache {
+    pub(super) fn installed_types_absent(&mut self, dir: &str) -> bool {
+        *self.installed_types_absent.get_or_insert_with(|| {
+            std::iter::once(dir)
+                .chain(self.checkout.as_deref())
+                .all(|root| {
+                    super::repository_audit::installed_types_absent(Path::new(root)) == Some(true)
+                })
+        })
+    }
+
     /// 1 回の検出で在庫の外と照合する語を渡す。
-    pub(crate) fn with_words(words: impl IntoIterator<Item = String>) -> Self {
+    pub(crate) fn with_words(
+        checkout: Option<&str>,
+        words: impl IntoIterator<Item = String>,
+    ) -> Self {
         let mut words: Vec<String> = words.into_iter().filter(|word| !word.is_empty()).collect();
         words.sort_unstable();
         words.dedup();
         Self {
             words,
+            checkout: checkout.map(str::to_owned),
             ..Self::default()
         }
     }
@@ -431,6 +448,7 @@ impl OptionalRemovalCache {
             words,
             evidence,
             outside_uses,
+            ..
         } = self;
         let evidence = evidence
             .get_or_insert_with(|| RemovalEvidence::load(dir, words))
