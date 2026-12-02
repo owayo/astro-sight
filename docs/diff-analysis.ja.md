@@ -289,7 +289,7 @@ inventory の上限は TS/TSX 512ファイル、旧新合計8MiB、AST 100,000�
 
 ### TypeScript の公開型への任意プロパティ追加
 
-interface のメソッドを `notify?(private value: string): void` のように宣言すると、変更は blocking に残る。省略可能なプロパティの内側にあるオブジェクト型でも、プライベート名や getter・setter の引数と戻り型を確認する。
+interface のメソッドを `notify?(private value: string): void` のように宣言すると、変更は blocking に残る。省略可能なプロパティの内側にあるオブジェクト型でも、プライベート名や getter・setter の引数と戻り型を確認する。追加したメンバー内のオブジェクト型では、同じ名前の getter と setter はそれぞれ1つまでとし、getter の戻り型か setter の引数型からもう一方の型を推論できることを確認する。単独の無注釈アクセサーは、暗黙の `any` を許可するプロジェクトでも blocking に残す。getter の戻り型には型述語やアサーションシグネチャを指定できない。索引署名とアクセサーを同じオブジェクト型に置いた場合や、通常のメンバーとアクセサーが同名の場合も blocking に残す。setter の分割代入では、`{name}: {name: string}` のように束縛するプロパティが引数の型に直接宣言されているか確認する。
 
 公開した型や interface に `emphasis?: boolean` を足しても、既存の `const item: Options = { label: "a" }` は引き続き型検査を通る。一方、`keyof Options` には `"emphasis"` が加わるため、`label` だけを持つ `Record<keyof Options, number>` は必須キーが足りなくなる。キー集合の利用やモジュール拡張の互換性を確認できなければ、`review` は公開型の変更を `api.mod` に残す。型検査を通るキー集合の利用も、この判定に含まれることがある。
 

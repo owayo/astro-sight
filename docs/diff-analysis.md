@@ -290,7 +290,7 @@ The inventory is limited to 512 TS/TSX files, 8 MiB across both versions, 100,00
 
 ### TypeScript optional properties on exported types
 
-An interface method with a parameter property such as `notify?(private value: string): void` stays blocking. The same check covers private names and getter or setter signatures inside optional object properties.
+An interface method with a parameter property such as `notify?(private value: string): void` stays blocking. The same check covers private names and getter or setter signatures inside optional object properties. In a newly added member's object type, each property can have one getter and one setter. The getter's return type or the setter parameter's type must be explicit so that TypeScript can infer the other. A lone unannotated accessor remains blocking, including in projects that allow implicit `any`. A getter cannot use a type predicate or an assertion signature. Accessors sharing an object type with an index signature, or a name with an ordinary member, remain blocking. A destructured setter parameter needs a directly declared matching field, as in `{name}: {name: string}`.
 
 Adding `emphasis?: boolean` to an exported type or interface leaves an existing `const item: Options = { label: "a" }` valid. It also adds `"emphasis"` to `keyof Options`, so a `Record<keyof Options, number>` with only a `label` entry is incomplete. Review reports the exported declaration under `api.mod` when it cannot verify a use of the key set or a module augmentation. This can include a projection that still type-checks.
 
