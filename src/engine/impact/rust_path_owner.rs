@@ -150,6 +150,7 @@ pub(super) struct RustPathOwnerIndex {
     nominal_sites: std::cell::OnceCell<Option<nominal::NominalSites>>,
     local_inherent_sites: std::cell::OnceCell<HashSet<usize>>,
     format_environment: OnceLock<Option<format_owner::Environment>>,
+    primitive_closure_types: std::cell::OnceCell<bool>,
     /// スコープが名前を再束縛し得るかの判定の結果。同じスコープの中の参照ごとに部分木を
     /// 走査し直さない (大きな関数の本体で参照の数に比例して遅くならないように)。
     rebinds: RefCell<HashMap<(usize, Rebind, String), bool>>,
@@ -157,6 +158,66 @@ pub(super) struct RustPathOwnerIndex {
     /// 変えない) だけ使い、参照ごとにソース全体のハッシュを計算し直さない。走査が終わってソースを
     /// 手放したら [`Self::forget_verified_source`] で忘れる。
     verified_source: std::cell::Cell<Option<(usize, usize)>>,
+}
+
+impl RustPathOwnerIndex {
+    /// `i32` などを型エイリアスや glob から取り込んでいない通常のモジュールだけで使う。
+    pub(in crate::engine::impact) fn primitive_closure_types(
+        &self,
+        file: &Path,
+        project: &RustPathOwnerProjectProof,
+    ) -> bool {
+        *self
+            .primitive_closure_types
+            .get_or_init(|| plain_closure_modules(file, project).is_some())
+    }
+}
+
+fn plain_closure_modules(file: &Path, project: &RustPathOwnerProjectProof) -> Option<()> {
+    project.alias_cache.collection_prelude(project, file)?;
+    project.static_layout(false)?;
+    if !project.callable_layout_stable() {
+        return None;
+    }
+    let module = project.ordinary_private_module(file)?;
+    for depth in 0..=module.path.len() {
+        let path = project.declared_module_file(&module.src, &module.path[..depth])?;
+        if depth == module.path.len() && path != file
+            || project.reexport_old_sources.contains_key(&path)
+        {
+            return None;
+        }
+        let source = read_input_file(&project.root.join(path))?;
+        let tree = parser::parse_source(&source, LangId::Rust).ok()?;
+        let root = tree.root_node();
+        if root.has_error()
+            || crate::engine::tree_walk::any_node(
+                root,
+                crate::engine::tree_walk::Children::Named,
+                |node| match node.kind() {
+                    "use_declaration" => {
+                        node.parent() != Some(root) || !format_owner::is_parent_glob(node)
+                    }
+                    "mod_item" => node.child_by_field_name("body").is_some(),
+                    "type_item"
+                    | "struct_item"
+                    | "enum_item"
+                    | "union_item"
+                    | "trait_item"
+                    | "type_parameters"
+                    | "extern_crate_declaration"
+                    | "attribute_item"
+                    | "inner_attribute_item"
+                    | "macro_invocation"
+                    | "macro_definition" => true,
+                    _ => false,
+                },
+            )
+        {
+            return None;
+        }
+    }
+    Some(())
 }
 
 /// 再束縛の判定の種類 (`rebinds` の鍵)。
@@ -2417,6 +2478,7 @@ impl RustPathOwnerIndex {
             nominal_sites: Default::default(),
             local_inherent_sites: Default::default(),
             format_environment: OnceLock::new(),
+            primitive_closure_types: Default::default(),
             rebinds: RefCell::new(HashMap::new()),
             verified_source: std::cell::Cell::new(None),
         }

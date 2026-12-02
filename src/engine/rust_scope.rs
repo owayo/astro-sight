@@ -48,6 +48,7 @@ struct LetBinding {
     start: usize,
     declaration: usize,
     proven: bool,
+    immutable_closure: bool,
 }
 
 pub(crate) struct RustScopeIndex {
@@ -65,7 +66,8 @@ impl RustScopeIndex {
     /// 可視性の変更時に、非修飾名の由来になり得るローカルな宣言があるか。
     /// パターンは定数名とも競合するので、import の到達性は呼び出し側で別に確認する。
     pub(crate) fn has_lexical_name(&self, name: &str, site: Node<'_>, scopes: &[Node<'_>]) -> bool {
-        let name = binding_name(name);
+        let normalized = binding_name(name);
+        let name = normalized.as_ref();
         if self.pattern_positions.contains(&site.id())
             || self.unknown_positions.contains(&site.id())
         {
@@ -172,7 +174,7 @@ impl RustScopeIndex {
                             }
                             for target in pattern_targets(pattern) {
                                 if let Ok(name) = target.utf8_text(source) {
-                                    names.insert(binding_name(name).to_owned());
+                                    names.insert(binding_name(name).into_owned());
                                     index.closure_patterns.insert(target.id());
                                 }
                             }
@@ -250,7 +252,7 @@ impl RustScopeIndex {
                                     {
                                         for target in pattern_targets(pattern) {
                                             if let Ok(name) = target.utf8_text(source) {
-                                                names.insert(binding_name(name).to_owned());
+                                                names.insert(binding_name(name).into_owned());
                                                 index.pattern_positions.insert(target.id());
                                             }
                                         }
@@ -306,7 +308,7 @@ impl RustScopeIndex {
                     .child_by_field_name("name")
                     .and_then(|n| n.utf8_text(source).ok())
             {
-                facts.functions.insert(binding_name(name).to_owned());
+                facts.functions.insert(binding_name(name).into_owned());
             }
             if attributed || invocation.is_some() {
                 facts.dynamic_statements.push(statement.start_byte());
@@ -353,25 +355,36 @@ impl RustScopeIndex {
                 if attributed || pattern_has_macro {
                     facts.barrier = true;
                     facts.non_expression_macro_barrier = true;
+                    if pattern_has_macro && !attributed {
+                        facts.dynamic_statements.push(statement.start_byte());
+                    }
                 }
                 // 複数の束縛があっても初期化子は一度だけ走査する。
-                let rhs_names = statement
+                let value = statement
                     .child_by_field_name("value")
-                    .filter(|value| !data.contains(&value.id()))
-                    .map(|value| subtree_names(value, source).0)
+                    .filter(|value| !data.contains(&value.id()));
+                let (rhs_names, rhs_has_macro) = value
+                    .map(|value| subtree_names(value, source))
                     .unwrap_or_default();
+                let immutable_closure = pattern.kind() == "identifier"
+                    && !rhs_has_macro
+                    && value.is_some_and(|v| parameter_only_closure(v, source))
+                    && !statement
+                        .named_children(&mut statement.walk())
+                        .any(|n| n.kind() == "mutable_specifier");
                 for target in pattern_targets(pattern) {
                     if let Ok(name) = target.utf8_text(source) {
                         let name = binding_name(name);
-                        let proven = !attributed && !rhs_names.contains(name);
+                        let proven = !attributed && !rhs_names.contains(name.as_ref());
                         facts
                             .lets
-                            .entry(name.to_owned())
+                            .entry(name.into_owned())
                             .or_default()
                             .push(LetBinding {
                                 start: statement.end_byte(),
                                 declaration: statement.id(),
                                 proven,
+                                immutable_closure,
                             });
                         if proven {
                             self.pattern_positions.insert(target.id());
@@ -393,7 +406,8 @@ impl RustScopeIndex {
         site: Node<'_>,
         ancestors: &[Node<'_>],
     ) -> Option<usize> {
-        let name = binding_name(name);
+        let normalized = binding_name(name);
+        let name = normalized.as_ref();
         for &scope in ancestors.iter().rev() {
             match scope.kind() {
                 "block" => {
@@ -462,12 +476,14 @@ impl RustScopeIndex {
 
     pub(crate) fn impact_binding(&self, node: Node<'_>, source: &[u8]) -> LexicalBinding {
         let binding = self.resolve(node, source);
-        if binding != LexicalBinding::RustValueBinding
-            && self.resolve_inner(node, source, true) == LexicalBinding::RustValueBinding
-        {
-            return LexicalBinding::RustScopedValue;
+        if binding == LexicalBinding::RustValueBinding {
+            return binding;
         }
-        binding
+        match self.resolve_inner(node, source, true) {
+            LexicalBinding::RustValueBinding => LexicalBinding::RustScopedValue,
+            LexicalBinding::RustCapturedClosure => LexicalBinding::RustCapturedClosure,
+            _ => binding,
+        }
     }
 
     fn resolve_inner(&self, node: Node<'_>, source: &[u8], scoped: bool) -> LexicalBinding {
@@ -488,10 +504,12 @@ impl RustScopeIndex {
         let Ok(name) = node.utf8_text(source) else {
             return LexicalBinding::Unknown;
         };
-        let name = binding_name(name);
+        let normalized = binding_name(name);
+        let name = normalized.as_ref();
         let parent = node.parent();
         let direct_call =
             scoped && parent.is_some_and(|p| p.child_by_field_name("function") == Some(node));
+        let mut immutable_closure = false;
         let closure_data = parent.is_some_and(|parent| match parent.kind() {
             "field_expression" => {
                 parent.child_by_field_name("value") == Some(node)
@@ -633,6 +651,7 @@ impl RustScopeIndex {
                         if !binding.proven {
                             return LexicalBinding::Unknown;
                         }
+                        immutable_closure = binding.immutable_closure;
                         proven = true;
                     }
                 }
@@ -645,10 +664,13 @@ impl RustScopeIndex {
                     {
                         return LexicalBinding::Unknown;
                     }
-                    // 新たにたどったスコープで let の値が関数として使われるときは、
-                    // コールバックの実体を推定しない。関数の明示的な引数は本体全体で束縛する。
+                    // 直接束縛された不変のクロージャ以外は、捕捉した呼び出し先を断定しない。
                     if direct_call && proven {
-                        return LexicalBinding::Unknown;
+                        return if immutable_closure && !requires_macro_validation {
+                            LexicalBinding::RustCapturedClosure
+                        } else {
+                            LexicalBinding::Unknown
+                        };
                     }
                     if field_contains(parent, "body", node)
                         && self
@@ -767,8 +789,58 @@ fn field_contains(parent: Node<'_>, field: &str, node: Node<'_>) -> bool {
     })
 }
 
-fn binding_name(name: &str) -> &str {
-    name.strip_prefix("r#").unwrap_or(name)
+fn binding_name(name: &str) -> std::borrow::Cow<'_, str> {
+    crate::language::normalize_identifier(crate::language::LangId::Rust, name)
+}
+
+/// 外部の関数値や別名を本体で呼ぶ可能性があれば、捕捉した呼び出しを候補に残す。
+fn parameter_only_closure(value: Node<'_>, source: &[u8]) -> bool {
+    if value.kind() != "closure_expression" {
+        return false;
+    }
+    let (Some(params), Some(body)) = (
+        value.child_by_field_name("parameters"),
+        value.child_by_field_name("body"),
+    ) else {
+        return false;
+    };
+    let mut names = HashSet::new();
+    for param in params.named_children(&mut params.walk()) {
+        let Some(pattern) = param.child_by_field_name("pattern") else {
+            return false;
+        };
+        if param
+            .child_by_field_name("type")
+            .is_none_or(|ty| ty.kind() != "primitive_type")
+        {
+            return false;
+        }
+        let Ok(name) = pattern.utf8_text(source) else {
+            return false;
+        };
+        if pattern.kind() != "identifier" {
+            return false;
+        }
+        names.insert(binding_name(name));
+    }
+    !super::tree_walk::any_node(body, super::tree_walk::Children::Named, |node| {
+        match node.kind() {
+            "identifier" => !node
+                .utf8_text(source)
+                .is_ok_and(|name| names.contains(&binding_name(name))),
+            "block"
+            | "parenthesized_expression"
+            | "unary_expression"
+            | "binary_expression"
+            | "boolean_literal"
+            | "integer_literal"
+            | "float_literal"
+            | "char_literal"
+            | "line_comment"
+            | "block_comment" => false,
+            _ => true,
+        }
+    })
 }
 
 /// 修飾名の末尾や token_tree 内も含め、見えている同名依存は保守的に残す。
@@ -778,11 +850,20 @@ fn subtree_names(root: Node<'_>, source: &[u8]) -> (HashSet<String>, bool) {
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
-        has_macro |= matches!(node.kind(), "macro_invocation" | "token_tree");
+        has_macro |= matches!(
+            node.kind(),
+            "macro_invocation" | "token_tree" | "attribute_item"
+        );
         if node.kind().contains("identifier")
             && let Ok(name) = node.utf8_text(source)
         {
-            names.insert(binding_name(name).to_owned());
+            let normalized = binding_name(name);
+            let spelling = name.strip_prefix("r#").unwrap_or(name);
+            // ASCII に限るパターン証明には元の綴りも必要。
+            if normalized != spelling {
+                names.insert(spelling.to_owned());
+            }
+            names.insert(normalized.into_owned());
         }
         if cursor.goto_first_child() {
             continue;
@@ -847,6 +928,46 @@ mod tests {
         RustScopeIndex::build(node, source.as_bytes())
             .unwrap()
             .resolve(node, source.as_bytes())
+    }
+
+    #[test]
+    fn captured_closure_call_requires_an_unambiguous_immutable_initializer() {
+        let resolve = |source: &str, name: &str| {
+            let tree = parser::parse_source(source.as_bytes(), LangId::Rust).unwrap();
+            assert!(!tree.root_node().has_error(), "{source}");
+            let start = source.rfind(name).unwrap();
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(start, start + name.len())
+                .unwrap();
+            let index = RustScopeIndex::build(node, source.as_bytes()).unwrap();
+            index.impact_binding(node, source.as_bytes())
+        };
+        assert_eq!(
+            resolve(
+                "fn f() { let cb = |x: i32| x + 1; xs.map(|n| cb(n)); }",
+                "cb"
+            ),
+            LexicalBinding::RustCapturedClosure,
+        );
+        assert_eq!(
+            resolve("fn f() { let K = |x: i32| x; xs.map(|K| K(1)); }", "K"),
+            LexicalBinding::Unknown,
+        );
+        for source in [
+            "fn f() { let cb = |x| x; xs.map(|n| cb(n)); }",
+            "fn f() { let cb = |x: i32| x; xs.map(|cb| cb(1)); }",
+            "fn f(alias: fn(u8)) { let cb = |x: i32| x; let cb = alias; xs.map(|n| cb(n)); }",
+            "fn f() { let cb = |x: i32| hidden!(x); xs.map(|n| cb(n)); }",
+            "fn f() { let cb = |x: i32| alias(x); xs.map(|n| cb(n)); }",
+            "fn f() { let cb = |x: i32| { let y = alias(x); y }; xs.map(|n| cb(n)); }",
+            "fn f() { let cb = |x: i32| alias; xs.map(|n| cb(n)); }",
+            "fn f() { let cb = |x: i32| x; let pat!(cb) = callback; xs.map(|n| cb(n)); }",
+            "fn f() { let mut cb: fn(u8) -> u8 = |x: u8| x; cb = alias; xs.map(|n| cb(n)); }",
+            "fn f() { #[cfg(feature=\"alt\")] let cb = |x: i32| x; xs.map(|n| cb(n)); }",
+        ] {
+            assert_eq!(resolve(source, "cb"), LexicalBinding::Unknown, "{source}");
+        }
     }
 
     #[test]
@@ -1153,6 +1274,11 @@ mod tests {
                 "expression_statement",
                 "let_declaration",
                 "assignment_expression",
+                "mutable_specifier",
+                "primitive_type",
+                "parenthesized_expression",
+                "unary_expression",
+                "binary_expression",
                 "token_tree",
                 "type_arguments",
                 "type_binding",

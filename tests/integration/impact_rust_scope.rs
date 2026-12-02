@@ -3,6 +3,119 @@
 use super::support::*;
 
 #[test]
+fn rust_captured_closure_keeps_function_values_and_shadowing_callers() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("src");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname='callbacks'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    repo.write(
+        "src/lib.rs",
+        "mod source; mod reader; mod real; mod via_glob;\n",
+    );
+    let signature =
+        "pub(super) fn choose(x: u8) -> u8 { x }\npub(super) use self::choose as forwarding;\n";
+    repo.write("src/source.rs", signature);
+    repo.write(
+        "src/via_glob.rs",
+        "use super::source::*;\nfn f() {\n    let choose = |x| forwarding(x);\n    let _ = [1].map(|x| choose(x));\n}\n",
+    );
+    repo.write(
+        "src/real.rs",
+        "pub fn direct() { crate::source::choose(1); }\n",
+    );
+    let reader = r#"use super::*;
+fn captured(xs: &[i32]) -> i32 {
+    let choose = |x: i32| x + 1;
+    xs.iter().map(|x| choose(*x)).sum()
+}
+fn forwarded() {
+    let choose = crate::source::choose;
+    let _ = [1].map(|x| choose(x));
+}
+fn wrapper() {
+    let choose = |x| crate::source::choose(x);
+    let _ = [1].map(|x| choose(x));
+}
+fn rebound(callback: fn(i32) -> i32) {
+    let choose = |x: i32| x + 1;
+    let choose = callback;
+    let _ = [1].map(|x| choose(x));
+}
+fn reassigned() {
+    let mut choose: fn(_) -> _ = |x| x;
+    choose = crate::source::choose;
+    let _ = [1].map(|x| choose(x));
+}
+fn shadowed(callbacks: &[fn(i32) -> i32]) {
+    let choose = |x: i32| x + 1;
+    callbacks.iter().for_each(|choose| { choose(1); });
+}
+"#;
+    repo.write("src/reader.rs", reader);
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write("src/source.rs", signature.replace("u8", "i32"));
+    let context = repo.run_json("context", &["--git"]);
+    let callers = context["changes"][0]["impacted_callers"]
+        .as_array()
+        .unwrap();
+    assert!(
+        callers.iter().any(|r| r["path"] == "src/real.rs"),
+        "{callers:?}"
+    );
+    assert!(
+        callers
+            .iter()
+            .any(|r| r["path"] == "src/via_glob.rs" && r["line"] == 3),
+        "{callers:?}"
+    );
+    let hits = callers
+        .iter()
+        .filter(|r| r["path"] == "src/reader.rs")
+        .map(|r| r["line"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    // captured の呼び出しだけを除き、関数値、ラッパー、再束縛、内側の引数の行を保つ。
+    assert_eq!(hits, [6, 7, 10, 11, 16, 19, 20, 21, 25], "{callers:?}");
+}
+
+#[test]
+fn rust_captured_closure_keeps_a_function_pointer_spelled_like_a_primitive() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("src");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname='callbacks'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    repo.write(
+        "src/lib.rs",
+        "mod source; pub(crate) use source::{i32, CB}; mod reader;\n",
+    );
+    let source = "pub(crate) fn choose() {}\npub(crate) type i32 = fn();\npub(crate) const CB: i32 = choose;\n";
+    repo.write("src/source.rs", source);
+    repo.write("src/reader.rs", "use super::*;\nfn read() {\n    let choose = |x: i32| x;\n    let _ = [CB].map(|cb| choose(cb)());\n}\n");
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write(
+        "src/source.rs",
+        source
+            .replace("choose()", "choose(_: bool)")
+            .replace("fn();", "fn(bool);"),
+    );
+    let context = repo.run_json("context", &["--git"]);
+    let callers = context["changes"][0]["impacted_callers"]
+        .as_array()
+        .unwrap();
+    assert!(
+        callers
+            .iter()
+            .any(|r| r["path"] == "src/reader.rs" && r["line"] == 3),
+        "{callers:?}"
+    );
+}
+
+#[test]
 fn rust_parent_visible_function_distinguishes_lexical_names_and_other_owners() {
     let repo = TestRepo::new();
     repo.create_dir_all("src");
