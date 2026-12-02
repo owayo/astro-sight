@@ -83,6 +83,9 @@ pub struct FileImpact {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContextResult {
     pub changes: Vec<FileImpact>,
+    /// 明示指定した型情報で確認した Rust ビルドの条件。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub rust_type_evidence: Option<crate::engine::rust_type_evidence::RustTypeEvidenceScope>,
     /// git 管理外 dir で `--git` が要求され diff を取得できず skip した場合の理由。
     /// 通常の解析結果では `None` (出力に含まれない・後方互換)。
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -106,6 +109,10 @@ pub struct ContextResult {
 /// 引き続き適用される。
 #[derive(Debug, Clone, Default)]
 pub struct ContextAnalysisOptions {
+    /// 明示した Git 作業ツリーとビルド条件に照合済みの型情報。
+    #[doc(hidden)]
+    pub rust_type_evidence:
+        Option<std::sync::Arc<crate::engine::rust_type_evidence::VerifiedRustTypeEvidence>>,
     /// パスセグメント完全一致で除外するディレクトリ名。
     pub exclude_dirs: Vec<String>,
 

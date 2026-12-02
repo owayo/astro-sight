@@ -207,7 +207,7 @@ pub(super) fn absolute_package_root(path: &Path) -> Option<PathBuf> {
 /// Cargo (`home` クレート) と同じ規則の `$CARGO_HOME`。空でない `CARGO_HOME`、無ければホームの
 /// `.cargo`。相対の `CARGO_HOME` は Cargo を起動するディレクトリから解く (解析と別のディレクトリから
 /// 起動した Cargo は別の home を読む) ので、決めない (`None`)。
-fn cargo_home(
+pub(crate) fn cargo_home(
     variable: Option<OsString>,
     home_dir: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {

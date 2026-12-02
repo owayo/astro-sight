@@ -45,6 +45,7 @@ fn options(dir: &str, staged: bool) -> CmdReviewOpts<'_> {
         git: true,
         base: None,
         staged,
+        rust_type_evidence: None,
         min_confidence: 0.5,
         cochange_min_samples: 0,
         output: OutputOptions::default(),
@@ -58,6 +59,67 @@ fn options(dir: &str, staged: bool) -> CmdReviewOpts<'_> {
         include_wip_dead: false,
         include_generated: false,
     }
+}
+
+#[test]
+fn rust_type_evidence_rechecks_an_ignored_build_input_before_publishing_review() {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+
+    let temporary = repository(false);
+    let repo = temporary.path();
+    let mut opts = options(repo.to_str().unwrap(), false);
+    let evidence = tempfile::NamedTempFile::new().unwrap();
+    opts.rust_type_evidence = Some(evidence.path());
+    std::fs::write(repo.join(".git/info/exclude"), "/extra-input.bin\n").unwrap();
+    std::fs::write(repo.join("extra-input.bin"), b"").unwrap();
+    let head = Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    let mut tree = Sha256::new();
+    tree.update(b"api.ts\0");
+    tree.update(Sha256::digest(source(0)));
+    let mut digest = String::new();
+    for byte in tree.finalize() {
+        write!(digest, "{byte:02x}").unwrap();
+    }
+    let home = crate::engine::impact::rust_cargo_config::cargo_home(
+        std::env::var_os("CARGO_HOME"),
+        std::env::home_dir,
+    )
+    .unwrap();
+    let mut configs = std::collections::BTreeMap::new();
+    for name in ["config", "config.toml"] {
+        if let Some(bytes) = crate::engine::bounded_read::read_input_file(&home.join(name)) {
+            let mut fingerprint = String::new();
+            for byte in Sha256::digest(bytes) {
+                write!(fingerprint, "{byte:02x}").unwrap();
+            }
+            configs.insert(format!("home/{name}"), fingerprint);
+        }
+    }
+    let export = serde_json::json!({
+        "schema": 1, "base_commit": std::str::from_utf8(&head.stdout).unwrap().trim(),
+        "worktree_sha256": digest, "sites": [],
+        "scope": {"compiler":"rustc 1.100.0", "target":"x86_64-unknown-linux-gnu",
+                  "package":"sample", "binary":"sample", "features":[], "profile":"check",
+                  "cargo_configs":configs, "build_inputs": {
+                      "extra-input.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                  }}
+    });
+    serde_json::to_writer(evidence.as_file(), &export).unwrap();
+    let mut analyzed = false;
+    let error = review_attempt(&AppService::new(), &opts, |_, _| {
+        analyzed = true;
+        std::fs::write(repo.join("extra-input.bin"), b"changed").unwrap();
+    })
+    .unwrap_err();
+    assert!(analyzed, "{error}");
+    assert_eq!(crate::commands::classify_error(&error).0, "INVALID_REQUEST");
+    assert!(error.to_string().contains("build input differs"), "{error}");
 }
 
 #[test]

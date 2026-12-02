@@ -5,7 +5,6 @@ use tracing::info;
 use crate::config::SwiftProtocolMethods;
 use crate::error::{AstroError, ErrorCode};
 use crate::models::review::{ApiChanges, ApiSymbol, ApiSymbolChange, DeadSymbol, ReviewResult};
-use crate::models::skip::SkipInfo;
 use crate::service::AppService;
 
 use super::api_changes::{api_diff_files, detect_api_changes_with_renames_and_blobs};
@@ -44,6 +43,7 @@ pub struct CmdReviewOpts<'a> {
     /// `--base` の指定。省略なら `None` (既定の HEAD を使い、HEAD が unborn なら skip)。
     pub base: Option<&'a str>,
     pub staged: bool,
+    pub rust_type_evidence: Option<&'a std::path::Path>,
     pub min_confidence: f64,
     /// missing_cochanges が要求する最小共変更回数
     /// (0 = review 既定 `REVIEW_COCHANGE_MIN_SAMPLES` に倒す。engine 既定の 2 ではない)。
@@ -169,6 +169,7 @@ fn review_attempt_with_swift_protocols(
         git,
         base,
         staged,
+        rust_type_evidence,
         min_confidence,
         cochange_min_samples,
         output,
@@ -191,36 +192,48 @@ fn review_attempt_with_swift_protocols(
     // 未指定時は package.json から next 依存を検出して nextjs プリセットを自動適用する。
     let framework_globs = resolve_framework_globs_with_auto_detect(framework, dir)?;
     // 1. diff 取得（context コマンドと同じ入力方式）
-    let (diff_input, truncations, pinned_base, workspace_prefix) =
-        match resolve_diff_source(dir, diff, diff_file, git, base, staged)? {
-            DiffSourceResolution::Diff {
-                diff,
-                truncations,
-                base_commit,
-                workspace_prefix,
-            } => (diff, truncations, base_commit, workspace_prefix),
-            // git 管理外: hook は完全 silent、通常は空結果 + skipped で exit 0。
-            DiffSourceResolution::Skipped(skip) => {
-                return emit_review_short_circuit(
-                    hook,
-                    output,
-                    dir,
-                    strict_public_const_values,
-                    strict_public_type_annotations,
-                    Some(skip),
-                    Vec::new(),
-                );
-            }
-            DiffSourceResolution::NotRequested => {
-                let stdin = std::io::stdin();
-                (
-                    read_to_string_limited(stdin.lock(), MAX_INPUT_SIZE, "stdin input")?,
-                    Vec::new(),
-                    None,
-                    None,
-                )
-            }
-        };
+    let source = resolve_diff_source(dir, diff, diff_file, git, base, staged)?;
+    let evidence = super::load_rust_type_evidence(rust_type_evidence, dir, &source, staged)?;
+    let empty_result = |skipped, truncations| -> Result<ReviewResult> {
+        super::verify_rust_type_evidence(evidence.as_deref(), dir)?;
+        Ok(ReviewResult {
+            impact: crate::models::impact::ContextResult {
+                rust_type_evidence: evidence.as_ref().map(|e| e.scope().clone()),
+                ..Default::default()
+            },
+            skipped,
+            truncations,
+            ..Default::default()
+        })
+    };
+    let (diff_input, truncations, pinned_base, workspace_prefix) = match source {
+        DiffSourceResolution::Diff {
+            diff,
+            truncations,
+            base_commit,
+            workspace_prefix,
+        } => (diff, truncations, base_commit, workspace_prefix),
+        // git 管理外: hook は完全 silent、通常は空結果 + skipped で exit 0。
+        DiffSourceResolution::Skipped(skip) => {
+            return emit_review_short_circuit(
+                hook,
+                output,
+                dir,
+                strict_public_const_values,
+                strict_public_type_annotations,
+                empty_result(Some(skip), Vec::new())?,
+            );
+        }
+        DiffSourceResolution::NotRequested => {
+            let stdin = std::io::stdin();
+            (
+                read_to_string_limited(stdin.lock(), MAX_INPUT_SIZE, "stdin input")?,
+                Vec::new(),
+                None,
+                None,
+            )
+        }
+    };
     let analysis_base = pinned_base
         .as_deref()
         .or(base)
@@ -249,8 +262,7 @@ fn review_attempt_with_swift_protocols(
             dir,
             strict_public_const_values,
             strict_public_type_annotations,
-            None,
-            truncations,
+            empty_result(None, truncations)?,
         );
     }
 
@@ -282,8 +294,7 @@ fn review_attempt_with_swift_protocols(
             dir,
             strict_public_const_values,
             strict_public_type_annotations,
-            None,
-            truncations,
+            empty_result(None, truncations)?,
         );
     }
     // staged は記録した index と作業ツリーの組を、解析に進む前に確かめる。短絡する経路は返す直前の
@@ -380,6 +391,7 @@ fn review_attempt_with_swift_protocols(
             exclude_dirs: extra_exclude_dirs.to_vec(),
             exclude_globs: extra_exclude_globs.to_vec(),
             derived_contract_changes: api_changes.type_dependency_symbols.clone(),
+            rust_type_evidence: evidence.clone(),
             new_side: if snapshot.is_some() {
                 crate::models::impact::DiffNewSide::WorkingTree
             } else {
@@ -525,6 +537,7 @@ fn review_attempt_with_swift_protocols(
         &diff_input,
         working_tree_diff.as_deref(),
     )?;
+    super::verify_rust_type_evidence(evidence.as_deref(), dir)?;
 
     if hook {
         let blocking = review_hook_output(
@@ -1588,15 +1601,8 @@ fn emit_review_short_circuit(
     dir: &str,
     strict_const_values: bool,
     strict_type_annotations: bool,
-    skipped: Option<SkipInfo>,
-    truncations: Vec<crate::models::truncation::TruncationInfo>,
+    result: ReviewResult,
 ) -> Result<()> {
-    let result = ReviewResult {
-        skipped,
-        truncations,
-        ..Default::default()
-    };
-
     if hook {
         // 解析へ進まない経路なので impact も空 = diff 内の解決判定も要らない。
         if review_hook_output(
@@ -1745,8 +1751,7 @@ mod review_command_tests {
             ".",
             false,
             false,
-            None,
-            Vec::new(),
+            ReviewResult::default(),
         )
         .expect("hook short-circuit must succeed");
         emit_review_short_circuit(
@@ -1755,8 +1760,10 @@ mod review_command_tests {
             ".",
             false,
             false,
-            Some(SkipInfo::not_git_repository()),
-            Vec::new(),
+            ReviewResult {
+                skipped: Some(crate::models::skip::SkipInfo::not_git_repository()),
+                ..Default::default()
+            },
         )
         .expect("hook short-circuit must succeed");
     }

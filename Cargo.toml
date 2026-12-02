@@ -39,6 +39,7 @@ schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 serde_yaml = "0.9.34"
+sha2 = "0.11.1"
 smallvec = "1.16.6"
 streaming-iterator = "0.1.9"
 tempfile = "3.27.0"
@@ -74,6 +75,9 @@ unicode-normalization = "0.1.26"
 # 全ターゲット依存にはしない。
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [features]
 # `cargo run --release --features dhat-heap -- <args>` でヒーププロファイルを

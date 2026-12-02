@@ -768,6 +768,10 @@ impl AppService {
         Ok((
             ContextResult {
                 changes,
+                rust_type_evidence: options
+                    .rust_type_evidence
+                    .as_ref()
+                    .map(|e| e.scope().clone()),
                 skipped: None,
                 // 打ち切りは diff 取得層 (git_input) が持つ情報なので、CLI 側で結果に載せる。
                 truncations: Vec::new(),

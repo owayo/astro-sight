@@ -35,6 +35,7 @@ pub(crate) mod rust_macro_name;
 pub(crate) mod rust_scope;
 pub(crate) mod rust_signature;
 pub(crate) mod rust_targets;
+pub mod rust_type_evidence;
 pub(crate) mod rust_use_tree;
 pub mod sequence;
 pub mod snippet;

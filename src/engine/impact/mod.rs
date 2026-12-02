@@ -13,11 +13,13 @@ mod rust_assert_include;
 pub(crate) mod rust_cargo_config;
 pub(crate) mod rust_cargo_reachability;
 mod rust_const_value;
+mod rust_free_function_diff;
 mod rust_impl_owner;
 mod rust_line_endings;
 mod rust_macro_site;
 pub(crate) use rust_macro_site::changes_name_resolution;
 mod rust_owner_alias;
+mod rust_parameter_method;
 mod rust_path_owner;
 mod rust_receivers;
 mod rust_reexport_owner;
@@ -213,6 +215,11 @@ struct FileContext {
     rust_free_function_names: HashSet<String>,
     rust_super_functions: HashSet<String>,
     rust_receiverless_associated_names: HashSet<String>,
+    /// 差分の変更がすべて Rust の通常の自由関数の変更なら、解析するソースの読み手の判定
+    /// (`rust_free_function_diff`)。テストのモジュールの `use super::*;` だけが証拠の参照を、関数を
+    /// 指しえない位置なら、読み手の判定が許すときに低確信度にする (Issue #648)。差分全体の判定で、
+    /// どのファイルの文脈も同じ値を共有する。
+    rust_free_function_diff: Option<std::sync::Arc<rust_free_function_diff::SourceReaders>>,
     rust_method_visibility: Option<rust_visibility_scope::InherentVisibilityEdit>,
     /// 旧新の種別が異なる名前では束縛と値渡しを降格しない。
     rust_kind_changes: HashSet<String>,

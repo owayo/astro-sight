@@ -46,6 +46,7 @@ mod integration {
     mod impact_python_snapshot_namespaces;
     mod impact_rust_anonymous_const;
     mod impact_rust_cargo_reachability;
+    mod impact_rust_glob_scope;
     mod impact_rust_line_endings;
     mod impact_rust_macro_arguments;
     mod impact_rust_owner_paths;
@@ -104,6 +105,7 @@ mod integration {
     mod rust_private_macro_api;
     mod rust_reference_sites;
     mod rust_relative_reexport;
+    mod rust_type_evidence;
     mod rust_unicode_escapes;
     mod sandbox;
     mod session;

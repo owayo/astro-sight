@@ -152,6 +152,73 @@ Callers fall into 3 groups by confidence and by how breaking they are. "Blocking
 - `low_confidence_callers`: generic names whose owner (the class or type a method belongs to) cannot be determined, and same-name references in TS/Rust without evidence of a direct import
 - `informational_callers`: function-value references to symbols whose name and number of arguments did not change, and import lines of modified symbols whose name did not change. Not blocking
 
+In Rust, an unqualified name outside an inline module with `#[cfg(test)]` may have just one piece of import evidence in its file, a private `use super::*;` directly inside that test module. The glob imports names into the test module. For such references, `context` and `review` use `low_confidence_callers` when both conditions below hold.
+
+- The occurrence cannot denote a free function item. Examples include a field name after a receiver, the base of an uncalled field access (`run.id`), and a binding in a pattern. The checks also cover the left operand of a binary operator (both operands of `&&` and `||`), the operand of `*`, `-`, `!`, `?`, or `.await`, the base of an index, and the left side of an assignment. Arguments of a proven standard macro use the same checks in its rewritten syntax tree. Bare calls, function values, method calls on a function value, arguments of unverified macros, and items subject to an attribute macro stay blocking.
+- The complete diff changes only ordinary free functions in Rust files under a Cargo package's `src`, `tests`, `examples`, or `benches` directories. Paths must remain the same. Analysis compares the old and new declarations, attributes, and order, including nested items and macro calls in function signatures and bodies. Inner attributes require comparison of the whole function. Position-sensitive code such as `line!`, `column!`, `Location::caller`, and a macro that calls its argument as `$p!()` can make an unchanged declaration expand differently and keeps the reference blocking. Calls evaluated at compile time retain their line and column, including the Unicode character column reported by Rust. A function defined elsewhere can observe its caller. A constant expression that uses a changed name also keeps references blocking, since a free function can shadow an imported constant. When Cargo runs a build script or procedural-macro target, the analysis requires a self-contained host source if its module search directory contains a changed file. Changes to importable libraries also remain blocking. A build dependency can execute those libraries. Module path overrides, links, and indirect module inclusion that could connect a host to the changed source also preserve blocking references.
+
+A literal path in another source can make a macro or build script read the changed file or the file containing the reference. The scanner starts with Rust sources and Cargo targets and follows literal paths, including through symbolic links. It checks the targets of literals in macro arguments and definitions as Rust items, expressions, and token trees. It also checks raw names when a declared Rust source, including a `#[path]` target, has a syntax error. This includes arguments to macros named `include_str!` or `include_bytes!`, since a generated import can rebind either name. Paths in ordinary data expressions are checked for nested literals when the target parses as Rust. Rust doc comments passed to macros can supply a literal path. Source line endings are normalized before interpreting literals. A change to the leading UTF-8 BOM prevents comparison of source columns. On Windows the scan also checks short names supplied by the volume. The scan follows chained links and preserves literal Unix filename spellings. It keeps references blocking for trees with non-ASCII or control characters in filenames because volumes can resolve different Unicode spellings to the same file. Files over 1 MiB are checked by name, and unreadable or oversized inputs prevent the downgrade. The scan includes Rust sources in hidden directories and follows literal paths into hidden files. Ignore-file patterns do not exclude readers. It skips `.git`, `target`, `vendor`, and `node_modules`. A hard link to a changed file or a caller keeps its references blocking. In existing sources, each module must retain its free-function names, visibility, modifiers, and attributes. Moving a function to a different module can change which declaration a glob import resolves to. An inferred `impl Trait` return on a function with a changed name, a computed array type length, or a braced const generic argument also keeps references blocking. The type can depend on the changed signature through an alias. With `--staged`, the scanner uses the index snapshot, retains blocking references when the snapshot omits entries, and checks the version used to locate the reference against the index.
+
+This analysis covers stable Rust and sources in the analyzed directory. It assumes file reads use literal paths and that macros defined elsewhere do not encode a call's source position in a declaration's type. The impact of an unchanged declaration that refers to a separately changed type alias or constant function is attributed to that changed declaration.
+
+References inside the test module and explicit imports, paths, re-exports, and other globs keep their existing classifications. The test-module check requires a plain `#[cfg(test)]` and rejects modules or imports with attributes that can change their meaning. Parse errors keep the conservative classification. A single-name import such as Rust 2015's `use run;` also counts as evidence.
+
+### Rust method calls and local bindings in a specific Cargo build
+
+A method call such as `task.run()` can change when a same-name free function changes. For example, an extension trait can use the free function’s type to choose its return type. Normal analysis keeps the caller blocking when it cannot establish both the receiver and a fixed method contract.
+
+For an individual binary and target, prepare evidence from the base commit and the worktree, then pass it to the analysis. Run the preparation script from the astro-sight source checkout. Both Cargo builds run the selected project’s build scripts and procedural macros. The toolchain and Cargo dependencies must already be installed.
+
+```sh
+python tools/rust-type-evidence/prepare.py --dir /work/example --base HEAD --package app --bin app --target x86_64-unknown-linux-gnu --toolchain nightly --out /tmp/app-methods.json
+astro-sight impact --dir /work/example --git --rust-type-evidence /tmp/app-methods.json
+```
+
+`context --git` and `review --git` accept the same option. `--features` selects additional Cargo features. `--build-input` includes an explicitly named Git-ignored file needed by both builds. The report identifies the compiler, binary, target, features and profile. Its method classifications apply to the isolated Git snapshots and the listed build inputs. If a build script reads a Git-ignored file, include that file with `--build-input`. Generate fresh evidence after changing the base, worktree or an additional build input. Staged and externally supplied diffs do not accept this option.
+
+Preparation without `--compiler-driver` can already verify a method call when the receiver and resolved method match across revisions. This includes calls on a local enum or a type from a Cargo dependency.
+
+#### Checking a name embedded in binary data
+
+A non-UTF-8 data file larger than 1 MiB may contain the name of a changed function inside a longer word. When that substring is the only reason for a blocking reference, the optional compiler driver can establish that a particular occurrence refers to the same local variable or method in both builds. Confirmed sites appear under `low_confidence_callers`. For each revision, the driver collects typed function bodies (THIR) and expanded declarations from the same compilation. The comparison covers the enclosing function and nested closures, the local definitions they depend on transitively, and the identities and hashes of all upstream crates loaded by rustc, including sysroot crates. Sites with incomplete or differing evidence stay blocking, as do potential function values, unresolved macros and paths that can read the changed source.
+
+In `let run = engine.run(input);`, the two occurrences of `run` are checked separately. Both can have low confidence when the method resolves to the same upstream `async fn` and the binding directly receives its future. A change to a local destructor signature, or to a function or constant it uses, keeps the reference blocking.
+
+Build the driver from the astro-sight checkout using the official Rust 1.100.0 toolchain and its matching compiler libraries. Install the components once for that toolchain.
+
+```sh
+rustup component add --toolchain 1.100.0 rustc-dev llvm-tools
+```
+
+On Linux or macOS, the runtime search paths below let the driver load that toolchain’s shared libraries. The example analyzes a binary built for the host.
+
+```sh
+driver="$(mktemp -d)/astro-sight-driver"
+syslib="$(rustup run 1.100.0 rustc --print sysroot)/lib"
+hostlib="$(rustup run 1.100.0 rustc --print target-libdir)"
+RUSTC_BOOTSTRAP=astro_sight_driver ASTRO_SIGHT_RUSTC_VERSION="$(rustup run 1.100.0 rustc -vV)" \
+  rustup run 1.100.0 rustc --crate-name astro_sight_driver --edition=2024 -Cprefer-dynamic \
+    -C "link-arg=-Wl,-rpath,$syslib" -C "link-arg=-Wl,-rpath,$hostlib" \
+    tools/rust-type-evidence/driver.rs -o "$driver"
+target="$(rustup run 1.100.0 rustc --print host-tuple)"
+python3 tools/rust-type-evidence/prepare.py --dir /work/example --base HEAD --package app --bin app \
+  --target "$target" --toolchain 1.100.0 --bootstrap --compiler-driver "$driver" --out /tmp/app-methods.json
+```
+
+On Windows, run these commands in a PowerShell session. `rustup run` makes the toolchain DLLs available to the preparation script and its child processes. If MSVC reports `LNK1104` for a dependency under a long temporary path, set `TEMP` and `TMP` to a short directory outside the worktree before running the script.
+
+```powershell
+$driver = Join-Path $env:TEMP 'astro-sight-driver.exe'
+$env:ASTRO_SIGHT_RUSTC_VERSION = (rustup run 1.100.0 rustc -vV) -join "`n"
+$env:RUSTC_BOOTSTRAP = 'astro_sight_driver'
+rustup run 1.100.0 rustc --crate-name astro_sight_driver --edition=2024 -Cprefer-dynamic tools/rust-type-evidence/driver.rs -o $driver
+$target = rustup run 1.100.0 rustc --print host-tuple
+rustup run 1.100.0 python tools/rust-type-evidence/prepare.py --dir C:/work/example --base HEAD --package app --bin app `
+  --target $target --toolchain 1.100.0 --bootstrap --compiler-driver $driver --out "$env:TEMP/app-methods.json"
+```
+
+Pass the resulting JSON to `impact --git`, `context --git` or `review --git` with `--rust-type-evidence`.
+
 ### C++ internal method changes
 
 C++ signature changes are omitted only under a limited proof over both revisions: analysis at the actual Git repository root outside a submodule, one anonymous namespace containing one simple struct, primitive `int`/`bool` fields and value parameters, an unchanged primitive return type, and direct dot calls on local instances declared in `int main()`. Every old and new call must match its revision's parameter contract using boolean literals or decimal integer literals from 0 through 32767. Owner fields, instance bindings, and the ordered receiver list must agree between revisions. Analysis rooted at a subdirectory cannot establish closure outside that directory and remains blocking. An unrelated Python method with the same name does not affect this proof; raw `refs` occurrences remain available.

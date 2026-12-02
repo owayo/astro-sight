@@ -151,6 +151,73 @@ Rust の自由関数 `imports` を変更したとき、`debug!(imports = result.
 - `low_confidence_callers`: owner（メソッドが属するクラスや型）を確定できない汎用名や、直接 import の証拠がない TS/Rust の同名参照
 - `informational_callers`: 名前と引数個数が変わっていないシンボルへの関数値参照や、名前が変わっていない modified シンボルの import 行。blocking 対象にしない
 
+Rust では、`#[cfg(test)]` のインラインモジュール直下にある非公開の `use super::*;` は、親の名前をそのテストモジュールに取り込みます。ファイル中で同名の参照に対する根拠がこの glob だけの場合、`context` と `review` は、次の両方を確認できたときにモジュール外の参照を `low_confidence_callers` に分類します。
+
+- 参照の位置が自由関数を指しえない。たとえば、受け手の後ろのフィールド名、呼び出しを伴わないフィールド参照の基部 (`run.id` の `run`)、パターンの束縛が該当します。二項演算の左辺 (`&&` と `||` は両辺)、`*`・`-`・`!`・`?`・`.await` の対象、添字を取る値、代入の左辺も調べます。標準と確認できたマクロの引数には、書き換えた構文木で同じ判定を適用します。裸の関数呼び出し、値として渡す関数、関数の値に対するメソッド呼び出し、未確認のマクロの引数、属性マクロが書き換えうる項目の参照は blocking のままです。
+- 差分全体が、Cargo パッケージの `src`・`tests`・`examples`・`benches` にある Rust ファイルの、通常の自由関数の変更で説明できる。パスが同じことを確認し、関数のシグネチャと本体に含まれる項目・マクロ呼び出しも含めて、旧新の宣言・属性・順序を比べます。内側属性を含む関数は全体を比べます。`line!`・`column!`・`Location::caller`・引数を `$p!()` として呼ぶマクロなどは、行や列の移動だけで宣言の展開結果が変わりうるため、参照を blocking に保ちます。別ファイルにある関数も呼び出し位置を取得できるので、定数評価での呼び出しは行番号と列も比較します。列には Rust が返す Unicode 文字単位の値も使います。自由関数が import した定数を隠す場合があるため、定数式が変更した名前を使う場合も blocking に保ちます。Cargo がビルドスクリプトや手続きマクロを実行する場合、そのルートから通常のモジュールとして変更ファイルに届きうる場合、ビルド時に取り込むコードを単独で確認できることを求めます。読み込み可能なライブラリはビルド依存として実行されうるため、その変更も blocking に保ちます。ビルド時にモジュールのパス指定やリンク、中間ソースのモジュール宣言を経由して変更ファイルを取り込む可能性も確認します。
+
+マクロやビルドスクリプトは、文字列リテラルのパスを使って、変更したファイルや参照元のファイルを読むことがあります。Rust ソースと Cargo のターゲットを起点として、シンボリックリンクを含むパスをたどります。マクロの引数・定義内のリテラルが指すファイルは、Rust の項目列・式・トークン列として調べます。`#[path]` や Cargo で指定されたソースに構文エラーがあれば、字面に含まれる名前も調べます。マクロが生成した import で名前が差し替わる場合もあるため、`include_str!`・`include_bytes!` の引数もコードの候補です。通常の式にあるパスは、指す先が Rust として構文解析できるときに中のリテラルも調べます。マクロに渡る doc コメントもパスのリテラルになり得ます。リテラルを読む前にソースの改行を正規化します。先頭の UTF-8 BOM が旧新で違う場合は位置を比較できないため blocking に保ちます。Windows ではボリュームが割り当てた短縮名も調べます。複数のリンクを通るパスと、末尾の点などを含む Unix のファイル名も照合します。制御文字のあるファイル名や非 ASCII のファイル名はボリュームによって別の Unicode 表記でも開けるため、該当する名前があれば blocking に保ちます。1 MiB を超えるファイルは字面の名前で照合し、読み取りエラーや入力上限の超過があれば参照を blocking に保ちます。読み手の探索には ignore 設定を適用しません。隠しディレクトリ内の Rust ソースと、リテラルが指す隠しファイルも調べます。`.git`・`target`・`vendor`・`node_modules` は対象外です。変更したファイルや参照元にハードリンクがある場合は blocking に保ちます。既存のソースでは、各モジュールの自由関数の名前・可視性・修飾子・属性が一致することも確かめます。関数を別のモジュールに移すと、glob import で参照する宣言が変わるためです。変更対象と同名の関数が `impl Trait` を返す場合、配列型の長さが整数リテラル以外の場合、波括弧付きの const ジェネリック引数がある場合も blocking に保ちます。別名を経て変更した関数のシグネチャに型が依存することがあるためです。`--staged` では index のスナップショットを読み、省略された項目がある場合や、参照位置を取得した版が index と異なる場合も blocking に保ちます。
+
+この解析は安定版の Rust と解析ディレクトリ内のソースを対象とします。ファイルの読み取りにはリテラルのパスを使い、別ファイルで定義されたマクロは呼び出し位置を宣言の型に使わないと仮定します。字面が変わっていない宣言が、別途変更された型別名や定数関数に依存する場合は、その依存先の変更として影響を扱います。
+
+テストモジュール内の参照、明示的な import・パス・再公開・その他の glob は従来どおり扱います。テストモジュールの判定には単独の `#[cfg(test)]` が必要で、モジュールや import の意味を変えうる属性がある場合や構文解析に失敗した場合は保守的に判定します。Rust 2015 の `use run;` のような単独の名前の import も根拠に数えます。
+
+### Cargo のビルド条件を指定して Rust のメソッドとローカル変数を確かめる
+
+自由関数の引数を変えると、同名メソッド `task.run()` にも影響することがあります。たとえば、拡張トレイトが自由関数の型を使って戻り値の型を選んでいる場合です。通常の解析では、受け手の型とメソッドのシグネチャが確定しない呼び出しを未解決に残します。
+
+特定のバイナリとターゲットを調べる場合は、基準コミットと作業ツリーをコンパイルして型情報を作り、解析時に指定できます。以下のスクリプトは astro-sight のソースから実行します。旧新のビルドでは対象プロジェクトのビルドスクリプトと手続きマクロが実行されます。使用するツールチェーンと Cargo 依存はあらかじめ用意してください。
+
+```sh
+python tools/rust-type-evidence/prepare.py --dir /work/example --base HEAD --package app --bin app --target x86_64-unknown-linux-gnu --toolchain nightly --out /tmp/app-methods.json
+astro-sight impact --dir /work/example --git --rust-type-evidence /tmp/app-methods.json
+```
+
+`context --git` と `review --git` にも同じ型情報を渡せます。`--features` で追加の Cargo feature を、`--build-input` で両版のビルドに必要な Git 管理外の無視ファイルを指定します。結果にはコンパイラ、バイナリ、ターゲット、feature、プロファイルが表示されます。メソッドの判定は、隔離した Git のスナップショットと指定したビルド入力に対する結果です。ビルドスクリプトが Git で無視されたファイルを読む場合は、そのファイルも `--build-input` に指定してください。基準コミット、作業ツリー、追加のビルド入力を変えたときは型情報を作り直してください。このオプションは staged 差分と外部から渡した diff には使えません。
+
+`--compiler-driver` を省略した場合も、旧新で受け手の型と呼び出し先が一致すると確かめられるメソッドは判定できます。たとえば、ローカルの列挙型や Cargo 依存の型に対するメソッド呼び出しが該当します。
+
+#### バイナリデータに埋もれた関数名を確かめる
+
+1 MiB を超える非 UTF-8 データの中に、変更した関数名が別の単語の一部として現れることがあります。この部分一致だけが参照を blocking に残す理由であれば、追加のコンパイラドライバーで、その位置が旧新とも同じローカル変数やメソッドを指すかを確かめられます。確認できた位置は `low_confidence_callers` に分類します。ドライバーは各版で、型付きの関数本体 (THIR) とマクロ展開後の宣言を同じコンパイルから取得します。参照を含む関数と入れ子のクロージャ、そこから間接的に参照するローカル定義まで照合し、rustc が読み込んだ全依存クレートの識別子とハッシュも比較します。これには sysroot のクレートも含まれます。証拠に不足や相違がある位置、関数値を渡しうる位置、解決できないマクロ、変更ソースを読み込めるパスがある場合は blocking に残ります。
+
+たとえば `let run = engine.run(input);` では、左右の `run` を別々に照合します。右辺が同じ上流クレートの `async fn` で、その Future を左辺が直接受け取ると確認できれば、両方を低確信度に分類できます。ローカルの `Drop` 実装の署名や、そこで使う関数・定数の変化が見つかったときは判定を保留します。
+
+ドライバーは astro-sight のソースから、公式の Rust 1.100.0 と同じ版のコンパイラライブラリを使ってビルドします。最初に、そのツールチェーンへ必要なコンポーネントを追加します。
+
+```sh
+rustup component add --toolchain 1.100.0 rustc-dev llvm-tools
+```
+
+Linux・macOS では、ドライバーがツールチェーンの共有ライブラリを読み込めるよう、ビルド時に検索パスを指定します。次の例はホスト向けのバイナリを解析します。
+
+```sh
+driver="$(mktemp -d)/astro-sight-driver"
+syslib="$(rustup run 1.100.0 rustc --print sysroot)/lib"
+hostlib="$(rustup run 1.100.0 rustc --print target-libdir)"
+RUSTC_BOOTSTRAP=astro_sight_driver ASTRO_SIGHT_RUSTC_VERSION="$(rustup run 1.100.0 rustc -vV)" \
+  rustup run 1.100.0 rustc --crate-name astro_sight_driver --edition=2024 -Cprefer-dynamic \
+    -C "link-arg=-Wl,-rpath,$syslib" -C "link-arg=-Wl,-rpath,$hostlib" \
+    tools/rust-type-evidence/driver.rs -o "$driver"
+target="$(rustup run 1.100.0 rustc --print host-tuple)"
+python3 tools/rust-type-evidence/prepare.py --dir /work/example --base HEAD --package app --bin app \
+  --target "$target" --toolchain 1.100.0 --bootstrap --compiler-driver "$driver" --out /tmp/app-methods.json
+```
+
+Windows では PowerShell で次を実行します。`rustup run` を通すと、準備スクリプトとその子プロセスがツールチェーンの DLL を読み込めます。 長い一時パスで MSVC が依存ライブラリに `LNK1104` を返す場合は、`TEMP` と `TMP` にワークツリー外の短いディレクトリを指定してから実行してください。
+
+```powershell
+$driver = Join-Path $env:TEMP 'astro-sight-driver.exe'
+$env:ASTRO_SIGHT_RUSTC_VERSION = (rustup run 1.100.0 rustc -vV) -join "`n"
+$env:RUSTC_BOOTSTRAP = 'astro_sight_driver'
+rustup run 1.100.0 rustc --crate-name astro_sight_driver --edition=2024 -Cprefer-dynamic tools/rust-type-evidence/driver.rs -o $driver
+$target = rustup run 1.100.0 rustc --print host-tuple
+rustup run 1.100.0 python tools/rust-type-evidence/prepare.py --dir C:/work/example --base HEAD --package app --bin app `
+  --target $target --toolchain 1.100.0 --bootstrap --compiler-driver $driver --out "$env:TEMP/app-methods.json"
+```
+
+出力した JSON は、`impact --git`・`context --git`・`review --git` の `--rust-type-evidence` に指定します。
+
 ### C++ の内部メソッド変更
 
 C++ のシグネチャ変更は、旧新の実 AST に対する限定した証明に通る場合だけ省く。解析ルートが実際の Git repository root と一致し、submodule でないことを求める。部分ディレクトリからの解析は外側の利用を確認できないため blocking に残す。対象は、無名 namespace 1 つの中の単純な struct 1 つ、`int`/`bool` の値フィールドと値引数、変わらない primitive 戻り型、`int main()` の直下で宣言したローカル実体への直接 dot 呼出しである。旧新それぞれの全呼出しが、その版の引数契約に boolean literal または 0〜32767 の十進整数 literal で適合することを求める。フィールド、実体の束縛、出現順の受け手一覧も旧新で一致する必要がある。無関係な Python の同名メソッドはこの証明を妨げず、通常の `refs` の出現一覧は維持する。

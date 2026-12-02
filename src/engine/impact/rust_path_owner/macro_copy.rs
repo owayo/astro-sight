@@ -348,7 +348,7 @@ pub(in crate::engine::impact) struct MacroCopy {
     callees: Vec<Range<usize>>,
     /// 写しの import・glob・経路の名前 (`import_facts::rust_ref_facts_of_tree`)。マクロの引数の
     /// 中の `use` は元の構文木では token tree に隠れるので、写しから集める。
-    evidence: std::cell::OnceCell<(HashSet<String>, bool)>,
+    evidence: std::cell::OnceCell<super::super::import_facts::RustRefEvidence>,
     local_bindings: std::cell::OnceCell<Option<crate::engine::rust_scope::RustScopeIndex>>,
     /// 名前の束縛を確かめられないスコープと項目の id ([`uncertain_scopes`])。この中の参照は写しに
     /// 対応させない。
@@ -522,13 +522,23 @@ impl MacroCopy {
         }
     }
 
-    /// 写しに `name` を名指す import・glob・経路があるか (振り分けの証拠。元のファイルの
-    /// 証拠に足す)。
-    pub(in crate::engine::impact) fn has_symbol_evidence(&self, name: &str) -> bool {
-        let (names, glob) = self.evidence.get_or_init(|| {
-            super::super::import_facts::rust_ref_facts_of_tree(self.tree.root_node(), &self.source)
-        });
-        *glob || names.contains(name)
+    /// 写しの `site` (写しの中の参照) に、`name` を名指す import・glob・経路があるか (振り分けの
+    /// 証拠。元のファイルの証拠に足す)。テストのモジュールの `use super::*;` は、写しでも
+    /// そのモジュールの外では `TestSuperGlobOnly` にする (親の名前を持ち込むだけなので、写しで
+    /// 初めて見えたテストのモジュールのものも同じ)。
+    pub(in crate::engine::impact) fn symbol_evidence(
+        &self,
+        name: &str,
+        site: Node<'_>,
+    ) -> super::super::import_facts::RustEvidence {
+        self.evidence
+            .get_or_init(|| {
+                super::super::import_facts::rust_ref_facts_of_tree(
+                    self.tree.root_node(),
+                    &self.source,
+                )
+            })
+            .evidence(name, site.start_position())
     }
 
     pub(in crate::engine::impact) fn source(&self) -> &[u8] {
@@ -573,7 +583,7 @@ impl MacroCopy {
 ///
 /// 証明できないマクロや属性が足す束縛は元のファイルにも写しにも現れないので、その中の参照は
 /// 写しに対応させず、従来どおり扱う。写しに現れる `use` (glob を含む) は振り分けの証拠
-/// ([`MacroCopy::has_symbol_evidence`]) に入るので、ここでは数えない。
+/// ([`MacroCopy::symbol_evidence`]) に入るので、ここでは数えない。
 fn uncertain_scopes(root: Node<'_>, text: &[u8], base: &Rc<Environment>) -> HashSet<usize> {
     let mut found = HashSet::new();
     // (ノード, 親の種類, 外側のスコープまでの環境。確かめられないスコープの中では None)
