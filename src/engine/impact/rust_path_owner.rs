@@ -26,6 +26,7 @@ mod binary_dependencies;
 mod enum_owner;
 mod format_owner;
 mod function_pointer;
+pub(super) mod literal_assertion;
 mod macro_copy;
 mod macro_crate;
 mod nominal;

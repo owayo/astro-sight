@@ -250,8 +250,8 @@ fn rust_free_function_diff(
             None => Some(Default::default()),
         };
         // 新側の骨組みを作れなければ、旧側を作らずに打ち切る。
-        let new = new?;
-        let old = match &new_source {
+        let mut new = new?;
+        let old_source = match &new_source {
             // 追加したファイルは、差分を新側に逆に当てた旧側が空であること (追加行が新側と合わない・
             // 旧側の行を持つ矛盾したパッチを、空の旧側とみなさない)。
             Some(source) if added => diff::reconstruct_old_source(
@@ -260,13 +260,28 @@ fn rust_free_function_diff(
                 source,
             )
             .filter(|old| old.source.is_empty())
-            .map(|_| Default::default()),
-            _ => old_source_for_js_declarations(inputs, file)
-                .and_then(|source| skeletons_of(&source, keep_bindings)),
+            .map(|_| Cow::Borrowed(&[][..])),
+            _ => old_source_for_js_declarations(inputs, file),
+        }?;
+        let old = if added {
+            Default::default()
+        } else {
+            skeletons_of(&old_source, keep_bindings)?
         };
-        let old = old?;
         if old[1] != new[1] {
-            return None;
+            if !keep_bindings {
+                return None;
+            }
+            let restored = super::rust_path_owner::literal_assertion::restore_equal_literals(
+                (inputs.receiver_layout)()?,
+                path,
+                &old_source,
+                new_source.as_deref()?,
+            )?;
+            new = skeletons_of(&restored, keep_bindings)?;
+            if old[1] != new[1] {
+                return None;
+            }
         }
         builtin_test |= old[0] != new[0];
     }
