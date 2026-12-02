@@ -282,6 +282,8 @@ inventory の上限は TS/TSX 512ファイル、旧新合計8MiB、AST 100,000�
 
 公開した型や interface に `emphasis?: boolean` を足しても、既存の `const item: Options = { label: "a" }` は引き続き型検査を通る。一方、`keyof Options` には `"emphasis"` が加わるため、`label` だけを持つ `Record<keyof Options, number>` は必須キーが足りなくなる。キー集合の利用やモジュール拡張の互換性を確認できなければ、`review` は公開型の変更を `api.mod` に残す。型検査を通るキー集合の利用も、この判定に含まれることがある。
 
+`Pick<Entry, "name"> & { pending?: boolean }` のような型別名では、元の `Pick` と参照先の型が変わっていないことを確かめる。追加した任意のスカラープロパティが選択済みの文字列キーと重ならず、既存の利用を検証できれば互換と判定する。トップレベルの `const` に代入したアロー関数が `entry.name` を直接返す場合も扱う。パッケージ依存は TypeScript の標準ライブラリを差し替えられるため、コンパイラ同梱の `Pick` やパッケージ外の利用を確認できない場合はブロックを維持する。 自動読込される `@types` と `@typescript` の有無を、元の checkout の配下と祖先でも確認する。オブジェクトの型に依存する初期化式は、`this` を通して追加キーを観測しうるため、値を作るオブジェクトのプロパティはスカラーリテラルに限る。
+
 ### TypeScript の型への必須プロパティ追加
 
 export した TS / TSX の interface か object 型の type alias へ、必須プロパティや引数なしの void コールバックを足した変更を扱う。その型の値を作る箇所と受け取る関数が同じ差分で追随していれば、`modified_closed_in_diff` (`api.mod_closed`) に分ける。型への参照は、それぞれ次のどれかでなければならない。

@@ -79,6 +79,8 @@ pub(super) struct RepositoryFiles {
     manifests: Vec<PathBuf>,
     /// pnpm-workspace.yaml と .yarnrc.yml (依存の指定を差し替え得る設定)。
     package_configs: Vec<PathBuf>,
+    /// ロックファイルなどがあり、package.json の外にも依存解決の状態がある。
+    dependency_state: bool,
     /// 依存の指定を任意に書き換えられる pnpmfile があった (読めない・symlink のパッケージ
     /// マネージャの設定を含む)。
     pnpmfile: bool,
@@ -169,6 +171,56 @@ fn symlink_hides_files(path: &Path, name: &str) -> bool {
     }
 }
 
+// tsc は起動位置や設定のあるディレクトリの祖先から、暗黙の @types と標準 lib を探す。
+pub(super) fn installed_types_absent(dir: &Path) -> Option<bool> {
+    let logical = std::path::absolute(dir).ok()?;
+    let root = logical.canonicalize().ok()?;
+    use crate::git_support::{LinkTarget, OmittedKind, tree_view};
+    if tree_view(&root)
+        .omitted()?
+        .iter()
+        .any(|(_, kind)| !matches!(kind, OmittedKind::Symlink(LinkTarget::RegularFile)))
+    {
+        return None;
+    }
+    let scopes_absent = |modules: &Path| {
+        ["@types", "@typescript"]
+            .iter()
+            .all(|scope| exists(&modules.join(scope)) == Some(false))
+    };
+    for parent in logical.ancestors().chain(root.ancestors()) {
+        if !scopes_absent(&parent.join("node_modules")) {
+            return Some(false);
+        }
+    }
+    let mut pending = vec![root];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            if name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            let path = entry.path();
+            if name.eq_ignore_ascii_case("node_modules") {
+                if !scopes_absent(&path) {
+                    return Some(false);
+                }
+                continue;
+            }
+            let metadata = entry.metadata().ok()?;
+            if crate::git_support::is_link(&metadata) {
+                if symlink_hides_files(&path, &name.to_string_lossy()) {
+                    return None;
+                }
+            } else if metadata.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    Some(true)
+}
+
 impl RepositoryFiles {
     /// `base` (在庫の基本の集合の絶対パス) に無い TS / JS 系と埋め込みのソースを `outside` に
     /// 集める。ファイル数に上限は掛けない。権限が無くて開けないディレクトリは、同じ利用者が動かす
@@ -191,6 +243,7 @@ impl RepositoryFiles {
             configs: Vec::new(),
             manifests: Vec::new(),
             package_configs: Vec::new(),
+            dependency_state: false,
             pnpmfile: false,
             npmrcs: Vec::new(),
             outside: Vec::new(),
@@ -218,6 +271,7 @@ impl RepositoryFiles {
                 continue;
             };
             let kind = entry.file_type()?;
+            files.dependency_state |= DEPENDENCY_STATE_NAMES.contains(&name);
             // 役割の判定より先に symlink を調べる。ディレクトリの symlink の中は走査しないので、
             // 黙って外さずに監査を作らない理由にする。
             if entry.path_is_symlink() || kind.is_symlink() {
@@ -543,6 +597,8 @@ struct ConfigScan {
     bytes: usize,
     checked: BTreeSet<PathBuf>,
     standard: bool,
+    /// 既定の lib を除外する設定では、リポジトリの外が Pick を供給し得る。
+    custom_lib: bool,
     node_resolution: bool,
     path_keys: Vec<String>,
     base_dirs: Vec<PathBuf>,
@@ -639,6 +695,7 @@ impl ConfigScan {
             bytes: 0,
             checked: BTreeSet::new(),
             standard: true,
+            custom_lib: false,
             node_resolution: false,
             path_keys: Vec::new(),
             base_dirs: Vec::new(),
@@ -701,6 +758,34 @@ impl ConfigScan {
         }
         if let Some(options) = config.get("compilerOptions") {
             let options = options.as_object()?;
+            self.custom_lib |= options
+                .get("noLib")
+                .is_some_and(|value| value.as_bool() != Some(false))
+                || options.get("lib").is_some_and(|value| {
+                    !value.as_array().is_some_and(|libs| {
+                        libs.iter().any(|lib| {
+                            lib.as_str().is_some_and(|name| {
+                                matches!(
+                                    name.to_ascii_lowercase().as_str(),
+                                    "es5"
+                                        | "es6"
+                                        | "es7"
+                                        | "es2015"
+                                        | "es2016"
+                                        | "es2017"
+                                        | "es2018"
+                                        | "es2019"
+                                        | "es2020"
+                                        | "es2021"
+                                        | "es2022"
+                                        | "es2023"
+                                        | "es2024"
+                                        | "esnext"
+                                )
+                            })
+                        })
+                    })
+                });
             // Node16 系では ESM の相対 import に拡張子が必要。extends をまたぐ組み合わせも保留する。
             self.node_resolution |= ["moduleResolution", "module"].iter().any(|key| {
                 options
@@ -1517,6 +1602,7 @@ impl Manifest {
 /// bare specifier が registry の依存を指すかを決める材料。
 pub(super) struct PackageBoundary {
     external_consumers: bool,
+    pub(super) bundled_utility_types: bool,
     root: PathBuf,
     /// Node16 系のモードが使われる場合、最も近い package.json の形式を引く。
     node_package_formats: Option<BTreeMap<PathBuf, bool>>,
@@ -1658,6 +1744,7 @@ impl PackageBoundary {
     fn load(files: &RepositoryFiles, configs: &ConfigScan) -> Option<Self> {
         let mut boundary = Self {
             external_consumers: false,
+            bundled_utility_types: !configs.custom_lib && !files.dependency_state,
             root: files.root.clone(),
             node_package_formats: configs.node_resolution.then(BTreeMap::new),
             workspace_names: BTreeSet::new(),
@@ -1752,6 +1839,24 @@ impl PackageBoundary {
         for (directory, manifest) in &manifests {
             boundary.external_consumers |= manifest.external_consumers;
             boundary.record(directory, manifest, &files.root)?;
+        }
+        // npm は推移的な @typescript/lib-* でも標準 lib を置き換える。依存グラフを解決して
+        // いないプロジェクトでは、グローバルの Pick をコンパイラ同梱の定義とはみなさない。
+        boundary.bundled_utility_types &= package_configs.is_empty()
+            && manifests.iter().all(|(_, manifest)| {
+                manifest.dependencies.is_empty()
+                    && manifest.patched.is_empty()
+                    && !manifest.workspaces
+            });
+        if boundary.bundled_utility_types {
+            let directories: BTreeSet<_> = [files.logical.as_path(), files.root.as_path()]
+                .into_iter()
+                .chain(configs.checked.iter().filter_map(|path| path.parent()))
+                .flat_map(Path::ancestors)
+                .collect();
+            boundary.bundled_utility_types = directories.into_iter().all(|directory| {
+                exists(&directory.join("node_modules/@typescript")) == Some(false)
+            });
         }
         Some(boundary)
     }

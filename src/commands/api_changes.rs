@@ -178,6 +178,7 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
     // (変えた関数の名前と、変えた TS 系のファイルを指す名前) を先に渡す (Issue #208)。
     closure_caches.optional_removal =
         crate::commands::api_changes::ts_signature::OptionalRemovalCache::with_words(
+            (dir != checkout).then_some(checkout),
             crate::commands::api_changes::ts_signature::optional_removal_words(
                 &index_names,
                 diff_files,

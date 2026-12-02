@@ -2,8 +2,8 @@
 
 use super::super::removed_params::{
     InventoryView, OptionalRemovalCache, UseRule, checked_nodes, dependency_target,
-    dynamic_execution_entry, escaped_identifier, imports_only_unrelated_names, object_omits,
-    unique_function_declaration,
+    dynamic_execution_entry, escaped_identifier, imports_only_unrelated_names,
+    object_properties_match, unique_function_declaration,
 };
 use super::super::repository_audit::PackageBoundary;
 use super::*;
@@ -20,6 +20,7 @@ struct Delta {
     required: usize,
     retained: HashSet<String>,
     added_members: Option<HashSet<String>>,
+    literal_producers_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -84,6 +85,7 @@ pub(super) fn prove_optional_member_uses(
     expected: &[u8],
     retained: HashSet<String>,
     added: HashSet<String>,
+    literal_producers_only: bool,
 ) -> Option<()> {
     if added.iter().any(|name| {
         crate::commands::api_changes::ts_required_members::INHERITED_NAMES.contains(&name.as_str())
@@ -95,6 +97,7 @@ pub(super) fn prove_optional_member_uses(
         old_arity: 0,
         required: 0,
         added_members: Some(added),
+        literal_producers_only,
     };
     prove_repository_uses(index, site, cache, expected, &delta)
 }
@@ -325,6 +328,7 @@ fn classify(
     Some(Delta {
         old_arity: old_params.len(),
         added_members: None,
+        literal_producers_only: false,
         required,
         retained,
     })
@@ -631,7 +635,12 @@ fn prove_file(
                 let binding = owner.child_by_field_name("name")?;
                 let name = text(binding, source)?;
                 if unique_function_declaration(root, source, name)?.0 != owner
-                    || !object_omits(single_return(owner)?, source, added)
+                    || !compatible_object(
+                        single_return(owner)?,
+                        source,
+                        added,
+                        delta.literal_producers_only,
+                    )
                 {
                     return None;
                 }
@@ -654,10 +663,11 @@ fn prove_file(
                 if binding.kind() != "identifier"
                     || declaration.kind() != "lexical_declaration"
                     || declaration.child_by_field_name("kind")?.kind() != "const"
-                    || !super::super::removed_params::object_omits(
+                    || !compatible_object(
                         owner.child_by_field_name("value")?,
                         source,
                         added,
+                        delta.literal_producers_only,
                     )
                 {
                     return None;
@@ -690,23 +700,43 @@ fn prove_consumer(
     }
     let name = text(pattern, source)?;
     let function = parameter.parent()?.parent()?;
-    if function.kind() != "function_declaration"
-        || function.child_by_field_name("type_parameters").is_some()
-    {
+    if function.child_by_field_name("type_parameters").is_some() {
         return None;
     }
-    let parent = function.parent()?;
+    let body = function.child_by_field_name("body")?;
+    let (statement, function_name_node) = match function.kind() {
+        "function_declaration" => (function, function.child_by_field_name("name")?),
+        "arrow_function" if delta.added_members.is_some() => {
+            // 型注釈を持たないトップレベル const が、引数の既存キーを直接返す場合。
+            let binding = function.parent()?;
+            let declaration = binding.parent()?;
+            let variable = binding.child_by_field_name("name")?;
+            if binding.kind() != "variable_declarator"
+                || binding.child_by_field_name("value")? != function
+                || binding.child_by_field_name("type").is_some()
+                || variable.kind() != "identifier"
+                || declaration.kind() != "lexical_declaration"
+                || declaration.child_by_field_name("kind")?.kind() != "const"
+                || children(parameter.parent()?).as_slice() != [parameter]
+                || body.kind() != "member_expression"
+                || text(body.child_by_field_name("object")?, source)? != name
+            {
+                return None;
+            }
+            (declaration, variable)
+        }
+        _ => return None,
+    };
+    let parent = statement.parent()?;
     if parent.id() != root.id()
         && !(parent.kind() == "export_statement" && parent.parent()?.id() == root.id())
     {
         return None;
     }
-    let function_name_node = function.child_by_field_name("name")?;
     let function_name = text(function_name_node, source)?;
     if collect_bindings_named(root, source, function_name).len() != 1 {
         return None;
     }
-    let body = function.child_by_field_name("body")?;
     if let Some(return_type) = function.child_by_field_name("return_type") {
         let return_types = children(return_type);
         let [return_type] = return_types.as_slice() else {
@@ -715,7 +745,11 @@ fn prove_consumer(
         simple_type(*return_type, source)?;
     } else {
         // 戻り値の型注釈がなければ、既存プロパティをそのまま返す場合だけを扱う。
-        let expression = single_return(function)?;
+        let expression = if function.kind() == "arrow_function" {
+            body
+        } else {
+            single_return(function)?
+        };
         if delta.added_members.is_none()
             || expression.kind() != "member_expression"
             || text(expression.child_by_field_name("object")?, source)? != name
@@ -766,6 +800,27 @@ fn prove_consumer(
             function_name.to_owned(),
             function_name_node.start_position(),
         )
+    })
+}
+
+// プロパティの初期化式は交差型から文脈型を受ける。単純なリテラルだけが独立する。
+fn compatible_object(
+    node: Node<'_>,
+    source: &[u8],
+    added: &HashSet<String>,
+    literals_only: bool,
+) -> bool {
+    if !literals_only {
+        return super::super::removed_params::object_omits(node, source, added);
+    }
+    object_properties_match(node, source, |key, entry| {
+        !added.contains(key)
+            && entry.child_by_field_name("value").is_some_and(|value| {
+                matches!(
+                    value.kind(),
+                    "string" | "number" | "true" | "false" | "null"
+                )
+            })
     })
 }
 
