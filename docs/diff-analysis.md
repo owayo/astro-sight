@@ -176,7 +176,16 @@ python tools/rust-type-evidence/prepare.py --dir /work/example --base HEAD --pac
 astro-sight impact --dir /work/example --git --rust-type-evidence /tmp/app-methods.json
 ```
 
-`context --git` and `review --git` accept the same option. `--features` selects additional Cargo features. `--build-input` includes an explicitly named Git-ignored file needed by both builds. The report identifies the compiler, binary, target, features and profile. Its method classifications apply to the isolated Git snapshots and the listed build inputs. If a build script reads a Git-ignored file, include that file with `--build-input`. Generate fresh evidence after changing the base, worktree or an additional build input. Staged and externally supplied diffs do not accept this option.
+For a reference in a library, select the Cargo package with `--package` and its library with `--lib`. The compiler driver records the library name from Cargo metadata, including custom `[lib] name` targets. When the snapshots have no lockfile, Cargo resolves dependencies from its offline cache in each isolated snapshot. The report includes the resolved lockfile hash. A lockfile present in the worktree must match that hash.
+
+```sh
+python tools/rust-type-evidence/prepare.py --dir /work/example --base HEAD --package model --lib --target x86_64-unknown-linux-gnu --toolchain 1.100.0 --bootstrap --compiler-driver /opt/tools/astro-sight-rustc --out /tmp/model-library.json
+astro-sight impact --dir /work/example --git --rust-type-evidence /tmp/model-library.json
+```
+
+Library evidence covers an identifier passed as a single argument to a local function that reads a primitive field through its shared-reference parameter. The compiler must resolve the identifier to the same local binding in both builds and produce matching library crate hashes and complete THIR dumps. Function-pointer arguments and calls that execute user code remain in the regular analysis.
+
+`context --git` and `review --git` accept the same option. `--features` selects additional Cargo features. `--build-input` includes an explicitly named Git-ignored file needed by both builds. The report identifies the compiler, target, features, profile and selected Cargo target name. Both the evidence `scope` and the reported `rust_type_evidence` contain the name in `binary` for a binary or `library` for a library. The other key is omitted. Its method classifications apply to the isolated Git snapshots and the listed build inputs. If a build script reads a Git-ignored file, include that file with `--build-input`. Generate fresh evidence after changing the base, worktree or an additional build input. Staged and externally supplied diffs do not accept this option.
 
 Preparation without `--compiler-driver` can already verify a method call when the receiver and resolved method match across revisions. This includes calls on a local enum or a type from a Cargo dependency.
 

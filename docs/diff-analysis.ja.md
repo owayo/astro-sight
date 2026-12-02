@@ -175,7 +175,16 @@ python tools/rust-type-evidence/prepare.py --dir /work/example --base HEAD --pac
 astro-sight impact --dir /work/example --git --rust-type-evidence /tmp/app-methods.json
 ```
 
-`context --git` と `review --git` にも同じ型情報を渡せます。`--features` で追加の Cargo feature を、`--build-input` で両版のビルドに必要な Git 管理外の無視ファイルを指定します。結果にはコンパイラ、バイナリ、ターゲット、feature、プロファイルが表示されます。メソッドの判定は、隔離した Git のスナップショットと指定したビルド入力に対する結果です。ビルドスクリプトが Git で無視されたファイルを読む場合は、そのファイルも `--build-input` に指定してください。基準コミット、作業ツリー、追加のビルド入力を変えたときは型情報を作り直してください。このオプションは staged 差分と外部から渡した diff には使えません。
+ライブラリ内の参照を検証するときは、Cargo パッケージを `--package`、そのライブラリを `--lib` で選びます。コンパイラドライバーは `[lib] name` の独自名も Cargo メタデータから取得します。スナップショットに Cargo.lock がなければ、Cargo は隔離した旧新版の中でオフラインキャッシュから依存を解決します。結果には解決した lockfile のハッシュが入ります。作業ツリーに Cargo.lock がある場合はハッシュの一致が必要です。
+
+```sh
+python tools/rust-type-evidence/prepare.py --dir /work/example --base HEAD --package model --lib --target x86_64-unknown-linux-gnu --toolchain 1.100.0 --bootstrap --compiler-driver /opt/tools/astro-sight-rustc --out /tmp/model-library.json
+astro-sight impact --dir /work/example --git --rust-type-evidence /tmp/model-library.json
+```
+
+対象は、共有参照の引数からプリミティブのフィールドを読むローカル関数へ、識別子を単独の実引数として渡す位置です。コンパイラが両版で同じローカル束縛を確認し、ライブラリ全体の crate hash と THIR が一致したときに適用します。関数ポインタを渡す位置や、呼び出し先で別のユーザーコードが動く場合は通常の判定を続けます。
+
+`context --git` と `review --git` にも同じ型情報を渡せます。`--features` で追加の Cargo feature を、`--build-input` で両版のビルドに必要な Git 管理外の無視ファイルを指定します。結果にはコンパイラ、ターゲット、feature、プロファイルと、選択した Cargo ターゲット名が表示されます。型情報の `scope` と結果の `rust_type_evidence` では、バイナリなら `binary`、ライブラリなら `library` に名前が入り、もう一方のキーは省略されます。メソッドの判定は、隔離した Git のスナップショットと指定したビルド入力に対する結果です。ビルドスクリプトが Git で無視されたファイルを読む場合は、そのファイルも `--build-input` に指定してください。基準コミット、作業ツリー、追加のビルド入力を変えたときは型情報を作り直してください。このオプションは staged 差分と外部から渡した diff には使えません。
 
 `--compiler-driver` を省略した場合も、旧新で受け手の型と呼び出し先が一致すると確かめられるメソッドは判定できます。たとえば、ローカルの列挙型や Cargo 依存の型に対するメソッド呼び出しが該当します。
 

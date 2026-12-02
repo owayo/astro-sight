@@ -10,7 +10,16 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+
+
+@dataclass(frozen=True)
+class LibraryBuild:
+    name: str
+    crate_hash: str
+    lock_hash: str
+    thir_hash: str
 
 
 class PreparationError(Exception):
@@ -378,9 +387,11 @@ def compile_snapshot(args, snapshot, build, cargo, rustc, features, binding_name
         }
     )
     env.pop("RUSTC_BOOTSTRAP", None)
-    if args.bootstrap:
+    if args.bootstrap and args.binary:
         env["RUSTC_BOOTSTRAP"] = args.binary.replace("-", "_")
-    common = ["--offline", "--locked"]
+    common = ["--offline"]
+    if not args.library or (snapshot / "Cargo.lock").exists():
+        common.append("--locked")
     meta_args = [cargo, "metadata", *common, "--format-version", "1"]
     metadata = json.loads(
         command(
@@ -400,15 +411,25 @@ def compile_snapshot(args, snapshot, build, cargo, rustc, features, binding_name
         raise PreparationError("expected one workspace package with the selected name")
     package = packages[0]
     package_dir = Path(package["manifest_path"]).resolve().parent
+    libraries = {"lib", "rlib", "dylib", "staticlib", "cdylib"}
     bins = [
-        t for t in package["targets"] if t["name"] == args.binary and "bin" in t["kind"]
+        t
+        for t in package["targets"]
+        if (
+            bool(libraries.intersection(t["kind"]))
+            if args.library
+            else t["name"] == args.binary and "bin" in t["kind"]
+        )
     ]
     if (
         len(bins) != 1
         or not package_dir.is_relative_to(snapshot)
         or not Path(bins[0]["src_path"]).resolve().is_relative_to(snapshot)
     ):
-        raise PreparationError("expected one binary target inside the snapshot")
+        raise PreparationError("expected one selected Cargo target inside the snapshot")
+    target_name = bins[0]["name"]
+    if args.bootstrap:
+        env["RUSTC_BOOTSTRAP"] = target_name.replace("-", "_")
     feature_args = ["--features", ",".join(features)] if features else []
     graph = json.loads(
         command(
@@ -459,6 +480,8 @@ def compile_snapshot(args, snapshot, build, cargo, rustc, features, binding_name
                 os.pathsep.join([directory, previous]) if previous else directory
             )
         compiler_options.append("--astro-sight-proof=" + str(proof))
+        if args.library:
+            compiler_options.append("--astro-sight-library")
     options = [
         "--profile",
         "check",
@@ -466,8 +489,7 @@ def compile_snapshot(args, snapshot, build, cargo, rustc, features, binding_name
         args.target,
         "-p",
         args.package,
-        "--bin",
-        args.binary,
+        *(["--lib"] if args.library else ["--bin", args.binary]),
     ]
     if features:
         options.extend(["--features", ",".join(features)])
@@ -492,11 +514,27 @@ def compile_snapshot(args, snapshot, build, cargo, rustc, features, binding_name
     semantics = None
     implicit_bodies = None
     async_functions = None
+    library_id = None
+    data_arguments = set() if args.library else None
     if args.compiler_driver:
         digest = hashlib.sha256()
         implicit_bodies = set()
         async_functions = set()
         for line in driver_records(proof, b"ASTRO_RUST_SEMANTICS_V2"):
+            if args.library and line.startswith(b"L\t"):
+                value = re.fullmatch(rb"L\t([0-9a-f]{16})\n", line)
+                if not value or library_id is not None:
+                    raise PreparationError("invalid local crate identity")
+                library_id = value[1].decode("ascii")
+                continue
+            if args.library and line.startswith(b"P\t"):
+                value = re.fullmatch(rb"P\t(\d+)\t(\d+)\t([^\r\n\t]+)\n", line)
+                if not value:
+                    raise PreparationError("invalid library argument position")
+                data_arguments.add(
+                    (int(value[1]), value[2].decode("ascii"), value[3].decode("utf8"))
+                )
+                continue
             if line.startswith(b"Q\t"):
                 target = re.fullmatch(
                     rb"Q\t([1-9][0-9]{0,9})\t(0|[1-9][0-9]{0,9})\n", line
@@ -514,6 +552,8 @@ def compile_snapshot(args, snapshot, build, cargo, rustc, features, binding_name
                 if not index or int(index[1]) in implicit_bodies:
                     raise PreparationError("invalid Rust destructor evidence")
                 implicit_bodies.add(int(index[1]))
+        if args.library and library_id is None:
+            raise PreparationError("the driver omitted the local crate identity")
         semantics = digest.hexdigest()
         signatures = {}
         for line in driver_records(
@@ -531,13 +571,41 @@ def compile_snapshot(args, snapshot, build, cargo, rustc, features, binding_name
         signatures=signatures,
         implicit_bodies=implicit_bodies,
         async_functions=async_functions,
+        library_arguments=data_arguments,
     )
-    hashes = dependency_hashes(events, calls.upstream_crates(), rustc, build, env, args)
+    hashes = (
+        {}
+        if args.library
+        else dependency_hashes(events, calls.upstream_crates(), rustc, build, env, args)
+    )
     library_kinds = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
     bin_only = not any(
         library_kinds.intersection(t["kind"]) for t in package["targets"]
     )
-    return calls, package_dir.relative_to(snapshot), bin_only, hashes, semantics
+    lib = None
+    if args.library:
+        lock = snapshot / "Cargo.lock"
+        if not lock.is_file() or lock.stat().st_size > 100 * 1024 * 1024:
+            raise PreparationError("unsupported resolved Cargo lockfile")
+        with lock.open("rb") as reader:
+            lock_hash = hashlib.file_digest(reader, "sha256").hexdigest()
+        local = f"{target_name.replace('-', '_')}[{library_id[:4]}]"
+        selected = b"\n".join(
+            line
+            for line in events.splitlines()
+            if json.loads(line).get("package_id") == package["id"]
+        )
+        identity = dependency_hashes(selected, {local}, rustc, build, env, args).get(
+            local
+        )
+        if not identity or identity[0] != library_id:
+            raise PreparationError(
+                "could not verify metadata from the selected library compilation"
+            )
+        with dump.open("rb") as reader:
+            thir_hash = hashlib.file_digest(reader, "sha256").hexdigest()
+        lib = LibraryBuild(target_name, identity[1], lock_hash, thir_hash)
+    return calls, package_dir.relative_to(snapshot), bin_only, hashes, semantics, lib
 
 
 def driver_records(path, header):
@@ -577,9 +645,12 @@ def dependency_hashes(events, crates, rustc, build, env, args):
             continue
         target = event["target"]
         name = target["name"].replace("-", "_")
-        if name not in names or not {"lib", "rlib", "dylib"}.intersection(
-            target["kind"]
-        ):
+        library_kinds = (
+            {"lib", "rlib", "dylib", "staticlib", "cdylib"}
+            if args.library
+            else {"lib", "rlib", "dylib"}
+        )
+        if name not in names or not library_kinds.intersection(target["kind"]):
             continue
         files = [Path(path) for path in event["filenames"]]
         paths = [path for path in files if path.suffix == ".rmeta"]
@@ -701,7 +772,7 @@ def prepare(args):
         "compiler": compiler,
         "target": args.target,
         "package": args.package,
-        "binary": args.binary,
+        **({} if args.library else {"binary": args.binary}),
         "features": features,
         "profile": "check",
         "source_inputs": "isolated_git_snapshot",
@@ -739,14 +810,14 @@ def prepare(args):
         binding_names = binding_names_in_changed_sources(changed, (before, after))
         source, build = work / "source", work / "build"
         before.rename(source)
-        old, old_dir, old_bin_only, old_hashes, old_semantics = compile_snapshot(
-            args, source, build, cargo, rustc, features, binding_names
+        old, old_dir, old_bin_only, old_hashes, old_semantics, old_lib = (
+            compile_snapshot(args, source, build, cargo, rustc, features, binding_names)
         )
         source.rename(before)
         build.rename(work / "old-build")
         after.rename(source)
-        new, new_dir, new_bin_only, new_hashes, new_semantics = compile_snapshot(
-            args, source, build, cargo, rustc, features, binding_names
+        new, new_dir, new_bin_only, new_hashes, new_semantics, new_lib = (
+            compile_snapshot(args, source, build, cargo, rustc, features, binding_names)
         )
         upstream_unchanged = (
             old_bin_only
@@ -760,16 +831,63 @@ def prepare(args):
         strong = old_semantics is not None and old_semantics == new_semantics
         if args.compiler_driver:
             scope["semantic_driver"] = {"version": 2, "matched": strong}
-        sites = merge(
-            old,
-            new,
-            upstream_unchanged=upstream_unchanged,
-            verified_crates=verified,
-            strong_scope_verified=strong,
+        if args.library:
+            if (
+                old_dir != new_dir
+                or old_lib.name != new_lib.name
+                or old_lib.lock_hash != new_lib.lock_hash
+            ):
+                raise PreparationError(
+                    "library identity or resolved Cargo lockfile changed"
+                )
+            scope["library"] = new_lib.name
+            scope["library_hashes"] = {
+                "old": old_lib.crate_hash,
+                "new": new_lib.crate_hash,
+                "cargo_lock_sha256": new_lib.lock_hash,
+                "old_thir_sha256": old_lib.thir_hash,
+                "new_thir_sha256": new_lib.thir_hash,
+            }
+        sites = (
+            []
+            if args.library
+            else merge(
+                old,
+                new,
+                upstream_unchanged=upstream_unchanged,
+                verified_crates=verified,
+                strong_scope_verified=strong,
+            )
         )
-        bindings = merge_bindings(
-            old, new, method_sites=sites, strong_scope_verified=strong
+        bindings = (
+            []
+            if args.library
+            else merge_bindings(
+                old, new, method_sites=sites, strong_scope_verified=strong
+            )
         )
+        if args.library and strong and old_lib == new_lib:
+            for key, value in sorted(new.library_arguments.items()):
+                if value != old.library_arguments.get(key):
+                    continue
+                path, line, column, name = key
+                (_, _, owner, local, ty), _, _, _ = value
+                resolution = {
+                    "role": "data_argument",
+                    "owner": owner,
+                    "local": local,
+                    "ty": ty,
+                }
+                bindings.append(
+                    {
+                        "file": path,
+                        "line": line,
+                        "column": column,
+                        "name": name,
+                        "old": resolution,
+                        "new": resolution,
+                    }
+                )
     publish(
         root,
         output,
@@ -791,7 +909,11 @@ def main():
     )
     parser.add_argument("--base", default="HEAD", help="before revision (default HEAD)")
     parser.add_argument("--package", required=True)
-    parser.add_argument("--bin", dest="binary", required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--bin", dest="binary")
+    target.add_argument(
+        "--lib", dest="library", action="store_true", help="select the package library"
+    )
     parser.add_argument("--target", required=True, help="compiler target triple")
     parser.add_argument(
         "--features", default="", help="additional Cargo features separated by commas"
@@ -823,7 +945,11 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", args.target):
         parser.error("--target must be a target triple")
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", args.binary):
+    if args.library and not args.compiler_driver:
+        parser.error("--lib requires --compiler-driver")
+    if args.binary is not None and not re.fullmatch(
+        r"[A-Za-z_][A-Za-z0-9_-]*", args.binary
+    ):
         parser.error("--bin must be a Cargo binary crate name")
     try:
         prepare(args)

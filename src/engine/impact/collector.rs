@@ -933,6 +933,13 @@ impl ImpactCollector<'_> {
         let compiler_method = rust_plain_dot_call
             && compiler_site
                 .is_some_and(|(proof, _, at, name)| proof.proves_method(self.path_str, at, name));
+        let library_argument = compiler_site.is_some_and(|(proof, site, at, name)| {
+            site.kind() == "identifier"
+                && site
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "arguments")
+                && proof.proves_library_argument(self.path_str, at, name)
+        });
         let rust_compiler_site = compiler_site.is_some_and(|(proof, site, at, name)| {
             if rust_plain_dot_call {
                 proof.proves_method_body(self.path_str, at, name)
@@ -1804,7 +1811,8 @@ impl ImpactCollector<'_> {
             unproven_module_ref,
             rust_collection_value: collection_value,
             rust_independent_pointer,
-            rust_value_binding: lexical_binding == LexicalBinding::RustValueBinding
+            rust_value_binding: library_argument
+                || lexical_binding == LexicalBinding::RustValueBinding
                 || copied_binding
                 || prelude_value
                 || lexical_binding == LexicalBinding::RustScopedValue
