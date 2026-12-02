@@ -1441,3 +1441,62 @@ mod checks { use super::*; }
         assert_ne!(blocking.contains(&row), fixed, "{label}: {result}");
     }
 }
+
+#[test]
+fn literal_assertion_changes_preserve_method_and_free_function_callers() {
+    const MAIN: &str = "mod ui;\nmod view;\nmod real;\nfn main() { ui::run(1); }\n";
+    const VIEW: &str = "pub fn invoke(task: &crate::ui::Task) {\n    task.run();\n}\n#[cfg(test)]\nmod tests { use super::*; }\n";
+    const REAL: &str = "pub fn actual() {\n    assert_eq!(crate::ui::run(1), 1);\n}\n";
+    let old = "pub fn run(x: u32) -> u32 {\n    assert_eq!(1, 1);\n    x\n}\npub struct Task;\nimpl Task { pub fn run(&self) -> u32 { 7 } }\n";
+    let repo = TestRepo::new();
+    repo.create_dir_all("app/src");
+    repo.write(
+        "app/Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    repo.write("app/src/ui.rs", old);
+    repo.write("app/src/main.rs", MAIN);
+    repo.write("app/src/view.rs", VIEW);
+    repo.write("app/src/real.rs", REAL);
+    repo.init_git();
+    repo.commit_all("initial");
+    let new = old
+        .replace("x: u32)", "x: u32, _enabled: bool)")
+        .replace("(1, 1)", "(2, 2)");
+    repo.write(
+        "app/src/main.rs",
+        MAIN.replace("ui::run(1)", "ui::run(1, true)"),
+    );
+    repo.write("app/src/ui.rs", &new);
+    repo.stage_all();
+    let actual = line_of(REAL, "assert_eq!(crate::ui::run(1), 1);");
+    let method = line_of(VIEW, "task.run();");
+    for args in [&["--git"][..], &["--git", "--staged"]] {
+        let result = repo.run_json("context", args);
+        assert!(caller_lines(&result, "impacted_callers", "app/src/view.rs").is_empty());
+        assert_eq!(
+            caller_lines(&result, "low_confidence_callers", "app/src/view.rs"),
+            vec![method]
+        );
+        assert_eq!(
+            caller_lines(&result, "impacted_callers", "app/src/real.rs"),
+            vec![actual]
+        );
+    }
+    for prefix in [
+        "use std::assert_ne as assert_eq;\n",
+        "macro_rules! assert_eq { ($a:expr, $b:expr) => {{}}; }\n",
+    ] {
+        repo.write("app/src/ui.rs", format!("{prefix}{new}"));
+        let live = repo.run_json("context", &["--git"]);
+        assert_eq!(
+            caller_lines(&live, "impacted_callers", "app/src/view.rs"),
+            vec![method]
+        );
+        let staged = repo.run_json("context", &["--git", "--staged"]);
+        assert_eq!(
+            caller_lines(&staged, "low_confidence_callers", "app/src/view.rs"),
+            vec![method]
+        );
+    }
+}

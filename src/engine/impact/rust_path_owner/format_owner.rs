@@ -958,7 +958,7 @@ impl StockExpressions {
     }
 }
 
-fn stock_module_environment(
+pub(super) fn stock_module_environment(
     source: &[u8],
     dir: &Path,
     ref_path: &str,
