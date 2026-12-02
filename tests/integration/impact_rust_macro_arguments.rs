@@ -62,6 +62,135 @@ fn has_no_caller(context: &serde_json::Value, path: &str) -> bool {
     })
 }
 
+const SUBSYSTEM: &str = r#"#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]"#;
+const VIEW: &str = r#"pub struct Run { pub added: u32 }
+pub fn label(last: Option<&Run>) -> String {
+    match last {
+        Some(run) => {
+            format!("{}", run.added)
+        }
+        None => String::new(),
+    }
+}
+"#;
+
+fn subsystem_repo(old: &str, new: &str, view: &str, fix_caller: bool) -> TestRepo {
+    let repo = TestRepo::new();
+    repo.create_dir_all("app/src");
+    repo.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let main = |attrs: &str, args: &str| {
+        format!("{attrs}\nmod view;\nmod ui;\nfn main() {{\n    ui::run({args});\n}}\n")
+    };
+    repo.write("app/src/main.rs", main(old, "1"));
+    repo.write("app/src/ui.rs", "pub fn run(x: u32) -> u32 { x }\n");
+    repo.write("app/src/view.rs", view);
+    if old.contains("alternate.rs") {
+        repo.write("app/src/alternate.rs", view);
+    }
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write(
+        "app/src/main.rs",
+        main(new, if fix_caller { "1, true" } else { "1" }),
+    );
+    repo.write(
+        "app/src/ui.rs",
+        "pub fn run(x: u32, _enabled: bool) -> u32 { x }\n",
+    );
+    repo
+}
+
+#[test]
+fn impact_rust_standard_format_with_windows_subsystem() {
+    for attr in [
+        "",
+        SUBSYSTEM,
+        r#"#![cfg_attr( not ( debug_assertions ) , windows_subsystem = "console" )]"#,
+    ] {
+        let repo = subsystem_repo(attr, attr, VIEW, true);
+        let context = repo.run_json("context", &["--git"]);
+        assert_eq!(
+            callers(&context, "low_confidence_callers"),
+            ["app/src/view.rs:4", "app/src/view.rs:5"],
+            "{attr}: {context}"
+        );
+        assert_eq!(
+            callers(&context, "impacted_callers"),
+            ["app/src/main.rs:5"],
+            "{context}"
+        );
+        let status = cargo_bin()
+            .args(["impact", "--dir"])
+            .arg(repo.root())
+            .arg("--git")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{attr}: {status}");
+    }
+
+    let repo = subsystem_repo(SUBSYSTEM, SUBSYSTEM, VIEW, false);
+    let context = repo.run_json("context", &["--git"]);
+    assert_eq!(
+        callers(&context, "impacted_callers"),
+        ["app/src/main.rs:5"],
+        "{context}"
+    );
+    assert_eq!(
+        cargo_bin()
+            .args(["impact", "--dir"])
+            .arg(repo.root())
+            .arg("--git")
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(1)
+    );
+}
+
+#[test]
+fn impact_rust_windows_subsystem_preserves_uncertain_macro_scopes() {
+    let prelude = "#![cfg_attr(debug_assertions, no_implicit_prelude)]";
+    let path = format!("{SUBSYSTEM}\n#[cfg_attr(debug_assertions, path = \"alternate.rs\")]");
+    let shadow = format!(
+        "{SUBSYSTEM}\nmacro_rules! format {{ ($($tokens:tt)*) => {{ crate::ui::run(1).to_string() }} }}"
+    );
+    for (old, new, view, line) in [
+        (prelude, prelude, VIEW, "app/src/view.rs:5"),
+        (prelude, SUBSYSTEM, VIEW, "app/src/view.rs:5"),
+        (&path, &path, VIEW, "app/src/view.rs:5"),
+        (&shadow, &shadow, VIEW, "app/src/view.rs:5"),
+        ("", "", &format!("{SUBSYSTEM}\n{VIEW}"), "app/src/view.rs:6"),
+    ] {
+        let repo = subsystem_repo(old, new, view, true);
+        let context = repo.run_json("context", &["--git"]);
+        assert!(
+            callers(&context, "impacted_callers")
+                .iter()
+                .any(|row| row == line),
+            "{old}: {context}"
+        );
+    }
+    for attr in [
+        r#"#![cfg_attr(not(debug_assertions), windows_subsystem = "windows", macro_use)]"#,
+        r#"#![cfg_attr(not(debug_assertions), windows_subsystem = "windows", cfg_attr(debug_assertions, unknown))]"#,
+        r#"#![cfg_attr(not(debug_assertions), windows_subsystem = some_macro!())]"#,
+        r#"#![cfg_attr(not(debug_assertions), windows_subsystem = "other")]"#,
+    ] {
+        let repo = subsystem_repo(attr, attr, VIEW, true);
+        let context = repo.run_json("context", &["--git"]);
+        assert!(
+            callers(&context, "impacted_callers")
+                .iter()
+                .any(|row| row == "app/src/view.rs:5"),
+            "{attr}: {context}"
+        );
+    }
+}
+
 const KINDS: &str = "pub enum RefKind {\n    Definition,\n    Use,\n}\n";
 /// 2 つの型に型引数を足す。
 const INTERNAL_OLD: &str = "pub fn helper() {}\n\npub(crate) struct Definition {\n    range: (usize, usize),\n}\n\npub(crate) enum ModulePath {\n    Inline(Vec<String>),\n}\n";

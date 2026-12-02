@@ -67,6 +67,35 @@ pub(super) fn has_parent_glob(scope: Node<'_>) -> bool {
     scope.named_children(&mut cursor).any(is_parent_glob)
 }
 
+/// リリース時の Windows サブシステム指定だけを持つ内側属性か。
+pub(super) fn release_windows_subsystem(item: Node<'_>, source: &[u8]) -> bool {
+    use crate::engine::tree_walk::{Walk, walk_preorder};
+    use std::ops::ControlFlow;
+
+    if item.kind() != "inner_attribute_item" || item.has_error() {
+        return false;
+    }
+    let mut expected =
+        r#"# ! [ cfg_attr ( not ( debug_assertions ) , windows_subsystem = "windows" ) ]"#
+            .split_ascii_whitespace();
+    let result = walk_preorder(item, Children::All, |node, _| {
+        if node.child_count() != 0 && node.kind() != "string_literal" {
+            return ControlFlow::Continue(Walk::Descend);
+        }
+        let text = match node.utf8_text(source) {
+            Ok("\"console\"") if node.kind() == "string_literal" => "\"windows\"",
+            Ok(text) => text,
+            Err(_) => return ControlFlow::Break(()),
+        };
+        if expected.next() == Some(text) {
+            ControlFlow::Continue(Walk::Skip)
+        } else {
+            ControlFlow::Break(())
+        }
+    });
+    result.is_continue() && expected.next().is_none()
+}
+
 pub(super) fn environment(
     scope: Node<'_>,
     source: &[u8],
@@ -85,7 +114,7 @@ pub(super) fn environment_with_glob(
     approved: Option<usize>,
     imports_in_scope: bool,
 ) -> Option<(Environment, bool)> {
-    scope_environment(scope, source, approved, imports_in_scope, None)
+    scope_environment(scope, source, approved, imports_in_scope, None, false)
 }
 
 /// serde の derive が crates.io のものと確認済みのモジュールでは、生成される impl が別の文のマクロを差し替えない。
@@ -95,15 +124,16 @@ fn module_environment(
     file: &Path,
     project: &RustPathOwnerProjectProof,
     visible: bool,
+    binary_root: bool,
 ) -> Option<(Environment, bool)> {
-    environment_with_glob(scope, source, None, visible).or_else(|| {
+    scope_environment(scope, source, None, visible, None, binary_root).or_else(|| {
         if memchr::memmem::find(source, b"serde").is_none()
             || !super::registry_macros::stock_dependency(project, file, "serde")
         {
             return None;
         }
         let derives = SerdeDerives::imports(scope, source, false);
-        scope_environment(scope, source, None, visible, Some(&derives))
+        scope_environment(scope, source, None, visible, Some(&derives), binary_root)
     })
 }
 
@@ -114,7 +144,7 @@ pub(super) fn visibility_environment(
     file: &Path,
     project: &RustPathOwnerProjectProof,
 ) -> Option<(Environment, bool)> {
-    module_environment(scope, source, file, project, true).or_else(|| {
+    module_environment(scope, source, file, project, true, false).or_else(|| {
         if memchr::memmem::find(source, b"schemars::JsonSchema").is_none()
             || has_parent_glob(scope)
             || !super::registry_macros::stock_dependency(project, file, "serde")
@@ -123,7 +153,8 @@ pub(super) fn visibility_environment(
             return None;
         }
         let derives = SerdeDerives::imports(scope, source, true);
-        scope_environment(scope, source, None, true, Some(&derives)).filter(|(_, glob)| !glob)
+        scope_environment(scope, source, None, true, Some(&derives), false)
+            .filter(|(_, glob)| !glob)
     })
 }
 
@@ -133,6 +164,7 @@ fn scope_environment(
     approved: Option<usize>,
     imports_in_scope: bool,
     derives: Option<&SerdeDerives>,
+    binary_root: bool,
 ) -> Option<(Environment, bool)> {
     let mut result = Environment::default();
     let mut textual = HashSet::new();
@@ -152,6 +184,9 @@ fn scope_environment(
             }
             "extern_crate_declaration" => return None,
             "attribute_item" | "inner_attribute_item" => {
+                if binary_root && release_windows_subsystem(item, source) {
+                    continue;
+                }
                 let name = item
                     .named_child(0)
                     .and_then(|node| node.named_child(0))
@@ -342,7 +377,8 @@ fn local_glob_names(
         // 変更された glob 元は旧版から持ち込めた名前・属性も調べる。
         for source in std::iter::once(bytes.as_slice()).chain(previous) {
             let tree = parser::parse_source(source, LangId::Rust).ok()?;
-            let (env, glob) = module_environment(tree.root_node(), source, &child, project, false)?;
+            let (env, glob) =
+                module_environment(tree.root_node(), source, &child, project, false, false)?;
             // 通常の prelude の derive と同名の glob だけなら rustc は E0659 にする。
             // 明示した import・字句上の定義との衝突は consistent で除く。
             let glob_may_change_attributes = glob
@@ -671,7 +707,7 @@ impl RustPathOwnerIndex {
                 {
                     return integration_macro_base(dir, Path::new(ref_path), project);
                 }
-                let (package, _, _) = source_module_path(dir, Path::new(ref_path))?;
+                let (package, src, _) = source_module_path(dir, Path::new(ref_path))?;
                 if !project
                     .cargo_configs
                     .keeps_dependency_sources(&dir.join(&package))
@@ -683,7 +719,14 @@ impl RustPathOwnerIndex {
                 if super::super::rust_std_origin::has_sysroot_dependency(&value, false) {
                     return None;
                 }
-                let (chain, roots) = enum_owner::ancestor_chain(dir, ref_path)?;
+                let binary_root = src.join("main.rs");
+                let default_binary = project.module_wiring_unchanged
+                    && value.get("bin").is_none()
+                    && value
+                        .get("package")?
+                        .get("autobins")
+                        .is_none_or(|setting| setting.as_bool() == Some(true));
+                let (chain, roots) = enum_owner::ancestor_chain(dir, ref_path, default_binary)?;
                 let mut combined = Environment::default();
                 // 親 module の import は子へ継承されないが、`use super::*;` は親の名前を
                 // 持ち込む。参照ファイルから途切れずに持ち込まれる祖先の import は見える範囲に入れる。
@@ -698,16 +741,19 @@ impl RustPathOwnerIndex {
                     if root.has_error() {
                         return None;
                     }
-                    let (mut local, glob) =
-                        module_environment(root, &source, file, project, visible)?;
+                    // 属性・モジュール・マクロの定義や import が旧新で変われば根拠にしない。
+                    let binary_macro_root = default_binary && file == &binary_root;
+                    let environment = |root, bytes: &[u8]| {
+                        module_environment(root, bytes, file, project, visible, binary_macro_root)
+                    };
+                    let (mut local, glob) = environment(root, &source)?;
                     if (glob || memchr::memmem::find(&source, b"serde").is_some())
                         && let Some(old) = project.reexport_old_sources.get(file)
                     {
                         let old = old.as_deref()?;
                         let tree = parser::parse_source(old, LangId::Rust).ok()?;
                         let previous = tree.root_node();
-                        let (env, old_glob) =
-                            module_environment(previous, old, file, project, visible)?;
+                        let (env, old_glob) = environment(previous, old)?;
                         if old_glob != glob || has_parent_glob(previous) != has_parent_glob(root) {
                             return None;
                         }
