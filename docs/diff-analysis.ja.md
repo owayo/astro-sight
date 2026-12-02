@@ -1,6 +1,6 @@
 # diff の解析
 
-`review.rename_candidates` は改名の対応候補を示す補助情報で、`review --hook` も同じキーに出力する。変更ファイルの旧新から、言語・kind が同じで名前が異なり、宣言名とコメント以外の AST 構造・トークンが等しい公開宣言を候補にする。staged は index のスナップショットを読む。各候補には `old`・`new` のファイル・名前・kind・0 始まりの行とバイト列、`status: "candidate"`、`evidence: ["name_independent_ast_equal"]` がある。競合する組もすべて候補に残し、`ambiguous`・`new_candidates_for_old`・`old_candidates_for_new` で多対一や候補競合を区別する。ファイル・kind・正規化した名前・名前の位置・名前以外の構造が同じ宣言だけを、多重集合として一対一に照合して候補から除く。別ファイルに同じ名前が残っても候補を消さない。本体が異なる削除と追加、別 kind、正規化した名前が同じ組（単純なファイル移動を含む）は改名の辺にしない。対応できない宣言の形は `rename_candidate_diagnostics` に申告する。
+`review.rename_candidates` は改名の対応候補を示す補助情報で、`review --hook` も同じキーに出力する。変更ファイルの旧新から、言語・kind が同じで名前が異なり、宣言名とコメント以外の AST 構造・トークンが等しい公開宣言を候補にする。staged は index のスナップショットを読む。各候補には `old`・`new` のファイル・名前・kind・0 始まりの行とバイト列、`status: "candidate"`、`evidence: ["name_independent_ast_equal"]` がある。競合する組もすべて候補に残し、`ambiguous`・`new_candidates_for_old`・`old_candidates_for_new` で多対一や候補競合を区別する。名前の行を差分で新しい位置に写し、バイト列、ファイル、kind、正規化した名前、名前以外の構造が一致する宣言を一対一に候補から除く。名前より前に行を追加・削除しても対応を取れる。名前の行自体を書き換えた場合や、同じ構造の宣言の前後関係が変わって別の改名も考えられる場合は、候補に残る。別ファイルに同じ名前が残っても候補を消さない。本体が異なる削除と追加、別 kind、正規化した名前が同じ組（単純なファイル移動を含む）は改名の辺にしない。対応できない宣言の形は `rename_candidate_diagnostics` に申告する。
 
 旧名の公開経路は別の `old_api_presence` で示す。同じファイルの一意な新宣言を指す、無条件の root Rust `pub use new as old`・`pub use self::new as old` は `direct_reexport_present` と位置を出す。非公開・条件付き・別経路の再公開、その他の alias、証拠不足は `unverified` とし、旧名が無いと断定しない。直接の再公開があっても `compatibility` は `unverified` のまま。候補と診断は、既存の API 分類・impact の `change_type`・hook の `blocking_categories`・終了コードを変えない。
 

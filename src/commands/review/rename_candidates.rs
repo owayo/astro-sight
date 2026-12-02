@@ -5,6 +5,7 @@ use std::ops::ControlFlow;
 
 use crate::commands::api_changes::exported::filter_exported_file_facts;
 use crate::commands::git_input::GitBlobBatch;
+use crate::engine::diff::{DiffLine, DiffLines, FileSections, HunkBodyLine};
 use crate::engine::parser;
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 use crate::language::LangId;
@@ -45,6 +46,7 @@ pub(super) fn clear_staged_fallback(
 struct Declaration {
     location: RenameDeclaration,
     name_key: String,
+    common_line: Option<usize>,
     lang: String,
     structure: Vec<u8>,
     root: bool,
@@ -53,16 +55,16 @@ struct Declaration {
 
 type DeclarationIdentity<'a> = (&'a str, &'a str, &'a str, &'a str, usize, usize, &'a [u8]);
 
-fn unchanged_declaration_key(item: &Declaration) -> DeclarationIdentity<'_> {
-    (
+fn unchanged_declaration_key(item: &Declaration) -> Option<DeclarationIdentity<'_>> {
+    Some((
         &item.lang,
         &item.location.file,
         &item.location.kind,
         &item.name_key,
-        item.location.line,
+        item.common_line?,
         item.location.column,
         &item.structure,
-    )
+    ))
 }
 
 #[derive(Clone)]
@@ -75,6 +77,7 @@ struct Reexport {
 pub(super) fn collect_rename_candidates(
     dir: &str,
     diff: &[DiffFile],
+    diff_text: &str,
     blobs: &GitBlobBatch,
 ) -> RenameReport {
     let mut report = RenameReport::default();
@@ -83,7 +86,10 @@ pub(super) fn collect_rename_candidates(
     let mut total_bytes = 0;
     let mut files: Vec<_> = diff.iter().collect();
     files.sort_by(|a, b| (&a.old_path, &a.new_path).cmp(&(&b.old_path, &b.new_path)));
+    let sections = FileSections::split(diff_text);
     for file in files {
+        let old_start = old.len();
+        let new_start = new.len();
         for (path, side, target) in [
             (&file.old_path, RenameSourceSide::Old, &mut old),
             (&file.new_path, RenameSourceSide::New, &mut new),
@@ -120,9 +126,63 @@ pub(super) fn collect_rename_candidates(
             total_bytes += source.len();
             collect_declarations(path, &source, side, target, &mut report);
         }
+        if file.old_path == file.new_path && old.len() > old_start && new.len() > new_start {
+            let edits = edited_lines(&sections.get(&file.new_path));
+            for (side, items) in [&mut old[old_start..], &mut new[new_start..]]
+                .into_iter()
+                .enumerate()
+            {
+                for item in items {
+                    item.common_line = edits.as_ref().and_then(|edits| {
+                        edits[side]
+                            .binary_search(&item.location.line)
+                            .err()
+                            .map(|preceding_edits| item.location.line - preceding_edits)
+                    });
+                }
+            }
+        }
     }
     pair_declarations(old, new, &mut report, MAX_CANDIDATES);
     report
+}
+
+// 追加・削除した行を各側から取り除くと、残った行の番号は旧新で一致する。
+fn edited_lines(section: &str) -> Option<[Vec<usize>; 2]> {
+    let mut edits = [Vec::new(), Vec::new()];
+    let (mut old, mut new) = (0usize, 0usize);
+    let mut seen_header = false;
+    let mut seen_hunk = false;
+    let mut lines = DiffLines::new(section);
+    for line in lines.by_ref() {
+        match line {
+            DiffLine::NewHeader(_) if !seen_header => seen_header = true,
+            DiffLine::NewHeader(_) | DiffLine::OldHeader(_) => return None,
+            DiffLine::Hunk(hunk) => {
+                seen_hunk = true;
+                let old_start = hunk.old_start - usize::from(hunk.old_count > 0);
+                let new_start = hunk.new_start - usize::from(hunk.new_count > 0);
+                if old_start.checked_sub(old)? != new_start.checked_sub(new)? {
+                    return None;
+                }
+                (old, new) = (old_start, new_start);
+            }
+            DiffLine::Body(HunkBodyLine::Added(_)) => {
+                edits[1].push(new);
+                new = new.checked_add(1)?;
+            }
+            DiffLine::Body(HunkBodyLine::Removed(_)) => {
+                edits[0].push(old);
+                old = old.checked_add(1)?;
+            }
+            DiffLine::Body(HunkBodyLine::Context(_)) => {
+                old = old.checked_add(1)?;
+                new = new.checked_add(1)?;
+            }
+            DiffLine::Other | DiffLine::Body(HunkBodyLine::Metadata) => {}
+        }
+    }
+    (seen_hunk && !lines.in_hunk() && !lines.malformed_body()).then_some(edits)
 }
 
 impl RenameReport {
@@ -198,6 +258,7 @@ fn collect_declarations(
             break;
         };
         declarations.push(Declaration {
+            common_line: Some(binding.start_position().row),
             location: RenameDeclaration {
                 file: crate::git_support::normalize_workspace_separators(path),
                 name: name.clone(),
@@ -268,27 +329,60 @@ fn fingerprint(
     finished.is_continue().then_some(result)
 }
 
+// 同形の宣言が対応位置をまたいで移った場合、連鎖する改名や順序の入れ替えもあり得る。
+fn declaration_ranks(items: &[Declaration]) -> Vec<(usize, usize)> {
+    let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+    for (index, item) in items.iter().enumerate() {
+        groups
+            .entry((
+                &item.location.file,
+                &item.lang,
+                &item.location.kind,
+                &item.structure,
+            ))
+            .or_default()
+            .push(index);
+    }
+    let mut ranks = vec![(0, 0); items.len()];
+    for mut group in groups.into_values() {
+        group.sort_by_key(|&index| (items[index].location.line, items[index].location.column));
+        for (before, &index) in group.iter().enumerate() {
+            ranks[index] = (before, group.len() - before - 1);
+        }
+    }
+    ranks
+}
+
 fn pair_declarations(
     old: Vec<Declaration>,
     new: Vec<Declaration>,
     report: &mut RenameReport,
     limit: usize,
 ) {
-    // 別ファイルの同名や、位置を変えた同構造の宣言は、同じ宣言が残った証拠にしない。
+    let old_ranks = declaration_ranks(&old);
+    let new_ranks = declaration_ranks(&new);
     let mut pending: BTreeMap<_, Vec<usize>> = BTreeMap::new();
     for (index, item) in new.iter().enumerate().rev() {
-        pending
-            .entry(unchanged_declaration_key(item))
-            .or_default()
-            .push(index);
+        if let Some(key) = unchanged_declaration_key(item) {
+            pending.entry(key).or_default().push(index);
+        }
     }
     let mut retained_old = vec![false; old.len()];
     let mut retained_new = vec![false; new.len()];
     for (index, item) in old.iter().enumerate() {
-        if let Some(other) = pending
-            .get_mut(&unchanged_declaration_key(item))
-            .and_then(Vec::pop)
+        if let Some(key) = unchanged_declaration_key(item)
+            && let Some(matches) = pending.get_mut(&key)
+            && let Some(&other) = matches.last()
         {
+            let (before, after) = old_ranks[index];
+            let (new_before, new_after) = new_ranks[other];
+            if item.location.line != new[other].location.line
+                && ((before < new_before && after > new_after)
+                    || (before > new_before && after < new_after))
+            {
+                continue;
+            }
+            matches.pop();
             retained_old[index] = true;
             retained_new[other] = true;
         }
