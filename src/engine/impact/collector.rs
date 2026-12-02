@@ -1351,6 +1351,7 @@ impl ImpactCollector<'_> {
                     Path::new(self.path_str),
                     view,
                     self.rust_nominal_names,
+                    self.file_contexts,
                 )
                 .map(|path| (path, false))
         });

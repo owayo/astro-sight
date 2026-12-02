@@ -5,9 +5,12 @@ use crate::engine::rust_use_tree::{RustPubUseEdge, UsePathOrigin, expand_rust_us
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 use std::ops::ControlFlow;
 
+mod tuple_variant;
+
 enum Binding {
     Local,
     Import(Vec<String>),
+    External(UsePathOrigin, Vec<String>),
     Unknown,
 }
 
@@ -50,9 +53,13 @@ impl Scope {
                     origin,
                     ..
                 } => {
-                    let binding = if stable && origin == UsePathOrigin::Anchored {
+                    let binding = if stable {
                         target_module.push(target_item);
-                        Binding::Import(target_module)
+                        if origin == UsePathOrigin::Anchored {
+                            Binding::Import(target_module)
+                        } else {
+                            Binding::External(origin, target_module)
+                        }
                     } else {
                         Binding::Unknown
                     };
@@ -86,7 +93,13 @@ struct LexicalSites<'tree> {
 }
 
 impl<'tree> LexicalSites<'tree> {
-    fn collect(root: Node<'tree>, source: &[u8], path: &[String], wanted: &HashSet<&str>) -> Self {
+    fn collect(
+        root: Node<'tree>,
+        source: &[u8],
+        path: &[String],
+        wanted: &HashSet<&str>,
+        external: bool,
+    ) -> Self {
         let mut scopes = vec![Scope::default()];
         let mut ancestors = Vec::new();
         let mut prefix = Vec::new();
@@ -94,8 +107,8 @@ impl<'tree> LexicalSites<'tree> {
         let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, depth| {
             ancestors.truncate(depth);
             prefix.truncate(depth + 1);
-            prefix.resize(depth + 1, (true, true));
-            let (stable, transparent) = prefix[depth];
+            prefix.resize(depth + 1, (true, true, false));
+            let (stable, transparent, foreign_link) = prefix[depth];
             let (enclosing, parent) = ancestors.last().copied().unwrap_or((0, root));
             let kind = node.kind();
             let skip = ControlFlow::Continue(Walk::Skip);
@@ -107,18 +120,21 @@ impl<'tree> LexicalSites<'tree> {
                 scopes[enclosing].shadowable_attribute |=
                     matches!(attribute, Some("derive" | "test"));
                 let builtin = super::super::rust_std_origin::safe_attribute(node, source);
-                let safe = attribute == Some("derive") || builtin.is_some();
+                let link = external && kind == "attribute_item" && attribute == Some("link");
+                let safe = (!external && attribute == Some("derive")) || builtin.is_some() || link;
                 if kind == "inner_attribute_item" {
                     scopes[enclosing].opaque |= !safe;
                 } else {
                     prefix[depth] = (
                         stable && safe && attribute != Some("cfg"),
                         transparent && safe,
+                        foreign_link || link,
                     );
                 }
                 return skip;
             }
-            prefix[depth] = (true, true);
+            prefix[depth] = (true, true, false);
+            let transparent = transparent && (!foreign_link || kind == "foreign_mod_item");
             // 未知の属性は対象の項目とともに、同じスコープへ別の import を生成し得る。
             scopes[enclosing].opaque |= !transparent;
             if kind == "use_declaration" {
@@ -153,7 +169,7 @@ impl<'tree> LexicalSites<'tree> {
                         },
                     );
                 }
-                if kind == "mod_item" {
+                if kind == "mod_item" && !external {
                     return skip;
                 }
             }
@@ -170,6 +186,7 @@ impl<'tree> LexicalSites<'tree> {
             let scope = if matches!(
                 kind,
                 "block"
+                    | "mod_item"
                     | "function_item"
                     | "impl_item"
                     | "trait_item"
@@ -181,7 +198,8 @@ impl<'tree> LexicalSites<'tree> {
             ) {
                 let id = scopes.len();
                 scopes.push(Scope {
-                    parent: Some(enclosing),
+                    parent: (kind != "mod_item").then_some(enclosing),
+                    opaque: kind == "mod_item" && !transparent,
                     ..Default::default()
                 });
                 id
@@ -204,9 +222,14 @@ impl<'tree> LexicalSites<'tree> {
             let parent = scopes[id].parent;
             let inherited = parent.is_some_and(|p| scopes[p].attribute_binding);
             scopes[id].attribute_binding = inherited
-                || scopes[id].glob
+                || !external && scopes[id].glob
                 || scopes[id].bindings.contains_key("derive")
-                || scopes[id].bindings.contains_key("test");
+                || scopes[id].bindings.contains_key("test")
+                || external
+                    && scopes[id]
+                        .bindings
+                        .keys()
+                        .any(|name| super::super::rust_std_origin::builtin_derive(name));
             scopes[id].opaque |= scopes[id].attribute_binding && scopes[id].shadowable_attribute
                 || parent.is_some_and(|p| scopes[p].opaque);
         }
@@ -324,7 +347,8 @@ fn local_inherent_calls(
     if methods.is_empty() {
         return HashSet::new();
     }
-    let LexicalSites { scopes, candidates } = LexicalSites::collect(root, source, module, wanted);
+    let LexicalSites { scopes, candidates } =
+        LexicalSites::collect(root, source, module, wanted, false);
     candidates
         .into_iter()
         .filter_map(|(node, parent, scope)| {
@@ -414,6 +438,7 @@ impl RustPathOwnerIndex {
         file: &Path,
         project: &RustPathOwnerProjectProof,
         wanted: &HashSet<&str>,
+        contexts: &[super::super::FileContext],
     ) -> Option<PathBuf> {
         if !matches!(node.kind(), "identifier" | "type_identifier") || !self.same_source(source) {
             return None;
@@ -427,7 +452,11 @@ impl RustPathOwnerIndex {
                 if root.has_error() || project.reexport_old_sources.contains_key(file) {
                     return None;
                 }
-                self.collect_nominal_sites(root, source, file, project, wanted)
+                let mut sites = self.collect_nominal_sites(root, source, file, project, wanted)?;
+                if let [ctx] = contexts {
+                    tuple_variant::collect(self, root, source, file, project, ctx, &mut sites);
+                }
+                Some(sites)
             })
             .as_ref()?
             .0
@@ -445,7 +474,8 @@ impl RustPathOwnerIndex {
     ) -> Option<NominalSites> {
         let module = project.ordinary_private_module(file);
         let path = module.as_ref().map_or(&[][..], |m| &m.path);
-        let LexicalSites { scopes, candidates } = LexicalSites::collect(root, source, path, wanted);
+        let LexicalSites { scopes, candidates } =
+            LexicalSites::collect(root, source, path, wanted, false);
         let mut owners = HashMap::new();
         let mut checked = HashMap::new();
         let mut resolved = |path: &[String]| -> Option<PathBuf> {
@@ -488,7 +518,7 @@ impl RustPathOwnerIndex {
             if let [ty] = ty
                 && matches!(lookup(&scopes, scope, ty), Some(Binding::Local))
             {
-                if self.has_enum_variant(file, ty, variant, project) {
+                if self.has_enum_variant(file, ty, variant, project, false) {
                     owners.insert(node.id(), file.to_owned());
                 }
                 continue;
@@ -513,7 +543,7 @@ impl RustPathOwnerIndex {
             };
             if !project.reexport_old_sources.contains_key(&provider)
                 && project.unrelocated(&provider)
-                && self.has_enum_variant(&provider, &enum_name, variant, project)
+                && self.has_enum_variant(&provider, &enum_name, variant, project, false)
             {
                 owners.insert(node.id(), provider);
             }
@@ -527,6 +557,7 @@ impl RustPathOwnerIndex {
         ty: &str,
         variant: &str,
         project: &RustPathOwnerProjectProof,
+        require_tuple: bool,
     ) -> bool {
         self.enum_files
             .borrow_mut()
@@ -536,6 +567,12 @@ impl RustPathOwnerIndex {
                     .and_then(|data| enum_owner::EnumFile::read(&data))
             })
             .as_ref()
-            .is_some_and(|record| record.contains(ty, variant))
+            .is_some_and(|record| {
+                if require_tuple {
+                    record.tuple_variant(ty, variant)
+                } else {
+                    record.contains(ty, variant)
+                }
+            })
     }
 }

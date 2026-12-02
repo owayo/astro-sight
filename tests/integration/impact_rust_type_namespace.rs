@@ -378,3 +378,111 @@ fn impact_rust_private_type_keeps_a_glob_imported_variant() {
         );
     }
 }
+
+#[test]
+fn private_struct_shape_keeps_its_reader_and_excludes_external_tuple_variants() {
+    let repo = TestRepo::new();
+    for (pkg, deps) in [
+        ("tool", ""),
+        ("protocol", ""),
+        (
+            "client",
+            "shared-protocol = { path = '../protocol' }\n[[bin]]\nname='helper'\npath='tests/support/helper.rs'",
+        ),
+    ] {
+        repo.create_dir_all(format!("{pkg}/src"));
+        repo.write(format!("{pkg}/Cargo.toml"), format!("[package]\nname = 'shared-{pkg}'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\n{deps}\n"));
+    }
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = ['tool', 'protocol', 'client']\nresolver = '2'\n",
+    );
+    repo.write(
+        "tool/src/main.rs",
+        "#[path = \"backend.rs\"]\nmod backend;\nfn main() {}\n",
+    );
+    let old = "mod child;\nstruct Native;\ntrait Backend { fn id(&self) -> u8; }\nimpl Backend for Native { fn id(&self) -> u8 { 0 } }\nunsafe extern \"C\" { fn ping(); }\n";
+    repo.write("tool/src/backend.rs", old);
+    repo.write(
+        "tool/src/child.rs",
+        "pub(super) fn take(_: &super::Native) {}\n",
+    );
+    repo.write("protocol/src/lib.rs", "#[cfg(windows)]\npub mod windows;\n");
+    repo.write(
+        "protocol/src/windows.rs",
+        "pub enum Program { Native(u32) }\n",
+    );
+    repo.write(
+        "client/src/lib.rs",
+        r#"use shared_protocol::{self as wire, *};
+#[cfg(windows)]
+pub fn qualified() { let _ = wire::windows::Program::Native(1); }
+#[cfg(windows)]
+pub fn local() {
+    use shared_protocol::windows::Program;
+    let _ = Program::Native(2);
+}
+#[link(name = "kernel32")]
+unsafe extern "system" { fn GetLastError() -> u32; }
+"#,
+    );
+    repo.create_dir_all("client/tests/support");
+    repo.write(
+        "client/tests/support/helper.rs",
+        r#"#[cfg(windows)]
+mod frontend {
+    use shared_protocol::windows::Program;
+    pub fn nested() { let _ = Program::Native(3); }
+}
+fn main() {}
+"#,
+    );
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write(
+        "tool/src/backend.rs",
+        old.replace("struct Native;", "struct Native { value: u8 }")
+            .replace("{ 0 }", "{ self.value }"),
+    );
+    let callers = || {
+        let context = repo.run_json("context", &["--git"]);
+        context["changes"][0]["impacted_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|caller| {
+                (
+                    caller["path"].as_str().unwrap().to_owned(),
+                    repo.caller_source_line(caller),
+                )
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let actual = (
+        "tool/src/child.rs".to_owned(),
+        "pub(super) fn take(_: &super::Native) {}".to_owned(),
+    );
+    assert_eq!(callers(), BTreeSet::from([actual.clone()]));
+
+    repo.write("tool/src/backend.rs", old);
+    repo.write(
+        "protocol/src/windows.rs",
+        "pub struct Program;\nimpl Program { pub fn Native(_: u32) {} }\n",
+    );
+    repo.commit_all("independent associated function");
+    repo.write(
+        "tool/src/backend.rs",
+        old.replace("struct Native;", "struct Native { value: u8 }")
+            .replace("{ 0 }", "{ self.value }"),
+    );
+    let unresolved = callers();
+    assert!(unresolved.contains(&actual));
+    assert_eq!(
+        unresolved
+            .iter()
+            .filter(|(file, _)| file.starts_with("client/"))
+            .count(),
+        3,
+        "{unresolved:?}"
+    );
+}

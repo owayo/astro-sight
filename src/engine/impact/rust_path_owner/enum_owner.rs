@@ -56,6 +56,7 @@ pub(super) fn static_layout(
     }
     let mut pending = vec![root.clone()];
     let mut relocated = Vec::new();
+    let mut cargo_targets = Vec::new();
     let mut included = false;
     let mut candidates = Vec::new();
     let mut candidate_bytes = 0usize;
@@ -156,7 +157,7 @@ pub(super) fn static_layout(
                     {
                         return None;
                     }
-                    relocated.push(target.parent()?.to_owned());
+                    cargo_targets.push((package.to_owned(), target));
                 }
             } else if kind.is_file()
                 && file
@@ -486,6 +487,23 @@ pub(super) fn static_layout(
             target.with_extension("")
         });
     }
+    // Cargo の独立した target 自身は、その package の crate root として読まれる。
+    // 別の package の target 配下や、include!・#[path] でも読むソースは保留する。
+    let independent = cargo_targets
+        .iter()
+        .filter_map(|(package, file)| {
+            let relative = file.strip_prefix(&root).ok()?;
+            (relative.starts_with(package)
+                && !relocated.iter().any(|other| file.starts_with(other))
+                && cargo_targets.iter().all(|(owner, other)| {
+                    owner == package || other.parent().is_some_and(|dir| !file.starts_with(dir))
+                }))
+            .then(|| relative.to_owned())
+        })
+        .collect();
+    for (_, target) in cargo_targets {
+        relocated.push(target.parent()?.to_owned());
+    }
     relocated.sort();
     relocated.dedup();
     for (file, source, offsets) in candidates {
@@ -501,6 +519,7 @@ pub(super) fn static_layout(
             }
         }
     }
+    project.independent_target_roots.get_or_init(|| independent);
     project
         .macros_may_export_tokens
         .get_or_init(|| generates_macros || open || external_macros);
@@ -1296,7 +1315,7 @@ fn path_target(attribute: Node<'_>, source: &[u8], file: &Path) -> Option<PathBu
 }
 
 pub(super) struct EnumFile {
-    variants: HashMap<String, HashSet<String>>,
+    variants: HashMap<String, HashMap<String, bool>>,
 }
 
 fn name<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
@@ -1355,7 +1374,11 @@ impl EnumFile {
     pub(super) fn contains(&self, ty: &str, variant: &str) -> bool {
         self.variants
             .get(ty)
-            .is_some_and(|variants| variants.contains(variant))
+            .is_some_and(|variants| variants.contains_key(variant))
+    }
+
+    pub(super) fn tuple_variant(&self, ty: &str, variant: &str) -> bool {
+        self.variants.get(ty).and_then(|items| items.get(variant)) == Some(&true)
     }
 
     pub(super) fn read(source: &[u8]) -> Option<Self> {
@@ -1391,7 +1414,7 @@ impl EnumFile {
                 continue;
             }
             let body = item.child_by_field_name("body")?;
-            let mut names = HashSet::new();
+            let mut names = HashMap::new();
             let mut cursor = body.walk();
             for variant in body.named_children(&mut cursor) {
                 if variant.kind() != "enum_variant" {
@@ -1409,7 +1432,16 @@ impl EnumFile {
                     }
                     previous = node.prev_named_sibling();
                 }
-                if !names.insert(name(variant.child_by_field_name("name")?, source)?.to_owned()) {
+                let tuple = variant
+                    .child_by_field_name("body")
+                    .is_some_and(|body| body.kind() == "ordered_field_declaration_list");
+                if names
+                    .insert(
+                        name(variant.child_by_field_name("name")?, source)?.to_owned(),
+                        tuple,
+                    )
+                    .is_some()
+                {
                     return None;
                 }
             }
@@ -1444,14 +1476,14 @@ fn ordinary_file(dir: &Path, path: &Path) -> Option<bool> {
 }
 
 pub(super) fn ordinary_module_file(dir: &Path, src: &Path, modules: &[String]) -> Option<PathBuf> {
-    module_file(dir, src, modules, false)
+    module_file(dir, src, modules, None)
 }
 
-fn module_file(
+pub(super) fn module_file(
     dir: &Path,
     src: &Path,
     modules: &[String],
-    test_attribute: bool,
+    allowed_cfg: Option<&str>,
 ) -> Option<PathBuf> {
     let mut found = None;
     for root in [src.join("lib.rs"), src.join("main.rs")] {
@@ -1486,13 +1518,14 @@ fn module_file(
             let [declaration] = declarations.as_slice() else {
                 return None;
             };
-            let enabled_test = test_attribute
-                && declaration.prev_named_sibling().is_some_and(|attr| {
+            let enabled_cfg = allowed_cfg.is_some_and(|allowed| {
+                declaration.prev_named_sibling().is_some_and(|attr| {
                     attr.kind() == "attribute_item"
-                        && attr.utf8_text(&source).ok() == Some("#[cfg(test)]")
+                        && attr.utf8_text(&source).ok() == Some(allowed)
                         && !has_attribute_prefix(attr)
-                });
-            if (has_attribute_prefix(*declaration) && !enabled_test)
+                })
+            });
+            if (has_attribute_prefix(*declaration) && !enabled_cfg)
                 || declaration.child_by_field_name("body").is_some()
             {
                 return None;
@@ -1556,7 +1589,7 @@ impl RustPathOwnerIndex {
             return EnumFile::read(source)?
                 .variants
                 .get(enum_name)?
-                .contains(variant)
+                .contains_key(variant)
                 .then(|| PathBuf::from(ref_path));
         }
         if parent.kind() != "scoped_identifier"
@@ -1661,7 +1694,7 @@ impl RustPathOwnerIndex {
                 .as_ref()?
                 .variants
                 .get(&enum_name)?
-                .contains(variant)
+                .contains_key(variant)
                 .then_some(file)
         })();
         self.enum_owners.borrow_mut().insert(key, result.clone());
@@ -1673,12 +1706,17 @@ impl RustPathOwnerIndex {
 /// crate root のときは `modules` は参照ファイルだけで、`roots` からは除く。
 pub(super) fn ancestor_chain(dir: &Path, ref_path: &str) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
     let (_, src, modules) = source_module_path(dir, Path::new(ref_path))?;
-    if module_file(dir, &src, &modules, true)? != Path::new(ref_path) {
+    if module_file(dir, &src, &modules, Some("#[cfg(test)]"))? != Path::new(ref_path) {
         return None;
     }
     let mut chain = vec![PathBuf::from(ref_path)];
     for count in (1..modules.len()).rev() {
-        chain.push(module_file(dir, &src, &modules[..count], true)?);
+        chain.push(module_file(
+            dir,
+            &src,
+            &modules[..count],
+            Some("#[cfg(test)]"),
+        )?);
     }
     let mut roots = Vec::new();
     for root in [src.join("lib.rs"), src.join("main.rs")] {

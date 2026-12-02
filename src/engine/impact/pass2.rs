@@ -471,6 +471,12 @@ pub(super) fn stream_caller_maps(
         .iter()
         .filter(|ctx| ctx.lang_id == LangId::Rust)
     {
+        let private_structs: std::collections::HashSet<_> = ctx
+            .affected
+            .iter()
+            .filter(|s| s.kind == "struct" && ctx.rust_private_root_names.contains(&s.name))
+            .map(|s| s.name.as_str())
+            .collect();
         for symbol in &ctx.affected {
             let constant = symbol.kind == "constant"
                 && symbol.change_type == "modified"
@@ -478,7 +484,9 @@ pub(super) fn stream_caller_maps(
             *constant_names
                 .entry(ci_key(LangId::Rust, &symbol.name))
                 .or_insert(true) &= constant;
-            let matches = matches!(symbol.kind.as_str(), "enum" | "struct" | "union")
+            // impl の所有型は同名の構造体と同じ宣言を指す。
+            let matches = (matches!(symbol.kind.as_str(), "enum" | "struct" | "union")
+                || symbol.kind == "impl" && private_structs.contains(symbol.name.as_str()))
                 && !ctx.rust_kind_changes.contains(&symbol.name);
             *nominal.entry(symbol.name.as_str()).or_insert(true) &= matches;
         }
