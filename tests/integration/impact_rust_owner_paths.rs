@@ -17,6 +17,112 @@ const ADMIN_CALL: &str =
     "let admin = Arc::new(admin::Administration::new(config::Config::default()));";
 
 #[test]
+fn rust_free_function_distinguishes_direct_child_module_calls() {
+    let lib = "mod canvas;\nmod sketch;\npub fn total() -> u32 {\n    sketch::render(2) + canvas::fill()\n}\n";
+    let sketch = "pub fn render(scale: u32) -> u32 { scale * 10 }\n";
+    let child = "pub fn render() -> u32 { 7 }";
+    for (module, body, caller, independent) in [
+        ("mod brush;", child, "brush::render()", true),
+        (
+            "mod brush { pub fn render() -> u32 { 7 } }",
+            "",
+            "brush::render()",
+            true,
+        ),
+        (
+            "mod brush;",
+            child,
+            "use crate::sketch as brush; brush::render(2)",
+            false,
+        ),
+        ("use crate::sketch as brush;", "", "brush::render(2)", false),
+        (
+            "mod brush;",
+            "pub use crate::sketch::render;",
+            "brush::render(2)",
+            false,
+        ),
+        (
+            "mod brush { pub use crate::sketch::render; }",
+            "",
+            "brush::render(2)",
+            false,
+        ),
+        (
+            "#[path = \"sketch.rs\"]\nmod brush;",
+            "",
+            "brush::render(2)",
+            false,
+        ),
+    ] {
+        let repo = TestRepo::new();
+        repo.create_dir_all("src/canvas");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname='shapes'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        repo.write("src/lib.rs", lib);
+        repo.write("src/sketch.rs", sketch);
+        repo.write(
+            "src/canvas.rs",
+            format!("{module}\npub fn fill() -> u32 {{\n    {caller}\n}}\n"),
+        );
+        if !body.is_empty() {
+            repo.write("src/canvas/brush.rs", body);
+        }
+        repo.init_git();
+        repo.commit_all("base");
+        repo.write(
+            "src/sketch.rs",
+            sketch.replace("scale: u32", "scale: u32, _: u32"),
+        );
+
+        for updated in [false, true] {
+            if updated {
+                repo.write("src/lib.rs", lib.replace("render(2)", "render(2, 1)"));
+            }
+            let output = cargo_bin()
+                .args(["impact", "--git", "--dir"])
+                .arg(repo.root())
+                .env("__CARGO_TEST_ROOT", repo.root())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(!independent || !updated)),
+                "{module} {caller}: {stderr}"
+            );
+            assert_eq!(
+                stderr.contains("src/canvas.rs:"),
+                !independent,
+                "{module} {caller}: {stderr}"
+            );
+            assert_eq!(
+                stderr.contains("src/lib.rs:"),
+                !updated,
+                "{module} {caller}: {stderr}"
+            );
+            if updated && independent {
+                let hook = cargo_bin()
+                    .args(["review", "--git", "--hook", "--dir"])
+                    .arg(repo.root())
+                    .env("__CARGO_TEST_ROOT", repo.root())
+                    .output()
+                    .unwrap();
+                let report: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
+                assert!(hook.status.success(), "{report}");
+                assert_eq!(
+                    report["blocking_categories"],
+                    serde_json::json!([]),
+                    "{report}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn rust_associated_function_distinguishes_same_spelled_local_types() {
     let producer =
         "struct Names;\nimpl Names {\n    fn collect() -> Self { Self }\n}\nmod child;\n";

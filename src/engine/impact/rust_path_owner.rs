@@ -45,7 +45,7 @@ struct FileEvidence {
 
 impl FileEvidence {
     fn collect(root: Node<'_>, source: &[u8]) -> Option<Self> {
-        if root.kind() != "source_file" || root.has_error() {
+        if !matches!(root.kind(), "source_file" | "declaration_list") || root.has_error() {
             return None;
         }
         let mut imports = Vec::new();
@@ -124,6 +124,7 @@ pub(super) enum QualifiedCallOwner {
 
 pub(super) struct RustPathOwnerIndex {
     current: Option<Arc<FileEvidence>>,
+    inline_child_functions: HashMap<String, HashSet<String>>,
     root_associated_paths: HashSet<usize>,
     unshadowed_qualified_paths: HashSet<usize>,
     associated_types: RefCell<HashMap<String, bool>>,
@@ -2275,6 +2276,7 @@ impl RustPathOwnerIndex {
         }
         let mut direct_imports = HashMap::new();
         let mut ambiguous_imports = HashSet::new();
+        let mut inline_child_functions = HashMap::new();
         let mut type_counts = HashMap::<String, usize>::new();
         let mut function_counts = HashMap::<String, usize>::new();
         let mut direct_constants = HashSet::new();
@@ -2313,6 +2315,12 @@ impl RustPathOwnerIndex {
                             direct_constants.insert(name.clone());
                         }
                         *function_counts.entry(name.into_owned()).or_default() += 1;
+                    } else if child.kind() == "mod_item"
+                        && let Some(body) = child.child_by_field_name("body")
+                        && let Some(evidence) = FileEvidence::collect(body, source)
+                        && !evidence.free_functions.is_empty()
+                    {
+                        inline_child_functions.insert(name.to_owned(), evidence.free_functions);
                     }
                 }
                 continue;
@@ -2378,8 +2386,10 @@ impl RustPathOwnerIndex {
                 .then_some(name)
             })
             .collect();
+        inline_child_functions.retain(|name, _| !glob_import && safe_name(name));
         Self {
             current: FileEvidence::collect(node, source).map(Arc::new),
+            inline_child_functions,
             root_associated_paths: root_associated_paths(node, source),
             unshadowed_qualified_paths: root_associated_paths_with_attributes(
                 node, source, true, false,
@@ -2539,8 +2549,10 @@ impl RustPathOwnerIndex {
         ref_path: &str,
         project: &RustPathOwnerProjectProof,
     ) -> Option<PathBuf> {
-        let current = self.current.as_ref()?;
-        if node.kind() != "identifier" || has_uncertain_ancestor(node) {
+        if (self.current.is_none() && self.inline_child_functions.is_empty())
+            || node.kind() != "identifier"
+            || has_uncertain_ancestor(node)
+        {
             return None;
         }
         let name = node.utf8_text(source).ok()?;
@@ -2554,12 +2566,38 @@ impl RustPathOwnerIndex {
             {
                 return None;
             }
-            let segments = path_segments(parent, source)?;
+            let mut segments = path_segments(parent, source)?;
+            if let [child, function] = segments.as_slice()
+                && self.unshadowed_qualified_paths.contains(&parent.id())
+                && parent.parent().is_some_and(|call| {
+                    call.kind() == "call_expression"
+                        && call.child_by_field_name("function") == Some(parent)
+                })
+                && !project.reexport_old_sources.contains_key(ref_file)
+            {
+                if self
+                    .inline_child_functions
+                    .get(child)
+                    .is_some_and(|functions| functions.contains(function))
+                    && project.ordinary_private_module(ref_file).is_some()
+                {
+                    return Some(ref_file.to_owned());
+                }
+                if self
+                    .current
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.modules.contains(child))
+                {
+                    segments.insert(0, "self".to_owned());
+                }
+            }
+            self.current.as_ref()?;
             let owner = self.resolve_qualified(dir, ref_file, &segments, project)?;
             let evidence = self.evidence(ref_file, &owner, project)?;
             return evidence.free_functions.contains(name).then_some(owner);
         }
-        current
+        self.current
+            .as_ref()?
             .free_functions
             .contains(name)
             .then(|| ref_file.to_owned())
