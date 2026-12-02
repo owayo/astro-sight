@@ -623,7 +623,7 @@ impl ClassifiedDead {
         if has_test_refs {
             if prod_unobserved {
                 self.unverified.push(sym);
-            } else {
+            } else if !is_test_path(std::path::Path::new(&sym.file)) {
                 self.test_only.push(sym);
             }
         } else if prod_unobserved || test_unobserved {
@@ -1226,7 +1226,7 @@ fn classify_dead_symbols(
     python_tests: &PythonTestLiveness,
 ) -> ClassifiedDead {
     // production 0 / test 0 → dead_symbols
-    // production 0 / test > 0 → test_only_symbols (F5)
+    // production 0 / test > 0 → 本番ファイルの定義だけ test_only_symbols
     // production > 0 → 生存とみなしどちらにも報告しない
     // 数えられなかったファイルから参照されうる候補は断定せず unverified に回す
     let mut classified = ClassifiedDead::default();

@@ -275,6 +275,140 @@ fn dead_code_php_phpunit_conventions_excluded() {
 }
 
 #[test]
+fn test_file_helpers_only_used_by_tests_are_omitted_from_dead_code_and_review_hook() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write("README.md", "fixture\n");
+    repo.commit_all("baseline");
+    repo.write(
+        "stamp.py",
+        "def stamp(text):\n    return '[' + text + ']'\n",
+    );
+    repo.write(
+        "test_stamp.py",
+        r#"import unittest
+from stamp import stamp
+
+class StampTests(unittest.TestCase):
+    def wrap(self, text):
+        return stamp(text)
+
+    def test_wraps(self):
+        self.assertEqual(self.wrap("a"), "[a]")
+"#,
+    );
+    repo.write(
+        "frame.php",
+        "<?php function frame_text($s) { return $s; }\n",
+    );
+    repo.write(
+        "FrameTest.php",
+        "<?php\nclass FrameTest extends PHPUnit\\Framework\\TestCase {\n\
+         public function surround($s) { return frame_text($s); }\n\
+         public function testFrame() { $this->surround('x'); }\n}\n",
+    );
+    repo.write(
+        "calc_test.go",
+        "package calc\nimport \"testing\"\nfunc Expect(t *testing.T) { t.Helper() }\n\
+         func TestAdd(t *testing.T) { Expect(t) }\n",
+    );
+    repo.write(
+        "math.test.ts",
+        "export function expectSum() {}\nexport function calledByApp() {}\n",
+    );
+    repo.write(
+        "sum.test.ts",
+        "import { expectSum } from './math.test';\ntest('sum', () => expectSum());\n",
+    );
+    repo.write(
+        "main.ts",
+        "import { calledByApp } from './math.test';\ncalledByApp();\n",
+    );
+    repo.stage_all();
+
+    let dead_code = repo.run_json("dead-code", &[]);
+    let hook = cargo_bin()
+        .args(["review", "--dir"])
+        .arg(repo.root())
+        .args(["--git", "--hook"])
+        .output()
+        .unwrap();
+    assert!(
+        hook.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hook.stderr)
+    );
+    let hook: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
+    for (report, field, name) in [
+        (&dead_code, "test_only_symbols", "name"),
+        (&hook, "test_only", "n"),
+    ] {
+        let mut names: Vec<_> = report[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|symbol| symbol[name].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["frame_text", "stamp"], "{field}: {report}");
+    }
+    assert!(
+        dead_code["dead_symbols"].as_array().unwrap().is_empty(),
+        "{dead_code}"
+    );
+}
+
+#[test]
+fn test_file_helpers_include_tests_keeps_unused_helpers_dead() {
+    let repo = TestRepo::new();
+    repo.write("calc.test.ts", "export function unusedLocalHelper() {}\n");
+    repo.create_dir_all("tests");
+    repo.write(
+        "src.ts",
+        "export class ProductionTool { static measure() {} }\n",
+    );
+    repo.write(
+        "tests/helpers.ts",
+        "export class TestTool { static measure() {} }\nexport function unusedHelper() {}\n",
+    );
+    repo.write(
+        "tests/suite.ts",
+        "import { TestTool } from './helpers';\nimport { ProductionTool } from '../src';\n\
+         TestTool.measure();\nProductionTool.measure();\n",
+    );
+    for include_tests in [false, true] {
+        let args: &[&str] = if include_tests {
+            &["--include-tests"]
+        } else {
+            &[]
+        };
+        let report = repo.run_json("dead-code", args);
+        let dead = report["dead_symbols"].as_array().unwrap();
+        assert!(
+            dead.iter().any(|s| s["name"] == "unusedLocalHelper"),
+            "{report}"
+        );
+        assert_eq!(
+            dead.iter().any(|s| s["name"] == "unusedHelper"),
+            include_tests,
+            "{report}"
+        );
+        let test_only = report["test_only_symbols"].as_array().unwrap();
+        assert!(
+            test_only
+                .iter()
+                .any(|s| s["name"] == "ProductionTool.measure"),
+            "{report}"
+        );
+        assert!(test_only.iter().all(|s| s["file"] == "src.ts"), "{report}");
+        assert!(
+            !dead.iter().any(|s| s["name"] == "TestTool.measure"),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn dead_code_phpunit_class_helpers_excluded_from_test_only() {
     // PHPUnit テストクラス内の helper メソッドが、同一クラス内の self::/static::/
     // $this-> 呼び出しでのみ参照されている場合、test_only_symbols ではなく
@@ -794,7 +928,7 @@ fn dead_code_python_pytest_test_classes_excluded() {
     // クラス・メソッド・`testplain` などを dead と報告していた。
     // pytest が集めない形 (本体で `__init__` を定義するクラス、`Test` で始まらないクラスと
     // その入れ子、テストファイルでないファイルのクラス、`test` で始まらないメソッドと関数) は
-    // dead のまま残し、テストからだけ使う補助メソッドは test_only に残す。
+    // dead のまま残す。テストからだけ使う本番関数は test_only に、テスト内で使う補助は一覧の外に置く。
     for (directory, extra_args) in [("", &[][..]), ("tests/", &["--include-tests"][..])] {
         for file_name in ["test_calc.py", "calc_test.py", "_test.py"] {
             let dir = tempfile::TempDir::new().unwrap();
@@ -864,11 +998,21 @@ fn dead_code_python_pytest_test_classes_excluded() {
                     "{case}: {expected} は pytest が集めないので dead に残す: {json}"
                 );
             }
+            let test_only = names("test_only_symbols");
             assert!(
-                names("test_only_symbols")
+                !dead.iter().any(|n| n == "TestAdd.used_helper")
+                    && !test_only
+                        .iter()
+                        .any(|n| matches!(n.as_str(), "TestAdd" | "TestAdd.used_helper")),
+                "{case}: pytest が使うクラスと補助を dead や test_only に出さない: {json}"
+            );
+            assert!(
+                json["test_only_symbols"]
+                    .as_array()
+                    .unwrap()
                     .iter()
-                    .any(|n| n == "TestAdd.used_helper"),
-                "{case}: テストからだけ使う補助メソッドは test_only に残す: {json}"
+                    .any(|s| s["file"] == "calc.py" && s["name"] == "add"),
+                "{case}: テストだけが呼ぶ本番の calc.py の add は test_only に残す: {json}"
             );
         }
     }
