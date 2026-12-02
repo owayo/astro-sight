@@ -6,6 +6,19 @@ use super::support::*;
 use std::process::{Command, Stdio};
 
 #[test]
+fn refs_and_symbols_help_explain_zero_based_positions() {
+    for (command, column) in [("refs", "col"), ("symbols", "column")] {
+        let output = cargo_bin().args([command, "--help"]).output().unwrap();
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            help.contains("zero-based") && help.contains("ln") && help.contains(column),
+            "{command} help: {help}"
+        );
+    }
+}
+
+#[test]
 fn cli_suppresses_broken_pipe_when_stdout_reader_drops() {
     let mut child = cargo_bin()
         .args(["symbols", "--dir", "src", "--glob", "**/*.rs"])

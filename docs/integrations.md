@@ -55,7 +55,7 @@ This is a MANDATORY rule. astro-sight uses tree-sitter AST parsing — matches o
 | `grep/rg "identifier"` | ❌ → `astro-sight refs` | CLI grep/rg is also forbidden for identifiers |
 | `grep "name" one/file.ts` (single file) | ❌ → `astro-sight refs --name name --dir . --glob one/file.ts` | Single-file identifier search is still identifier search |
 | `grep -rn "Foo" src/`, `grep -rn "Foo" --include=*.tsx .` | ❌ → `astro-sight refs --name Foo --dir . --glob 'src/**'` | Recursive identifier search |
-| `grep -n "Foo" -A 20 file.ts` (wants surrounding lines) | ❌ → `refs` for the exact hit lines, then Read those offsets | `-A`/`-B` is not a reason to fall back to grep |
+| `grep -n "Foo" -A 20 file.ts` (wants surrounding lines) | ❌ → `refs`, then use `ln + 1` as the Read offset for the hit | `ln` is zero-based |
 | `cargo test 2>&1 \| grep "^error"` | ✅ grep OK | **Piped output filter — not searching files.** astro-sight cannot replace this |
 | `Grep "TODO"` | ✅ Grep OK | Non-code search |
 | `Grep "error message text"` | ✅ Grep OK | String literal search |
@@ -104,7 +104,7 @@ astro-sight session                                # NDJSON multi-query batch (s
 - **`refs` results include `ctx` (source line)** → No need for additional Read/Grep
 - **Batch multiple symbol searches with `refs --names`** (simpler than session)
 - **For very common symbols, combine `--glob` with `ASTRO_SIGHT_BATCH_WORKERS`** to keep output size and peak RSS bounded
-- **Need surrounding lines (the `grep -A/-B` habit)?** → run `refs` first, then Read at the hit lines (astro-sight shows 1 line only)
+- **Need surrounding lines?** Run `refs` first. Both `refs` and `symbols` report zero-based `ln`. Use `ln + 1` for a Read offset or a `file:line` citation (e.g. `ln: 1` means line 2).
 - **Do not repeat a zero-result identifier search with Grep/rg**; a zero-result AST query is still an analysis result
 ````
 

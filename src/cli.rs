@@ -116,6 +116,9 @@ pub enum Commands {
     },
 
     /// Extract symbols from a source file
+    ///
+    /// The compact ln field is a zero-based line number. With --full, range
+    /// lines and columns are also zero-based.
     Symbols {
         /// Path to the source file (single mode)
         #[arg(short, long)]
@@ -175,6 +178,8 @@ pub enum Commands {
     },
 
     /// Search for symbol references across files
+    ///
+    /// Each hit reports a zero-based line (ln) and column (col).
     Refs {
         /// Symbol name to search for (single mode)
         #[arg(short, long)]
