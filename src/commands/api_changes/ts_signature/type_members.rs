@@ -1,12 +1,14 @@
 //! TypeScript の型宣言メンバーを、宣言の改行位置に依らず比較する。
 
 use super::*;
+use crate::engine::tree_walk::{Children, any_node};
 use crate::models::symbol::Symbol;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 mod accessors;
 mod addition;
+mod index_signatures;
 mod narrowing;
 mod pick_intersection;
 mod properties;
@@ -186,7 +188,13 @@ fn optional_member_change(
             .and_then(|name| name.utf8_text(new_source).ok())
             .is_some_and(|name| added.contains(name))
     });
-    if !added_members.all(|member| accessors::valid_in(member, new_source)) {
+    if added_members.any(|member| {
+        any_node(member, Children::Named, |node| {
+            node.kind() == "object_type"
+                && (!accessors::valid_pairs(node, new_source)
+                    || !index_signatures::valid_members(node, new_source))
+        })
+    }) {
         return Some(Err(()));
     }
     let plain = new_outer.kind() == "export_statement"
@@ -202,8 +210,6 @@ fn optional_member_change(
 }
 
 fn has_invalid_member_modifier(body: Node<'_>) -> bool {
-    use crate::engine::tree_walk::{Children, any_node};
-
     any_node(body, Children::Named, |node| match node.kind() {
         "interface_body" | "object_type" => node
             .named_children(&mut node.walk())

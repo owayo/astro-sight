@@ -2,16 +2,9 @@
 
 use super::decoded_member_key;
 use crate::commands::api_changes::ts_required_members::only_named_child;
-use crate::engine::tree_walk::{Children, any_node};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use tree_sitter::Node;
-
-pub(super) fn valid_in(member: Node<'_>, source: &[u8]) -> bool {
-    !any_node(member, Children::Named, |node| {
-        node.kind() == "object_type" && !valid_pairs(node, source)
-    })
-}
 
 #[derive(Default)]
 struct Pair {
@@ -19,7 +12,7 @@ struct Pair {
     setter_typed: Option<bool>,
 }
 
-fn valid_pairs(body: Node<'_>, source: &[u8]) -> bool {
+pub(super) fn valid_pairs(body: Node<'_>, source: &[u8]) -> bool {
     let mut pairs = HashMap::<_, Pair>::new();
     for member in body.named_children(&mut body.walk()) {
         let Some(kind) = accessor_kind(member) else {
