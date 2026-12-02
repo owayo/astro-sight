@@ -470,6 +470,64 @@ pub(crate) use git_input::{
     GitDiffInput, is_git_work_tree, resolve_git_diff, validate_git_revision,
 };
 
+fn load_rust_type_evidence(
+    path: Option<&std::path::Path>,
+    dir: &str,
+    source: &DiffSourceResolution,
+    staged: bool,
+) -> Result<Option<std::sync::Arc<crate::engine::rust_type_evidence::VerifiedRustTypeEvidence>>> {
+    let Some(path) = path else { return Ok(None) };
+    match source {
+        DiffSourceResolution::Diff {
+            diff,
+            base_commit: Some(commit),
+            ..
+        } if !staged => {
+            let evidence = crate::engine::rust_type_evidence::VerifiedRustTypeEvidence::load(
+                path,
+                std::path::Path::new(dir),
+                commit,
+            )
+            .map_err(|error| {
+                crate::error::AstroError::new(
+                    crate::error::ErrorCode::InvalidRequest,
+                    format!("Rust type evidence could not be used: {error}"),
+                )
+            })?;
+            if git_input::run_git_diff(dir, commit, false)? != *diff {
+                return Err(crate::error::AstroError::new(
+                    crate::error::ErrorCode::InvalidRequest,
+                    "Git diff changed while validating Rust type evidence",
+                )
+                .into());
+            }
+            Ok(Some(std::sync::Arc::new(evidence)))
+        }
+        _ => Err(crate::error::AstroError::new(
+            crate::error::ErrorCode::InvalidRequest,
+            "Rust type evidence requires a Git working-tree diff with a base commit",
+        )
+        .into()),
+    }
+}
+
+fn verify_rust_type_evidence(
+    evidence: Option<&crate::engine::rust_type_evidence::VerifiedRustTypeEvidence>,
+    dir: &str,
+) -> Result<()> {
+    if let Some(evidence) = evidence {
+        evidence
+            .verify_worktree(std::path::Path::new(dir))
+            .map_err(|error| {
+                crate::error::AstroError::new(
+                    crate::error::ErrorCode::InvalidRequest,
+                    format!("Rust type evidence changed during analysis: {error}"),
+                )
+            })?;
+    }
+    Ok(())
+}
+
 /// `cmd_context` の引数一式。`diff`/`diff_file` と `git`/`staged` のような
 /// 隣接同型引数の取り違えを型と名前で防ぐ (`CmdAstOpts` / `CmdReviewOpts` と同じ流儀)。
 pub struct CmdContextOpts<'a> {
@@ -480,6 +538,7 @@ pub struct CmdContextOpts<'a> {
     /// `--base` の指定。省略なら `None` (既定の HEAD を使い、HEAD が unborn なら skip)。
     pub base: Option<&'a str>,
     pub staged: bool,
+    pub rust_type_evidence: Option<&'a std::path::Path>,
     pub output: OutputOptions,
     pub exclude_dirs: &'a [String],
     pub exclude_globs: &'a [String],
@@ -494,38 +553,40 @@ pub fn cmd_context(service: &AppService, opts: &CmdContextOpts<'_>) -> Result<()
         git,
         base,
         staged,
+        rust_type_evidence,
         output,
         exclude_dirs,
         exclude_globs,
     } = opts;
-    let (diff_input, truncations) =
-        match resolve_diff_source(dir, diff, diff_file, git, base, staged)? {
-            DiffSourceResolution::Diff {
-                diff, truncations, ..
-            } => (diff, truncations),
-            DiffSourceResolution::Skipped(skip) => {
-                // git 管理外: 空の changes + skipped を返して exit 0。
-                let result = crate::models::impact::ContextResult {
-                    changes: Vec::new(),
-                    skipped: Some(skip),
-                    truncations: Vec::new(),
-                };
-                print!("{}", serialize_cli_document(&result, output)?);
-                return Ok(());
-            }
-            DiffSourceResolution::NotRequested => {
-                let stdin = std::io::stdin();
-                (
-                    read_to_string_limited(stdin.lock(), MAX_INPUT_SIZE, "stdin input")?,
-                    Vec::new(),
-                )
-            }
-        };
+    let source = resolve_diff_source(dir, diff, diff_file, git, base, staged)?;
+    let evidence = load_rust_type_evidence(rust_type_evidence, dir, &source, staged)?;
+    let (diff_input, truncations) = match source {
+        DiffSourceResolution::Diff {
+            diff, truncations, ..
+        } => (diff, truncations),
+        DiffSourceResolution::Skipped(skip) => {
+            // git 管理外: 空の changes + skipped を返して exit 0。
+            let result = crate::models::impact::ContextResult {
+                skipped: Some(skip),
+                ..Default::default()
+            };
+            print!("{}", serialize_cli_document(&result, output)?);
+            return Ok(());
+        }
+        DiffSourceResolution::NotRequested => {
+            let stdin = std::io::stdin();
+            (
+                read_to_string_limited(stdin.lock(), MAX_INPUT_SIZE, "stdin input")?,
+                Vec::new(),
+            )
+        }
+    };
 
     let options = crate::models::impact::ContextAnalysisOptions {
         exclude_dirs: exclude_dirs.to_vec(),
         exclude_globs: exclude_globs.to_vec(),
         new_side: diff_new_side(diff, diff_file, git, staged),
+        rust_type_evidence: evidence,
         ..Default::default()
     };
 
@@ -533,9 +594,11 @@ pub fn cmd_context(service: &AppService, opts: &CmdContextOpts<'_>) -> Result<()
     // 要素数 `[N]` が解析完了まで確定せず、auto は両形式を比べ終えるまで勝者が決まらない。
     // いずれも全 FileImpact を集約してから一括 serialize する。数 GB 級リポでは
     // 既定の compact JSON (下の streaming 経路) を使うこと。
-    if !output.streams_compact_json() {
+    // コンパイラの証拠は出力直前に再検査するため、指定時だけ結果をまとめて返す。
+    if !output.streams_compact_json() || options.rust_type_evidence.is_some() {
         let mut result = service.analyze_context(&diff_input, dir, &options)?;
         result.truncations = truncations;
+        verify_rust_type_evidence(options.rust_type_evidence.as_deref(), dir)?;
         let text = serialize_cli_document(&result, output)?;
         info!(
             command = "context",
@@ -599,6 +662,7 @@ pub struct CmdImpactOpts<'a> {
     /// `--base` の指定。省略なら `None` (既定の HEAD を使い、HEAD が unborn なら skip)。
     pub base: Option<&'a str>,
     pub staged: bool,
+    pub rust_type_evidence: Option<&'a std::path::Path>,
     pub hook: bool,
     pub output: OutputOptions,
     pub exclude_dirs: &'a [String],
@@ -612,6 +676,7 @@ pub fn cmd_impact(service: &AppService, opts: &CmdImpactOpts<'_>) -> Result<()> 
         git,
         base,
         staged,
+        rust_type_evidence,
         hook,
         output,
         exclude_dirs,
@@ -621,7 +686,9 @@ pub fn cmd_impact(service: &AppService, opts: &CmdImpactOpts<'_>) -> Result<()> 
     // 明示的な `--format toon` は満たせないのでここで弾く (config 由来なら JSON に倒す)。
     output.ensure_json_protocol("impact")?;
     // impact に inline `--diff` / `--diff-file` は無いため resolver へは None を渡す。
-    let (diff_input, truncations) = match resolve_diff_source(dir, None, None, git, base, staged)? {
+    let source = resolve_diff_source(dir, None, None, git, base, staged)?;
+    let evidence = load_rust_type_evidence(rust_type_evidence, dir, &source, staged)?;
+    let (diff_input, truncations) = match source {
         DiffSourceResolution::Diff {
             diff, truncations, ..
         } => (diff, truncations),
@@ -647,7 +714,7 @@ pub fn cmd_impact(service: &AppService, opts: &CmdImpactOpts<'_>) -> Result<()> 
         );
     }
 
-    if diff_input.trim().is_empty() {
+    if diff_input.trim().is_empty() && evidence.is_none() {
         return Ok(());
     }
 
@@ -655,6 +722,7 @@ pub fn cmd_impact(service: &AppService, opts: &CmdImpactOpts<'_>) -> Result<()> 
         exclude_dirs: exclude_dirs.to_vec(),
         exclude_globs: exclude_globs.to_vec(),
         new_side: diff_new_side(None, None, git, staged),
+        rust_type_evidence: evidence,
         ..Default::default()
     };
     let result = service.analyze_context(&diff_input, dir, &options)?;
@@ -736,6 +804,13 @@ pub fn cmd_impact(service: &AppService, opts: &CmdImpactOpts<'_>) -> Result<()> 
         }
     }
 
+    if let Some(evidence) = &options.rust_type_evidence {
+        verify_rust_type_evidence(Some(evidence), dir)?;
+        eprintln!(
+            "Rust type evidence: {}",
+            serde_json::to_string(evidence.scope())?
+        );
+    }
     if unresolved.is_empty() {
         return Ok(());
     }

@@ -164,12 +164,119 @@ pub(super) fn collect<'a>(
         }
     }
     revoke_value_only_constants_with_changed_types(&mut file_contexts);
+    if file_contexts
+        .iter()
+        .any(|context| context.lang_id == LangId::Rust)
+        && let Some(readers) = rust_free_function_diff(&inputs, &registry.names)
+    {
+        let readers = std::sync::Arc::new(readers);
+        for context in &mut file_contexts {
+            context.rust_free_function_diff = Some(std::sync::Arc::clone(&readers));
+        }
+    }
     AffectedSymbolCollection {
         file_contexts,
         search_names: registry.names,
         method_parent_types: registry.method_parent_types,
         included_count: registry.included.len(),
     }
+}
+
+/// 差分のどのファイルも、Rust の通常の自由関数の変更だけで説明できるか (Issue #648。
+/// `rust_free_function_diff`)。旧側は差分から作り直し、追加・削除したファイルは片側を空とみなす。
+/// マニフェストとビルドスクリプトも、差分の新側と同じ読み方 (作業ツリーか index) で読む。
+///
+/// 骨組みは `#[test]` を組み込みの属性とみなす比較と、みなさない比較の両方で作る。みなして初めて
+/// 旧新が同じになる (`#[test]` の付いた関数を変えた) ときは、クレートの根の `#[macro_use]` の付いた
+/// `extern crate` が差し替えていないことも、解析するソースで確かめる。解析するソースを読む確かめ
+/// (変更したファイル・参照ファイルを文字列リテラルのパスで指すソースが無いこと) は、参照を位置で
+/// 下げるかを最初に決めるときに行う ([`SourceReaders`](super::rust_free_function_diff::SourceReaders))。
+fn rust_free_function_diff(
+    inputs: &Pass1Inputs<'_>,
+    changed_names: &[String],
+) -> Option<super::rust_free_function_diff::SourceReaders> {
+    use super::rust_free_function_diff::{SourceReaders, ordinary_target_source, skeleton};
+    if !inputs.complete_text_diff() {
+        return None;
+    }
+    let read = |path: &str| -> Option<Vec<u8>> {
+        super::is_safe_diff_path(path)
+            .then(|| inputs.new_side_source.read_checked(inputs.dir, path))
+            .flatten()
+            .map(|source| source.to_vec())
+    };
+    // [`#[test]` を組み込みとみなさない骨組み, みなす骨組み]
+    let skeletons_of = |source: &[u8], keep_bindings: bool| -> Option<[Vec<String>; 2]> {
+        if source.len() > MAX_EVIDENCE_SOURCE_BYTES {
+            return None;
+        }
+        let tree = parser::parse_source(source, LangId::Rust).ok()?;
+        let root = tree.root_node();
+        Some([
+            skeleton(root, source, false, keep_bindings)?,
+            skeleton(root, source, true, keep_bindings)?,
+        ])
+    };
+    let mut builtin_test = false;
+    for file in inputs.diff_files {
+        let (added, deleted) = (file.old_path == "/dev/null", file.new_path == "/dev/null");
+        // 旧新のパスが違う変更は、`include!` の基準のディレクトリが変わるので扱わない。
+        if added == deleted && (added || file.old_path != file.new_path) {
+            return None;
+        }
+        let path = if added {
+            &file.new_path
+        } else {
+            &file.old_path
+        };
+        if !super::is_safe_diff_path(path) || !ordinary_target_source(path, &read) {
+            return None;
+        }
+        let keep_bindings = !added && !deleted;
+        if !keep_bindings && std::path::Path::new(path).parent()?.file_name()? != "tests" {
+            return None;
+        }
+        let new_source = if deleted {
+            None
+        } else {
+            Some(
+                inputs
+                    .new_side_source
+                    .read_checked(inputs.dir, &file.new_path)?,
+            )
+        };
+        let new = match &new_source {
+            Some(source) => skeletons_of(source, keep_bindings),
+            None => Some(Default::default()),
+        };
+        // 新側の骨組みを作れなければ、旧側を作らずに打ち切る。
+        let new = new?;
+        let old = match &new_source {
+            // 追加したファイルは、差分を新側に逆に当てた旧側が空であること (追加行が新側と合わない・
+            // 旧側の行を持つ矛盾したパッチを、空の旧側とみなさない)。
+            Some(source) if added => diff::reconstruct_old_source(
+                &inputs.file_sections.get(&file.new_path),
+                &file.new_path,
+                source,
+            )
+            .filter(|old| old.source.is_empty())
+            .map(|_| Default::default()),
+            _ => old_source_for_js_declarations(inputs, file)
+                .and_then(|source| skeletons_of(&source, keep_bindings)),
+        };
+        let old = old?;
+        if old[1] != new[1] {
+            return None;
+        }
+        builtin_test |= old[0] != new[0];
+    }
+    let changed = inputs
+        .diff_files
+        .iter()
+        .flat_map(|file| [file.old_path.clone(), file.new_path.clone()])
+        .filter(|path| path != "/dev/null")
+        .collect();
+    Some(SourceReaders::new(changed, builtin_test, changed_names))
 }
 
 fn is_js_family(lang: LangId) -> bool {
@@ -918,6 +1025,7 @@ fn analyze_changed_file(
                 .filter(|edit| edit.is_narrowing() || inputs.complete_text_diff()),
             rust_receiverless_associated_names: declaration_proof
                 .rust_receiverless_associated_names,
+            rust_free_function_diff: None,
             rust_kind_changes: declaration_proof.rust_kind_changes,
             rust_private_root_names,
             rust_private_root_functions,

@@ -777,6 +777,8 @@ struct ExpansionFacts {
     sysroot_glob: bool,
     /// std / core / alloc という名前を、別名・モジュール・`extern crate` で別のものにしている。
     rebinds_sysroot: bool,
+    /// ホストターゲットをこのソースだけで解析できるかを調べるときに使う。
+    has_external_module: bool,
 }
 
 impl ExpansionFacts {
@@ -832,6 +834,7 @@ impl ExpansionFacts {
                 "use_declaration" => self.add_use(node, source)?,
                 "extern_crate_declaration" => self.add_extern_crate(node, source)?,
                 "mod_item" => {
+                    self.has_external_module |= node.child_by_field_name("body").is_none();
                     let name = node.child_by_field_name("name")?.utf8_text(source).ok()?;
                     self.rebinds_sysroot |= is_sysroot(unraw(name));
                 }
@@ -946,6 +949,14 @@ impl ExpansionFacts {
                 && !(self.rebinds_sysroot && self.sysroot_imported_names.contains(name))
         })
     }
+}
+
+/// ビルド時に実行するターゲットが、他のモジュールや未確認のマクロからコードを取り込まないか。
+pub(super) fn standalone_host_source(source: &[u8]) -> bool {
+    let mut facts = ExpansionFacts::default();
+    facts.add(source).is_some_and(|reads| reads.is_empty())
+        && !facts.has_external_module
+        && facts.allows()
 }
 
 /// use の木のパスの区切り (`crate` / `self` / `super` を含む)。`::a` は a から始める。

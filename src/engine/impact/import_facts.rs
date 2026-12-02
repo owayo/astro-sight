@@ -16,6 +16,7 @@
 use std::collections::HashSet;
 
 use lru::LruCache;
+use tree_sitter::Point;
 
 use crate::engine::{imports, parser};
 use crate::language::{LangId, normalize_identifier};
@@ -23,19 +24,75 @@ use crate::language::{LangId, normalize_identifier};
 /// ref file から抽出した「直接 import している specifier 末尾 basename 集合」と言語情報。
 /// 1 ファイル分の事実を per-worker LRU cache に保持する。
 ///
-/// TS family は `import_basenames`、Rust は `rust_referenced_names` / `rust_has_glob_use` を使う。
+/// TS family は `import_basenames`、Rust は `rust_evidence` を使う。
 /// 言語ごとに片側のフィールドだけ埋まる (もう一方は空)。
 #[derive(Debug, Clone)]
 pub(super) struct RefFileFacts {
     pub(super) lang_id: LangId,
     pub(super) import_basenames: HashSet<String>,
-    /// Rust: `use` 経由で束縛された名前 + コード中の qualified path (`X::name`) の末尾
-    /// セグメント名集合。bare identifier 参照が「別モジュールの同名関数への参照」と言える
-    /// 証拠 (import / qualified path) を持つかの判定に使う。
-    pub(super) rust_referenced_names: HashSet<String>,
-    /// Rust: `use ...::*` (glob import) が 1 つでもあるか。glob は名前解決不能なので
-    /// 証拠ありとして high 側に倒す (fail-closed)。
-    pub(super) rust_has_glob_use: bool,
+    /// Rust: bare identifier 参照が「別モジュールの同名関数への参照」と言える証拠
+    /// (import / qualified path / glob)。
+    pub(super) rust_evidence: RustRefEvidence,
+}
+
+/// Rust の参照ファイルの名前の証拠 (Issue #648)。
+///
+/// `#[cfg(test)]` のインラインのモジュール (テストのモジュール) が直接持つ `use super::*;` は、親の
+/// モジュールの名前をそのモジュールへ持ち込むだけで、親や兄弟の名前解決に新しい名前を足さない。
+/// ファイルにほかの証拠が無く、この glob だけが外の参照の証拠になるときは
+/// [`RustEvidence::TestSuperGlobOnly`] を返す (ファイル末尾の `mod tests { use super::*; }`)。
+/// 呼び出し側は、変更したのが関数で、関数を指しえないと構文で言える参照だけを低確信度にし、ほかは
+/// 従来どおり証拠ありとして扱う (取り込み元のファイル・マクロ・derive が足す見えない import や、
+/// 引数を呼び出しに変えるマクロは、参照ファイルの構文木からは除けない)。テストのモジュールの
+/// ほかの import・経路・glob は、マクロの展開や再公開で外に届きうるので、従来どおりファイル全体の
+/// 証拠にする。
+#[derive(Debug, Clone, Default)]
+pub(super) struct RustRefEvidence {
+    /// use の名前・別名、`::` の直後の名前 (マクロの中・文字列・コメントも含む)。ファイル全体。
+    names: HashSet<String>,
+    /// テストのモジュールの `use super::*;` 以外の glob import があるか。名前解決できないので、
+    /// どの名前の証拠にもする (fail-closed)。
+    glob: bool,
+    /// 外の参照の証拠から外した `use super::*;` を持つ。
+    super_glob: bool,
+    /// 最も外側のテストのモジュールの範囲 (最初の外側属性・外側 doc コメントから `mod_item` の
+    /// 終わりまで。開始位置の順で重ならない)。中の参照には外した glob も使う。
+    test_modules: Vec<(Point, Point)>,
+}
+
+/// bare な参照が別モジュールの同名シンボルを名指す証拠の強さ ([`RustRefEvidence::evidence`])。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum RustEvidence {
+    /// 証拠が無い。
+    #[default]
+    None,
+    /// テストのモジュールの `use super::*;` だけが、そのモジュールの外の参照の証拠になる。
+    TestSuperGlobOnly,
+    /// import・経路・glob の証拠がある。
+    Present,
+}
+
+impl RustRefEvidence {
+    /// `position` の参照に、`name` を名指しうる import・経路・glob があるか。
+    pub(super) fn evidence(&self, name: &str, position: Point) -> RustEvidence {
+        if self.glob || self.names.contains(name) {
+            return RustEvidence::Present;
+        }
+        if !self.super_glob {
+            return RustEvidence::None;
+        }
+        let index = self
+            .test_modules
+            .partition_point(|&(start, _)| start <= position);
+        if index
+            .checked_sub(1)
+            .is_some_and(|i| position < self.test_modules[i].1)
+        {
+            RustEvidence::Present
+        } else {
+            RustEvidence::TestSuperGlobOnly
+        }
+    }
 }
 
 /// `source` を tree-sitter で parse して `import_statement` の source 文字列 (specifier) の
@@ -227,17 +284,17 @@ pub(super) fn ref_file_directly_imports_source(
 }
 
 /// Rust の ref file を parse し、bare identifier 参照が「別モジュールの同名シンボルへの参照」と
-/// 言える証拠 (use 経由の束縛名 / qualified path の末尾セグメント) の集合と glob import の有無を返す。
+/// 言える証拠 (use 経由の束縛名 / qualified path の末尾セグメント / glob import) を返す。
 ///
 /// over-collection 側 (= 名前を多めに拾い high 維持) に倒す:
 /// - `scoped_identifier` / `scoped_type_identifier` の `name` field (qualified path / use 経由の末尾名)
 /// - `use_list` 直下の `identifier` / `type_identifier` (`use a::{json, html}` の各要素)
 /// - `use_as_clause` の alias (`use a::json as j` → `j`)
+/// - 単独の名前の `use` (Rust 2015 の `use run;`)
 ///
-/// parse 失敗時は `None` を返す。空 facts (`Some((empty, false))`) を返すと「証拠なし → low」に
-/// 倒れて本物の参照を取りこぼすため、判定不能は呼び出し側で high 維持できるよう `None` にする
-/// (fail-closed)。
-pub(super) fn extract_rust_ref_facts(source: &[u8]) -> Option<(HashSet<String>, bool)> {
+/// parse 失敗時は `None` を返す。空 facts を返すと「証拠なし → low」に倒れて本物の参照を
+/// 取りこぼすため、判定不能は呼び出し側で high 維持できるよう `None` にする (fail-closed)。
+pub(super) fn extract_rust_ref_facts(source: &[u8]) -> Option<RustRefEvidence> {
     // parse 失敗 (判定不能) は `None` を返し、呼び出し側で high 維持する (fail-closed)。
     // 空 facts を返すと「証拠なし → low」に倒れ、本物の参照を取りこぼす false negative になる。
     let tree = parser::parse_source(source, LangId::Rust).ok()?;
@@ -245,22 +302,21 @@ pub(super) fn extract_rust_ref_facts(source: &[u8]) -> Option<(HashSet<String>, 
 }
 
 /// [`extract_rust_ref_facts`] の、構文解析を済ませた木から集める部分 (標準のマクロの写しの
-/// 証拠にも使う)。
+/// 証拠も、写しの構文木でこれを使う)。
 pub(super) fn rust_ref_facts_of_tree(
     root: tree_sitter::Node<'_>,
     source: &[u8],
-) -> (HashSet<String>, bool) {
-    let mut names = HashSet::new();
-    let mut has_glob = false;
+) -> RustRefEvidence {
+    let mut evidence = RustRefEvidence::default();
     // 1) qualified path (`render::json`) の末尾セグメントを raw byte 走査で拾う。tree-sitter は
     //    マクロ引数を `token_tree` (生トークン) にするため `println!("{}", render::json(x))` 内の
     //    `::json` は AST では辿りにくい。`::` 直後の identifier を集めることでマクロ内も含め
     //    全ての qualified path 末尾名を拾う (comment/string 内も拾うが、over-collection は
     //    high 維持側で fail-closed)。
-    collect_qualified_path_names(source, &mut names);
+    collect_qualified_path_names(source, &mut evidence.names);
     // 2) use list (`use a::{json, html}`) の要素・alias と glob (`use a::*`) は AST で拾う。
-    walk_for_rust_evidence(root, source, &mut names, &mut has_glob);
-    (names, has_glob)
+    walk_for_rust_evidence(root, source, &mut evidence);
+    evidence
 }
 
 /// raw source を走査し、`::` 直後 (空白を挟む可能性も考慮) の ASCII identifier を `names` に集める。
@@ -295,24 +351,198 @@ fn collect_qualified_path_names(source: &[u8], names: &mut HashSet<String>) {
     }
 }
 
+/// 走査中のノードが、テストのモジュールのどこにあるか。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestScope {
+    Outside,
+    /// テストのモジュールの `mod_item`
+    Module,
+    /// その本体の `declaration_list`
+    Body,
+    /// それより内側
+    Inside,
+}
+
+/// 名前の証拠を集め、最も外側のテストのモジュールの範囲と、その本体の直下の `use super::*;` を
+/// 記録する。
+///
+/// テストのモジュールは、本体を持つ `mod_item` で、外側属性が [`is_test_module_attributes`] を
+/// 満たすもの (解析エラーのある木では求めない)。範囲は、付いている最初の外側属性・外側 doc
+/// コメントから始める。兄弟の属性は、子を順に積むときに持ち回る (`prev_named_sibling` で兄弟を
+/// 辿らない)。本体の直下の、可視性が無く lint・文書・`cfg` 以外の属性も付かない `use super::*;` は
+/// glob として数えずに `super_glob` を立てる。
 fn walk_for_rust_evidence(
     root: tree_sitter::Node<'_>,
     source: &[u8],
-    names: &mut HashSet<String>,
-    has_glob: &mut bool,
+    evidence: &mut RustRefEvidence,
 ) {
-    walk_named_nodes(root, |node| {
-        collect_rust_evidence(node, source, names, has_glob)
-    });
+    let detect = !root.has_error();
+    // (ノード, テストのモジュールの中の位置)
+    let mut pending = vec![(root, TestScope::Outside)];
+    while let Some((node, scope)) = pending.pop() {
+        collect_rust_evidence(node, source, evidence);
+        // 子を文書の順に見て直前の属性を持ち回り、積んだ分を最後に逆順にする (先頭の子から取り出す)。
+        let first = pending.len();
+        // 外側属性・外側 doc コメントの並びの最初の要素と、並びの中の属性。
+        let mut attached: Option<tree_sitter::Node<'_>> = None;
+        let mut attributes = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            let mut child_scope = match scope {
+                TestScope::Outside => TestScope::Outside,
+                TestScope::Module if child.kind() == "declaration_list" => TestScope::Body,
+                _ => TestScope::Inside,
+            };
+            match child.kind() {
+                "attribute_item" => {
+                    attached.get_or_insert(child);
+                    attributes.push(child);
+                }
+                // 通常のコメントと内側の doc コメントは並びを切らない。
+                "line_comment" | "block_comment" => {
+                    if child.child_by_field_name("outer").is_some() {
+                        attached.get_or_insert(child);
+                    }
+                }
+                kind => {
+                    let plain_super_glob = scope == TestScope::Body
+                        && is_plain_super_glob(child, source)
+                        && attributes
+                            .iter()
+                            .all(|attribute| is_inert_attribute(*attribute, source));
+                    let test_module = detect
+                        && scope == TestScope::Outside
+                        && kind == "mod_item"
+                        && child.child_by_field_name("body").is_some()
+                        && is_test_module_attributes(&attributes, source);
+                    let start = attached.unwrap_or(child);
+                    attached = None;
+                    attributes.clear();
+                    if plain_super_glob {
+                        // 親の名前を持ち込むだけの glob は、テストのモジュールの中の参照にだけ数える。
+                        evidence.super_glob = true;
+                        continue;
+                    }
+                    if test_module {
+                        evidence
+                            .test_modules
+                            .push((start.start_position(), child.end_position()));
+                        child_scope = TestScope::Module;
+                    }
+                }
+            }
+            pending.push((child, child_scope));
+        }
+        pending[first..].reverse();
+    }
+    // 入れ子のモジュールの中のテストのモジュールは後から見つかるので、位置の順に並べ直す。
+    evidence
+        .test_modules
+        .sort_unstable_by_key(|&(start, _)| start);
+}
+
+/// 可視性の無い `use super::*;` か (親のモジュールの名前を持ち込むだけの glob)。
+fn is_plain_super_glob(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    node.kind() == "use_declaration"
+        && node
+            .named_child(0)
+            .is_some_and(|child| child.kind() != "visibility_modifier")
+        && node
+            .child_by_field_name("argument")
+            .is_some_and(|argument| {
+                argument.kind() == "use_wildcard"
+                    && argument.utf8_text(source).is_ok_and(|text| {
+                        text.chars()
+                            .filter(|c| !c.is_whitespace())
+                            .eq("super::*".chars())
+                    })
+            })
+}
+
+/// 名前解決を変えない組み込みの属性 (`cfg`・lint・文書) か。
+fn is_inert_attribute(item: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    item.named_child(0)
+        .filter(|n| n.kind() == "attribute")
+        .and_then(|attribute| attribute_name(attribute, source))
+        .is_some_and(|name| {
+            matches!(
+                name,
+                "cfg" | "allow" | "warn" | "deny" | "forbid" | "expect" | "doc"
+            )
+        })
+}
+
+/// `mod_item` の外側属性が、テストのビルドでだけ存在するモジュールを表し、名前解決を変えない
+/// ものだけか。`#[cfg(test)]` ([`is_cfg_test`]) を 1 つ以上含み、ほかは組み込みの lint・文書・
+/// `path`・`cfg`・`rustfmt::skip` の属性だけを許す。属性マクロ (モジュールを書き換えうる)、
+/// `cfg_attr` (それを有効にしうる)、`#[macro_use]` があれば、テストのモジュールとして扱わない
+/// (従来どおりファイル全体の証拠にする)。
+fn is_test_module_attributes(attributes: &[tree_sitter::Node<'_>], source: &[u8]) -> bool {
+    let mut cfg_test = false;
+    for item in attributes {
+        let Some(attribute) = item.named_child(0).filter(|n| n.kind() == "attribute") else {
+            return false;
+        };
+        match attribute_name(attribute, source) {
+            Some("cfg") if is_cfg_test(attribute, source) => cfg_test = true,
+            Some(
+                "cfg" | "allow" | "warn" | "deny" | "forbid" | "expect" | "doc" | "path"
+                | "rustfmt::skip",
+            ) => {}
+            _ => return false,
+        }
+    }
+    cfg_test
+}
+
+/// 属性のパス (`cfg`・`rustfmt::skip`)。
+fn attribute_name<'s>(attribute: tree_sitter::Node<'_>, source: &'s [u8]) -> Option<&'s str> {
+    let path = attribute.named_child(0)?;
+    if !matches!(path.kind(), "identifier" | "scoped_identifier") {
+        return None;
+    }
+    path.utf8_text(source).ok()
+}
+
+/// 属性が `cfg(test)` か。引数のトークンは、コメントを除いて `(`・識別子 `test`・(末尾のカンマ 1 つ)・
+/// `)` だけとし、字面ではなく構文木の全トークン (名前の無い区切りを含む) で確かめる
+/// (`cfg(te st)` は 2 つの識別子、`cfg(test,,)` はカンマが 2 つ)。
+fn is_cfg_test(attribute: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let Some(arguments) = attribute.child_by_field_name("arguments") else {
+        return false;
+    };
+    if arguments.kind() != "token_tree" || attribute.child_by_field_name("value").is_some() {
+        return false;
+    }
+    let mut cursor = arguments.walk();
+    let tokens: Vec<_> = arguments
+        .children(&mut cursor)
+        .filter(|token| !matches!(token.kind(), "line_comment" | "block_comment"))
+        .map(|token| (token.kind(), token.utf8_text(source).unwrap_or("")))
+        .collect();
+    matches!(
+        tokens.as_slice(),
+        [("(", _), ("identifier", "test"), (")", _)]
+            | [("(", _), ("identifier", "test"), (",", _), (")", _)]
+    )
 }
 
 fn collect_rust_evidence(
     node: tree_sitter::Node<'_>,
     source: &[u8],
-    names: &mut HashSet<String>,
-    has_glob: &mut bool,
+    evidence: &mut RustRefEvidence,
 ) {
+    let names = &mut evidence.names;
     match node.kind() {
+        // 単独の名前の import (Rust 2015 の `use run;` は crate root の `run` を取り込む)。
+        "use_declaration" => {
+            if let Some(argument) = node.child_by_field_name("argument")
+                && argument.kind() == "identifier"
+                && let Ok(text) = argument.utf8_text(source)
+            {
+                names.insert(normalize_identifier(LangId::Rust, text).into_owned());
+            }
+        }
         // qualified path (`render::json`) / use 経由 (`crate::render::json`) の末尾セグメント名。
         // raw identifier (`a::r#gen`) は `r#` を外した名前で記録する (`normalize_identifier`)。
         "scoped_identifier" | "scoped_type_identifier" => {
@@ -321,10 +551,6 @@ fn collect_rust_evidence(
             {
                 names.insert(normalize_identifier(LangId::Rust, text).into_owned());
             }
-        }
-        // glob import (`use crate::render::*;`) は名前解決不能 → 証拠ありとして high 側に倒す。
-        "use_wildcard" => {
-            *has_glob = true;
         }
         // `use a::{json, html}` の list 要素 (識別子 / alias)。
         "use_list" => {
@@ -355,6 +581,8 @@ fn collect_rust_evidence(
                 names.insert(normalize_identifier(LangId::Rust, text).into_owned());
             }
         }
+        // glob import (`use crate::render::*;`) は名前解決不能 → 証拠ありとして high 側に倒す。
+        "use_wildcard" => evidence.glob = true,
         _ => {}
     }
 }
@@ -374,17 +602,16 @@ fn build_ref_file_facts(dir: &str, ref_path: &str) -> Option<RefFileFacts> {
     } else {
         HashSet::new()
     };
-    let (rust_referenced_names, rust_has_glob_use) = if is_rust {
+    let rust_evidence = if is_rust {
         // parse 失敗 → `None` を返して high 維持 (fail-closed)。
         extract_rust_ref_facts(&source)?
     } else {
-        (HashSet::new(), false)
+        RustRefEvidence::default()
     };
     Some(RefFileFacts {
         lang_id,
         import_basenames,
-        rust_referenced_names,
-        rust_has_glob_use,
+        rust_evidence,
     })
 }
 
@@ -517,29 +744,26 @@ pub(super) fn lang_is_ts_family(lang_id: LangId) -> bool {
     is_ts_family(lang_id)
 }
 
-/// Rust の ref file (= `ref_path`) が `symbol_name` を import / qualified path / glob で
-/// 参照する証拠を持つかを判定する。`Some(true)` = 証拠あり (high 維持側)、`Some(false)` =
-/// 証拠なし (bare identifier はローカル / 無関係 → low 候補)。`None` = 判定不能
+/// Rust の ref file (= `ref_path`) の `position` の参照が、`symbol_name` を import / qualified
+/// path / glob で参照する証拠を持つかを返す ([`RustRefEvidence::evidence`])。`None` = 判定不能
 /// (parse / read 失敗) で、呼び出し側は high 維持 (fail-closed)。
-pub(super) fn rust_ref_file_has_symbol_evidence(
+pub(super) fn rust_ref_file_symbol_evidence(
     dir: &str,
     ref_path: &str,
     symbol_name: &str,
+    position: Point,
     facts_cache: &mut LruCache<String, Option<RefFileFacts>>,
-) -> Option<bool> {
-    let facts_opt = match facts_cache.get(ref_path) {
-        Some(v) => v.clone(),
-        None => {
-            let built = build_ref_file_facts(dir, ref_path);
-            facts_cache.put(ref_path.to_string(), built.clone());
-            built
-        }
-    };
-    let facts = facts_opt?;
+) -> Option<RustEvidence> {
+    // 参照ごとに事実を複製しない (キャッシュから借りて問い合わせる)。
+    if !facts_cache.contains(ref_path) {
+        let built = build_ref_file_facts(dir, ref_path);
+        facts_cache.put(ref_path.to_string(), built);
+    }
+    let facts = facts_cache.get(ref_path)?.as_ref()?;
     if facts.lang_id != LangId::Rust {
         return None;
     }
-    Some(facts.rust_has_glob_use || facts.rust_referenced_names.contains(symbol_name))
+    Some(facts.rust_evidence.evidence(symbol_name, position))
 }
 
 /// Rust cross-file ref の routing 判定。優先順は macro > shadow > evidence。
@@ -796,19 +1020,20 @@ use crate::render::{html, css};
 use crate::other::value as v;
 fn a() { let x = render::table(); }
 "#;
-        let (names, glob) = extract_rust_ref_facts(src).expect("parse ok");
+        let evidence = extract_rust_ref_facts(src).expect("parse ok");
+        let names = &evidence.names;
         assert!(names.contains("json"), "use 経由 json");
         assert!(names.contains("html"), "use list html");
         assert!(names.contains("css"), "use list css");
         assert!(names.contains("table"), "qualified path render::table");
         assert!(names.contains("v"), "alias v");
-        assert!(!glob, "glob なし");
+        assert!(!evidence.glob, "glob なし");
     }
 
     #[test]
     fn extract_rust_ref_facts_detects_glob_use() {
-        let (_, glob) = extract_rust_ref_facts(b"use crate::render::*;\n").expect("parse ok");
-        assert!(glob, "glob import を検出");
+        let evidence = extract_rust_ref_facts(b"use crate::render::*;\n").expect("parse ok");
+        assert!(evidence.glob, "glob import を検出");
     }
 
     #[test]
@@ -820,12 +1045,11 @@ fn a() { let x = render::table(); }
         );
         let tree = parser::parse_source(source.as_bytes(), LangId::Rust).unwrap();
         assert!(!tree.root_node().has_error());
-        let mut names = HashSet::new();
-        let mut glob = false;
-        walk_for_rust_evidence(tree.root_node(), source.as_bytes(), &mut names, &mut glob);
-        assert!(names.contains("helper"));
-        assert!(names.contains("table"));
-        assert!(!glob);
+        let mut evidence = RustRefEvidence::default();
+        walk_for_rust_evidence(tree.root_node(), source.as_bytes(), &mut evidence);
+        assert!(evidence.names.contains("helper"));
+        assert!(evidence.names.contains("table"));
+        assert!(!evidence.glob);
     }
 
     #[test]
@@ -862,7 +1086,8 @@ pub fn discover() -> i32 {
     parsed
 }
 "#;
-        let (names, glob) = extract_rust_ref_facts(src).expect("parse ok");
+        let evidence = extract_rust_ref_facts(src).expect("parse ok");
+        let names = &evidence.names;
         assert!(
             !names.contains("json"),
             "json への import/qualified 証拠なし"
@@ -872,7 +1097,7 @@ pub fn discover() -> i32 {
             "fs::read_to_string の fs は qualified"
         );
         assert!(names.contains("read_to_string"));
-        assert!(!glob);
+        assert!(!evidence.glob);
     }
 
     /// raw identifier (`a::r#gen` / `use a::{r#gen}` / `use a::r#gen as r#g`) は `r#` を外した
@@ -886,17 +1111,231 @@ pub fn discover() -> i32 {
             "use a::{r#gen};\npub fn run() -> u8 { r#gen() }\n",
             "macro_rules! m { () => { a::r#gen() }; }\n",
         ] {
-            let (names, _) = extract_rust_ref_facts(src.as_bytes()).expect("parse ok");
+            let names = extract_rust_ref_facts(src.as_bytes())
+                .expect("parse ok")
+                .names;
             assert!(names.contains("gen"), "{src}: {names:?}");
             assert!(
                 !names.contains("r#gen") && !names.contains("r"),
                 "{src}: {names:?}"
             );
         }
-        let (names, _) = extract_rust_ref_facts(b"use a::r#gen as r#g;\n").expect("parse ok");
+        let names = extract_rust_ref_facts(b"use a::r#gen as r#g;\n")
+            .expect("parse ok")
+            .names;
         assert!(names.contains("g"), "{names:?}");
-        let (names, _) = extract_rust_ref_facts(b"pub fn run() -> u8 { gen() }\n").expect("ok");
+        let names = extract_rust_ref_facts(b"pub fn run() -> u8 { gen() }\n")
+            .expect("ok")
+            .names;
         assert!(!names.contains("gen"), "{names:?}");
+    }
+
+    /// 文字列の中の `needle` の最初の位置 (行と、行頭からのバイト数)。
+    fn point_of(source: &str, needle: &str) -> Point {
+        let offset = source
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} が無い"));
+        let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
+        Point::new(source[..offset].matches('\n').count(), offset - line_start)
+    }
+
+    /// `source` の `needle` の位置の参照に対する `name` の証拠。
+    fn evidence_at(source: &str, name: &str, needle: &str) -> RustEvidence {
+        extract_rust_ref_facts(source.as_bytes())
+            .expect("parse ok")
+            .evidence(name, point_of(source, needle))
+    }
+
+    /// テストのモジュール (`#[cfg(test)]` のインラインのモジュール) が直接持つ `use super::*;` は、
+    /// そのモジュールの外の参照には `TestSuperGlobOnly` (呼び出し側が位置で判断する)、中の参照には
+    /// 証拠ありとする (Issue #648)。属性との間のコメント、lint の属性、lint の属性の付いた
+    /// `use super::*;`、多バイト文字、CRLF、同じ行の後続の項目も同じ。
+    #[test]
+    fn test_module_super_glob_applies_only_inside_the_module() {
+        let src = "pub fn recent(runs: &[u32]) -> bool {\n    let _ = \"あ\"; runs.iter().any(|run| *run > 0)\n}\n\n#[cfg(test)]\n// 注釈\n#[allow(unused_imports)]\nmod tests {\n    #[allow(unused_imports)]\n    use super::*;\n\n    fn t() -> u32 {\n        run(1)\n    }\n} pub fn after() -> u32 { later(2) }\n";
+        for source in [src.to_owned(), src.replace('\n', "\r\n")] {
+            for name in ["run", "later"] {
+                for outside in ["run|", "later(2)"] {
+                    assert_eq!(
+                        evidence_at(&source, name, outside),
+                        RustEvidence::TestSuperGlobOnly,
+                        "{name} {outside}: {source}"
+                    );
+                }
+                assert_eq!(
+                    evidence_at(&source, name, "run(1)"),
+                    RustEvidence::Present,
+                    "{name}: {source}"
+                );
+            }
+        }
+        // 対照: テストのモジュールが無ければ証拠なし。
+        assert_eq!(
+            evidence_at("fn f() -> u32 {\n    run(1)\n}\n", "run", "run(1)"),
+            RustEvidence::None
+        );
+    }
+
+    /// 対照: テストのモジュールのほかの import・経路・glob は、マクロの展開や再公開で外の名前解決に
+    /// 効きうるので、従来どおりファイル全体の証拠にする (名前付き・リスト・別名の import、親でない
+    /// glob、可視性や属性マクロの付いた `use super::*;`、`super::super::*`、マクロの引数の経路)。
+    #[test]
+    fn other_test_module_evidence_stays_file_wide() {
+        for inner in [
+            "use crate::ui::run;",
+            "use crate::ui::{run};",
+            "use crate::ui::other as run;",
+            "use crate::ui::*;",
+            "pub(super) use super::*;",
+            "#[helpers::wrap]\n    use super::*;",
+            "use super::super::*;",
+            "fn t() {\n        install!(crate::ui::run);\n    }",
+        ] {
+            let src = format!(
+                "fn outer() -> u32 {{\n    run(1)\n}}\n\n#[cfg(test)]\nmod tests {{\n    {inner}\n}}\n"
+            );
+            assert_eq!(
+                evidence_at(&src, "run", "run(1)"),
+                RustEvidence::Present,
+                "{src}"
+            );
+        }
+    }
+
+    /// Rust 2015 の `use run;` (単独の名前の import) も、外の名前の証拠にする。
+    #[test]
+    fn single_name_use_is_evidence() {
+        let src = "use run;\n\npub fn outside() -> u32 {\n    run(7)\n}\n\n#[cfg(test)]\nmod checks {\n    use super::*;\n}\n";
+        assert_eq!(evidence_at(src, "run", "run(7)"), RustEvidence::Present);
+        assert_eq!(
+            evidence_at(src, "other", "run(7)"),
+            RustEvidence::TestSuperGlobOnly
+        );
+    }
+
+    /// `macro_rules!` の本体の参照も外の参照と同じ。テストのモジュールで展開しても、`use super::*;`
+    /// が持ち込むのは親の名前だけで、明示の import はファイル全体の証拠に残る。
+    #[test]
+    fn macro_rules_bodies_use_the_same_evidence() {
+        for (inner, expected) in [
+            ("use super::*;", RustEvidence::TestSuperGlobOnly),
+            ("use crate::ui::{run};", RustEvidence::Present),
+        ] {
+            let src = format!(
+                "macro_rules! fire {{\n    () => {{ run(1) }};\n}}\n\n#[cfg(test)]\nmod checks {{\n    {inner}\n    fn exercise() {{ fire!(); }}\n}}\n"
+            );
+            assert_eq!(evidence_at(&src, "run", "run(1)"), expected, "{src}");
+        }
+    }
+
+    /// 兄弟のテストのモジュールの `use super::*;` も外の参照には `TestSuperGlobOnly` で、テストの
+    /// モジュールの中の参照には証拠ありとする。入れ子のモジュールの中・ブロックの中のテストの
+    /// モジュールも同じ (親の名前を持ち込むだけなので、標準のマクロの写しで初めて見えたものも同じ)。
+    #[test]
+    fn sibling_and_nested_test_modules() {
+        let src = "fn outer() -> u32 {\n    run(1)\n}\n#[cfg(test)]\nmod first {\n    fn a() -> u32 { run(2) }\n}\n#[cfg(test)]\nmod second {\n    use super::*;\n}\n";
+        assert_eq!(
+            extract_rust_ref_facts(src.as_bytes())
+                .expect("parse ok")
+                .test_modules
+                .len(),
+            2
+        );
+        assert_eq!(
+            evidence_at(src, "run", "run(1)"),
+            RustEvidence::TestSuperGlobOnly
+        );
+        assert_eq!(evidence_at(src, "run", "run(2)"), RustEvidence::Present);
+
+        for (attribute, expected) in [
+            ("#[cfg(test)]\n    ", RustEvidence::TestSuperGlobOnly),
+            ("", RustEvidence::Present),
+        ] {
+            let src = format!(
+                "mod a {{\n    fn f() -> u32 {{\n        run(1)\n    }}\n\n    {attribute}mod tests {{\n        use super::*;\n    }}\n}}\n"
+            );
+            assert_eq!(evidence_at(&src, "run", "run(1)"), expected, "{src}");
+        }
+
+        let src = "fn f() -> u32 {\n    {\n        #[cfg(test)]\n        mod t {\n            use super::*;\n        }\n        run(1)\n    }\n}\n";
+        assert_eq!(
+            evidence_at(src, "run", "run(1)"),
+            RustEvidence::TestSuperGlobOnly
+        );
+    }
+
+    /// `cfg(test)` は構文木の全トークンで確かめる。空白・コメント・末尾のカンマ 1 つは許し、
+    /// `cfg(te st)`・`cfg(test,,)` は認めない。
+    #[test]
+    fn cfg_test_is_checked_on_tokens() {
+        for (attribute, transparent) in [
+            ("#[cfg ( test )]", true),
+            ("#[cfg(test,)]", true),
+            ("#[cfg(/* c */ test)]", true),
+            ("#[cfg(te st)]", false),
+            ("#[cfg(test,,)]", false),
+            ("#[cfg[test]]", false),
+            ("#[cfg(not(test))]", false),
+        ] {
+            let src = format!(
+                "fn outer() -> u32 {{\n    run(1)\n}}\n{attribute}\nmod t {{\n    use super::*;\n}}\n"
+            );
+            let expected = if transparent {
+                RustEvidence::TestSuperGlobOnly
+            } else {
+                RustEvidence::Present
+            };
+            assert_eq!(evidence_at(&src, "run", "run(1)"), expected, "{attribute}");
+        }
+    }
+
+    /// 対照: テストのモジュールの外の glob・import・経路は、従来どおりファイル全体の証拠にする。
+    #[test]
+    fn outer_evidence_still_covers_the_whole_file() {
+        for outer in [
+            "use crate::ui::*;\n",
+            "use crate::ui::run;\n",
+            "mod helpers {\n    use super::*;\n}\n",
+            "fn local() -> u32 {\n    use crate::ui::*;\n    0\n}\n",
+            "fn path() -> u32 {\n    ui::run(0)\n}\n",
+        ] {
+            let src = format!(
+                "fn outer() -> u32 {{\n    run(1)\n}}\n\n{outer}\n#[cfg(test)]\nmod tests {{\n    use super::*;\n    fn t() -> u32 {{\n        run(2)\n    }}\n}}\n"
+            );
+            for needle in ["run(1)", "run(2)"] {
+                assert_eq!(
+                    evidence_at(&src, "run", needle),
+                    RustEvidence::Present,
+                    "{needle}: {src}"
+                );
+            }
+        }
+    }
+
+    /// 対照: テストのビルドだけにあると言えない・書き換えられうるモジュールの `use super::*;` は、
+    /// 従来どおりファイル全体に使う (`cfg(test)` 以外の条件、`cfg_attr`、`#[macro_use]`、属性マクロ、
+    /// 別の項目やマクロの呼び出しに付いた属性、文書の中の字面、解析エラーのある木)。
+    #[test]
+    fn unproven_test_modules_keep_file_wide_evidence() {
+        for module in [
+            "mod helpers {\n    use super::*;\n}\n",
+            "#[cfg(all(test, unix))]\nmod tests {\n    use super::*;\n}\n",
+            "#[cfg_attr(test, allow(unused))]\nmod tests {\n    use super::*;\n}\n",
+            "#[cfg(test)]\n#[cfg_attr(test, macro_use)]\nmod tests {\n    use super::*;\n}\n",
+            "#[cfg(test)]\n#[macro_use]\nmod tests {\n    use super::*;\n}\n",
+            "#[cfg(test)]\n#[helpers::wrap]\nmod tests {\n    use super::*;\n}\n",
+            "#[cfg(test)]\nconst A: u8 = 1;\nmod tests {\n    use super::*;\n}\n",
+            "#[cfg(test)]\nmarker!();\nmod tests {\n    use super::*;\n}\n",
+            "#[doc = \"#[cfg(test)]\"]\nmod tests {\n    use super::*;\n}\n",
+            "#[cfg(test)]\nmod tests {\n    use super::*;\n}\nfn broken( {\n",
+        ] {
+            let src = format!("fn outer() -> u32 {{\n    run(1)\n}}\n\n{module}");
+            assert_eq!(
+                evidence_at(&src, "run", "run(1)"),
+                RustEvidence::Present,
+                "{module}"
+            );
+        }
     }
 
     #[test]
@@ -909,10 +1348,11 @@ pub fn discover() -> i32 {
     fn rust_evidence_missing_file_is_none_high() {
         // read 失敗 (存在しないファイル) → build_ref_file_facts が None → 判定不能で high 維持。
         let mut cache = LruCache::new(std::num::NonZeroUsize::new(4).unwrap());
-        let r = rust_ref_file_has_symbol_evidence(
+        let r = rust_ref_file_symbol_evidence(
             ".",
             "definitely/missing_file.rs",
             "json",
+            Point::default(),
             &mut cache,
         );
         assert_eq!(r, None, "read 失敗は None (呼び出し側で high 維持)");

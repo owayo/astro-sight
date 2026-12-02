@@ -230,6 +230,10 @@ pub enum Commands {
         #[arg(long)]
         staged: bool,
 
+        /// Use compiler evidence for this Git working-tree diff and its recorded Rust build.
+        #[arg(long, value_name = "FILE", requires = "git", conflicts_with = "staged")]
+        rust_type_evidence: Option<std::path::PathBuf>,
+
         /// impact cross-file 解析から追加で除外するディレクトリ名 (完全一致、複数指定可)。
         /// 固定の vendor/build artifact 除外リストにマージされる。
         /// 例: --exclude-dir pjproject-2.15 --exclude-dir openssl_64_1.1.1c
@@ -261,6 +265,10 @@ pub enum Commands {
         /// Use staged changes (git diff --cached)
         #[arg(long)]
         staged: bool,
+
+        /// Use compiler evidence for this Git working-tree diff and its recorded Rust build.
+        #[arg(long, value_name = "FILE", requires = "git", conflicts_with = "staged")]
+        rust_type_evidence: Option<std::path::PathBuf>,
 
         /// Append triage hint for AI agent hooks
         #[arg(long)]
@@ -505,6 +513,10 @@ pub enum Commands {
         /// Use staged changes (git diff --cached)
         #[arg(long)]
         staged: bool,
+
+        /// Use compiler evidence for this Git working-tree diff and its recorded Rust build.
+        #[arg(long, value_name = "FILE", requires = "git", conflicts_with = "staged")]
+        rust_type_evidence: Option<std::path::PathBuf>,
 
         /// Minimum cochange confidence threshold (0.0 to 1.0). Default 0.3 to match
         /// blame-mode score semantics; use lower values to surface more

@@ -16,10 +16,9 @@ use crate::engine::refs;
 use crate::language::LangId;
 
 use super::import_facts::{
-    RefFileFacts, context_line_has_macro_invocation, is_rust_local_shadow_context,
+    RefFileFacts, RustEvidence, context_line_has_macro_invocation, is_rust_local_shadow_context,
     is_ts_local_shadow_context, lang_is_ts_family, ref_file_directly_imports_source,
-    rust_ref_file_has_symbol_evidence, should_route_rust_ref_low,
-    should_route_ts_importless_ref_low,
+    rust_ref_file_symbol_evidence, should_route_rust_ref_low, should_route_ts_importless_ref_low,
 };
 use super::rust_owner_alias::PrivateCall;
 use super::signature::same_top_level_arity;
@@ -80,7 +79,12 @@ pub(super) struct RefEventMini {
     /// Rust: 標準のマクロの写し (`rust_path_owner::MacroCopy`) に対応した参照で、写しにこの名前を
     /// 名指す import・glob・経路があるか。マクロの引数の中の `use` は元のファイルの証拠に
     /// 現れないので、振り分けの証拠に足す。
-    pub(super) rust_macro_evidence: bool,
+    pub(super) rust_macro_evidence: RustEvidence,
+    /// Rust: 型検査が通るコードでは関数を指しえない位置の参照 ([`rust_not_function_site`])。
+    /// テストのモジュールの `use super::*;` だけが証拠のとき、これだけを低確信度にする (Issue #648)。
+    pub(super) rust_not_function_site: bool,
+    /// 旧新の選択ビルドが、この位置の束縛またはメソッドをともに確認した。
+    rust_compiler_site: bool,
     /// Rust: 参照 identifier が `json!()` の callee 名そのものか。通常の関数/値シンボル変更では
     /// macro callee は別名前空間なので low に落とす一方、macro 引数は `ref_in_macro` で high 維持する。
     pub(super) rust_macro_callee: bool,
@@ -201,9 +205,48 @@ struct RouteDecisionContext<'a> {
     import_facts_cache: &'a mut LruCache<String, Option<RefFileFacts>>,
     reexport_moves: &'a super::reexport_move::ReexportMoveIndex,
     ts_barrels: &'a super::ts_barrels::TsBarrelIndex,
+    rust_readers: ReaderAccess<'a>,
+}
+
+/// テストのモジュールの `use super::*;` だけが証拠の参照を位置で下げるときの、解析するソースの
+/// 読み手の判定 (Issue #648。参照ファイルごとに 1 回だけ決める)。
+struct ReaderAccess<'a> {
+    verdict: &'a std::cell::OnceCell<bool>,
+    /// `--staged` なら index の写しを持つ解析の対象。作業ツリーなら `None`。
+    staged: Option<&'a super::rust_path_owner::RustPathOwnerProjectProof>,
 }
 
 impl RouteDecisionContext<'_> {
+    /// 差分の変更が通常の自由関数の変更だけで、解析するソースが変更したファイルもこの参照ファイルも
+    /// 文字列リテラルのパスで読まないか (`rust_free_function_diff::SourceReaders`)。`--staged` では、
+    /// 参照ファイルが index と同じときだけ (参照の位置を差分と同じ版で確かめる)、index の写しを走査する。
+    fn readers_allow(&self, file_context: &FileContext, event: &RefEventMini, name: &str) -> bool {
+        let Some(readers) = file_context.rust_free_function_diff.as_deref() else {
+            return false;
+        };
+        let ordinary = *self
+            .rust_readers
+            .verdict
+            .get_or_init(|| match self.rust_readers.staged {
+                None => readers.allows(Path::new(self.dir), self.path_str),
+                Some(project) => project.staged_bindings().is_some_and(|view| {
+                    crate::engine::bounded_read::read_input_file(
+                        &Path::new(self.dir).join(self.path_str),
+                    )
+                    .zip(crate::engine::bounded_read::read_input_file(
+                        &view.root.join(self.path_str),
+                    ))
+                    .is_some_and(|(worktree, indexed)| {
+                        super::rust_line_endings::same_text(&worktree, &indexed)
+                    }) && readers.allows(&view.root, self.path_str)
+                }),
+            });
+        ordinary
+            || (event.rust_compiler_site
+                && self.rust_readers.staged.is_none()
+                && readers.allows_with_compiler_binding(Path::new(self.dir), self.path_str, name))
+    }
+
     fn decide(
         &mut self,
         event: &RefEventMini,
@@ -333,14 +376,27 @@ impl RouteDecisionContext<'_> {
                 if event.rust_macro_callee {
                     true
                 } else {
-                    match rust_ref_file_has_symbol_evidence(
+                    match rust_ref_file_symbol_evidence(
                         self.dir,
                         self.path_str,
                         symbol_name,
+                        tree_sitter::Point::new(event.line as usize, event.column as usize),
                         self.import_facts_cache,
                     ) {
-                        Some(has_evidence) => should_route_rust_ref_low(
-                            has_evidence || event.rust_macro_evidence,
+                        Some(evidence) => should_route_rust_ref_low(
+                            // テストのモジュールの `use super::*;` は親に名前を足さないが、取り込み元や
+                            // マクロが足す見えない import は参照ファイルから除けない。この glob だけが
+                            // 証拠のときは、関数を指しえない位置の参照だけを証拠なしとする。差分の変更が
+                            // 通常の自由関数の変更だけのとき (メソッド・フィールド・バリアント・生成
+                            // される項目などが変わると、それらがこの位置に現れうる) に限る (Issue #648)。
+                            match evidence.max(event.rust_macro_evidence) {
+                                RustEvidence::Present => true,
+                                RustEvidence::TestSuperGlobOnly => {
+                                    !(event.rust_not_function_site
+                                        && self.readers_allow(file_context, event, symbol_name))
+                                }
+                                RustEvidence::None => false,
+                            },
                             // 関数向けの確定束縛は除外済み。行全体の推測で初期化子等を降格しない。
                             event.local_shadow_hint
                                 && !rust_function_only(file_context, symbol_name)
@@ -399,6 +455,14 @@ pub(super) struct ImpactCollector<'a> {
     pub(super) rust_nominal_names: &'a std::collections::HashSet<&'a str>,
     pub(super) rust_constant_names: &'a std::collections::HashSet<String>,
     pub(super) staged_rust_source_matches: std::cell::OnceCell<bool>,
+    pub(super) rust_type_evidence:
+        Option<&'a crate::engine::rust_type_evidence::VerifiedRustTypeEvidence>,
+    pub(super) rust_evidence_source_matches: std::cell::OnceCell<bool>,
+    /// 具象型と同名メソッドを確認したフィールド名の位置。
+    pub(super) rust_method_sites:
+        std::cell::OnceCell<std::collections::HashSet<tree_sitter::Point>>,
+    /// この参照ファイルの読み手の判定 (`ReaderAccess`)。
+    pub(super) rust_reader_verdict: std::cell::OnceCell<bool>,
     pub(super) rust_std_project_allowed: std::cell::OnceCell<bool>,
     pub(super) rust_std_project: &'a super::rust_std_origin::RustStdProjectProof,
     pub(super) rust_cargo_reachability: &'a super::rust_cargo_reachability::RustCargoReachability,
@@ -820,8 +884,9 @@ impl ImpactCollector<'_> {
         // 行の字面の `let NAME` は書式の文字列にも一致するので、写しに対応した参照では使わない
         // (束縛は写しの構文木の証明で確かめる)。
         let local_shadow_hint = local_shadow_hint && rust_macro_site.is_none();
-        let rust_macro_evidence = rust_macro_site
-            .is_some_and(|(copy, _, _)| copy.has_symbol_evidence(&self.all_symbol_names[ix]));
+        let rust_macro_evidence = rust_macro_site.map_or(RustEvidence::None, |(copy, site, _)| {
+            copy.symbol_evidence(&self.all_symbol_names[ix], site)
+        });
         // 行内の別マクロ (`vec![...].into_iter().collect()`) で macro hint が立っても、
         // この識別子自身が receiver の field 位置なら自由関数を指すことはない。
         // token_tree 内はマクロ展開で参照形が変わり得るため証明しない (標準のマクロの写しでは
@@ -851,6 +916,75 @@ impl ImpactCollector<'_> {
                     || token_name && scopes.rewrites_token_call(node)
             });
         let rust_plain_dot_call = source_dot_call && !rust_attribute_call;
+        // 型検査が通るコードでは関数を指しえない位置 (Issue #648)。標準のマクロの写しに対応した
+        // 参照は写しの構文木で確かめ、ほかのマクロの token tree の中は確かめない。属性マクロが
+        // 書き換えうる項目の中も除く。
+        let compiler_site = self.rust_type_evidence.and_then(|evidence| {
+            let site = node?;
+            let name = site.utf8_text(source).ok()?;
+            (self.ref_lang == Some(LangId::Rust)
+                && rust_macro_site.is_none()
+                && !rust_attribute_call
+                && *self
+                    .rust_evidence_source_matches
+                    .get_or_init(|| evidence.matches_source(self.path_str, source)))
+            .then(|| (evidence, site, site.start_position(), name))
+        });
+        let compiler_method = rust_plain_dot_call
+            && compiler_site
+                .is_some_and(|(proof, _, at, name)| proof.proves_method(self.path_str, at, name));
+        let rust_compiler_site = compiler_site.is_some_and(|(proof, site, at, name)| {
+            if rust_plain_dot_call {
+                proof.proves_method_body(self.path_str, at, name)
+            } else {
+                rust_not_function_position(site) && proof.proves_binding(self.path_str, at, name)
+            }
+        });
+        let verified_method = rust_plain_dot_call
+            && self.sym_to_fc[ix].iter().any(|&fc| {
+                self.file_contexts[fc as usize]
+                    .rust_free_function_diff
+                    .is_some()
+            })
+            && node.is_some_and(|member| {
+                compiler_method
+                    || self
+                        .rust_method_sites
+                        .get_or_init(|| {
+                            let Some(project) = self.binding_view(source) else {
+                                return Default::default();
+                            };
+                            let mut root = member;
+                            while let Some(parent) = root.parent() {
+                                root = parent;
+                            }
+                            super::rust_parameter_method::sites(
+                                project,
+                                Path::new(self.path_str),
+                                root,
+                                source,
+                                self.all_symbol_names,
+                            )
+                        })
+                        .contains(&member.start_position())
+            });
+        let rust_not_function_site = self.ref_lang == Some(LangId::Rust)
+            && (rust_receiver_member
+                && !rust_attribute_call
+                && (!(rust_dot_call
+                    || copied_site.is_some_and(|(_, site, _)| {
+                        is_rust_receiver_member(site) && rust_member_is_called(site)
+                    }))
+                    || verified_method)
+                || owner_node.is_some_and(rust_not_function_position))
+            && node.is_some_and(|node| {
+                !self
+                    .rust_opaque_attributes
+                    .get_or_init(|| {
+                        super::rust_macro_site::OpaqueAttributeScopes::build(node, source)
+                    })
+                    .contains(node)
+            });
         let private_method_target = self.ref_lang == Some(LangId::Rust)
             && self.sym_to_fc.get(ix).is_some_and(|contexts| {
                 contexts.iter().any(|&fc_ix| {
@@ -1637,6 +1771,8 @@ impl ImpactCollector<'_> {
             alias_owner,
             ref_in_macro: ref_in_macro || rust_attribute_call || attribute_constant,
             rust_macro_evidence,
+            rust_not_function_site,
+            rust_compiler_site,
             rust_macro_callee,
             rust_receiver_member: rust_receiver_member && !rust_attribute_call,
             rust_plain_dot_call,
@@ -1689,6 +1825,82 @@ fn rust_function_only(context: &FileContext, name: &str) -> bool {
     context.lang_id == LangId::Rust && context.rust_function_names.contains(name)
 }
 
+/// 識別子 `node` が、型検査が通るコードでは関数のアイテムを指しえない位置にあるか。関数の
+/// アイテムはフィールドを持たず、二項演算子の左辺・`*`・`-`・`!`・添字の基・`?`・`.await` に
+/// 使えず (演算子は関数のアイテムの型に実装されておらず、孤児規則で足せない。関数ポインタへの
+/// 実装にも変換されない)、代入の左辺にもならず、パターンにも書けない。
+/// 呼び出しの引数・タプルの要素・`&`・`as`・二項演算子の右辺などは関数の値でもありうるので
+/// 含めない (`impl<F: Fn(u32) -> u32> Shr<F> for Pipeline` なら `pipeline >> run` が書ける)。
+fn rust_not_function_position(node: tree_sitter::Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        // `run.id` (呼び出しでないフィールドの参照の値)。`run.clone()`・`run.pipe::<u32>()` は
+        // 関数の値のメソッドでもありうる。
+        "field_expression" => {
+            parent.child_by_field_name("value") == Some(node) && !rust_expression_is_called(parent)
+        }
+        // 右辺は両辺が bool の `&&`・`||` のときだけ。
+        "binary_expression" => {
+            parent.child_by_field_name("left") == Some(node)
+                || parent
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| matches!(operator.kind(), "&&" | "||"))
+        }
+        "unary_expression" | "try_expression" => true,
+        // Rust 2015 の `run.await()` は `await` という名前のメソッドの呼び出しで、関数の値を受け手に
+        // できる (`impl<F: Fn(u32) -> u32> Invoke for F`)。
+        "await_expression" => !rust_expression_is_called(parent),
+        "index_expression" => parent.named_child(0) == Some(node),
+        "assignment_expression" | "compound_assignment_expr" => {
+            parent.child_by_field_name("left") == Some(node)
+        }
+        _ => rust_pattern_binding(node, parent),
+    }
+}
+
+/// パターンの深さの上限。これより深い入れ子はパターンと確かめない (保守側)。
+const MAX_PATTERN_DEPTH: usize = 32;
+
+/// 識別子 `node` (親は `parent`) が、`let`・引数・クロージャの引数・match の腕・`for`・`if let` の
+/// パターンの名前か。パターンの名前は束縛・定数・構造体やバリアントで、関数のアイテムは書けない
+/// (型検査で弾かれる)。パターンの包みをたどり、パターンを持つ構文のパターンの位置に着けば真。
+/// パターンの中の式 (match のガード・経路の一部・範囲の端など) は偽。
+fn rust_pattern_binding(node: tree_sitter::Node<'_>, parent: tree_sitter::Node<'_>) -> bool {
+    let (mut child, mut current) = (node, parent);
+    for _ in 0..MAX_PATTERN_DEPTH {
+        match current.kind() {
+            "tuple_pattern"
+            | "slice_pattern"
+            | "ref_pattern"
+            | "mut_pattern"
+            | "reference_pattern"
+            | "captured_pattern"
+            | "or_pattern"
+            | "tuple_struct_pattern"
+            | "struct_pattern"
+            | "field_pattern" => {}
+            "match_pattern" => {
+                if current.child_by_field_name("condition") == Some(child) {
+                    return false;
+                }
+            }
+            "closure_parameters" => return true,
+            "let_declaration" | "parameter" | "for_expression" | "let_condition" | "match_arm" => {
+                return current.child_by_field_name("pattern") == Some(child);
+            }
+            _ => return false,
+        }
+        child = current;
+        let Some(next) = current.parent() else {
+            return false;
+        };
+        current = next;
+    }
+    false
+}
+
 fn is_rust_receiver_member(node: tree_sitter::Node<'_>) -> bool {
     let Some(parent) = node.parent() else {
         return false;
@@ -1712,18 +1924,20 @@ fn is_rust_receiver_member(node: tree_sitter::Node<'_>) -> bool {
 
 /// `is_rust_receiver_member` で確認したフィールドが呼び出し先か。
 fn rust_member_is_called(node: tree_sitter::Node<'_>) -> bool {
-    let Some(field) = node.parent() else {
-        return false;
-    };
-    let callee = field
+    node.parent().is_some_and(rust_expression_is_called)
+}
+
+/// 式 `expr` が呼び出し先か (`expr()`・`expr::<T>()`。`recv.f()` のメソッドの呼び出しを含む)。
+fn rust_expression_is_called(expr: tree_sitter::Node<'_>) -> bool {
+    let callee = expr
         .parent()
         .filter(|generic| {
             generic.kind() == "generic_function"
                 && generic
                     .child_by_field_name("function")
-                    .is_some_and(|function| function.id() == field.id())
+                    .is_some_and(|function| function.id() == expr.id())
         })
-        .unwrap_or(field);
+        .unwrap_or(expr);
     callee.parent().is_some_and(|call| {
         call.kind() == "call_expression"
             && call
@@ -2621,6 +2835,10 @@ impl<'a> ImpactCollector<'a> {
                 import_facts_cache: &mut *self.import_facts_cache,
                 reexport_moves: self.reexport_moves,
                 ts_barrels: self.ts_barrels,
+                rust_readers: ReaderAccess {
+                    verdict: &self.rust_reader_verdict,
+                    staged: (!self.rust_path_owner_enabled).then_some(self.rust_path_owner_project),
+                },
             }
             .decide(
                 e,
@@ -2743,7 +2961,9 @@ mod tests {
             ts_rebound_const_owner: u32::MAX,
             alias_owner: None,
             ref_in_macro: false,
-            rust_macro_evidence: false,
+            rust_macro_evidence: RustEvidence::None,
+            rust_not_function_site: false,
+            rust_compiler_site: false,
             rust_macro_callee: false,
             rust_receiver_member: false,
             rust_plain_dot_call: false,
@@ -2810,6 +3030,10 @@ mod tests {
                 import_facts_cache: &mut cache,
                 reexport_moves: &moves,
                 ts_barrels: &barrels,
+                rust_readers: ReaderAccess {
+                    verdict: &std::cell::OnceCell::new(),
+                    staged: None,
+                },
             }
             .decide(event, ctx, "target", false, false, false)
         };
@@ -2852,6 +3076,235 @@ mod tests {
             decide(&ev(0, 0), &context, true, false, "src/badge.ts"),
             CallerRoute::Normal
         );
+    }
+
+    /// テストのモジュールの `use super::*;` だけが証拠のファイル (Issue #648) では、関数を指しえない
+    /// 位置の参照だけを低確信度にする。差分の変更が通常の自由関数の変更だけのとき
+    /// (`rust_free_function_diff`) に限る。関数を指しうる位置・ほかの変更も含む差分・
+    /// ほかの証拠がある・テストのモジュールの中の参照は、従来どおり通常の caller に残す。
+    #[test]
+    fn test_super_glob_lowers_only_non_function_sites_of_functions() {
+        let outer = "pub fn f(x: Row) -> u32 {\n    x.id + run(1)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    fn t() -> u32 {\n        run(2)\n    }\n}\n";
+        let named = outer.replacen("pub fn f", "use crate::ui::run;\npub fn f", 1);
+        let decide = |source: &str, line: u32, not_function: bool, safe: bool| {
+            let mut cache = LruCache::unbounded();
+            cache.put(
+                "src/caller.rs".to_owned(),
+                Some(super::super::import_facts::RefFileFacts {
+                    lang_id: LangId::Rust,
+                    import_basenames: Default::default(),
+                    rust_evidence: super::super::import_facts::extract_rust_ref_facts(
+                        source.as_bytes(),
+                    )
+                    .unwrap(),
+                }),
+            );
+            let moves = super::super::reexport_move::ReexportMoveIndex::build("");
+            let barrels = super::super::ts_barrels::TsBarrelIndex::default();
+            let mut context = file_context(
+                vec![AffectedSymbol {
+                    change_evidence: None,
+                    name: "run".to_owned(),
+                    kind: "function".to_owned(),
+                    change_type: "modified".to_owned(),
+                }],
+                Vec::new(),
+            );
+            context.rust_free_function_diff = safe.then(|| {
+                std::sync::Arc::new(super::super::rust_free_function_diff::SourceReaders::new(
+                    Vec::new(),
+                    false,
+                    &[],
+                ))
+            });
+            let mut event = ev(0, 0);
+            event.line = line;
+            event.column = 8;
+            event.rust_not_function_site = not_function;
+            RouteDecisionContext {
+                filter_disabled: false,
+                js_signature_sites_trusted: false,
+                ref_lang: Some(LangId::Rust),
+                dir: ".",
+                path_str: "src/caller.rs",
+                import_facts_cache: &mut cache,
+                reexport_moves: &moves,
+                ts_barrels: &barrels,
+                // 解析するソースの読み手の判定は `rust_free_function_diff` の単体テストで確かめる。
+                rust_readers: ReaderAccess {
+                    verdict: &std::cell::OnceCell::from(true),
+                    staged: None,
+                },
+            }
+            .decide(&event, &context, "run", false, false, false)
+        };
+        assert_eq!(decide(outer, 1, true, true), CallerRoute::Low);
+        assert_eq!(decide(outer, 1, false, true), CallerRoute::Normal);
+        assert_eq!(decide(outer, 1, true, false), CallerRoute::Normal);
+        assert_eq!(decide(&named, 2, true, true), CallerRoute::Normal);
+        assert_eq!(decide(outer, 9, true, true), CallerRoute::Normal);
+        // 対照: 証拠の無いファイルは位置によらず低確信度 (従来どおり)。
+        let plain = "pub fn f(x: Row) -> u32 {\n    x.id + run(1)\n}\n";
+        assert_eq!(decide(plain, 1, false, false), CallerRoute::Low);
+    }
+
+    /// `source` の識別子 `run` (フィールドの省略形の束縛を含む) ごとの
+    /// [`rust_not_function_position`] (出現順)。
+    fn not_function_positions(source: &str) -> Vec<bool> {
+        use crate::engine::tree_walk::{Children, Walk, walk_preorder};
+        use std::ops::ControlFlow;
+        let tree = crate::engine::parser::parse_source(source.as_bytes(), LangId::Rust).unwrap();
+        let root = tree.root_node();
+        assert!(!root.has_error(), "{source}");
+        let mut found = Vec::new();
+        let _ = walk_preorder(root, Children::Named, |node, _| {
+            if matches!(node.kind(), "identifier" | "shorthand_field_identifier")
+                && node.utf8_text(source.as_bytes()) == Ok("run")
+            {
+                found.push(rust_not_function_position(node));
+            }
+            ControlFlow::<(), Walk>::Continue(Walk::Descend)
+        });
+        assert!(!found.is_empty(), "{source}");
+        found
+    }
+
+    /// 関数のアイテムを指しえない位置: 呼び出しでないフィールドの参照の値、二項演算子の左辺
+    /// (`&&`・`||` は右辺も)、`*`・`-`・`!`・`?`・`.await` の対象、添字の基、代入の左辺、パターンの
+    /// 名前 (束縛・タプル構造体や構造体のパターンの型の名前)。
+    #[test]
+    fn rust_not_function_position_accepts_only_non_function_syntax() {
+        for source in [
+            "fn f() -> u32 { run.id }",
+            "fn f() -> u32 { run.0 }",
+            "fn f() -> String { run.id.clone() }",
+            "fn f() -> bool { *run + 1 <= 2 }",
+            "fn f() -> i32 { -run }",
+            "fn f() -> bool { !run }",
+            "fn f() -> bool { run < 2 }",
+            "fn f(ok: bool) -> bool { ok && run }",
+            "fn f(ok: bool) -> bool { ok || run }",
+            "fn f() -> Option<u32> { run? }",
+            "async fn f() -> u32 { run.await }",
+            "fn f() -> u32 { run[0] }",
+            "fn f() { run = 1; }",
+            "fn f() { run += 1; }",
+            "fn f() { let run = 1; }",
+            "fn f() { let (run, _) = (1, 2); }",
+            "fn f(x: [u32; 2]) { let [run, _] = x; }",
+            "fn f(run: u32) {}",
+            "fn f() { let g = |run| 1; }",
+            "fn f() { let g = |run: u32| 1; }",
+            "fn f() { let g = |(run, _): (u32, u32)| 1; }",
+            "fn f() { for run in 0..3 {} }",
+            "fn f(x: Option<u32>) { if let Some(run) = x {} }",
+            "fn f(x: Option<u32>) -> u32 { match x { Some(run) => 1, None => 0 } }",
+            "fn f(x: u32) -> u32 { match x { run => 1 } }",
+            "fn f(x: Result<u32, u32>) -> u32 { match x { Ok(run) | Err(run) => 1 } }",
+            "fn f(x: u32) -> u32 { match x { run @ 1..=2 => 1, _ => 0 } }",
+            "fn f(x: Row) { let Row { run, .. } = x; }",
+            "fn f(x: Row) { let Row { id: run } = x; }",
+            "fn f(x: &u32) { let &run = x; }",
+            "fn f(x: u32) { let ref run = x; }",
+            "fn f(x: u32) { let mut run = x; }",
+            "fn f(x: Tag) { let run(y) = x; }",
+        ] {
+            assert!(
+                not_function_positions(source).into_iter().all(|site| site),
+                "{source}"
+            );
+        }
+    }
+
+    /// 対照: 関数の値でもありうる位置と、パターンの中の式は含めない (呼び出し・メソッドの受け手・
+    /// 引数・束縛の初期化子・タプルの要素・`&`・`as`・二項演算子や代入の右辺・添字の中・構造体の
+    /// 初期化子・match の腕の値とガード・`if` の条件・範囲・マクロの token tree・`let`・`for` の値)。
+    #[test]
+    fn rust_not_function_position_keeps_function_values() {
+        for source in [
+            "fn f() -> u32 { run(1) }",
+            "fn f() -> u32 { (run)(1) }",
+            "fn f() -> u32 { run.clone()(1) }",
+            "fn f() -> u32 { run.pipe::<u32>() }",
+            "fn f() -> u32 { run.await() }",
+            "fn f() { g(run); }",
+            "fn f() { let g = run; }",
+            "fn f() { let g: fn(u32) -> u32 = run; }",
+            "fn f() { let g = (run, 1); }",
+            "fn f() { let g = &run; }",
+            "fn f() { let g = run as usize; }",
+            "fn f(p: Pipeline) { let q = p >> run; }",
+            "fn f(p: Pipeline) -> bool { p == run }",
+            "fn f(mut p: Pipeline) { p >>= run; }",
+            "fn f(mut g: fn(u32) -> u32) { g = run; }",
+            "fn f(x: Table) -> u32 { x[run] }",
+            "fn f() -> Row { Row { run } }",
+            "fn f() -> Row { Row { id: run } }",
+            "fn f(x: u32) -> fn(u32) -> u32 { match x { _ => run } }",
+            "fn f(x: Option<u32>) -> u32 { match x { Some(v) if run(v) => 1, _ => 0 } }",
+            "fn f(x: u32) -> u32 { match x { _ if run => 0, _ => 1 } }",
+            "fn f() -> u32 { if run { 1 } else { 0 } }",
+            "fn f() { let r = run..2; }",
+            "fn f() { m!(run.id); }",
+            "fn f() { let g = || run; }",
+            "fn f(x: u32) { let Row { id } = run; }",
+            "fn f() { for x in run {} }",
+        ] {
+            assert!(
+                not_function_positions(source).into_iter().all(|site| !site),
+                "{source}"
+            );
+        }
+    }
+
+    /// 判定に使うノード名・フィールド名が Rust の文法に実在すること。
+    #[test]
+    fn not_function_position_node_kinds_exist_in_the_rust_grammar() {
+        let language = LangId::Rust.ts_language();
+        for kind in [
+            "field_expression",
+            "call_expression",
+            "generic_function",
+            "binary_expression",
+            "unary_expression",
+            "try_expression",
+            "await_expression",
+            "index_expression",
+            "assignment_expression",
+            "compound_assignment_expr",
+            "tuple_pattern",
+            "slice_pattern",
+            "ref_pattern",
+            "mut_pattern",
+            "reference_pattern",
+            "captured_pattern",
+            "or_pattern",
+            "tuple_struct_pattern",
+            "struct_pattern",
+            "field_pattern",
+            "match_pattern",
+            "closure_parameters",
+            "let_declaration",
+            "parameter",
+            "for_expression",
+            "let_condition",
+            "match_arm",
+        ] {
+            assert_ne!(language.id_for_node_kind(kind, true), 0, "{kind}");
+        }
+        for kind in ["&&", "||"] {
+            assert_ne!(language.id_for_node_kind(kind, false), 0, "{kind}");
+        }
+        for field in [
+            "value",
+            "function",
+            "left",
+            "operator",
+            "condition",
+            "pattern",
+        ] {
+            assert!(language.field_id_for_name(field).is_some(), "{field}");
+        }
     }
 
     /// generic method name 判定: 仕様の全名・大文字混在・該当外の確認
@@ -2904,6 +3357,7 @@ mod tests {
             rust_free_function_names: Default::default(),
             rust_super_functions: Default::default(),
             rust_receiverless_associated_names: Default::default(),
+            rust_free_function_diff: None,
             rust_method_visibility: None,
             affected,
             sig_changes,
@@ -2971,6 +3425,10 @@ mod tests {
             import_facts_cache: &mut cache,
             reexport_moves: &reexport_moves,
             ts_barrels: &ts_barrels,
+            rust_readers: ReaderAccess {
+                verdict: &std::cell::OnceCell::new(),
+                staged: None,
+            },
         }
         .decide(event, context, "target", false, base_low, false)
     }

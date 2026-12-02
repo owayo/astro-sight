@@ -400,9 +400,10 @@ pub(crate) fn reconstruct_old_source(
     file_path: &str,
     new_source: &[u8],
 ) -> Option<ReconstructedOldSource> {
-    // `str::lines` と同じく、末尾の改行の後ろに空行を作らず、行末の `\r` は比較から外す。
+    // `str::lines` と同じく、末尾の改行の後ろに空行を作らず (空のファイルは 0 行)、行末の `\r` は
+    // 比較から外す。
     let mut new_lines: Vec<&[u8]> = new_source.split(|&b| b == b'\n').collect();
-    if new_source.ends_with(b"\n") {
+    if new_source.is_empty() || new_source.ends_with(b"\n") {
         new_lines.pop();
     }
     let trim_cr =
@@ -1624,6 +1625,22 @@ mod tests {
         assert_eq!(
             reconstruct_old_source(diff, "src/lib.rs", b"one\nthree\n").map(|old| old.source),
             Some(b"one\ntwo\nthree\n".to_vec())
+        );
+    }
+
+    /// 空のファイルは 0 行 (`str::lines` と同じ)。空行の追加は合わず、全部の削除は旧側をそのまま返す。
+    #[test]
+    fn reconstruct_old_source_treats_an_empty_file_as_no_lines() {
+        let added = "--- /dev/null\n+++ b/tests/extra.rs\n@@ -0,0 +1 @@\n+\n";
+        assert!(reconstruct_old_source(added, "tests/extra.rs", b"").is_none());
+        assert_eq!(
+            reconstruct_old_source(added, "tests/extra.rs", b"\n").map(|old| old.source),
+            Some(Vec::new())
+        );
+        let emptied = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +0,0 @@\n-one\n-two\n";
+        assert_eq!(
+            reconstruct_old_source(emptied, "src/lib.rs", b"").map(|old| old.source),
+            Some(b"one\ntwo\n".to_vec())
         );
     }
 

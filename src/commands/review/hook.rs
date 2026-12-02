@@ -953,6 +953,9 @@ fn build_review_hook_json_with_compatibility(
     let groups = collect_hook_impact_groups(result, &policy, &resolution, dir);
 
     let mut report = HookReport::default();
+    if let Some(scope) = &result.impact.rust_type_evidence {
+        report.notify("rust_type_evidence", scope);
+    }
     add_change_evidence(&mut report, result);
     // impacts: [{src,syms,refs:[{p,ln,s}]}]
     if !groups.unresolved.is_empty() {
