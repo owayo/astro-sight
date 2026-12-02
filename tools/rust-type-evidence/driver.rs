@@ -16,7 +16,7 @@ use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def::DefKind;
 use rustc_interface::interface;
-use rustc_middle::thir::ExprKind;
+use rustc_middle::thir::{Expr, ExprId, ExprKind, PatKind, Thir};
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_middle::util::Providers;
 use rustc_mir_build::thir::print::thir_tree;
@@ -59,9 +59,87 @@ struct Evidence {
     manifest: PathBuf,
     thir: PathBuf,
     async_calls: BTreeSet<String>,
+    library: bool,
+    accessors: BTreeSet<u32>,
+    arguments: BTreeSet<(u32, String)>,
+}
+
+fn unscoped<'a, 'tcx>(body: &'a Thir<'tcx>, mut id: ExprId) -> &'a Expr<'tcx> {
+    loop {
+        let expr = &body.exprs[id];
+        match expr.kind {
+            ExprKind::Scope { value, .. } => id = value,
+            _ => return expr,
+        }
+    }
+}
+
+// 引数の共有参照からプリミティブのフィールドを読むだけの自由関数。
+fn is_field_reader(body: &Thir<'_>, root: ExprId) -> bool {
+    let [param] = body.params.raw.as_slice() else {
+        return false;
+    };
+    let Some(pat) = &param.pat else { return false };
+    let PatKind::Binding {
+        var,
+        subpattern: None,
+        ..
+    } = &pat.kind
+    else {
+        return false;
+    };
+    let ty::Ref(_, inner, rustc_hir::Mutability::Not) = *param.ty.kind() else {
+        return false;
+    };
+    if !matches!(inner.kind(), ty::Adt(def, _) if def.is_struct() && def.did().is_local()) {
+        return false;
+    }
+    let ExprKind::Block { block } = unscoped(body, root).kind else {
+        return false;
+    };
+    let block = &body.blocks[block];
+    let Some(value) = block.expr.filter(|_| block.stmts.is_empty()) else {
+        return false;
+    };
+    let value = unscoped(body, value);
+    if !matches!(
+        value.ty.kind(),
+        ty::Uint(_) | ty::Int(_) | ty::Bool | ty::Char | ty::Float(_)
+    ) {
+        return false;
+    }
+    let ExprKind::Field { lhs, .. } = value.kind else {
+        return false;
+    };
+    let ExprKind::Deref { arg } = unscoped(body, lhs).kind else {
+        return false;
+    };
+    matches!(unscoped(body, arg).kind, ExprKind::VarRef { id } if id == *var)
 }
 
 impl Evidence {
+    fn library_argument(&mut self, body: &Thir<'_>, value: ExprId, target: u32) {
+        let mut arg = unscoped(body, value);
+        if let ExprKind::Borrow { arg: place, .. } = arg.kind {
+            let ExprKind::Deref { arg: receiver } = unscoped(body, place).kind else {
+                return;
+            };
+            arg = unscoped(body, receiver);
+        }
+        if let ExprKind::VarRef { id } = arg.kind
+            && !arg.span.from_expansion()
+            && matches!(arg.ty.kind(), ty::Ref(_, inner, rustc_hir::Mutability::Not)
+                if matches!(inner.kind(), ty::Adt(def, _) if def.is_struct() && def.did().is_local()))
+        {
+            let record = format!(
+                "P\t{}\t{}\t{:?}",
+                id.0.owner.def_id.local_def_index.as_u32(),
+                id.0.local_id.as_u32(),
+                arg.span
+            );
+            self.arguments.insert((target, record));
+        }
+    }
     fn thir(&mut self, tcx: TyCtxt<'_>) -> io::Result<()> {
         let mut out = BufWriter::new(File::create_new(&self.thir)?);
         // rustc の -Zunpretty=thir-tree と同順。MIR の解析が THIR を消費する前に書く。
@@ -72,9 +150,27 @@ impl Evidence {
         for id in tcx.hir_body_owners() {
             writeln!(out, "{id:?}:\n{}\n", thir_tree(tcx, id))?;
             // 通常の MIR 構築が消費するクエリキャッシュとは別に、同じ展開結果から THIR を下ろす。
-            let (body, _) = (providers.queries.thir_body)(tcx, id)
+            let (body, root) = (providers.queries.thir_body)(tcx, id)
                 .map_err(|_| io::Error::other("missing compiler call information"))?;
-            for expr in &body.steal().exprs {
+            let body = body.steal();
+            if self.library && tcx.def_kind(id) == DefKind::Fn && is_field_reader(&body, root) {
+                self.accessors.insert(id.local_def_index.as_u32());
+            }
+            for expr in &body.exprs {
+                if self.library
+                    && let ExprKind::Call {
+                        ty,
+                        ref args,
+                        from_hir_call: true,
+                        ..
+                    } = expr.kind
+                    && let [arg] = args.as_ref()
+                    && let ty::FnDef(target, _) = *ty.kind()
+                    && target.is_local()
+                    && tcx.def_kind(target) == DefKind::Fn
+                {
+                    self.library_argument(&body, *arg, target.index.as_u32());
+                }
                 if let ExprKind::Call {
                     ty,
                     from_hir_call: true,
@@ -102,6 +198,18 @@ impl Evidence {
 
     fn manifest(&self, tcx: TyCtxt<'_>) -> io::Result<()> {
         let mut rows = self.async_calls.clone();
+        if self.library {
+            rows.insert(format!(
+                "L\t{:016x}",
+                tcx.stable_crate_id(LOCAL_CRATE).as_u64()
+            ));
+            rows.extend(
+                self.arguments
+                    .iter()
+                    .filter(|(target, _)| self.accessors.contains(target))
+                    .map(|(_, row)| row.clone()),
+            );
+        }
         let mut signatures = BTreeSet::new();
         let mut short_ids = BTreeSet::new();
         for krate in std::iter::once(LOCAL_CRATE).chain(tcx.crates(()).iter().copied()) {
@@ -233,7 +341,11 @@ impl Callbacks for Evidence {
             tcx.dcx()
                 .fatal(format!("could not write Rust semantic evidence: {err}"));
         }
-        Compilation::Stop
+        if self.library {
+            Compilation::Continue
+        } else {
+            Compilation::Stop
+        }
     }
 }
 
@@ -314,6 +426,13 @@ fn run() -> io::Result<ExitCode> {
             "selected rustc differs from the compiler driver",
         ));
     }
+    let library = args
+        .iter()
+        .position(|arg| arg == "--astro-sight-library")
+        .is_some_and(|i| {
+            args.remove(i);
+            true
+        });
     let pretty: Vec<_> = args
         .iter()
         .enumerate()
@@ -334,6 +453,9 @@ fn run() -> io::Result<ExitCode> {
         .ok_or_else(|| io::Error::other("expected an absolute THIR output"))?;
     if outs.next().is_some() {
         return Err(io::Error::other("multiple THIR outputs"));
+    }
+    if library && let Some(i) = args.iter().position(|s| s == "-o") {
+        args.drain(i..=i + 1);
     }
     let cache = manifest.with_added_extension("incremental");
     args.push(format!("-Cincremental={}", cache.display()));
@@ -377,6 +499,9 @@ fn run() -> io::Result<ExitCode> {
                 manifest,
                 thir,
                 async_calls: BTreeSet::new(),
+                library,
+                accessors: BTreeSet::new(),
+                arguments: BTreeSet::new(),
             },
         )
     });

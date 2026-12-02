@@ -16,7 +16,20 @@ pub struct RustTypeEvidenceScope {
     pub compiler: String,
     pub target: String,
     pub package: String,
-    pub binary: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "target_name"
+    )]
+    pub binary: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "target_name"
+    )]
+    pub library: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_hashes: Option<LibraryHashes>,
     pub features: Vec<String>,
     pub profile: String,
     #[serde(default)]
@@ -25,6 +38,27 @@ pub struct RustTypeEvidenceScope {
     pub build_inputs: BTreeMap<String, String>,
     #[serde(flatten)]
     pub settings: BTreeMap<String, serde_json::Value>,
+}
+
+// キーの省略だけを未選択とし、明示された null や空の名前を拒否する。
+fn target_name<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let name = String::deserialize(value)?;
+    if name.is_empty() {
+        return Err(serde::de::Error::custom("empty Cargo target name"));
+    }
+    Ok(Some(name))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryHashes {
+    old: String,
+    new: String,
+    cargo_lock_sha256: String,
+    old_thir_sha256: String,
+    new_thir_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +75,44 @@ struct Export {
 
 impl Export {
     fn check_semantic_scope(&self) -> Result<()> {
+        match (&self.scope.library, &self.scope.library_hashes) {
+            (Some(library), Some(hashes)) => {
+                let digest =
+                    |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+                ensure!(
+                    self.scope.binary.is_none()
+                        && rustc_identifier(library)
+                        && digest(&hashes.old, 32)
+                        && digest(&hashes.new, 32)
+                        && digest(&hashes.cargo_lock_sha256, 64)
+                        && digest(&hashes.old_thir_sha256, 64)
+                        && digest(&hashes.new_thir_sha256, 64)
+                        && self.sites.is_empty()
+                        && self
+                            .bindings
+                            .iter()
+                            .all(|b| b.old.role == BindingRole::DataArgument
+                                && b.old
+                                    .owner
+                                    .split_once('[')
+                                    .is_some_and(|(name, _)| name == library)
+                                && b.old
+                                    .ty
+                                    .strip_prefix("&'{erased} ")
+                                    .is_some_and(|ty| ty.split("::").all(rustc_identifier))
+                                && hashes.old == hashes.new
+                                && hashes.old_thir_sha256 == hashes.new_thir_sha256),
+                    "inconsistent Rust library evidence"
+                );
+            }
+            (None, None) => ensure!(
+                self.bindings
+                    .iter()
+                    .all(|b| b.old.role != BindingRole::DataArgument),
+                "Rust data arguments require library evidence"
+            ),
+            _ => anyhow::bail!("incomplete Rust library evidence"),
+        }
         if !self.bindings.is_empty() || self.sites.iter().any(|site| site.body_verified) {
             let driver = self.scope.settings.get("semantic_driver");
             ensure!(
@@ -88,6 +160,7 @@ struct BindingSite {
 enum BindingRole {
     Binding,
     VarRef,
+    DataArgument,
 }
 
 #[derive(Deserialize, Eq, PartialEq)]
@@ -201,6 +274,7 @@ struct FileSites {
 enum SiteName {
     Method { name: String, body_verified: bool },
     Binding(String),
+    DataArgument(String),
 }
 
 #[derive(Debug)]
@@ -274,7 +348,11 @@ fn index_sites(
             site.file,
             site.line,
             site.column,
-            SiteName::Binding(site.name),
+            if site.old.role == BindingRole::DataArgument {
+                SiteName::DataArgument(site.name)
+            } else {
+                SiteName::Binding(site.name)
+            },
         )?;
     }
     Ok(files)
@@ -484,11 +562,30 @@ impl VerifiedRustTypeEvidence {
             !export.scope.compiler.is_empty()
                 && !export.scope.target.is_empty()
                 && !export.scope.package.is_empty()
-                && !export.scope.binary.is_empty()
+                && (export.scope.binary.is_some() || export.scope.library.is_some())
                 && export.scope.profile == "check",
             "incomplete Rust type evidence build scope"
         );
         export.check_semantic_scope()?;
+        if let Some(hashes) = &export.scope.library_hashes {
+            let path = dir.join("Cargo.lock");
+            match path.symlink_metadata() {
+                Ok(metadata) => {
+                    ensure!(
+                        metadata.is_file() && !crate::git_support::is_link(&metadata),
+                        "expected a regular Cargo.lock for library evidence"
+                    );
+                    let bytes =
+                        read_input_file(&path).context("could not read the local Cargo.lock")?;
+                    ensure!(
+                        hex_digest(Sha256::new_with_prefix(&bytes)) == hashes.cargo_lock_sha256,
+                        "Cargo.lock differs from the resolved library lockfile"
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         let mut files = index_sites(export.sites, export.bindings)?;
         verify_cargo_configs(dir, &export.scope.cargo_configs)?;
         verify_build_inputs(dir, &export.scope.build_inputs)?;
@@ -535,6 +632,10 @@ impl VerifiedRustTypeEvidence {
 
     pub(crate) fn proves_method_body(&self, file: &str, point: Point, name: &str) -> bool {
         matches!(self.site_at(file, point), Some(SiteName::Method { name: expected, body_verified: true }) if expected == name)
+    }
+
+    pub(crate) fn proves_library_argument(&self, file: &str, point: Point, name: &str) -> bool {
+        matches!(self.site_at(file, point), Some(SiteName::DataArgument(expected)) if expected == name)
     }
 
     pub(crate) fn proves_binding(&self, file: &str, point: Point, name: &str) -> bool {

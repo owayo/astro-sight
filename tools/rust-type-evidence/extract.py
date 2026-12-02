@@ -251,6 +251,7 @@ class Snapshot:
     signed: set = field(default_factory=set)
     implicit: frozenset | None = None
     async_initializers: dict = field(default_factory=dict)
+    library_arguments: dict = field(default_factory=dict)
 
     def upstream_crates(self):
         return {
@@ -463,7 +464,8 @@ class DirectLet:
 class LocalBindings:
     """Match an identifier span to one binding and its direct variable reads."""
 
-    def __init__(self, sources, names, async_functions):
+    def __init__(self, sources, names, async_functions, library=False):
+        self.library = library
         self.sources = sources
         self.names = names
         self.body = None
@@ -563,7 +565,11 @@ class LocalBindings:
             self.let.binding = key
             self.let.method = method
             self.let.ty = ty
-        elif plain not in PRIMITIVES and not LOCAL_NOMINAL.fullmatch(plain):
+        elif (
+            plain not in PRIMITIVES
+            and not LOCAL_NOMINAL.fullmatch(plain)
+            and not (self.library and re.fullmatch(IDENT, plain))
+        ):
             coroutine = COROUTINE.fullmatch(ty)
             if (
                 role != "binding"
@@ -613,12 +619,15 @@ def extract(
     signatures=None,
     implicit_bodies=None,
     async_functions=None,
+    library_arguments=None,
 ):
     sources = Sources(Path(snapshot_root), Path(package_dir))
     calls, definitions, owners = {}, {}, {}
     stack = []
     recent = deque(maxlen=6)
-    locals_ = LocalBindings(sources, binding_names, async_functions)
+    locals_ = LocalBindings(
+        sources, binding_names, async_functions, library_arguments is not None
+    )
     bodies = Bodies()
     header = None
     in_body = False
@@ -682,16 +691,34 @@ def extract(
     implicit = None
     if implicit_bodies is not None and implicit_bodies <= bodies.names_by_index.keys():
         implicit = frozenset(bodies.names_by_index[index] for index in implicit_bodies)
+    bindings = locals_.finish(families)
+    data_arguments = {}
+    for index, local, span in library_arguments or ():
+        location = sources.location(span)
+        if not location:
+            continue
+        path, _, line, col, name = location
+        key = path, line, col, name
+        binding = bindings.get(key)
+        if binding:
+            (_, role, owner, identifier, _), _, _, _ = binding
+            if (
+                role == "var_ref"
+                and bodies.indices.get(owner) == index
+                and identifier == local
+            ):
+                data_arguments[key] = binding
     return Snapshot(
         calls,
         definitions,
-        locals_.finish(families),
+        bindings,
         owners,
         families,
         graph,
         signed,
         implicit,
         locals_.initializers,
+        data_arguments,
     )
 
 

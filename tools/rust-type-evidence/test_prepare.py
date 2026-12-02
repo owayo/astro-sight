@@ -344,6 +344,225 @@ class PrepareEvidence(unittest.TestCase):
             invoke(work, *command, "@" + str(response), env=env)
             self.assertGreater(output.stat().st_size, 0)
 
+    def test_library_response_preserves_metadata_and_data_argument(self):
+        if not DRIVER:
+            self.skipTest("requires --compiler-driver")
+        with tempfile.TemporaryDirectory(prefix="rust-library-response-") as tmp:
+            work = Path(tmp).resolve()
+            source = "@field reader.rs"
+            write(
+                work,
+                source,
+                "pub struct Data { field: u8 }\n"
+                "fn read(v: &Data) -> u8 { v.field }\n"
+                "pub fn caller(run: &Data) -> u8 { read(run) }\n",
+            )
+            thir, proof = work / "output.thir", work / "library.proof"
+            metadata = work / "sample.rmeta"
+            args = [
+                "--edition=2024",
+                "--crate-name=sample",
+                "--crate-type=lib",
+                "--emit=metadata=" + str(metadata),
+                source,
+                "-Zunpretty=thir-tree",
+                "-o",
+                str(thir),
+                "--astro-sight-proof=" + str(proof),
+                "--astro-sight-library",
+            ]
+            response = work / "selected args"
+            response.write_text("\n".join(args) + "\n", encoding="utf-8")
+            rustc = invoke(
+                work, "rustup", "which", "--toolchain", TOOLCHAIN, "rustc"
+            ).stdout.strip()
+            invoke(
+                work,
+                "rustup",
+                "run",
+                TOOLCHAIN,
+                DRIVER,
+                rustc,
+                "@" + str(response),
+                env=dict(os.environ, RUSTC_BOOTSTRAP="sample"),
+            )
+            self.assertGreater(metadata.stat().st_size, 0)
+            self.assertIn("::caller):", thir.read_text(encoding="utf-8"))
+            rows = proof.read_bytes().splitlines()
+            self.assertEqual(sum(row.startswith(b"L\t") for row in rows), 1)
+            self.assertEqual(sum(row.startswith(b"P\t") for row in rows), 1)
+
+    def test_explicit_library_certifies_only_plain_field_reader_arguments(self):
+        if not DRIVER:
+            self.skipTest("requires the compiler driver")
+        with tempfile.TemporaryDirectory(prefix="rust-library-evidence-") as tmp:
+            work = Path(tmp)
+            repo = work / "workspace"
+            write(
+                repo,
+                "Cargo.toml",
+                '[workspace]\nmembers=["app","model","logging"]\nresolver="3"\n',
+            )
+            package = '[package]\nname="{}"\nversion="0.1.0"\nedition="2024"\n'
+            write(
+                repo,
+                "app/Cargo.toml",
+                package.format("app") + '[dependencies]\nmodel={path="../model"}\n',
+            )
+            write(
+                repo,
+                "model/Cargo.toml",
+                package.format("model")
+                + '[lib]\nname="model_api"\n[dependencies]\nlogging={path="../logging"}\n',
+            )
+            write(repo, "logging/Cargo.toml", package.format("logging"))
+            write(
+                repo,
+                "logging/src/lib.rs",
+                "#[macro_export]\nmacro_rules! info { ($e:expr) => {{ let _ = $e; }}; }\n",
+            )
+            write(
+                repo,
+                "app/src/main.rs",
+                "mod ui;\nfn main() {\n    ui::run(1);\n    model_api::apply(ui::run);\n}\n",
+            )
+            write(repo, "app/src/ui.rs", "pub fn run(x:u32) -> u32 { x }\n")
+            lib = """pub struct Record { pub number:u32 }
+pub fn total(values:&[Record]) -> u32 {
+    logging::info!(values.len());
+    values.iter().map(|run|
+        score(run)
+    ).sum()
+}
+fn score(v:&Record) -> u32 { v.number }
+pub fn apply(run:fn(u32)->u32) -> u32 {
+    invoke(run)
+}
+fn invoke(f:fn(u32)->u32) -> u32 { f(1) }
+pub struct Wrapper { cb:fn(u32)->u32 }
+fn through_wrapper(values:&[Wrapper]) -> u32 {
+    values.iter().map(|run|
+        execute(run)
+    ).sum()
+}
+fn execute(v:&Wrapper) -> u32 { (v.cb)(1) }
+#[cfg(test)]
+mod tests { use super::*; }
+"""
+            write(repo, "model/src/lib.rs", lib)
+            invoke(repo, "git", "init", "-q")
+            invoke(repo, "git", "config", "core.autocrlf", "false")
+            invoke(repo, "git", "add", ".")
+            invoke(
+                repo,
+                "git",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "initial",
+            )
+            write(repo, "app/src/ui.rs", "pub fn run(x:u32, _:bool) -> u32 { x }\n")
+            host = next(
+                row[6:]
+                for row in invoke(
+                    repo, "rustup", "run", TOOLCHAIN, "rustc", "-vV"
+                ).stdout.splitlines()
+                if row.startswith("host: ")
+            )
+            out = work / "library.json"
+            invoke(
+                repo,
+                sys.executable,
+                "-B",
+                PREPARE,
+                "--dir",
+                repo,
+                "--package",
+                "model",
+                "--lib",
+                "--target",
+                host,
+                "--toolchain",
+                TOOLCHAIN,
+                "--bootstrap",
+                "--compiler-driver",
+                DRIVER,
+                "--out",
+                out,
+            )
+            proof = json.loads(out.read_bytes())
+            self.assertFalse((repo / "Cargo.lock").exists())
+            self.assertEqual(proof["scope"]["library"], "model_api")
+            self.assertNotIn("binary", proof["scope"])
+            hashes = proof["scope"]["library_hashes"]
+            self.assertEqual(hashes["old"], hashes["new"])
+            self.assertEqual(hashes["old_thir_sha256"], hashes["new_thir_sha256"])
+            self.assertEqual(
+                [(s["file"], s["line"], s["old"]["role"]) for s in proof["bindings"]],
+                [("model/src/lib.rs", 4, "data_argument")],
+            )
+            if CLI:
+
+                def callers(extra):
+                    doc = json.loads(
+                        invoke(
+                            repo, CLI, "context", "--dir", repo, "--git", *extra
+                        ).stdout
+                    )
+                    if extra:
+                        scope = doc["rust_type_evidence"]
+                        self.assertEqual(scope["library"], "model_api")
+                        self.assertNotIn("binary", scope)
+                    else:
+                        self.assertNotIn("rust_type_evidence", doc)
+                    rows = doc["changes"][0].get("impacted_callers", [])
+                    return {(s["path"], s["line"]) for s in rows}
+
+                before = callers([])
+                after = callers(["--rust-type-evidence", out])
+                self.assertIn(("model/src/lib.rs", 4), before)
+                self.assertEqual(after, before - {("model/src/lib.rs", 4)})
+                self.assertIn(("model/src/lib.rs", 15), after)
+                self.assertIn(("app/src/main.rs", 2), after)
+                self.assertIn(("app/src/main.rs", 3), after)
+
+                def rejected(data):
+                    malformed = work / "mismatch.json"
+                    malformed.write_text(json.dumps(data), encoding="utf8")
+                    failed = invoke(
+                        repo,
+                        CLI,
+                        "context",
+                        "--dir",
+                        repo,
+                        "--git",
+                        "--rust-type-evidence",
+                        malformed,
+                        check=False,
+                    )
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertEqual(
+                        json.loads(failed.stdout)["error"]["code"], "INVALID_REQUEST"
+                    )
+
+                for field in ("old", "old_thir_sha256"):
+                    broken = json.loads(out.read_bytes())
+                    previous = broken["scope"]["library_hashes"][field]
+                    broken["scope"]["library_hashes"][field] = "0" * len(previous)
+                    rejected(broken)
+                for value in ("app", "", None):
+                    broken = json.loads(out.read_bytes())
+                    broken["scope"]["binary"] = value
+                    rejected(broken)
+                stripped = json.loads(out.read_bytes())
+                del stripped["scope"]["library"]
+                del stripped["scope"]["library_hashes"]
+                stripped["scope"]["binary"] = "app"
+                rejected(stripped)
+
     def test_opaque_binding_needs_both_native_targets_and_the_strong_method(self):
         from dataclasses import replace
 
@@ -916,6 +1135,9 @@ body:
                 self.assertEqual(response.returncode, 0, response.stderr)
                 payload = json.loads(response.stdout)
                 self.assertEqual(payload["rust_type_evidence"]["target"], host)
+                self.assertEqual(payload["rust_type_evidence"]["binary"], "app")
+                self.assertNotIn("library", payload["rust_type_evidence"])
+                self.assertNotIn("library_hashes", payload["rust_type_evidence"])
                 changed = next(
                     change
                     for change in payload["changes"]
