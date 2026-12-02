@@ -1358,13 +1358,14 @@ fn stable_attributes(item: Node<'_>, source: &[u8], shadowable: bool) -> bool {
     true
 }
 
-fn root_is_plain(root: Node<'_>, source: &[u8]) -> bool {
+fn root_is_plain(root: Node<'_>, source: &[u8], binary_macro_root: bool) -> bool {
     if root.has_error() {
         return false;
     }
     let mut cursor = root.walk();
     !root.named_children(&mut cursor).any(|node| {
         node.kind() == "inner_attribute_item"
+            && !(binary_macro_root && super::format_owner::release_windows_subsystem(node, source))
             && (matches!(attribute_name(node, source), Some("cfg" | "cfg_attr"))
                 || super::super::rust_std_origin::safe_attribute(node, source).is_none())
     })
@@ -1384,7 +1385,7 @@ impl EnumFile {
     pub(super) fn read(source: &[u8]) -> Option<Self> {
         let tree = parser::parse_source(source, LangId::Rust).ok()?;
         let root = tree.root_node();
-        if !root_is_plain(root, source) {
+        if !root_is_plain(root, source, false) {
             return None;
         }
         let mut variants = HashMap::new();
@@ -1485,6 +1486,16 @@ pub(super) fn module_file(
     modules: &[String],
     allowed_cfg: Option<&str>,
 ) -> Option<PathBuf> {
+    find_module_file(dir, src, modules, allowed_cfg, false)
+}
+
+fn find_module_file(
+    dir: &Path,
+    src: &Path,
+    modules: &[String],
+    allowed_cfg: Option<&str>,
+    binary_macro_root: bool,
+) -> Option<PathBuf> {
     let mut found = None;
     for root in [src.join("lib.rs"), src.join("main.rs")] {
         if !ordinary_file(dir, &root)? {
@@ -1497,7 +1508,11 @@ pub(super) fn module_file(
             let source = read_input_file(&dir.join(&file))?;
             let tree = parser::parse_source(&source, LangId::Rust).ok()?;
             let root = tree.root_node();
-            if !root_is_plain(root, &source) {
+            if !root_is_plain(
+                root,
+                &source,
+                binary_macro_root && prefix == src && file.file_name() == Some("main.rs".as_ref()),
+            ) {
                 return None;
             }
             let mut cursor = root.walk();
@@ -1704,19 +1719,21 @@ impl RustPathOwnerIndex {
 
 /// 参照ファイルから親へ順に並べた module のファイルと、crate root のファイル。参照ファイルが
 /// crate root のときは `modules` は参照ファイルだけで、`roots` からは除く。
-pub(super) fn ancestor_chain(dir: &Path, ref_path: &str) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+pub(super) fn ancestor_chain(
+    dir: &Path,
+    ref_path: &str,
+    binary_macro_root: bool,
+) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
     let (_, src, modules) = source_module_path(dir, Path::new(ref_path))?;
-    if module_file(dir, &src, &modules, Some("#[cfg(test)]"))? != Path::new(ref_path) {
+    let ancestor = |modules: &[String]| {
+        find_module_file(dir, &src, modules, Some("#[cfg(test)]"), binary_macro_root)
+    };
+    if ancestor(&modules)? != Path::new(ref_path) {
         return None;
     }
     let mut chain = vec![PathBuf::from(ref_path)];
     for count in (1..modules.len()).rev() {
-        chain.push(module_file(
-            dir,
-            &src,
-            &modules[..count],
-            Some("#[cfg(test)]"),
-        )?);
+        chain.push(ancestor(&modules[..count])?);
     }
     let mut roots = Vec::new();
     for root in [src.join("lib.rs"), src.join("main.rs")] {
