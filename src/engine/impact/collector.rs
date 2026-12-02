@@ -1727,6 +1727,17 @@ impl ImpactCollector<'_> {
             _ => super::rust_const_value::RustValueUse::Unproven,
         };
 
+        let captured_closure = lexical_binding == LexicalBinding::RustCapturedClosure
+            && self.binding_view(source).is_some_and(|view| {
+                node.is_some_and(|node| {
+                    self.rust_path_owner
+                        .get_or_init(|| {
+                            super::rust_path_owner::RustPathOwnerIndex::build(node, source)
+                        })
+                        .primitive_closure_types(Path::new(self.path_str), view)
+                })
+            });
+
         let jsx_shape_id = if self.ref_lang == Some(LangId::Tsx) {
             node.and_then(|node| {
                 let clean = *self
@@ -1795,6 +1806,7 @@ impl ImpactCollector<'_> {
             rust_independent_pointer,
             rust_value_binding: lexical_binding == LexicalBinding::RustValueBinding
                 || copied_binding
+                || captured_closure
                 || lexical_binding == LexicalBinding::RustScopedValue
                     && node.is_some_and(|node| {
                         !self

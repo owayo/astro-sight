@@ -45,7 +45,7 @@ impl Environment {
 }
 
 /// `use super::*;` か。親 module の名前 (親の import を含む) をこのスコープへ持ち込む。
-fn is_parent_glob(item: Node<'_>) -> bool {
+pub(super) fn is_parent_glob(item: Node<'_>) -> bool {
     let Some(argument) = item
         .child_by_field_name("argument")
         .filter(|_| item.kind() == "use_declaration")
