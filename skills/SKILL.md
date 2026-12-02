@@ -286,8 +286,9 @@ of transferring flags between commands.
 
 - JSON locations (`ln` / `line`, `col` / `column`) and `ast --line` / `--col`
   inputs are zero-based; tree-sitter columns count UTF-8 bytes. Human-readable
-  `impact` stderr locations are one-based. Convert JSON line numbers when linking
-  to an editor; do not reuse display coordinates as AST input without conversion.
+  `impact` stderr locations are one-based. For `refs` and `symbols`, use `ln + 1`
+  as a Read offset or the line number in a `file:line` citation. Use the original
+  JSON coordinates for `ast --line` and `--col`.
 - Compact JSON is the default unless config selects another format. `--format
   json|toon|auto` overrides config. `--pretty` formats JSON; `symbols --full`
   requests its legacy full schema and `--doc` includes docstrings.
