@@ -369,7 +369,12 @@ fn review_attempt_with_swift_protocols(
             if api_snapshot.is_some() {
                 rename_candidates::RenameReport::default()
             } else {
-                rename_candidates::collect_rename_candidates(analysis_dir, &diff_files, &base_blobs)
+                rename_candidates::collect_rename_candidates(
+                    analysis_dir,
+                    &diff_files,
+                    &diff_input,
+                    &base_blobs,
+                )
             }
         });
         (api_changes, rename_report)
@@ -956,7 +961,8 @@ mod snapshot_tests {
             assert_eq!(proof.call_shape_unchanged, None);
         }
         let base_blobs = super::super::git_input::GitBlobBatch::new(dir, base);
-        let rename_report = rename_candidates::collect_rename_candidates(dir, &files, &base_blobs);
+        let rename_report =
+            rename_candidates::collect_rename_candidates(dir, &files, &diff, &base_blobs);
         assert!(
             rename_report.candidates.iter().any(|candidate| {
                 candidate.old.name == "before" && candidate.new.name == "after"

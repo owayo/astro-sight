@@ -108,3 +108,104 @@ fn rename_candidates_staged_reads_index_and_separates_reexport_evidence() {
         );
     }
 }
+
+#[test]
+fn rename_candidates_exclude_shifted_trait_methods_and_keep_the_real_rename() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    let original = "pub trait Source {\n    fn name(&self) -> String;\n    /// Old label.\n    fn label(&self) -> String;\n}\n";
+    repo.write("lib.rs", original);
+    repo.commit_all("base");
+
+    for (method, doc) in [
+        ("name", "Old label."),
+        ("name", "New label."),
+        ("title", "New label."),
+    ] {
+        let updated = original
+            .replace("fn name", &format!("fn {method}"))
+            .replace("Old label.", doc);
+        repo.write("lib.rs", format!("use std::fmt::Debug;\n\n{updated}\npub fn show<T: Debug>(v: T) -> String {{ format!(\"{{v:?}}\") }}\n"));
+        let review = repo.run_json("review", &["--git"]);
+        if method == "name" {
+            assert!(review.get("rename_candidates").is_none(), "{review}");
+        } else {
+            let candidates = review["rename_candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), 1, "{candidates:?}");
+            assert_eq!(candidates[0]["old"]["name"], "Source.name");
+            assert_eq!(candidates[0]["new"]["name"], "Source.title");
+            assert_eq!(candidates[0]["ambiguous"], false);
+            assert_eq!(candidates[0]["new_candidates_for_old"], 1);
+            assert_eq!(candidates[0]["old_candidates_for_new"], 1);
+        }
+        let hook = cargo_bin()
+            .args(["review", "--git", "--hook", "--dir"])
+            .arg(repo.root())
+            .output()
+            .unwrap();
+        if method == "name" {
+            assert!(
+                hook.status.success(),
+                "{}",
+                String::from_utf8_lossy(&hook.stderr)
+            );
+            if !hook.stderr.is_empty() {
+                let payload: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
+                assert_eq!(payload["blocking_categories"], serde_json::json!([]));
+                assert!(payload.get("rename_candidates").is_none(), "{payload}");
+            }
+        } else {
+            let payload: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
+            assert_eq!(payload["rename_candidates"], review["rename_candidates"]);
+            assert_eq!(
+                hook.status.success(),
+                payload["blocking_categories"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn rename_candidates_exclude_shifted_structs_and_typescript_interfaces() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    let canvas = "#[derive(Clone, Copy)]\npub struct Canvas;\n";
+    let shapes = "export interface Circle { extent: number; }\nexport interface Square { extent: number; }\n";
+    repo.write("lib.rs", canvas);
+    repo.write("shapes.ts", shapes);
+    repo.commit_all("base");
+    repo.write("lib.rs", format!("pub mod brush;\n{canvas}"));
+    repo.write("brush.rs", canvas.replace("Canvas", "Brush"));
+    repo.write(
+        "shapes.ts",
+        format!("import type {{ Unit }} from './unit';\n{shapes}"),
+    );
+    repo.stage_all();
+    let review = repo.run_json("review", &["--git", "--staged"]);
+    assert!(review.get("rename_candidates").is_none(), "{review}");
+}
+
+#[test]
+fn rename_candidates_keep_shifted_chain_and_swap_ambiguous() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write("lib.rs", "pub fn foo() {}\npub fn bar() {}\n");
+    repo.commit_all("base");
+    for (second, count) in [("baz", 3), ("foo", 2)] {
+        repo.write(
+            "lib.rs",
+            format!("pub fn bar() {{}}\npub fn {second}() {{}}\n"),
+        );
+        let review = repo.run_json("review", &["--git"]);
+        let candidates = review["rename_candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), count, "{candidates:?}");
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate["ambiguous"] == true)
+        );
+    }
+}
