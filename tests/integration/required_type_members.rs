@@ -108,6 +108,43 @@ fn optional_type_members_check_accessor_pairs() {
     ]);
 }
 
+#[test]
+fn optional_type_members_check_index_signature_properties() {
+    check_optional_member_hooks(&[
+        ("nested?: { value: string; [key: string]: number };", false),
+        ("nested?: { [key: string]: number; value: number };", true),
+        (
+            "nested?: { [key: string]: number; good: number; bad: string };",
+            false,
+        ),
+        (
+            "nested?: { value: 'ready'; [key: string]: string | number };",
+            true,
+        ),
+        ("nested?: { value?: number; [key: string]: number };", false),
+        (
+            "nested?: { value?: number; [key: string]: number | undefined };",
+            true,
+        ),
+        (
+            "nested?: { value: number; [k: string]: number; [j: string]: number };",
+            false,
+        ),
+        (
+            "nested?: { inner: { value: string; [key: string]: number } };",
+            false,
+        ),
+        (
+            "nested?: { noIndex: { value: string }; list: { [key: string]: number } };",
+            true,
+        ),
+        (
+            "nested?: { [key: string]: number; method(): number };",
+            false,
+        ),
+    ]);
+}
+
 fn check_optional_member_hooks(cases: &[(&str, bool)]) {
     let repo = TestRepo::new();
     repo.init_git();
