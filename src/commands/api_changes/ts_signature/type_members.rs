@@ -5,6 +5,7 @@ use crate::models::symbol::Symbol;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
+mod accessors;
 mod addition;
 mod narrowing;
 mod pick_intersection;
@@ -178,6 +179,16 @@ fn optional_member_change(
         .map(|(_, member)| member_name(*member, old_source).flatten())
         .collect::<Option<HashSet<_>>>();
     let added = optional_superset(old_members, new_members, old_source, new_source)?;
+    let mut cursor = new_body.walk();
+    let mut added_members = new_body.named_children(&mut cursor).filter(|member| {
+        member
+            .child_by_field_name("name")
+            .and_then(|name| name.utf8_text(new_source).ok())
+            .is_some_and(|name| added.contains(name))
+    });
+    if !added_members.all(|member| accessors::valid_in(member, new_source)) {
+        return Some(Err(()));
+    }
     let plain = new_outer.kind() == "export_statement"
         && new_decl.child_by_field_name("type_parameters").is_none()
         && !new_decl

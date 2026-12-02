@@ -5,17 +5,7 @@ use super::support::{TestRepo, cargo_bin};
 
 #[test]
 fn optional_type_members_require_valid_modifiers() {
-    let repo = TestRepo::new();
-    repo.init_git();
-    let model = |member: &str| format!("export interface Entry {{ name: string; {member} }}\n");
-    let before = model("");
-    repo.write("model.ts", &before);
-    repo.write(
-        "reader.ts",
-        "import type { Entry } from './model';\nexport const saved: Entry = {name:'sample'};\n",
-    );
-    repo.commit_all("base");
-    for (member, valid) in [
+    check_optional_member_hooks(&[
         ("pending?: boolean;", true),
         ("readonly /* flag */ pending?: boolean;", true),
         ("notify?<T>(item: T): void;", true),
@@ -53,7 +43,83 @@ fn optional_type_members_require_valid_modifiers() {
         ("notify?(this: string, ...args: string[]): void;", true),
         ("notify?(readonly: string, optional?: number): void;", true),
         ("nested?: { set value({name}: { name: string }); };", true),
-    ] {
+    ]);
+}
+
+#[test]
+fn optional_type_members_check_accessor_pairs() {
+    check_optional_member_hooks(&[
+        ("nested?: { get value(); };", false),
+        ("nested?: { set value(v); };", false),
+        ("nested?: { get value(); set value(v); };", false),
+        (
+            "nested?: { get value(): string; get value(): string; };",
+            false,
+        ),
+        (
+            "nested?: { set value(v: string); set value(v: number); };",
+            false,
+        ),
+        (
+            "nested?: { get 'value'(): string; get value(): string; };",
+            false,
+        ),
+        ("nested?: { get left(): string; set right(v); };", false),
+        ("nested?: { get value(): string; value(): string };", false),
+        ("nested?: { value: string; get value(): string };", false),
+        ("nested?: { get value(): string; value: number };", false),
+        ("nested?: { get value(): string; other(): void };", true),
+        ("nested?: { get 1(): string; set '1'(v) };", true),
+        (
+            "nested?: { get value(): string; set value({unknown}); };",
+            false,
+        ),
+        (
+            "nested?: { get value(): string; set value({missing}: string); };",
+            false,
+        ),
+        ("nested?: { set value([first]: number); };", false),
+        ("nested?: { set value({name}: {other: string}); };", false),
+        ("nested?: { set value({length}: string); };", false),
+        ("nested?: { get value(): this is {name: string}; };", false),
+        ("nested?: { get value(): asserts this; };", false),
+        (
+            "nested?: { get x(): string; [key: string]: number };",
+            false,
+        ),
+        (
+            "nested?: { get x(): number; [key: string]: number };",
+            false,
+        ),
+        (
+            "nested?: { inner: {get x(): number}; [key: string]: {get x(): number} };",
+            true,
+        ),
+        ("nested?: { get x(): string; item: { set x(v) } };", false),
+        ("nested?: { get value(): string; };", true),
+        ("nested?: { set value(v: string); };", true),
+        ("nested?: { get value(): string; set value(v); };", true),
+        ("nested?: { set value(v: string); get value(); };", true),
+        ("nested?: { get ['value'](); set value(v: string); };", true),
+        (
+            "nested?: { get x(): string; other: { get x(): number } };",
+            true,
+        ),
+    ]);
+}
+
+fn check_optional_member_hooks(cases: &[(&str, bool)]) {
+    let repo = TestRepo::new();
+    repo.init_git();
+    let model = |member: &str| format!("export interface Entry {{ name: string; {member} }}\n");
+    let before = model("");
+    repo.write("model.ts", &before);
+    repo.write(
+        "reader.ts",
+        "import type { Entry } from './model';\nexport const saved: Entry = {name:'sample'};\n",
+    );
+    repo.commit_all("base");
+    for &(member, valid) in cases {
         repo.write("model.ts", model(member));
         repo.stage_all();
         for staged in [false, true] {
