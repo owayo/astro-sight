@@ -280,6 +280,8 @@ inventory の上限は TS/TSX 512ファイル、旧新合計8MiB、AST 100,000�
 
 ### TypeScript の公開型への任意プロパティ追加
 
+interface のメソッドを `notify?(private value: string): void` のように宣言すると、変更は blocking に残る。省略可能なプロパティの内側にあるオブジェクト型でも、プライベート名や getter・setter の引数と戻り型を確認する。
+
 公開した型や interface に `emphasis?: boolean` を足しても、既存の `const item: Options = { label: "a" }` は引き続き型検査を通る。一方、`keyof Options` には `"emphasis"` が加わるため、`label` だけを持つ `Record<keyof Options, number>` は必須キーが足りなくなる。キー集合の利用やモジュール拡張の互換性を確認できなければ、`review` は公開型の変更を `api.mod` に残す。型検査を通るキー集合の利用も、この判定に含まれることがある。
 
 `Pick<Entry, "name"> & { pending?: boolean }` のような型別名では、元の `Pick` と参照先の型が変わっていないことを確かめる。追加した任意のスカラープロパティが選択済みの文字列キーと重ならず、既存の利用を検証できれば互換と判定する。トップレベルの `const` に代入したアロー関数が `entry.name` を直接返す場合も扱う。パッケージ依存は TypeScript の標準ライブラリを差し替えられるため、コンパイラ同梱の `Pick` やパッケージ外の利用を確認できない場合はブロックを維持する。 自動読込される `@types` と `@typescript` の有無を、元の checkout の配下と祖先でも確認する。オブジェクトの型に依存する初期化式は、`this` を通して追加キーを観測しうるため、値を作るオブジェクトのプロパティはスカラーリテラルに限る。
