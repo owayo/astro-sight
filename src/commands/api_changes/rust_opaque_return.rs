@@ -541,19 +541,24 @@ fn identifiers(node: tree_sitter::Node<'_>, source: &[u8]) -> BTreeSet<String> {
         if Some(node) == body {
             return ControlFlow::Continue(Walk::Skip);
         }
-        if matches!(
-            node.kind(),
-            "identifier" | "type_identifier" | "field_identifier"
-        ) && let Ok(name) = node.utf8_text(source)
-        {
-            names.insert(
-                crate::language::normalize_identifier(crate::language::LangId::Rust, name)
-                    .into_owned(),
-            );
-        }
+        names.extend(reference_name(node, source));
         ControlFlow::Continue(Walk::Descend)
     });
     names
+}
+
+/// 参照の名前にする識別子 `node` の名前。`_` (名前のない定数・推論させる型・匿名のライフタイム `'_`・`as _`) は
+/// 名前で項目を指さないので None (Issue #685)。
+fn reference_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    if !matches!(
+        node.kind(),
+        "identifier" | "type_identifier" | "field_identifier"
+    ) {
+        return None;
+    }
+    let name = node.utf8_text(source).ok()?;
+    let name = crate::language::normalize_identifier(crate::language::LangId::Rust, name);
+    (name != "_").then(|| name.into_owned())
 }
 
 /// 関数の中で、名前の出現がすべて直接呼び出しの関数位置なら同じ module の束縛で置き換えられる。
@@ -656,16 +661,7 @@ fn header_identifiers(node: tree_sitter::Node<'_>, source: &[u8]) -> BTreeSet<St
 fn all_identifiers(node: tree_sitter::Node<'_>, source: &[u8]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let _: ControlFlow<()> = walk_preorder(node, Children::Named, |node, _| {
-        if matches!(
-            node.kind(),
-            "identifier" | "type_identifier" | "field_identifier"
-        ) && let Ok(name) = node.utf8_text(source)
-        {
-            names.insert(
-                crate::language::normalize_identifier(crate::language::LangId::Rust, name)
-                    .into_owned(),
-            );
-        }
+        names.extend(reference_name(node, source));
         ControlFlow::Continue(Walk::Descend)
     });
     names
@@ -1872,6 +1868,10 @@ fn remember(
     conditions: &[AvailabilityAttr],
     functions: &Functions,
 ) -> Option<Branch> {
+    // `_` (名前のない定数・`as _` の束縛) は名前で項目を指さないので、変化の名前にしない (Issue #685)。
+    if name == "_" {
+        return None;
+    }
     let branches = changes.entry(name.to_owned()).or_default();
     match branches
         .iter_mut()
@@ -3929,6 +3929,38 @@ pub mod conditional {
         assert_eq!(
             reported(&module, &[("src/m/broken.rs", "pub fn (\n")]),
             SCOPE_OPAQUE
+        );
+    }
+
+    /// Issue #685: `_` (名前のない定数・推論させる型・匿名のライフタイム `'_`) は名前で項目を指さない。名前のない
+    /// 定数を足しても本体を変えても、`'_` や `_` を書いた不透明な戻り値の関数には届かない。
+    #[test]
+    fn opaque_returns_do_not_follow_underscore_names() {
+        let root = "pub mod checks;\npub mod lists;\n";
+        let checks = "pub const LIMIT: usize = 4;\nconst _: () = assert!(LIMIT > 0);\n";
+        let lists = "pub struct List(pub Vec<u8>);\n\nimpl List {\n    pub fn every(&self) -> impl Iterator<Item = &u8> + '_ {\n        self.0.iter()\n    }\n\n    pub fn collected(&self) -> impl Iterator<Item = u8> {\n        self.0.iter().copied().collect::<Vec<_>>().into_iter()\n    }\n}\n\npub fn limited(xs: &[u8]) -> impl Iterator<Item = &u8> + '_ {\n    xs.iter().take(crate::checks::LIMIT)\n}\n";
+        let files = [
+            ("src/lib.rs", root),
+            ("src/checks.rs", checks),
+            ("src/lists.rs", lists),
+        ];
+        let reported = |edited: &str| -> Vec<&'static str> {
+            assert_ne!(edited, checks);
+            let api = changes(&files, &[("src/checks.rs", edited)]);
+            ["every", "collected", "limited"]
+                .into_iter()
+                .filter(|name| modified(&api, name))
+                .collect()
+        };
+        // 名前のない定数を足す
+        let added = format!("{checks}const _: () = assert!(LIMIT < 8);\n");
+        assert!(reported(&added).is_empty());
+        // 既にある名前のない定数の本体を変える
+        assert!(reported(&checks.replace("LIMIT > 0", "LIMIT > 1")).is_empty());
+        // 対照: 名前で参照する定数の変化は届く
+        assert_eq!(
+            reported(&checks.replace("LIMIT: usize = 4", "LIMIT: usize = 5")),
+            ["limited"]
         );
     }
 
