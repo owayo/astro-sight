@@ -155,6 +155,9 @@ struct Declaration {
     public: Option<PublicFunction>,
     /// 可視性の修飾の無い glob を含む use 宣言の、置いた module の経路 (位置が分かるとき。Issue #381)。
     glob_scope: Option<Vec<String>>,
+    /// use 宣言の束縛の経路 ([`ImportBindings::routes`])。全ての束縛の経路が分かる use 宣言だけが持つ
+    /// (Issue #683)。
+    routes: Option<BTreeMap<String, BTreeSet<String>>>,
     /// `mod` の宣言か (範囲の glob で意味の変わる項目には数えない。Issue #381)。
     module: bool,
     /// 関数の宣言の置き場と形 (関数でなければ None。変化を関数だけからの変化として伝える。Issue #682)。
@@ -374,9 +377,22 @@ fn bodies_changed(before: &[&PublicFunction], after: &[&PublicFunction]) -> bool
     })
 }
 
-/// use 宣言 `node` の束縛名と、module の範囲の印にした glob の module。glob は、可視性の修飾が無く置いた
-/// module が分かれば、その範囲の印と位置の分からない参照側の印にする (Issue #381)。そうでなければ package
-/// 全体の印にする。`keys` は置いた位置の範囲の鍵 ([`Scope::modules`])。
+/// use 宣言の束縛 ([`import_bound_names`])。
+struct ImportBindings {
+    /// 束縛名。glob は範囲の印 (Issue #381) か package 全体の印。
+    names: BTreeSet<String>,
+    /// 可視性の修飾の無い glob を置いた module の経路 ([`Declaration::glob_scope`])。
+    glob_scope: Option<Vec<String>>,
+    /// 束縛の経路: 取り込む module と項目の名前 (書いた経路を crate root から並べたもの) から、その名前を通る
+    /// 束縛名 (別名も。glob は束縛名の印) へ (Issue #683)。use 宣言の文面が変わらなければ、経路の名前の変化で
+    /// 変わるのはその名前を通る束縛だけで、ほかの束縛と置いたスコープの名前の解決は変わらない。展開できない
+    /// use 宣言 (`_` の trait import、解決できない経路) は None。
+    routes: Option<BTreeMap<String, BTreeSet<String>>>,
+}
+
+/// use 宣言 `node` の束縛名と、module の範囲の印にした glob の module と、束縛の経路。glob は、可視性の修飾が
+/// 無く置いた module が分かれば、その範囲の印と位置の分からない参照側の印にする (Issue #381)。そうでなければ
+/// package 全体の印にする。`keys` は置いた位置の範囲の鍵 ([`Scope::modules`])。
 fn import_bound_names(
     node: tree_sitter::Node<'_>,
     source: &[u8],
@@ -384,8 +400,12 @@ fn import_bound_names(
     inline: &[String],
     file: &FilePlacement<'_, '_, '_>,
     keys: Option<&[blake3::Hash]>,
-) -> (BTreeSet<String>, Option<Vec<String>>) {
+) -> ImportBindings {
+    let normalize = |name: &str| {
+        crate::language::normalize_identifier(crate::language::LangId::Rust, name).into_owned()
+    };
     let mut names = BTreeSet::new();
+    let mut routes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut edges = Vec::new();
     let scope = file.scope_module(inline);
     let expanded = (|| {
@@ -409,7 +429,8 @@ fn import_bound_names(
         }))
         .then_some(())
     })();
-    if expanded.is_none() || edges.is_empty() {
+    let known = expanded.is_some() && !edges.is_empty();
+    if !known {
         names.insert(UNKNOWN_IMPORTS.to_owned());
     }
     // 可視性の修飾の無い (`pub(self)`・`pub(in self)` と同じ) glob の束縛は、置いた module と子孫からしか
@@ -429,18 +450,20 @@ fn import_bound_names(
     };
     let mut glob_scope = None;
     for edge in edges {
-        match edge {
-            RustPubUseEdge::Named { exported_name, .. } => {
-                names.insert(
-                    crate::language::normalize_identifier(
-                        crate::language::LangId::Rust,
-                        &exported_name,
-                    )
-                    .into_owned(),
-                );
+        // 束縛 1 つ (glob は束縛名の印) と、その経路の名前。
+        let (bound, route) = match edge {
+            RustPubUseEdge::Named {
+                exported_name,
+                target_module,
+                target_item,
+                ..
+            } => {
+                let mut route = target_module;
+                route.push(target_item);
+                (vec![normalize(&exported_name)], route)
             }
-            RustPubUseEdge::Wildcard { .. } => {
-                match scope
+            RustPubUseEdge::Wildcard { target_module, .. } => {
+                let bound = match scope
                     .as_ref()
                     .filter(|_| private)
                     .zip(keys.and_then(|keys| match keys {
@@ -448,19 +471,28 @@ fn import_bound_names(
                         _ => None,
                     })) {
                     Some((module, key)) => {
-                        names.insert(glob_scope_marker(key));
-                        names.insert(ANY_GLOB_SCOPE.to_owned());
                         glob_scope = Some(module.clone());
+                        vec![glob_scope_marker(key), ANY_GLOB_SCOPE.to_owned()]
                     }
                     // glob の候補名を狭く証明できない場合は package の opaque 戻り値に残す。
-                    None => {
-                        names.insert(UNKNOWN_IMPORTS.to_owned());
-                    }
-                }
+                    None => vec![UNKNOWN_IMPORTS.to_owned()],
+                };
+                (bound, target_module)
             }
+        };
+        for segment in &route {
+            routes
+                .entry(normalize(segment))
+                .or_default()
+                .extend(bound.iter().cloned());
         }
+        names.extend(bound);
     }
-    (names, glob_scope)
+    ImportBindings {
+        names,
+        glob_scope,
+        routes: known.then_some(routes),
+    }
 }
 
 fn matching_move(moved: &MovedSymbol, path: &str, function: &PublicFunction) -> bool {
@@ -1559,7 +1591,11 @@ impl Snapshot {
             } else {
                 BTreeSet::new()
             };
-            let (mut bound_names, glob_scope) = if kind == "use_declaration" {
+            let ImportBindings {
+                names: mut bound_names,
+                glob_scope,
+                routes,
+            } = if kind == "use_declaration" {
                 import_bound_names(
                     node,
                     source,
@@ -1569,7 +1605,11 @@ impl Snapshot {
                     keys.as_deref(),
                 )
             } else {
-                (BTreeSet::new(), None)
+                ImportBindings {
+                    names: BTreeSet::new(),
+                    glob_scope: None,
+                    routes: None,
+                }
             };
             let full_fingerprint = fingerprint(node, source);
             let local_implementation = private_key.as_ref().map(|_| {
@@ -1654,6 +1694,7 @@ impl Snapshot {
                 conditions: available,
                 public,
                 glob_scope,
+                routes,
                 module: kind == "mod_item",
                 function: (kind == "function_item").then(|| FunctionPlace {
                     module: file.scope_module(&inline_modules(&scopes)),
@@ -1815,6 +1856,8 @@ fn confine(old: &mut Snapshot, new: &mut Snapshot, library: Option<&LibraryVersi
                     .is_some_and(|scope| unconfined.contains(&(path.clone(), scope.clone())))
                 {
                     declaration.bound_names.insert(UNKNOWN_IMPORTS.to_owned());
+                    // glob の束縛名の印を package 全体の印に替えたので、束縛の経路でも狭めない (Issue #683)。
+                    declaration.routes = None;
                 }
             }
         }
@@ -1859,10 +1902,41 @@ fn remember_declaration(
     declaration: &Declaration,
     functions: &Functions,
 ) {
-    for name in std::iter::once(&declaration.name).chain(&declaration.bound_names) {
+    remember_names(
+        changes,
+        pending,
+        std::iter::once(&declaration.name).chain(&declaration.bound_names),
+        declaration,
+        functions,
+    );
+}
+
+/// 宣言 `declaration` の名前 `names` を、宣言の有る条件と元の種類 `functions` の変化として覚えて伝える。
+fn remember_names<'d>(
+    changes: &mut ChangedNames,
+    pending: &mut VecDeque<(String, Branch)>,
+    names: impl IntoIterator<Item = &'d String>,
+    declaration: &Declaration,
+    functions: &Functions,
+) {
+    for name in names {
         if let Some(branch) = remember(changes, name, &declaration.conditions, functions) {
             pending.push_back((name.clone(), branch));
         }
+    }
+}
+
+/// 名前 `name` の変化が届いた宣言 `declaration` の、変化に入れる名前。届いた宣言のトークンは変わらない (変わった
+/// 宣言は起点として別に覚える)。use 宣言に取り込む module か項目の名前の変化が届いたときは、その名前を通る
+/// 束縛 ([`ImportBindings::routes`]) だけが変わる。置いたスコープの取り込みの印は入れない: 印を参照する同じ
+/// スコープの宣言 (ほかの use 宣言と、範囲の glob も) の名前の解決は変わらない (Issue #683)。印の変化 (範囲の glob の
+/// 変化など) が届いたときと、束縛の経路の分からない use 宣言とほかの宣言は、名前と全ての束縛名を入れる。
+fn reached_names<'d>(declaration: &'d Declaration, name: &str) -> Vec<&'d String> {
+    match &declaration.routes {
+        Some(routes) if !name.starts_with('@') => routes.get(name).into_iter().flatten().collect(),
+        _ => std::iter::once(&declaration.name)
+            .chain(&declaration.bound_names)
+            .collect(),
     }
 }
 
@@ -1996,13 +2070,13 @@ fn dependents<'s>(old: &'s Snapshot, new: &'s Snapshot) -> Dependents<'s> {
     dependents
 }
 
-/// 変更名から逆向きに伝播し、逆順の長い依存連鎖でも全宣言を繰り返し走査しない。変化に入れた宣言ごとに
-/// `visit` を呼ぶ。
+/// 変更名から逆向きに伝播し、逆順の長い依存連鎖でも全宣言を繰り返し走査しない。変化の届いた宣言ごとに、
+/// 宣言と変化に入れる名前 ([`reached_names`]) で `visit` を呼ぶ。
 fn propagate(
     dependents: &Dependents<'_>,
     changes: &mut ChangedNames,
     pending: &mut VecDeque<(String, Branch)>,
-    mut visit: impl FnMut(&Declaration),
+    mut visit: impl FnMut(&Declaration, &[&String]),
 ) {
     while let Some((name, branch)) = pending.pop_front() {
         // module の範囲の印の変化は、子の module の範囲にも及ぶ (Issue #381)。
@@ -2036,10 +2110,12 @@ fn propagate(
                     .cloned()
                     .collect();
                 if !super::rust_availability::unsatisfiable(&combined) {
-                    visit(declaration);
-                    remember_declaration(
+                    let names = reached_names(declaration, &name);
+                    visit(declaration, &names);
+                    remember_names(
                         changes,
                         pending,
+                        names,
                         declaration,
                         &Functions::reached(declaration),
                     );
@@ -2069,11 +2145,11 @@ fn glob_changes(
             }
         }
     }
-    propagate(dependents, &mut glob, &mut pending, |declaration| {
+    propagate(dependents, &mut glob, &mut pending, |declaration, names| {
         if declaration.module {
             return;
         }
-        for name in std::iter::once(&declaration.name).chain(&declaration.bound_names) {
+        for name in names {
             if !name.starts_with('@') {
                 remember(
                     &mut items,
@@ -2167,7 +2243,7 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
             }
         }
     }
-    propagate(dependents, &mut changes, &mut pending, |_| {});
+    propagate(dependents, &mut changes, &mut pending, |_, _| {});
     // 本体だけが変わった関数を直接参照する候補は残す。use の束縛や戻り値の型の変化としては広げない。
     for declaration in direct {
         for name in std::iter::once(&declaration.name).chain(&declaration.bound_names) {
@@ -2522,6 +2598,111 @@ pub fn forwarded() -> impl Iterator<Item = u8> { make() }
         );
         let api = changes(&files, &[("src/helpers.rs", &non_send)]);
         assert!(modified(&api, "forwarded"), "{api:?}");
+    }
+
+    /// Issue #683 の再現の crate。`lists` は、`a` の `items` を別名 `make` で、`Other` と `b` の `Token` を
+    /// 取り込み、それぞれを使う不透明な戻り値の公開の関数と、どれも使わない `independent` を持つ。
+    const ROUTED_ROOT: &str = "pub mod a;\npub mod b;\npub mod lists;\n";
+    const ROUTED_A: &str = "pub struct Other;\n\npub fn items() -> impl Iterator<Item = u8> {\n    std::iter::once(1)\n}\n";
+    const ROUTED_B: &str = "pub struct Token {\n    pub size: usize,\n}\n";
+    const ROUTED_LISTS: &str = "use crate::a::{items as make, Other};\nuse crate::b::Token;\n\npub fn forwarded() -> impl Iterator<Item = u8> {\n    make()\n}\n\npub fn independent(xs: &[u8]) -> impl Iterator<Item = &u8> {\n    xs.iter()\n}\n\npub fn sized(token: &Token) -> impl Copy {\n    token.size\n}\n\npub fn other() -> impl Sized {\n    Other\n}\n";
+    const ROUTED_OPAQUE: [&str; 5] = ["items", "forwarded", "independent", "sized", "other"];
+
+    /// `items` を `Send` でない反復子に変える。
+    fn non_send_items(source: &str) -> String {
+        let changed = source.replace(
+            "std::iter::once(1)",
+            "let value = std::rc::Rc::new(1);\n    std::iter::once_with(move || *value)",
+        );
+        assert_ne!(changed, source);
+        changed
+    }
+
+    /// [`ROUTED_ROOT`] などの crate を、`overrides` で差し替えたファイルでコミットし、`edits` を加えたとき、
+    /// [`ROUTED_OPAQUE`] のうち modified に出たもの。
+    fn routed_reported(overrides: &[(&str, &str)], edits: &[(&str, &str)]) -> Vec<&'static str> {
+        let mut files = BTreeMap::from([
+            ("src/lib.rs", ROUTED_ROOT),
+            ("src/a.rs", ROUTED_A),
+            ("src/b.rs", ROUTED_B),
+            ("src/lists.rs", ROUTED_LISTS),
+        ]);
+        files.extend(overrides.iter().copied());
+        let files: Vec<_> = files.into_iter().collect();
+        let api = changes(&files, edits);
+        ROUTED_OPAQUE
+            .into_iter()
+            .filter(|name| modified(&api, name))
+            .collect()
+    }
+
+    /// Issue #683: 文面の変わらない use 宣言に取り込む名前の変化が届いても、変化に入るのはその名前を通る束縛
+    /// (別名も) だけ。置いたスコープの取り込みの印と、同じ use 宣言と別の use 宣言のほかの束縛は入れない。
+    #[test]
+    fn opaque_returns_follow_only_import_bindings_routed_through_changed_names() {
+        // Issue の再現: `items` の型の変化は、`make` を使う `forwarded` にだけ届く
+        let non_send = non_send_items(ROUTED_A);
+        assert_eq!(
+            routed_reported(&[], &[("src/a.rs", &non_send)]),
+            ["items", "forwarded"]
+        );
+        // module の名前の変化 (`mod a` の宣言に付けた属性) は、`a` を通る束縛 (`make` と `Other`) だけに届く
+        let root = ROUTED_ROOT.replace("pub mod a;", "#[allow(unused)]\npub mod a;");
+        assert_eq!(
+            routed_reported(&[], &[("src/lib.rs", &root)]),
+            ["forwarded", "other"]
+        );
+        // 文面の変わった use 宣言は、今までどおり取り込みの印と全ての束縛名を変化に入れる
+        let lists = ROUTED_LISTS.replace("use crate::b::Token;", "use crate::b::{Token};");
+        assert_eq!(
+            routed_reported(&[], &[("src/lists.rs", &lists)]),
+            ["forwarded", "independent", "sized", "other"]
+        );
+        // `_` の trait import を含む use 宣言は、束縛の経路を狭めない (メソッドの解決を変え得る)
+        let marked = format!("{ROUTED_A}pub trait Marker {{}}\n");
+        let lists = ROUTED_LISTS.replace(
+            "use crate::a::{items as make, Other};",
+            "use crate::a::{items as make, Marker as _, Other};",
+        );
+        assert_eq!(
+            routed_reported(
+                &[("src/a.rs", &marked), ("src/lists.rs", &lists)],
+                &[("src/a.rs", &non_send_items(&marked))],
+            ),
+            ROUTED_OPAQUE
+        );
+    }
+
+    /// Issue #683 のコメントの経路: 文面の変わらない use 宣言から取り込みの印が同じスコープの非公開の glob に
+    /// 届くと、範囲の印が外へ効き得る構成 (derive) に届き、package 全体の変化になっていた。変化した名前を通る
+    /// 束縛だけを伝えれば、glob の use 宣言には届かない。
+    #[test]
+    fn opaque_returns_keep_routed_import_changes_out_of_private_globs() {
+        let root = "pub mod a;\npub mod elsewhere;\npub mod lists;\n";
+        let a = "pub fn items() -> impl Iterator<Item = u8> {\n    std::iter::once(1)\n}\n\npub mod shapes {\n    pub struct Square;\n}\n";
+        let lists = "use crate::a::items as make;\nuse crate::a::shapes::*;\n\n#[derive(Clone)]\npub struct Local;\n\npub fn forwarded() -> impl Iterator<Item = u8> {\n    make()\n}\n\npub fn square() -> impl Sized {\n    Square\n}\n";
+        let elsewhere = "pub fn unrelated() -> impl Copy {\n    0u8\n}\n";
+        let files = [
+            ("src/lib.rs", root),
+            ("src/a.rs", a),
+            ("src/lists.rs", lists),
+            ("src/elsewhere.rs", elsewhere),
+        ];
+        let api = changes(&files, &[("src/a.rs", &non_send_items(a))]);
+        let reported: Vec<_> = ["items", "forwarded", "square", "unrelated"]
+            .into_iter()
+            .filter(|name| modified(&api, name))
+            .collect();
+        assert_eq!(reported, ["items", "forwarded"], "{api:?}");
+        // 対照: glob の経路の module (`shapes`) の名前の変化は、今までどおり範囲の glob の変化になる
+        let api = changes(
+            &files,
+            &[(
+                "src/a.rs",
+                &a.replace("pub mod shapes {", "#[allow(unused)]\npub mod shapes {"),
+            )],
+        );
+        assert!(modified(&api, "square"), "{api:?}");
     }
 
     #[test]
@@ -3722,6 +3903,33 @@ pub mod conditional {
                 "{case}"
             );
         }
+    }
+
+    /// Issue #683 の対照: 文面の変わらない glob の use 宣言に経路の module の名前の変化が届くと、今までどおり範囲の
+    /// glob の変化になる。範囲を確かめ切れず束縛名の印を package 全体の印に替えた glob は、package 全体の変化になる。
+    #[test]
+    fn opaque_returns_keep_unconfined_globs_package_wide_through_module_names() {
+        let root = SCOPE_ROOT.replace("pub mod a {", "#[allow(unused)]\npub mod a {");
+        assert_ne!(root, SCOPE_ROOT);
+        let reported = |module: &str, extra: &[(&str, &str)]| -> Vec<&'static str> {
+            let old: Vec<_> = [("src/lib.rs", SCOPE_ROOT), ("src/m.rs", module)]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .collect();
+            let api = changes(&old, &[("src/lib.rs", &root)]);
+            SCOPE_OPAQUE
+                .into_iter()
+                .filter(|name| modified(&api, name))
+                .collect()
+        };
+        // 範囲を確かめ切れる glob は、範囲の中の宣言の名前で外へ伝わる
+        assert_eq!(reported(SCOPE_MODULE, &[]), ["outer", "get", "take"]);
+        // 範囲に読めないファイルがあると範囲を確かめ切れない (外へ効き得る構成は置かない)
+        let module = format!("{SCOPE_MODULE}pub mod broken;\n");
+        assert_eq!(
+            reported(&module, &[("src/m/broken.rs", "pub fn (\n")]),
+            SCOPE_OPAQUE
+        );
     }
 
     /// Issue #381: 公開の関数は、本体に書かれていない引数の型と、囲む impl の見出し (receiver の型) にも依存

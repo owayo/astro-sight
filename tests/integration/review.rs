@@ -20,6 +20,9 @@ fn clap_about_fixture(manifest: &str, item: &str) -> TestRepo {
     repo
 }
 
+/// `Settings` を引数に取る `open` が `api.mod` に出るかを `expected` と比べる。`Settings` を参照しない `finish` は、
+/// ヘルプ文の変更を確かめられないときも出ない。文面の変わらない use 宣言は、変化した名前を通る束縛だけを伝え
+/// (Issue #683)、別の module の構造体に付いた derive や属性マクロが作る項目を `finish` は名指さない。
 fn assert_clap_opaque_changes(repo: &TestRepo, staged: bool, expected: bool) {
     let args = if staged {
         &["--git", "--staged"][..]
@@ -27,7 +30,7 @@ fn assert_clap_opaque_changes(repo: &TestRepo, staged: bool, expected: bool) {
         &["--git"][..]
     };
     let review = repo.run_json("review", args);
-    for name in ["open", "finish"] {
+    for (name, expected) in [("open", expected), ("finish", false)] {
         let found = review["api_changes"]["modified"]
             .as_array()
             .into_iter()
