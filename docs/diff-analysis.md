@@ -849,6 +849,8 @@ Names made by imports count too (#306, #318). A re-export (`pub use detail::make
 
 Adding a private helper module beside `commands::register!(window, [Raise, Lower])` can leave all three generated names available under the same `cfg` (#499). `review` can verify this for a direct Cargo path dependency when the selected `macro_rules!` turns identifier arguments into public unit structs. The macro can also declare a module and re-export the structs from it. A module that shadows the macro path, a generated type that refers to a name at the invocation site, or an expansion that uses `line!()` can still affect downstream code.
 
+In a Rust 2018 or later library, editing only the entries of a `vec![…]` initializer in a single `lazy_static::lazy_static!` declaration can leave private imports unchanged (#678). For an out-of-line module in a standalone package with a direct crates.io dependency on `lazy_static` 1.5, `review` checks the macro path, declaration and Cargo source in both snapshots. A path dependency or an alias that shadows the crate keeps the conservative result.
+
 Not covered: Unicode normalization of identifiers (a name written in another normalization form is another name), `impl Trait for Type` methods and associated types, which are not separate API items, and relations between Cargo features (each feature is an independent atom).
 
 ### Rust signature dependencies

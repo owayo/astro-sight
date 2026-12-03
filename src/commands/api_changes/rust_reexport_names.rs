@@ -23,6 +23,7 @@
 
 mod display;
 mod index;
+mod lazy_static;
 mod private_module;
 mod resolve;
 
@@ -1125,7 +1126,7 @@ impl ReexportNames {
             return;
         }
         // 依存の範囲の入力が旧新で同じ名前・列挙できない持ち込みは、解いても同じなので比べない。
-        let (changed, holes) = timed("reexport_names.fingerprints", || {
+        let (mut changed, holes) = timed("reexport_names.fingerprints", || {
             let dirty = dirtiness(&versions, &cones);
             let changed: Vec<Key> = changed_names(&dirty, names);
             (changed, changed_holes(&dirty, &cones, holes))
@@ -1137,6 +1138,7 @@ impl ReexportNames {
             ));
             return;
         }
+        lazy_static::exclude_initializer_imports(project, pair, &versions, pairs, &mut changed);
         if changed.is_empty() && holes.is_empty() {
             self.completed.insert(root.to_owned());
             return;
