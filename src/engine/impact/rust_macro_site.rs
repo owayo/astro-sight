@@ -143,13 +143,13 @@ fn inner_attributes_safe(scope: Node<'_>, source: &[u8]) -> bool {
 
 /// 未知の属性が書き換え得る範囲。前順で範囲全体を飛ばすので、範囲は整列済みで重ならない。
 #[derive(Default)]
-pub(super) struct OpaqueAttributeScopes {
+pub(crate) struct OpaqueAttributeScopes {
     spans: Vec<std::ops::Range<usize>>,
     token_calls: Vec<usize>,
 }
 
 impl OpaqueAttributeScopes {
-    pub(super) fn build(root: Node<'_>, source: &[u8]) -> Self {
+    pub(crate) fn build(root: Node<'_>, source: &[u8]) -> Self {
         Self::with_test_attribute(root, source, false)
     }
 
@@ -212,7 +212,7 @@ impl OpaqueAttributeScopes {
         scopes
     }
 
-    pub(super) fn contains(&self, node: Node<'_>) -> bool {
+    pub(crate) fn contains(&self, node: Node<'_>) -> bool {
         let start = node.start_byte();
         let after = self.spans.partition_point(|span| span.end <= start);
         self.spans

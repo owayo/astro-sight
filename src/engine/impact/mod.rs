@@ -17,7 +17,7 @@ mod rust_free_function_diff;
 mod rust_impl_owner;
 mod rust_line_endings;
 mod rust_macro_site;
-pub(crate) use rust_macro_site::changes_name_resolution;
+pub(crate) use rust_macro_site::{OpaqueAttributeScopes, changes_name_resolution};
 mod rust_owner_alias;
 mod rust_parameter_method;
 mod rust_path_owner;
