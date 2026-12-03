@@ -1263,7 +1263,9 @@ impl FileBindings {
 /// 捕捉して読む位置と、let chain の中を含む `if let` の値も) に解決する名前 (Issue #682)。関数の名前は値の束縛のパターンにならず、
 /// 束縛の後の出現は束縛を指すので、関数だけからの変化はこの名前を経て届かない。束縛の証明は impact と同じ
 /// 規則 (`RustScopeIndex::impact_binding` の値の束縛と、字句スコープで確かめた束縛) に寄せ、展開の見えない
-/// 属性が書き換え得る範囲の出現はどちらでも証明しない。束縛を証明できない出現 (マクロの引数の中、右辺に同名を
+/// 属性が書き換え得る範囲の出現はどちらでも証明しない。ただし名前がどの束縛を指すかだけを問うので、クロージャの
+/// 引数の本体での出現と局所の束縛の呼び出しは、位置によらず束縛を指すとする
+/// (`RustScopeIndex::value_binding_along`。Issue #698)。束縛を証明できない出現 (マクロの引数の中、右辺に同名を
 /// 含む `let`、`for` や `match` の腕のパターン、同名の use や文マクロが束縛を隠し得るブロックの中など) が 1 つ
 /// でもある名前は入れない。`bindings` はファイルの分 (作れなければ None で、空を返す)。
 fn local_names(
@@ -1292,9 +1294,7 @@ fn local_names(
             let local = node.kind() == "identifier"
                 && provable.contains(name.as_ref())
                 && matches!(
-                    bindings
-                        .index
-                        .impact_binding_along(node, &ancestors, source),
+                    bindings.index.value_binding_along(node, &ancestors, source),
                     LexicalBinding::RustValueBinding | LexicalBinding::RustScopedValue
                 )
                 && !bindings.opaque.contains(node);
@@ -3306,6 +3306,77 @@ pub fn traced(n: usize) -> impl Copy {
         assert!(modified(&api, "skipped"), "{api:?}");
         for name in locals {
             assert!(!modified(&api, name), "{name}: {api:?}");
+        }
+    }
+
+    /// Issue #698: クロージャの引数 (`|id| *id`・`|&id| id`・`|(id, _)| *id`・関数の引数の呼び出し) は、同じ名前の
+    /// 関数の中身の変化を受けない。関数の引数と `let` (Issue #682) と同じ。
+    #[test]
+    fn opaque_returns_keep_closure_parameters_local() {
+        let root = r#"pub mod a;
+
+pub fn param(id: u8) -> impl Copy {
+    id
+}
+
+pub fn closure(v: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    v.iter().map(|id| *id)
+}
+
+pub fn reference(v: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    v.iter().map(|&id| id)
+}
+
+pub fn tuple(v: &[(u8, u8)]) -> impl Iterator<Item = u8> + '_ {
+    v.iter().map(|(id, _)| *id)
+}
+
+pub fn called(v: &[fn() -> u8]) -> impl Iterator<Item = u8> + '_ {
+    v.iter().map(|id| id())
+}
+
+pub fn named(v: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    v.iter().map(|x| *x + a::id() as u8)
+}
+"#;
+        let locals = ["param", "closure", "reference", "tuple", "called"];
+        let old = [
+            ("src/lib.rs", root),
+            (
+                "src/a.rs",
+                "pub fn id() -> u8 {
+    1
+}
+",
+            ),
+        ];
+        let api = changes(
+            &old,
+            &[(
+                "src/a.rs",
+                "pub fn id() -> u16 {
+    1
+}
+",
+            )],
+        );
+        for name in locals {
+            assert!(!modified(&api, name), "{name}: {api:?}");
+        }
+        // 対照: 関数を名指す呼び出しには届く。
+        assert!(modified(&api, "named"), "{api:?}");
+
+        // 対照: 関数を同じ名前の定数に替えると、パターンの意味を変え得る (定数のパターンになり得る) ので伝える。
+        let api = changes(
+            &old,
+            &[(
+                "src/a.rs",
+                "pub const id: u8 = 1;
+",
+            )],
+        );
+        for name in ["closure", "reference", "tuple", "called"] {
+            assert!(modified(&api, name), "{name}: {api:?}");
         }
     }
 
