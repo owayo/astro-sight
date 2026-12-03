@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use super::lexical_binding::LexicalBinding;
-use super::refs::is_rust_shadowable_value_identifier;
+use super::refs::is_rust_shadowable_value_identifier_under;
 
 const PATTERN_WRAPPERS: &[&str] = &[
     "tuple_pattern",
@@ -31,6 +31,37 @@ const OPAQUE_SCOPES: &[&str] = &[
     "let_condition",
     "let_chain",
 ];
+
+/// 束縛を確かめる識別子の祖先のたどり方。tree-sitter の `Node::parent` は木の根から子を探して下り直すので、
+/// 部分木の全ての識別子を確かめる走査は、持っている祖先の列でたどる (たどる先は同じ)。
+#[derive(Clone, Copy)]
+enum Ancestry<'a, 'tree> {
+    /// `Node::parent` でたどる。
+    Tree,
+    /// `node` の祖先の列 (外側から親まで)。列の外は `Node::parent` でたどる。
+    Path {
+        node: Node<'tree>,
+        ancestors: &'a [Node<'tree>],
+    },
+}
+
+impl<'tree> Ancestry<'_, 'tree> {
+    fn parent(self, child: Node<'tree>) -> Option<Node<'tree>> {
+        if let Self::Path { node, ancestors } = self {
+            let position = if child.id() == node.id() {
+                Some(ancestors.len())
+            } else {
+                ancestors
+                    .iter()
+                    .rposition(|ancestor| ancestor.id() == child.id())
+            };
+            if let Some(position) = position.filter(|&position| position > 0) {
+                return Some(ancestors[position - 1]);
+            }
+        }
+        child.parent()
+    }
+}
 
 #[derive(Default)]
 struct BlockFacts {
@@ -194,6 +225,33 @@ impl RustScopeIndex {
                         if !opaque && names.iter().all(|name| name.is_ascii()) {
                             index.scoped_patterns.insert(node.id(), names);
                         }
+                    }
+                }
+                // let chain (`if let P = v && cond && let Q = w`) の束縛は、鎖の後ろの条件と本体に届く。どの let の
+                // パターンも確かめられるときだけ、鎖が束縛し得る名前の和を持つ。本体の名前が鎖の束縛か
+                // (`has_lexical_name`) と、鎖のどの let も束縛しない名前を鎖の値と式から外側へ解決するとき
+                // (`resolve_inner`) に使う。
+                "let_chain" => {
+                    let mut names = HashSet::new();
+                    let mut known = true;
+                    let mut children = node.walk();
+                    for condition in node
+                        .named_children(&mut children)
+                        .filter(|child| child.kind() == "let_condition")
+                    {
+                        let Some(pattern) = condition.child_by_field_name("pattern") else {
+                            known = false;
+                            break;
+                        };
+                        let (bound, opaque) = subtree_names(pattern, source);
+                        if opaque || !bound.iter().all(|name| name.is_ascii()) {
+                            known = false;
+                            break;
+                        }
+                        names.extend(bound);
+                    }
+                    if known {
+                        index.scoped_patterns.insert(node.id(), names);
                     }
                 }
                 "assignment_expression" => {
@@ -527,15 +585,35 @@ impl RustScopeIndex {
     }
 
     pub(crate) fn resolve(&self, node: Node<'_>, source: &[u8]) -> LexicalBinding {
-        self.resolve_inner(node, source, false)
+        self.resolve_inner(node, source, false, Ancestry::Tree)
     }
 
     pub(crate) fn impact_binding(&self, node: Node<'_>, source: &[u8]) -> LexicalBinding {
-        let binding = self.resolve(node, source);
+        self.impact_binding_in(node, source, Ancestry::Tree)
+    }
+
+    /// [`Self::impact_binding`] の、走査中の祖先の列 `ancestors` (外側から `node` の親まで) を持つ呼び出し元の形。
+    /// `Node::parent` は木の根から下り直すので、部分木の全ての識別子を確かめるときは列でたどる (結果は同じ)。
+    pub(crate) fn impact_binding_along<'tree>(
+        &self,
+        node: Node<'tree>,
+        ancestors: &[Node<'tree>],
+        source: &[u8],
+    ) -> LexicalBinding {
+        self.impact_binding_in(node, source, Ancestry::Path { node, ancestors })
+    }
+
+    fn impact_binding_in<'tree>(
+        &self,
+        node: Node<'tree>,
+        source: &[u8],
+        ancestry: Ancestry<'_, 'tree>,
+    ) -> LexicalBinding {
+        let binding = self.resolve_inner(node, source, false, ancestry);
         if binding == LexicalBinding::RustValueBinding {
             return binding;
         }
-        let scoped = self.resolve_inner(node, source, true);
+        let scoped = self.resolve_inner(node, source, true, ancestry);
         match scoped {
             LexicalBinding::RustValueBinding => LexicalBinding::RustScopedValue,
             LexicalBinding::RustCapturedClosure | LexicalBinding::RustReboundParameter => scoped,
@@ -543,7 +621,41 @@ impl RustScopeIndex {
         }
     }
 
-    fn resolve_inner(&self, node: Node<'_>, source: &[u8], scoped: bool) -> LexicalBinding {
+    /// 部分木 `root` で、[`Self::impact_binding`] が値の束縛と証明し得る名前 (正規化した名前)。証明の元は、
+    /// 関数の引数、ブロックの `let` と入れ子の fn、確かめられたクロージャの引数だけ (パターンの位置もこの
+    /// どれかの束縛) で、出現から内側の関数までの祖先は `root` の中にある。ほかの名前の出現は、確かめるまでも
+    /// なく値の束縛にならない。
+    pub(crate) fn provable_names(&self, root: Node<'_>) -> HashSet<&str> {
+        use super::tree_walk::{Children, Walk, walk_preorder};
+        use std::ops::ControlFlow;
+
+        let mut names = HashSet::new();
+        let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, _| {
+            let id = node.id();
+            if let Some(facts) = self.blocks.get(&id) {
+                names.extend(facts.lets.keys().map(String::as_str));
+                names.extend(facts.functions.iter().map(String::as_str));
+            }
+            if let Some(parameters) = self.parameters.get(&id) {
+                names.extend(parameters.iter().map(String::as_str));
+            }
+            if node.kind() == "closure_expression"
+                && let Some(patterns) = self.scoped_patterns.get(&id)
+            {
+                names.extend(patterns.iter().map(String::as_str));
+            }
+            ControlFlow::Continue(Walk::Descend)
+        });
+        names
+    }
+
+    fn resolve_inner<'tree>(
+        &self,
+        node: Node<'tree>,
+        source: &[u8],
+        scoped: bool,
+        ancestry: Ancestry<'_, 'tree>,
+    ) -> LexicalBinding {
         let mut rebound_parameter = scoped && self.rebound_parameters.contains(&node.id());
         if self.unknown_positions.contains(&node.id()) && !rebound_parameter {
             return LexicalBinding::Unknown;
@@ -551,11 +663,12 @@ impl RustScopeIndex {
         let pattern_position = rebound_parameter
             || self.pattern_positions.contains(&node.id())
             || (scoped && self.closure_patterns.contains(&node.id()));
-        if !pattern_position && !is_rust_shadowable_value_identifier(node) {
+        let node_parent = ancestry.parent(node);
+        if !pattern_position && !is_rust_shadowable_value_identifier_under(node, node_parent) {
             return LexicalBinding::Unknown;
         }
         let typed_let_pattern = pattern_position
-            && node.parent().is_some_and(|statement| {
+            && node_parent.is_some_and(|statement| {
                 statement.kind() == "let_declaration"
                     && statement.child_by_field_name("type").is_some()
                     && statement.child_by_field_name("pattern") == Some(node)
@@ -565,14 +678,13 @@ impl RustScopeIndex {
         };
         let normalized = binding_name(name);
         let name = normalized.as_ref();
-        let parent = node.parent();
         let direct_call =
-            scoped && parent.is_some_and(|p| p.child_by_field_name("function") == Some(node));
+            scoped && node_parent.is_some_and(|p| p.child_by_field_name("function") == Some(node));
         let mut immutable_closure = false;
-        let closure_data = parent.is_some_and(|parent| match parent.kind() {
+        let closure_data = node_parent.is_some_and(|parent| match parent.kind() {
             "field_expression" => {
                 parent.child_by_field_name("value") == Some(node)
-                    && parent.parent().is_some_and(|call| {
+                    && ancestry.parent(parent).is_some_and(|call| {
                         call.kind() == "call_expression"
                             && call.child_by_field_name("function") == Some(parent)
                     })
@@ -588,12 +700,13 @@ impl RustScopeIndex {
                     .get(&scope.id())
                     .is_some_and(|names| !names.contains(name))
         };
-        let macro_argument = is_lone_expression_macro_argument(node, source);
+        let macro_argument = is_lone_expression_macro_argument(node, source, ancestry);
         let mut requires_macro_validation = macro_argument;
         let mut proven = pattern_position;
         let mut child = node;
-        while let Some(parent) = child.parent() {
-            // match の値には arm の束縛が届かない。for の本体は同名の束縛が無い場合だけ通す。
+        while let Some(parent) = ancestry.parent(child) {
+            // match の値には arm の束縛が届かない。for の本体は同名の束縛が無い場合だけ通す。let chain は、
+            // 字句スコープで確かめるとき、鎖のどの let も束縛しない名前だけ通す。
             let opaque_scope = OPAQUE_SCOPES.contains(&parent.kind())
                 && !(parent.kind() == "match_expression" && field_contains(parent, "value", node))
                 && !(parent.kind() == "match_expression" && scoped)
@@ -603,6 +716,7 @@ impl RustScopeIndex {
                 && !(parent.kind() == "let_condition"
                     && scoped
                     && field_contains(parent, "value", node))
+                && !(parent.kind() == "let_chain" && unbound(parent))
                 && !(parent.kind() == "for_expression"
                     && name.is_ascii()
                     && field_contains(parent, "body", node)
@@ -625,9 +739,7 @@ impl RustScopeIndex {
                 || field_contains(parent, "return_type", node)
                 || (parent.kind() == "token_tree"
                     && !(macro_argument
-                        && node
-                            .parent()
-                            .is_some_and(|direct| direct.id() == parent.id())))
+                        && node_parent.is_some_and(|direct| direct.id() == parent.id())))
             {
                 return LexicalBinding::Unknown;
             }
@@ -799,15 +911,22 @@ fn is_value_expression_macro_invocation(node: Node<'_>, source: &[u8]) -> bool {
 
 /// 全引数が単独の識別子かリテラルの場合だけ扱う。型引数・パターン・名前付き引数を
 /// token tree のカンマだけで式と誤認しない。入れ子や呼び出しは従来の候補へ残す。
-fn is_lone_expression_macro_argument(node: Node<'_>, source: &[u8]) -> bool {
+fn is_lone_expression_macro_argument<'tree>(
+    node: Node<'tree>,
+    source: &[u8],
+    ancestry: Ancestry<'_, 'tree>,
+) -> bool {
     if node.kind() != "identifier" {
         return false;
     }
-    let Some(tokens) = node.parent().filter(|parent| parent.kind() == "token_tree") else {
+    let Some(tokens) = ancestry
+        .parent(node)
+        .filter(|parent| parent.kind() == "token_tree")
+    else {
         return false;
     };
-    let Some(invocation) = tokens
-        .parent()
+    let Some(invocation) = ancestry
+        .parent(tokens)
         .filter(|parent| parent.kind() == "macro_invocation")
     else {
         return false;
@@ -1114,6 +1233,52 @@ mod tests {
             "fn f(comments: fn()) { match value { Some(other) => comments(), _ => {} } }",
         ] {
             assert_eq!(resolve_last(source), LexicalBinding::Unknown, "{source}");
+        }
+    }
+
+    /// let chain の値・式・本体の名前は、鎖のどの let も束縛しなければ、字句スコープで外側の束縛に解決する。
+    /// 鎖が束縛する名前と、確かめられないパターンを含む鎖は証明しない (Issue #682)。
+    #[test]
+    fn rust_scope_resolves_let_chain_values_without_entering_chain_bindings() {
+        let resolve = |source: &str| {
+            let tree = parser::parse_source(source.as_bytes(), LangId::Rust).unwrap();
+            assert!(!tree.root_node().has_error(), "{source}");
+            let start = source.rfind("comments").unwrap();
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(start, start + "comments".len())
+                .unwrap();
+            let index = RustScopeIndex::build(node, source.as_bytes()).unwrap();
+            (
+                index.resolve(node, source.as_bytes()),
+                index.impact_binding(node, source.as_bytes()),
+            )
+        };
+        for source in [
+            "fn f(value: Option<u8>) { let comments = value; if let Some(x) = comments && x > 0 {} }",
+            "fn f(value: Option<u8>, ready: bool) { let comments = value; if ready && let Some(x) = comments {} }",
+            "fn f(value: Option<u8>) { let comments = 1; if let Some(x) = value && x > comments {} }",
+            "fn f(value: Option<u8>) { let comments = 1; if let Some(x) = value && x > 0 { consume(comments); } }",
+            "fn f() { let comments = 1; while let Some(x) = next() && x < comments {} }",
+        ] {
+            assert_eq!(
+                resolve(source),
+                (LexicalBinding::Unknown, LexicalBinding::RustScopedValue),
+                "{source}"
+            );
+        }
+        for source in [
+            "fn f(value: Option<u8>) { let comments = 1; if let Some(comments) = value && comments > 0 {} }",
+            "fn f(value: Option<u8>) { let comments = 1; if let Some(comments) = value && ready { consume(comments); } }",
+            "fn f(value: Option<u8>) { let comments = 1; if ready && let Some(x) = value && let Some(comments) = x.next() && comments > 0 {} }",
+            "fn f(value: Option<u8>) { let comments = 1; if let bind!() = value && ready { consume(comments); } }",
+            "fn f(value: Option<u8>) { if let Some(x) = value && x > comments {} }",
+        ] {
+            assert_eq!(
+                resolve(source),
+                (LexicalBinding::Unknown, LexicalBinding::Unknown),
+                "{source}"
+            );
         }
     }
 

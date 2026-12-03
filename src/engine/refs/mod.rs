@@ -27,7 +27,8 @@ use crate::models::skip::SkippedFiles;
 use crate::models::truncation::TruncationInfo;
 
 pub(crate) use definition::rust::{
-    is_rust_shadowable_value_identifier, is_rust_struct_field_non_callable,
+    is_rust_shadowable_value_identifier, is_rust_shadowable_value_identifier_under,
+    is_rust_struct_field_non_callable,
 };
 pub(crate) use definition::rust_format::{
     decode_escapes as decode_rust_string_escapes, is_capture_format_macro,

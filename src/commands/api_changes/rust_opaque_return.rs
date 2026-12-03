@@ -40,7 +40,79 @@ const GLOB_SCOPE: &str = "@glob:";
 const ANY_GLOB_SCOPE: &str = "@glob-any";
 
 type Key = (String, [u8; 32], String, String);
-type ChangedNames = BTreeMap<String, Vec<Vec<AvailabilityAttr>>>;
+/// 変化した名前と、その変化の有る条件ごとの分岐。
+type ChangedNames = BTreeMap<String, Vec<Branch>>;
+
+/// 名前の変化の 1 つの分岐 (有る条件と、変化の元の種類)。
+#[derive(Clone)]
+struct Branch {
+    conditions: Vec<AvailabilityAttr>,
+    /// 変化が局所の値の束縛 ([`Declaration::local_names`]) を経ずに済むと言える範囲 (Issue #682)。
+    functions: Functions,
+}
+
+/// 関数の宣言だけからの変化が、局所の値の束縛を経ずに済むと言える範囲 (Issue #682)。局所の値の束縛は関数を
+/// 指さないので、関数の中身の変化はその名前を経て届かない。ただし識別子のパターンは、同じ名前の定数・unit の
+/// 構造体・unit のバリアントに解決すると束縛にならない。そのため、名前を名指せる関数の追加・削除・可視性の変更は、
+/// パターンの意味を変え得る (glob の定数や prelude の `None` を隠す・現す)。ほかの種類の変化 (定数・型・取り込み・
+/// 印) は、パターンの定数としても届き得る。
+#[derive(Clone, PartialEq, Eq)]
+enum Functions {
+    /// 関数の宣言だけからの変化と言えない。
+    No,
+    /// 既にある関数の中身 (本体・シグネチャ) と、関連関数だけの変化。どの module の名前の解決も変えない。
+    Contents,
+    /// 非公開の関数の追加・削除を含む変化。関数を置いた module (この集合) と子孫の外では、名前の解決を変えない。
+    Hidden(BTreeSet<Vec<String>>),
+}
+
+impl Functions {
+    /// 2 つの元からの変化を合わせる (どちらの元についても言える範囲だけを残す)。
+    fn merge(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::No, _) | (_, Self::No) => Self::No,
+            (Self::Contents, Self::Contents) => Self::Contents,
+            (Self::Contents, Self::Hidden(modules)) | (Self::Hidden(modules), Self::Contents) => {
+                Self::Hidden(modules.clone())
+            }
+            (Self::Hidden(left), Self::Hidden(right)) => {
+                Self::Hidden(left.union(right).cloned().collect())
+            }
+        }
+    }
+
+    /// module `module` (crate root からの経路。分からなければ None) の宣言で、局所の値の束縛を経ずに済むか。
+    fn bypasses(&self, module: Option<&[String]>) -> bool {
+        match self {
+            Self::No => false,
+            Self::Contents => true,
+            Self::Hidden(modules) => module
+                .is_some_and(|module| modules.iter().all(|hidden| !module.starts_with(hidden))),
+        }
+    }
+
+    /// 伝播で届いた宣言 `declaration` 自身の変化。届いた宣言のトークンは変わらない (変わった宣言は起点として別に
+    /// 覚える) ので、属性の展開も同じで、関数なら名前の解決を変えない。
+    fn reached(declaration: &Declaration) -> Self {
+        if declaration.function.is_some() {
+            Self::Contents
+        } else {
+            Self::No
+        }
+    }
+}
+
+/// 関数の宣言の置き場と形 (Issue #682)。変化が局所の値の束縛を経ずに済む範囲 ([`Functions`]) を決める。
+struct FunctionPlace {
+    /// 置いた module (crate root からの経路。決まらなければ None)。
+    module: Option<Vec<String>>,
+    /// impl・trait の中の関連関数か (識別子のパターンの名前の解決に現れない)。
+    associated: bool,
+    /// 可視性の修飾 (空白を除いた綴り。無ければ None)。
+    visibility: Option<String>,
+    /// 関数か、囲む impl・trait・module に展開の見えない属性が付く (展開が項目を作り得る)。
+    opaque: bool,
+}
 
 struct Scope {
     depth: usize,
@@ -48,6 +120,8 @@ struct Scope {
     key: blake3::Hash,
     /// impl・trait の見出し (本体を除く) の識別子。囲む関数の依存に入れる (Issue #381)。
     header: BTreeSet<String>,
+    /// 展開の見えない属性が付く (中の項目を書き換え得る。Issue #682)。
+    opaque: bool,
     /// 中の宣言を置く module の範囲の鍵 (ファイルを置いた module ごと。impl・trait は囲む module のもの。版の
     /// lib crate の木をたどれなければ None。Issue #381)。
     modules: Option<Vec<blake3::Hash>>,
@@ -68,13 +142,37 @@ struct Declaration {
     local_implementation: Option<blake3::Hash>,
     name: String,
     bound_names: BTreeSet<String>,
+    /// 宣言が依存する名前。型が本体に依存しない関数の候補 ([`Self::stable`]) は、宣言 (本体を除く) の分だけを
+    /// 持ち、本体の分は [`Self::body_references`] に分ける (Issue #682)。
     references: BTreeSet<String>,
+    /// 型が本体に依存しない関数の候補の、本体だけが参照する名前 (Issue #682)。候補として扱えない版の組では
+    /// [`Self::references`] とともに依存に入れる。
+    body_references: BTreeSet<String>,
+    /// 全ての出現が局所の値の束縛に解決する名前 ([`local_names`]。Issue #682)。囲む impl・trait の見出し
+    /// (const generics の式など) に現れる名前は除く。見出しの名前の変化は、束縛を経ずに見出しの型を変え得る。
+    local_names: BTreeSet<String>,
     conditions: Vec<AvailabilityAttr>,
     public: Option<PublicFunction>,
     /// 可視性の修飾の無い glob を含む use 宣言の、置いた module の経路 (位置が分かるとき。Issue #381)。
     glob_scope: Option<Vec<String>>,
     /// `mod` の宣言か (範囲の glob で意味の変わる項目には数えない。Issue #381)。
     module: bool,
+    /// 関数の宣言の置き場と形 (関数でなければ None。変化を関数だけからの変化として伝える。Issue #682)。
+    function: Option<FunctionPlace>,
+    /// 型が本体に依存しない関数の候補 ([`stable_function`])。旧新の版の条件は [`Dependents::stable`] で
+    /// 確かめる (Issue #682)。
+    stable: Option<Stable>,
+}
+
+/// 型が本体に依存しない関数の候補 (Issue #682)。async でも const でもなく、戻り値に不透明な型を含まない
+/// 自由関数の型は宣言だけで決まる。本体に外へ効き得る構成 (入れ子の impl・module・`macro_rules!`、マクロの
+/// 呼び出し、展開の見えない属性) が無く、関数と置いた module に属性マクロが付いていなければ、本体の変更も本体が
+/// 参照する名前の変化も、ほかの宣言の型や漏れる auto trait を変えない。
+struct Stable {
+    /// 置いた module の、crate root からの経路 (属性マクロと文字列のパスでの取り込みを確かめる)。
+    module: Vec<String>,
+    /// 本体を除いた宣言 (付いた属性も) の指紋。
+    header: blake3::Hash,
 }
 
 /// 宣言を経ずに外へ効き得る構成 (Issue #381)。trait の impl (対象の型の auto trait と trait の解決)、
@@ -114,9 +212,11 @@ struct Snapshot {
     scope_children: BTreeMap<String, BTreeSet<String>>,
     /// module の置き場を確かめきれなかったとき、名前だけの依存に戻す自由関数。
     local_functions: BTreeMap<(String, Vec<String>), BTreeMap<String, String>>,
-    /// プリミティブ型を返す通常の自由関数の位置と、本体を除いた宣言の指紋。
-    scalar_headers: BTreeMap<Key, (Vec<String>, blake3::Hash)>,
     clap_help: BTreeMap<Key, (Vec<String>, blake3::Hash)>,
+    /// lib crate に、`impl Trait` を値に持つ型別名・関連型 (TAIT・ATPIT) を書いている (Issue #682)。隠れた型を
+    /// 決める関数は今の rustc では `#[define_opaque]` が要る (展開の見えない属性で候補から外れる) が、属性の
+    /// 要らなかった版の toolchain も考え、書いてあれば型が本体に依存しない関数として扱わない。
+    opaque_aliases: bool,
 }
 
 /// 版での、ファイルの置き場とテストの module の判定。
@@ -970,32 +1070,132 @@ fn opaque_function(node: tree_sitter::Node<'_>) -> bool {
             })
 }
 
-/// 通常の関数が返す値の変化は、その値の型や呼び出し側の auto trait を変えない。
-/// const・async・型別名・マクロ展開・本体の外でも効く impl などは従来どおり伝播させる。
-fn scalar_function_header(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<blake3::Hash> {
-    if node.child_by_field_name("return_type")?.kind() != "primitive_type"
-        || any_node(node, Children::Named, |child| {
-            matches!(
-                child.kind(),
-                "function_modifiers"
-                    | "impl_item"
-                    | "mod_item"
-                    | "foreign_mod_item"
-                    | "attribute_item"
-                    | "inner_attribute_item"
-                    | "macro_definition"
-                    | "macro_invocation"
-            )
+/// 関数 `node` の型が本体に依存しない形なら、本体を除いた宣言 (付いた属性も) の指紋 (Issue #682)。戻り値の型が
+/// 不透明な型やマクロを含む、`unsafe`・`extern` 以外の修飾子 (`const`・`async`・`default` など) が付く、本体に
+/// 外へ効き得る構成 ([`stable_body`]) があるときは None。
+fn stable_function(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<blake3::Hash> {
+    if node.kind() != "function_item"
+        || node.child_by_field_name("return_type").is_some_and(|ty| {
+            any_node(ty, Children::Named, |child| {
+                matches!(child.kind(), "abstract_type" | "macro_invocation")
+            })
         })
     {
         return None;
     }
-    Some(item_fingerprint(
-        node,
-        source,
-        None,
-        node.child_by_field_name("body"),
-    ))
+    let mut cursor = node.walk();
+    let modifiers = node
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "function_modifiers");
+    if modifiers.is_some_and(|modifiers| {
+        let mut cursor = modifiers.walk();
+        modifiers
+            .children(&mut cursor)
+            .any(|modifier| !matches!(modifier.kind(), "unsafe" | "extern_modifier"))
+    }) {
+        return None;
+    }
+    let body = node.child_by_field_name("body")?;
+    stable_body(body, source).then(|| item_fingerprint(node, source, None, Some(body)))
+}
+
+/// 関数の本体 `body` に、外へ効き得る構成が無いか (Issue #682): 入れ子の impl (本体の外の型にも効く)・module・
+/// trait・extern ブロック・`macro_rules!`・extern crate、マクロの呼び出し (式の位置でも引数のブロックに impl を
+/// 作り得る。std のマクロを名指しても、同名のマクロや展開の見えない属性が作る束縛を除き切れない)、展開の見えない
+/// 属性。
+fn stable_body(body: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    walk_preorder(body, Children::Named, |node, _| {
+        let stable = match node.kind() {
+            "impl_item"
+            | "mod_item"
+            | "trait_item"
+            | "foreign_mod_item"
+            | "macro_definition"
+            | "macro_invocation"
+            | "extern_crate_declaration" => false,
+            "attribute_item" | "inner_attribute_item" => {
+                super::rust_declarations::transparent_attribute(node, source)
+            }
+            _ => true,
+        };
+        if stable {
+            ControlFlow::Continue(Walk::Descend)
+        } else {
+            ControlFlow::Break(())
+        }
+    })
+    .is_continue()
+}
+
+/// ファイルの局所の束縛の索引と、展開の見えない属性が書き換え得る範囲 (Issue #682。[`local_names`] で使う)。
+struct FileBindings {
+    index: crate::engine::rust_scope::RustScopeIndex,
+    opaque: crate::engine::impact::OpaqueAttributeScopes,
+}
+
+impl FileBindings {
+    /// 構文木 `root` のファイルの分を作る (束縛の索引を作れない解析エラーのファイルでは None)。
+    fn build(root: tree_sitter::Node<'_>, source: &[u8]) -> Option<Self> {
+        Some(Self {
+            index: crate::engine::rust_scope::RustScopeIndex::build(root, source)?,
+            opaque: crate::engine::impact::OpaqueAttributeScopes::build(root, source),
+        })
+    }
+}
+
+/// 関数 `node` の中で、全ての出現が局所の値の束縛 (引数・`let`・パターンと、その束縛を読む位置。クロージャが
+/// 捕捉して読む位置と、let chain の中を含む `if let` の値も) に解決する名前 (Issue #682)。関数の名前は値の束縛のパターンにならず、
+/// 束縛の後の出現は束縛を指すので、関数だけからの変化はこの名前を経て届かない。束縛の証明は impact と同じ
+/// 規則 (`RustScopeIndex::impact_binding` の値の束縛と、字句スコープで確かめた束縛) に寄せ、展開の見えない
+/// 属性が書き換え得る範囲の出現はどちらでも証明しない。束縛を証明できない出現 (マクロの引数の中、右辺に同名を
+/// 含む `let`、`for` や `match` の腕のパターン、同名の use や文マクロが束縛を隠し得るブロックの中など) が 1 つ
+/// でもある名前は入れない。`bindings` はファイルの分 (作れなければ None で、空を返す)。
+fn local_names(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    bindings: Option<&FileBindings>,
+) -> BTreeSet<String> {
+    use crate::engine::lexical_binding::LexicalBinding;
+
+    let Some(bindings) = bindings else {
+        return BTreeSet::new();
+    };
+    // 束縛として証明し得ない名前の出現は、確かめずに局所でないとする (結果は確かめた場合と同じ)。
+    let provable = bindings.index.provable_names(node);
+    let mut names: BTreeMap<String, bool> = BTreeMap::new();
+    // 走査中の祖先 (関数から親まで)。識別子ごとに木の根から祖先をたどり直さない。
+    let mut ancestors: Vec<tree_sitter::Node<'_>> = Vec::new();
+    let _: ControlFlow<()> = walk_preorder(node, Children::Named, |node, depth| {
+        ancestors.truncate(depth);
+        if matches!(
+            node.kind(),
+            "identifier" | "type_identifier" | "field_identifier"
+        ) && let Ok(name) = node.utf8_text(source)
+        {
+            let name = crate::language::normalize_identifier(crate::language::LangId::Rust, name);
+            let local = node.kind() == "identifier"
+                && provable.contains(name.as_ref())
+                && matches!(
+                    bindings
+                        .index
+                        .impact_binding_along(node, &ancestors, source),
+                    LexicalBinding::RustValueBinding | LexicalBinding::RustScopedValue
+                )
+                && !bindings.opaque.contains(node);
+            match names.get_mut(name.as_ref()) {
+                Some(known) => *known &= local,
+                None => {
+                    names.insert(name.into_owned(), local);
+                }
+            }
+        }
+        ancestors.push(node);
+        ControlFlow::Continue(Walk::Descend)
+    });
+    names
+        .into_iter()
+        .filter_map(|(name, local)| local.then_some(name))
+        .collect()
 }
 
 impl Snapshot {
@@ -1007,7 +1207,6 @@ impl Snapshot {
         source: &[u8],
         strip: &ts_strip_internal::StripInternal,
         file: &FilePlacement<'_, '_, '_>,
-        source_changed: bool,
     ) -> Option<()> {
         // ファイルを置いた module がテストの module なら、中の宣言を比べない。
         if file.excludes(&[]) {
@@ -1038,6 +1237,8 @@ impl Snapshot {
         });
         // 外側の属性は、付く項目を訪れたときに項目とまとめて読む (属性ごとに兄弟をたどり直さない。Issue #381)。
         let mut attributes = AttributeRun::default();
+        // 局所の値の束縛の索引 (関数の宣言があるときに、ファイルにつき 1 度だけ作る。Issue #682)。
+        let mut bindings: Option<Option<FileBindings>> = None;
         let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, depth| {
             while scopes.last().is_some_and(|scope| scope.depth >= depth) {
                 scopes.pop();
@@ -1057,6 +1258,7 @@ impl Snapshot {
             if matches!(kind, "attribute_item" | "line_comment" | "block_comment") {
                 return ControlFlow::Continue(Walk::Skip);
             }
+            let macro_attributes = opaque_attributes(&preceding, source);
             // 置いた位置の範囲の鍵 (`mod` の宣言も、名前を束縛する親の module のもの)。
             let keys = scopes
                 .last()
@@ -1100,6 +1302,7 @@ impl Snapshot {
                         name,
                         key: hash.finalize(),
                         header,
+                        opaque: !macro_attributes.is_empty(),
                         modules,
                     });
                 }
@@ -1116,7 +1319,6 @@ impl Snapshot {
             {
                 return ControlFlow::Continue(Walk::Skip);
             }
-            let macro_attributes = opaque_attributes(&preceding, source);
             let shape = construct(node, source, false);
             if shape == Construct::Inert {
                 return ControlFlow::Continue(Walk::Skip);
@@ -1156,6 +1358,7 @@ impl Snapshot {
                 ))
                 .map(|(enclosing, own)| enclosing.iter().cloned().chain(own).collect::<Vec<_>>());
             let unconditional = conditions.as_deref() == Some(&[]);
+            let known_conditions = conditions.is_some();
             let available = conditions.clone().unwrap_or_default();
             let satisfiable = !super::rust_availability::unsatisfiable(&available);
             // 展開の見えない属性は、付いた項目とまとめて 1 つの構成として、参照する名前と置いた位置の印と有る条件
@@ -1320,6 +1523,42 @@ impl Snapshot {
                     }
                 }
             }
+            // 型が本体に依存しない関数の候補 (Issue #682): 属性マクロの付かない自由関数 (囲むのは module だけ) で、
+            // 置いた module が 1 つに決まり、有る条件が分かるもの。宣言の分の参照 (シグネチャの型と取り込みと位置の
+            // 印) と本体の分を分けて持つ (関数自身の名前は本体の分に入る)。
+            let stable = (kind == "function_item"
+                && macro_attributes.is_empty()
+                && known_conditions
+                && scopes
+                    .iter()
+                    .all(|scope| scope.name.starts_with("mod_item:")))
+            .then(|| {
+                Some(Stable {
+                    module: file.scope_module(&inline_modules(&scopes))?,
+                    header: stable_function(node, source)?,
+                })
+            })
+            .flatten();
+            let mut body_references = BTreeSet::new();
+            if stable.is_some() {
+                let mut header = signature_identifiers(node, source);
+                header.insert(imports.clone());
+                header.extend(markers.iter().cloned());
+                body_references = references.difference(&header).cloned().collect();
+                references = header;
+            }
+            // 関数は、局所の値の束縛だけに解決する名前を覚える (Issue #682)。候補の関数も、旧新の版の条件で候補として
+            // 扱えないときは本体の参照を依存に入れるので、同じく覚える。
+            let locals = if kind == "function_item" {
+                let bindings = bindings.get_or_insert_with(|| FileBindings::build(root, source));
+                let mut locals = local_names(node, source, bindings.as_ref());
+                // 囲む impl・trait の見出しの名前は、見出し (const generics の式も含む) からも依存に入るので、
+                // 関数の中で局所の束縛だけに解決しても局所にしない。
+                locals.retain(|name| scopes.iter().all(|scope| !scope.header.contains(name)));
+                locals
+            } else {
+                BTreeSet::new()
+            };
             let (mut bound_names, glob_scope) = if kind == "use_declaration" {
                 import_bound_names(
                     node,
@@ -1376,16 +1615,14 @@ impl Snapshot {
                 kind.to_owned(),
                 name.clone(),
             );
-            if source_changed
-                && kind == "function_item"
-                && macro_attributes.is_empty()
-                && scopes
-                    .last()
-                    .is_none_or(|scope| scope.name.starts_with("mod_item:"))
-                && let Some(module) = file.scope_module(&inline_modules(&scopes))
-                && let Some(header) = scalar_function_header(node, source)
+            // 型別名・関連型の値の `impl Trait` (TAIT・ATPIT) は、関数の本体が隠れた型を決め得る (Issue #682)。
+            if kind == "type_item"
+                && file.in_library()
+                && node.child_by_field_name("type").is_some_and(|ty| {
+                    any_node(ty, Children::Named, |node| node.kind() == "abstract_type")
+                })
             {
-                self.scalar_headers.insert(key.clone(), (module, header));
+                self.opaque_aliases = true;
             }
             if kind == "struct_item"
                 && unconditional
@@ -1412,10 +1649,27 @@ impl Snapshot {
                 name,
                 bound_names,
                 references,
+                body_references,
+                local_names: locals,
                 conditions: available,
                 public,
                 glob_scope,
                 module: kind == "mod_item",
+                function: (kind == "function_item").then(|| FunctionPlace {
+                    module: file.scope_module(&inline_modules(&scopes)),
+                    associated: scopes
+                        .last()
+                        .is_some_and(|scope| !scope.name.starts_with("mod_item:")),
+                    visibility: {
+                        let mut cursor = node.walk();
+                        node.named_children(&mut cursor)
+                            .find(|child| child.kind() == "visibility_modifier")
+                            .and_then(|visibility| visibility.utf8_text(source).ok())
+                            .map(|visibility| visibility.split_whitespace().collect())
+                    },
+                    opaque: !macro_attributes.is_empty() || scopes.iter().any(|scope| scope.opaque),
+                }),
+                stable,
             });
             ControlFlow::Continue(if matches!(kind, "mod_item" | "trait_item") {
                 Walk::Descend
@@ -1449,20 +1703,27 @@ impl Snapshot {
     /// 項目が無ければ観測できるものが無い (展開が crate のソースファイルを読んで範囲の中身を別の場所に作ることは、
     /// `include!` の名前と、1 つの文字列リテラルで書いたパス ([`record_includes`]) でだけ数える)。
     fn transmits(&self, glob: &ChangedNames, items: &ChangedNames) -> bool {
+        // 構成のトークンは束縛を証明しないので、局所の値の束縛だけの名前は無い。
+        let locals = BTreeSet::new();
         self.transmitters.iter().any(|transmitter| {
-            affected(&transmitter.references, &transmitter.conditions, glob)
-                || (transmitter.opaque
-                    && items.values().any(|branches| {
-                        branches.iter().any(|branch| {
-                            let combined: Vec<_> = transmitter
-                                .conditions
-                                .iter()
-                                .chain(branch)
-                                .cloned()
-                                .collect();
-                            !super::rust_availability::unsatisfiable(&combined)
-                        })
-                    }))
+            affected(
+                &transmitter.references,
+                &locals,
+                None,
+                &transmitter.conditions,
+                glob,
+            ) || (transmitter.opaque
+                && items.values().any(|branches| {
+                    branches.iter().any(|branch| {
+                        let combined: Vec<_> = transmitter
+                            .conditions
+                            .iter()
+                            .chain(&branch.conditions)
+                            .cloned()
+                            .collect();
+                        !super::rust_availability::unsatisfiable(&combined)
+                    })
+                }))
         })
     }
 
@@ -1560,37 +1821,71 @@ fn confine(old: &mut Snapshot, new: &mut Snapshot, library: Option<&LibraryVersi
     }
 }
 
-fn remember(changes: &mut ChangedNames, name: &str, conditions: &[AvailabilityAttr]) -> bool {
-    let branches = changes.entry(name.to_owned()).or_default();
-    if branches.iter().any(|known| known == conditions) {
-        return false;
-    }
-    branches.push(conditions.to_vec());
-    true
-}
-
-fn remember_declaration(
+/// 名前 `name` の、有る条件 `conditions` での変化 (元の種類 `functions`) を覚える。伝え直す分岐を返す: 新しい
+/// 分岐か、分岐の局所の束縛を経ずに済む範囲が狭まったとき (届かなかった宣言にも伝え直す。Issue #682)。
+fn remember(
     changes: &mut ChangedNames,
-    pending: &mut VecDeque<(String, Vec<AvailabilityAttr>)>,
-    declaration: &Declaration,
-) {
-    for name in std::iter::once(&declaration.name).chain(&declaration.bound_names) {
-        if remember(changes, name, &declaration.conditions) {
-            pending.push_back((name.clone(), declaration.conditions.clone()));
+    name: &str,
+    conditions: &[AvailabilityAttr],
+    functions: &Functions,
+) -> Option<Branch> {
+    let branches = changes.entry(name.to_owned()).or_default();
+    match branches
+        .iter_mut()
+        .find(|known| known.conditions == conditions)
+    {
+        Some(known) => {
+            let merged = known.functions.merge(functions);
+            (merged != known.functions).then(|| {
+                known.functions = merged;
+                known.clone()
+            })
+        }
+        None => {
+            let branch = Branch {
+                conditions: conditions.to_vec(),
+                functions: functions.clone(),
+            };
+            branches.push(branch.clone());
+            Some(branch)
         }
     }
 }
 
+/// 宣言 `declaration` の名前と束縛名を、元の種類 `functions` の変化として覚えて伝える。
+fn remember_declaration(
+    changes: &mut ChangedNames,
+    pending: &mut VecDeque<(String, Branch)>,
+    declaration: &Declaration,
+    functions: &Functions,
+) {
+    for name in std::iter::once(&declaration.name).chain(&declaration.bound_names) {
+        if let Some(branch) = remember(changes, name, &declaration.conditions, functions) {
+            pending.push_back((name.clone(), branch));
+        }
+    }
+}
+
+/// 名前 `references` のどれかが、有る条件 `conditions` と両立する分岐で変化したか。全ての出現が局所の値の束縛に
+/// 解決する名前 `local_names` は、module `module` の宣言で局所の束縛を経ずに済む変化を受けない (Issue #682)。
 fn affected(
     references: &BTreeSet<String>,
+    local_names: &BTreeSet<String>,
+    module: Option<&[String]>,
     conditions: &[AvailabilityAttr],
     changes: &ChangedNames,
 ) -> bool {
     references.iter().any(|name| {
         changes.get(name).is_some_and(|branches| {
+            let local = local_names.contains(name);
             branches.iter().any(|branch| {
-                let combined: Vec<_> = conditions.iter().chain(branch).cloned().collect();
-                !super::rust_availability::unsatisfiable(&combined)
+                let combined: Vec<_> = conditions
+                    .iter()
+                    .chain(&branch.conditions)
+                    .cloned()
+                    .collect();
+                !(local && branch.functions.bypasses(module))
+                    && !super::rust_availability::unsatisfiable(&combined)
             })
         })
     })
@@ -1603,31 +1898,102 @@ struct Dependents<'s> {
     /// module の範囲の印 → 子の module の範囲の印 (Issue #381)。宣言は自分の module の範囲の印だけを参照するので、
     /// 範囲の印の変化を子孫の範囲の印へ伝える。
     scope_children: BTreeMap<&'s str, BTreeSet<&'s str>>,
+    /// 旧新の版。
+    snapshots: [&'s Snapshot; 2],
+}
+
+impl Dependents<'_> {
+    /// ファイル `path` の宣言 `declaration` を型が本体に依存しない関数として扱えるなら、その候補 (Issue #682)。
+    /// 旧新のどちらの版の lib crate にも `impl Trait` の型別名・関連型を書いておらず、置いた module と祖先に
+    /// 属性マクロが付かず、ファイルを文字列のパスで読み得ない ([`Snapshot::confines`]) ときだけ扱う。
+    fn stable<'d>(&self, path: &str, declaration: &'d Declaration) -> Option<&'d Stable> {
+        declaration.stable.as_ref().filter(|stable| {
+            self.snapshots
+                .iter()
+                .all(|snapshot| !snapshot.opaque_aliases && snapshot.confines(path, &stable.module))
+        })
+    }
+
+    /// ファイル `path` の宣言 `declaration` が、展開で項目を作り得ない関数なら、その置き場 (Issue #682)。関数と
+    /// 囲む impl・trait に展開の見えない属性が付かず、置いた module が決まり、旧新の両方で module と祖先に属性
+    /// マクロが付かず、ファイルを文字列のパスで読み得ない ([`Snapshot::confines`]) ときだけ扱う。
+    fn function<'d>(&self, path: &str, declaration: &'d Declaration) -> Option<&'d FunctionPlace> {
+        declaration.function.as_ref().filter(|place| {
+            !place.opaque
+                && place.module.as_ref().is_some_and(|module| {
+                    self.snapshots
+                        .iter()
+                        .all(|snapshot| snapshot.confines(path, module))
+                })
+        })
+    }
+
+    /// ファイル `path` の変わった宣言 `declaration` の変化が、局所の値の束縛を経ずに済む範囲 (Issue #682)。
+    /// `counterpart` は、同じ鍵の宣言が旧新で 1 つずつのときのもう一方。名前と可視性と有る条件が変わらない関数は
+    /// 中身だけの変化で、関連関数は追加・削除でも名前の解決に現れない。非公開の関数の追加・削除は、置いた module の
+    /// 外では名指せない。ほか (公開の関数の追加・削除・可視性の変更、関数でない宣言) は局所の束縛を経て届き得る。
+    fn functions(
+        &self,
+        path: &str,
+        declaration: &Declaration,
+        counterpart: Option<&Declaration>,
+    ) -> Functions {
+        let Some(place) = self.function(path, declaration) else {
+            return Functions::No;
+        };
+        if place.associated {
+            return Functions::Contents;
+        }
+        let contents = counterpart.is_some_and(|counterpart| {
+            counterpart.conditions == declaration.conditions
+                && self
+                    .function(path, counterpart)
+                    .is_some_and(|other| !other.associated && other.visibility == place.visibility)
+        });
+        match &place.module {
+            _ if contents => Functions::Contents,
+            Some(module) if place.visibility.is_none() => {
+                Functions::Hidden(BTreeSet::from([module.clone()]))
+            }
+            _ => Functions::No,
+        }
+    }
 }
 
 fn dependents<'s>(old: &'s Snapshot, new: &'s Snapshot) -> Dependents<'s> {
-    let mut declarations: BTreeMap<&'s str, Vec<&'s Declaration>> = BTreeMap::new();
-    for declaration in old
-        .declarations
-        .values()
-        .chain(new.declarations.values())
-        .flatten()
-    {
-        for name in &declaration.references {
-            declarations.entry(name).or_default().push(declaration);
+    let mut dependents = Dependents {
+        declarations: BTreeMap::new(),
+        scope_children: BTreeMap::new(),
+        snapshots: [old, new],
+    };
+    for ((path, ..), declarations) in old.declarations.iter().chain(&new.declarations) {
+        for declaration in declarations {
+            // 型が本体に依存しない関数は、宣言の分の参照だけで変化を受ける (Issue #682)。
+            let body = dependents
+                .stable(path, declaration)
+                .is_none()
+                .then_some(&declaration.body_references);
+            for name in declaration
+                .references
+                .iter()
+                .chain(body.into_iter().flatten())
+            {
+                dependents
+                    .declarations
+                    .entry(name)
+                    .or_default()
+                    .push(declaration);
+            }
         }
     }
-    let mut scope_children: BTreeMap<&'s str, BTreeSet<&'s str>> = BTreeMap::new();
     for (parent, children) in old.scope_children.iter().chain(&new.scope_children) {
-        scope_children
+        dependents
+            .scope_children
             .entry(parent)
             .or_default()
             .extend(children.iter().map(String::as_str));
     }
-    Dependents {
-        declarations,
-        scope_children,
-    }
+    dependents
 }
 
 /// 変更名から逆向きに伝播し、逆順の長い依存連鎖でも全宣言を繰り返し走査しない。変化に入れた宣言ごとに
@@ -1635,7 +2001,7 @@ fn dependents<'s>(old: &'s Snapshot, new: &'s Snapshot) -> Dependents<'s> {
 fn propagate(
     dependents: &Dependents<'_>,
     changes: &mut ChangedNames,
-    pending: &mut VecDeque<(String, Vec<AvailabilityAttr>)>,
+    pending: &mut VecDeque<(String, Branch)>,
     mut visit: impl FnMut(&Declaration),
 ) {
     while let Some((name, branch)) = pending.pop_front() {
@@ -1646,21 +2012,37 @@ fn propagate(
             .into_iter()
             .flatten()
         {
-            if remember(changes, child, &branch) {
-                pending.push_back(((*child).to_owned(), branch.clone()));
+            if let Some(branch) = remember(changes, child, &branch.conditions, &branch.functions) {
+                pending.push_back(((*child).to_owned(), branch));
             }
         }
         if let Some(declarations) = dependents.declarations.get(name.as_str()) {
             for declaration in declarations {
+                // 局所の値の束縛だけの名前には、局所の束縛を経ずに済む変化は届かない (Issue #682)。
+                if declaration.local_names.contains(&name)
+                    && branch.functions.bypasses(
+                        declaration
+                            .function
+                            .as_ref()
+                            .and_then(|place| place.module.as_deref()),
+                    )
+                {
+                    continue;
+                }
                 let combined: Vec<_> = declaration
                     .conditions
                     .iter()
-                    .chain(&branch)
+                    .chain(&branch.conditions)
                     .cloned()
                     .collect();
                 if !super::rust_availability::unsatisfiable(&combined) {
                     visit(declaration);
-                    remember_declaration(changes, pending, declaration);
+                    remember_declaration(
+                        changes,
+                        pending,
+                        declaration,
+                        &Functions::reached(declaration),
+                    );
                 }
             }
         }
@@ -1682,8 +2064,8 @@ fn glob_changes(
         .filter(|(name, _)| name.starts_with(GLOB_SCOPE) || name.as_str() == ANY_GLOB_SCOPE)
     {
         for branch in branches {
-            if remember(&mut glob, name, branch) {
-                pending.push_back((name.clone(), branch.clone()));
+            if let Some(branch) = remember(&mut glob, name, &branch.conditions, &branch.functions) {
+                pending.push_back((name.clone(), branch));
             }
         }
     }
@@ -1693,7 +2075,12 @@ fn glob_changes(
         }
         for name in std::iter::once(&declaration.name).chain(&declaration.bound_names) {
             if !name.starts_with('@') {
-                remember(&mut items, name, &declaration.conditions);
+                remember(
+                    &mut items,
+                    name,
+                    &declaration.conditions,
+                    &Functions::reached(declaration),
+                );
             }
         }
     });
@@ -1715,17 +2102,19 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
         .chain(new.declarations.keys())
         .collect();
     for key in keys {
-        if let (Some([before]), Some([after])) = (
-            old.declarations.get(key).map(Vec::as_slice),
-            new.declarations.get(key).map(Vec::as_slice),
-        ) && before.fingerprint != after.fingerprint
+        let olds = old.declarations.get(key).map_or(&[][..], Vec::as_slice);
+        let news = new.declarations.get(key).map_or(&[][..], Vec::as_slice);
+        if let ([before], [after]) = (olds, news)
+            && before.fingerprint != after.fingerprint
             && before.bound_names == after.bound_names
             && before.conditions == after.conditions
         {
-            if let Some(header @ (module, _)) = old.scalar_headers.get(key)
-                && new.scalar_headers.get(key) == Some(header)
-                && old.confines(&key.0, module)
-                && new.confines(&key.0, module)
+            // 型が本体に依存しない関数の本体だけの変更は、ほかの宣言の型を変えない (Issue #682)。
+            if let (Some(previous), Some(current)) = (
+                dependents.stable(&key.0, before),
+                dependents.stable(&key.0, after),
+            ) && previous.header == current.header
+                && previous.module == current.module
             {
                 direct.push(after);
                 continue;
@@ -1735,8 +2124,13 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
             if before.local_implementation.is_some()
                 && before.local_implementation == after.local_implementation
             {
-                if remember(&mut changes, &before.name, &before.conditions) {
-                    pending.push_back((before.name.clone(), before.conditions.clone()));
+                let functions = dependents
+                    .functions(&key.0, before, Some(after))
+                    .merge(&dependents.functions(&key.0, after, Some(before)));
+                if let Some(branch) =
+                    remember(&mut changes, &before.name, &before.conditions, &functions)
+                {
+                    pending.push_back((before.name.clone(), branch));
                 }
                 continue;
             }
@@ -1755,18 +2149,20 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
         let before = fingerprint(old);
         let after = fingerprint(new);
         if before != after {
-            for declaration in old
-                .declarations
-                .get(key)
-                .into_iter()
-                .flatten()
-                .chain(new.declarations.get(key).into_iter().flatten())
-            {
+            // 旧新で 1 つずつの宣言は、互いを同じ宣言の前後として比べる (Issue #682)。
+            let counterpart = |declaration: &Declaration| match (olds, news) {
+                ([previous], [current]) if std::ptr::eq(declaration, previous) => Some(current),
+                ([previous], [current]) if std::ptr::eq(declaration, current) => Some(previous),
+                _ => None,
+            };
+            for declaration in olds.iter().chain(news) {
                 let hash = declaration.fingerprint.as_bytes();
                 if before.iter().filter(|known| *known == hash).count()
                     != after.iter().filter(|known| *known == hash).count()
                 {
-                    remember_declaration(&mut changes, &mut pending, declaration);
+                    let functions =
+                        dependents.functions(&key.0, declaration, counterpart(declaration));
+                    remember_declaration(&mut changes, &mut pending, declaration, &functions);
                 }
             }
         }
@@ -1775,7 +2171,12 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
     // 本体だけが変わった関数を直接参照する候補は残す。use の束縛や戻り値の型の変化としては広げない。
     for declaration in direct {
         for name in std::iter::once(&declaration.name).chain(&declaration.bound_names) {
-            remember(&mut changes, name, &declaration.conditions);
+            remember(
+                &mut changes,
+                name,
+                &declaration.conditions,
+                &Functions::Contents,
+            );
         }
     }
     changes
@@ -1904,7 +2305,6 @@ pub(super) fn record(
             incomplete(state, Some(&package), "more than 64 MiB of source text");
             break;
         }
-        let source_changed = old.as_deref() != new.as_deref();
         for ((snapshot, source), file) in
             [(&mut pair.0, old.as_deref()), (&mut pair.1, new.as_deref())]
                 .into_iter()
@@ -1915,7 +2315,7 @@ pub(super) fn record(
             };
             if source.len() > MAX_FILE_BYTES
                 || snapshot
-                    .add(&path, source, inputs.strip_internal, file, source_changed)
+                    .add(&path, source, inputs.strip_internal, file)
                     .is_none()
             {
                 incomplete(
@@ -1949,7 +2349,7 @@ pub(super) fn record(
         if changes.keys().any(|name| name.starts_with(GLOB_SCOPE)) {
             let (glob, items) = glob_changes(&dependents, &changes);
             if old.transmits(&glob, &items) || new.transmits(&glob, &items) {
-                remember(&mut changes, UNKNOWN_IMPORTS, &[]);
+                remember(&mut changes, UNKNOWN_IMPORTS, &[], &Functions::No);
             }
         }
         for (key, current) in &new.declarations {
@@ -1978,7 +2378,16 @@ pub(super) fn record(
                 )
                 .any(|declaration| {
                     declaration.public.as_ref().is_some_and(|function| {
-                        affected(&function.references, &declaration.conditions, &changes)
+                        affected(
+                            &function.references,
+                            &declaration.local_names,
+                            declaration
+                                .function
+                                .as_ref()
+                                .and_then(|place| place.module.as_deref()),
+                            &declaration.conditions,
+                            &changes,
+                        )
                     })
                 });
             if !body_changed && !dependency_changed {
@@ -2125,6 +2534,277 @@ pub fn forwarded() -> impl Iterator<Item = u8> { make() }
             &[("src/sizes.rs", after)],
         );
         assert!(modified(&api, "bytes"), "{api:?}");
+    }
+
+    /// Issue #682 の公開ファイル群: 戻り値の型を宣言した `spell` を、use で取り込んで本体で呼ぶ関数と、無関係な
+    /// 反復子を同じファイルに置く。
+    const DECLARED_ROOT: &str = "pub mod kana;\npub mod meta;\npub mod numeric;\n";
+    const DECLARED_KANA: &str = "pub type Reading = std::sync::Arc<str>;\n\npub(crate) fn spell(surface: &str) -> Option<Reading> {\n    if surface.is_empty() {\n        return None;\n    }\n    Some(surface.into())\n}\n";
+    const DECLARED_META: &str = "pub struct Meta {\n    pub values: Vec<u8>,\n}\n";
+    const DECLARED_NUMERIC: &str = r#"use crate::kana::spell;
+use crate::meta::Meta;
+
+pub fn literal(surface: &str) -> usize {
+    spell(surface).map_or(0, |reading| reading.len())
+}
+
+pub fn entries(meta: &Meta) -> impl Iterator<Item = &u8> {
+    meta.values.iter()
+}
+
+pub fn counted(surface: &str) -> impl Copy {
+    literal(surface)
+}
+
+pub fn spelled(surface: &str) -> impl Iterator<Item = char> {
+    spell(surface).into_iter().flat_map(|reading| reading.chars().collect::<Vec<_>>())
+}
+
+pub async fn fetched(surface: &str) -> usize {
+    spell(surface).map_or(0, |reading| reading.len())
+}
+
+pub fn chained(surface: &str) -> impl std::future::Future<Output = usize> + '_ {
+    fetched(surface)
+}
+"#;
+
+    /// Issue #682 のファイル群で、`src/kana.rs` を `kana` から `changed` に変えたときの API の変化。
+    fn declared_changes(kana: &str, changed: &str) -> ApiChanges {
+        changes(
+            &[
+                ("src/lib.rs", DECLARED_ROOT),
+                ("src/kana.rs", kana),
+                ("src/meta.rs", DECLARED_META),
+                ("src/numeric.rs", DECLARED_NUMERIC),
+            ],
+            &[("src/kana.rs", changed)],
+        )
+    }
+
+    /// Issue #682: 戻り値の型を宣言した自由関数の本体だけの変更は型を変えないので、use 宣言や呼び出し元の本体を
+    /// 経て無関係な不透明な戻り値へ広げない (`fetched` の future も変わらないので `chained` にも届かない)。
+    /// 直接参照する不透明な関数には残す。
+    #[test]
+    fn opaque_returns_keep_body_only_changes_of_declared_returns_local() {
+        let guard = "    if surface.is_empty() {\n";
+        let api = declared_changes(
+            DECLARED_KANA,
+            &DECLARED_KANA.replace(guard, "    if surface.trim().is_empty() {\n"),
+        );
+        for name in ["entries", "counted", "chained"] {
+            assert!(!modified(&api, name), "{name}: {api:?}");
+        }
+        for name in ["spelled", "fetched"] {
+            assert!(modified(&api, name), "{name}: {api:?}");
+        }
+
+        // 対照: 戻り値の型の別名が `Send` でない型になれば、呼び出しを経て隠れた型に届く (`fetched` の future を
+        // 経て `chained` まで)。
+        let api = declared_changes(
+            DECLARED_KANA,
+            &DECLARED_KANA.replace("std::sync::Arc<str>", "std::rc::Rc<str>"),
+        );
+        for name in ["spelled", "fetched", "chained"] {
+            assert!(modified(&api, name), "{name}: {api:?}");
+        }
+
+        // 対照: マクロを含む本体は展開を確かめないので、本体の変更を従来どおり型の変化として伝える (`fetched` の
+        // future を経て `chained` まで)。
+        let api = declared_changes(
+            DECLARED_KANA,
+            &DECLARED_KANA.replace(
+                guard,
+                "    if !matches!(surface.chars().next(), Some('a'..='z')) {\n",
+            ),
+        );
+        assert!(modified(&api, "chained"), "{api:?}");
+    }
+
+    /// Issue #682: 本体の変更を型の変化として伝える関数 (マクロを含む) を呼ぶ、戻り値の型を宣言した未変更の関数で
+    /// 伝播が止まり、その関数を取り込む use 宣言と同じファイルの無関係な不透明な戻り値には広げない。足した関数を
+    /// 本体で呼ぶように変えても同じ。
+    #[test]
+    fn opaque_returns_stop_at_declared_returns_of_unchanged_callers() {
+        let root = "pub mod fill;\npub mod kana;\npub mod meta;\npub mod numeric;\n";
+        let fill = "pub(crate) fn fill(slot: &mut Option<std::sync::Arc<str>>, surface: &str) {\n    *slot = crate::kana::spell(surface);\n}\n";
+        let numeric = "use crate::fill::fill;\nuse crate::meta::Meta;\n\npub fn entries(meta: &Meta) -> impl Iterator<Item = &u8> {\n    meta.values.iter()\n}\n\npub fn filled(surface: &str) -> impl Sized {\n    let mut slot = None;\n    fill(&mut slot, surface);\n    slot\n}\n";
+        let kana = "pub(crate) fn spell(surface: &str) -> Option<std::sync::Arc<str>> {\n    let mut reading = String::new();\n    for c in surface.chars() {\n        reading.push(c.to_ascii_uppercase());\n    }\n    Some(reading.into())\n}\n";
+        let files = [
+            ("src/lib.rs", root),
+            ("src/fill.rs", fill),
+            ("src/kana.rs", kana),
+            ("src/meta.rs", DECLARED_META),
+            ("src/numeric.rs", numeric),
+        ];
+        let guarded = kana.replace(
+            "    let mut reading",
+            "    if !matches!(surface.chars().next(), Some('a'..='z')) {\n        return None;\n    }\n    let mut reading",
+        );
+        // 足した関数 `letters` (不透明な戻り値) を、戻り値の型を宣言した `spell` が本体で呼ぶ。
+        let added = kana.replace(
+            "pub(crate) fn spell",
+            "fn letters(surface: &str) -> impl Iterator<Item = char> + '_ {\n    surface.chars().map(|c| c.to_ascii_uppercase())\n}\n\npub(crate) fn spell",
+        )
+        .replace(
+            "    let mut reading = String::new();\n    for c in surface.chars() {\n        reading.push(c.to_ascii_uppercase());\n    }\n    Some(reading.into())\n",
+            "    Some(letters(surface).collect::<String>().into())\n",
+        );
+        for changed in [&guarded, &added] {
+            let api = changes(&files, &[("src/kana.rs", changed)]);
+            for name in ["entries", "filled"] {
+                assert!(!modified(&api, name), "{name}: {api:?}");
+            }
+        }
+    }
+
+    /// Issue #682: 別の module に足した非公開の関数と同名の局所変数は、その関数を指さないので、本体が型に効く
+    /// 関数 (不透明な戻り値・async) でも依存にしない。引数を持つクロージャが捕捉して読む位置と `if let` の値
+    /// (let chain の中も) も同じ。足した関連関数も同じ。展開の見えない属性の付く関数 (局所変数を足した関数の呼び出しに
+    /// 書き換え得る) と、同じ関数が足した関数も呼ぶときは、従来どおり伝える。名指せる module の広い関数の追加
+    /// (glob の定数を隠し得る) と、展開の見えない属性の付いた関数の追加 (展開が項目を作り得る) も伝える。
+    #[test]
+    fn opaque_returns_ignore_new_functions_named_like_locals() {
+        let root = "pub mod kana;\npub mod numeric;\n";
+        let kana = "pub struct Kana;\n\npub(crate) fn letters(surface: &str) -> usize {\n    surface.len()\n}\n";
+        let numeric = r#"pub fn counted(n: usize) -> impl Copy {
+    let spelling = n + 1;
+    spelling
+}
+
+pub async fn awaited(n: usize) -> usize {
+    let spelling = n + 2;
+    spelling
+}
+
+pub fn captured<'a>(words: &'a [&'a str]) -> impl Iterator<Item = usize> + 'a {
+    let spelling = words.len();
+    words.iter().map(move |word| word.len() + spelling)
+}
+
+pub fn optional(n: Option<usize>) -> impl Copy {
+    let spelling = n;
+    if let Some(value) = spelling { value } else { 0 }
+}
+
+pub fn bounded(n: Option<usize>, limit: usize) -> impl Copy {
+    let spelling = n;
+    if let Some(value) = spelling && value < limit.min(9) { value } else { 0 }
+}
+
+#[trace::instrument]
+pub fn traced(n: usize) -> impl Copy {
+    let spelling = n + 3;
+    spelling
+}
+"#;
+        let spelling = "\npub(crate) fn spelling(surface: &str) -> impl Iterator<Item = char> + '_ {\n    surface.chars()\n}\n";
+        let locals = ["counted", "awaited", "captured", "optional", "bounded"];
+        let files = [
+            ("src/lib.rs", root),
+            ("src/kana.rs", kana),
+            ("src/numeric.rs", numeric),
+        ];
+        let hidden = spelling.replace("pub(crate) fn", "fn");
+        let method = "\nimpl Kana {\n    pub fn spelling(&self) -> impl Iterator<Item = char> {\n        \"\".chars()\n    }\n}\n";
+        for added in [hidden.as_str(), method] {
+            let api = changes(&files, &[("src/kana.rs", &format!("{kana}{added}"))]);
+            for name in locals {
+                assert!(!modified(&api, name), "{name}: {api:?}");
+            }
+            assert!(modified(&api, "traced"), "{api:?}");
+        }
+
+        // 対照: crate 全体で名指せる関数と、展開の見えない属性の付いた関数の追加は、局所変数のパターンの意味を
+        // 変え得るので伝える。
+        let attributed = hidden.replace("\nfn spelling", "\n#[trace::instrument]\nfn spelling");
+        for added in [spelling, attributed.as_str()] {
+            let api = changes(&files, &[("src/kana.rs", &format!("{kana}{added}"))]);
+            for name in locals {
+                assert!(modified(&api, name), "{name}: {api:?}");
+            }
+        }
+
+        // 対照: 局所変数と同名の関数の呼び出しが同じ関数に並べば、呼び先の反復子が `Send` でなくなる変化を伝える。
+        let calling = format!(
+            "{numeric}\npub fn skipped(surface: &str) -> impl Iterator<Item = char> + '_ {{\n    let spelling = surface.len() / 2;\n    crate::kana::spelling(surface).skip(spelling)\n}}\n"
+        );
+        let held = spelling.replace(
+            "    surface.chars()\n",
+            "    let held = std::rc::Rc::new(());\n    surface.chars().inspect(move |_| {\n        let _ = &held;\n    })\n",
+        );
+        let api = changes(
+            &[
+                ("src/lib.rs", root),
+                ("src/kana.rs", &format!("{kana}{spelling}")),
+                ("src/numeric.rs", &calling),
+            ],
+            &[("src/kana.rs", &format!("{kana}{held}"))],
+        );
+        assert!(modified(&api, "skipped"), "{api:?}");
+        for name in locals {
+            assert!(!modified(&api, name), "{name}: {api:?}");
+        }
+    }
+
+    /// Issue #682: ブロックの glob が取り込む module に足した公開の関数は、外側の module の同名の定数を隠し、
+    /// `let` のパターンを定数から束縛に変える (クロージャが値を捕捉して `Send` でなくなる)。局所の値の束縛に
+    /// 見えても伝える。この構成では、同じ名前の定数の宣言を経ても変化が届く。関数の追加を局所の束縛で
+    /// 止めない扱いそのものは、`opaque_returns_ignore_new_functions_named_like_locals` の対照 (pub(crate) の
+    /// 関数の追加) で確かめる。
+    #[test]
+    fn opaque_returns_follow_new_functions_that_rebind_patterns() {
+        let root = "pub mod consts;
+pub mod held;
+pub mod kana;
+";
+        let consts = "use core::marker::PhantomData;
+
+#[derive(PartialEq, Eq)]
+pub struct Marker(pub PhantomData<*const ()>);
+";
+        let held = "use crate::consts::Marker;
+
+#[allow(non_upper_case_globals)]
+const spelling: Marker = Marker(core::marker::PhantomData);
+
+pub fn held() -> impl Fn() -> usize {
+    use crate::kana::*;
+    let spelling = Marker(core::marker::PhantomData);
+    move || core::mem::size_of_val(&spelling)
+}
+";
+        let kana = "pub fn other() {}
+";
+        let api = changes(
+            &[
+                ("src/lib.rs", root),
+                ("src/consts.rs", consts),
+                ("src/held.rs", held),
+                ("src/kana.rs", kana),
+            ],
+            &[(
+                "src/kana.rs",
+                &format!(
+                    "{kana}
+pub fn spelling() {{}}
+"
+                ),
+            )],
+        );
+        assert!(modified(&api, "held"), "{api:?}");
+    }
+
+    /// Issue #682: impl の見出しの const generics の式が呼ぶ関数の変更は、局所変数が同名でも、見出しの型を経て
+    /// メソッドの隠れた型を変える (`&Ring<32>` は `Send` でない)。
+    #[test]
+    fn opaque_returns_follow_impl_headers_named_like_locals() {
+        let ring = "pub struct Ring<const N: usize>(pub *const u8);\nunsafe impl Sync for Ring<16> {}\n\nconst fn capacity() -> usize {\n    16\n}\n\nimpl Ring<{ capacity() }> {\n    pub fn view(&self) -> impl Copy + '_ {\n        let capacity = self;\n        capacity\n    }\n}\n";
+        let api = changes(
+            &[("src/lib.rs", "pub mod ring;\n"), ("src/ring.rs", ring)],
+            &[("src/ring.rs", &ring.replace("    16\n", "    32\n"))],
+        );
+        assert!(modified(&api, "Ring.view"), "{api:?}");
     }
 
     #[test]
@@ -2287,7 +2967,6 @@ pub mod conditional {
             source.as_bytes(),
             &strip,
             &FilePlacement::unknown(),
-            true,
         )
         .unwrap();
         new.add(
@@ -2295,7 +2974,6 @@ pub mod conditional {
             after.as_bytes(),
             &strip,
             &FilePlacement::unknown(),
-            true,
         )
         .unwrap();
         let changed = changed_names(&old, &new);
@@ -2326,9 +3004,9 @@ pub mod conditional {
         };
         let mut old = Snapshot::default();
         let mut new = Snapshot::default();
-        old.add("src/lib.rs", source.as_bytes(), &strip, &placement, true)
+        old.add("src/lib.rs", source.as_bytes(), &strip, &placement)
             .unwrap();
-        new.add("src/lib.rs", after.as_bytes(), &strip, &placement, true)
+        new.add("src/lib.rs", after.as_bytes(), &strip, &placement)
             .unwrap();
         for declaration in new.declarations.values().flatten() {
             let markers = declaration
@@ -2340,14 +3018,20 @@ pub mod conditional {
         }
         let changed = changed_names(&old, &new);
         let innermost = format!("f{:04}", depth - 1);
-        let function = new
+        let declaration = new
             .declarations
             .values()
             .flatten()
             .find(|declaration| declaration.name == innermost)
-            .and_then(|declaration| declaration.public.as_ref())
             .unwrap();
-        assert!(affected(&function.references, &[], &changed));
+        let function = declaration.public.as_ref().unwrap();
+        assert!(affected(
+            &function.references,
+            &declaration.local_names,
+            None,
+            &[],
+            &changed
+        ));
         assert!(changed_names(&old, &old).is_empty());
     }
 
@@ -2369,7 +3053,6 @@ pub mod conditional {
             source.as_bytes(),
             &strip,
             &FilePlacement::unknown(),
-            true,
         )
         .unwrap();
         new.add(
@@ -2377,19 +3060,25 @@ pub mod conditional {
             after.as_bytes(),
             &strip,
             &FilePlacement::unknown(),
-            true,
         )
         .unwrap();
         let changed = changed_names(&old, &new);
         assert!(changed.contains_key("produce"));
         assert!(!changed.contains_key("m0000"));
-        let function = new
+        let declaration = new
             .declarations
             .values()
             .flatten()
-            .find_map(|declaration| declaration.public.as_ref())
+            .find(|declaration| declaration.public.is_some())
             .unwrap();
-        assert!(affected(&function.references, &[], &changed));
+        let function = declaration.public.as_ref().unwrap();
+        assert!(affected(
+            &function.references,
+            &declaration.local_names,
+            None,
+            &[],
+            &changed
+        ));
         assert_eq!(
             super::super::rust_declarations::inline_module_of(&function.context).as_deref(),
             Some(modules.join("::").as_str()),

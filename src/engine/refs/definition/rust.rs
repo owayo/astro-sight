@@ -201,10 +201,19 @@ pub(crate) fn is_rust_closure_bound_identifier(
 /// - 型位置の識別子 (`type_identifier` / ジェネリック引数 — kind と親で弾かれる)
 /// - `tail!()` のマクロ名 — マクロは値とは別の名前空間で、値束縛にシャドーイングされない
 pub(crate) fn is_rust_shadowable_value_identifier(node: Node<'_>) -> bool {
+    is_rust_shadowable_value_identifier_under(node, node.parent())
+}
+
+/// [`is_rust_shadowable_value_identifier`] の、`node` の親 `parent` を呼び出し元が持っているときの形
+/// (`Node::parent` は木の根から下り直すので、祖先の列を持つ走査は親を渡す)。
+pub(crate) fn is_rust_shadowable_value_identifier_under(
+    node: Node<'_>,
+    parent: Option<Node<'_>>,
+) -> bool {
     if node.kind() != "identifier" {
         return false;
     }
-    let Some(parent) = node.parent() else {
+    let Some(parent) = parent else {
         return false;
     };
     !matches!(
