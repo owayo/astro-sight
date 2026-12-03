@@ -114,6 +114,8 @@ struct Snapshot {
     scope_children: BTreeMap<String, BTreeSet<String>>,
     /// module の置き場を確かめきれなかったとき、名前だけの依存に戻す自由関数。
     local_functions: BTreeMap<(String, Vec<String>), BTreeMap<String, String>>,
+    /// プリミティブ型を返す通常の自由関数の位置と、本体を除いた宣言の指紋。
+    scalar_headers: BTreeMap<Key, (Vec<String>, blake3::Hash)>,
     clap_help: BTreeMap<Key, (Vec<String>, blake3::Hash)>,
 }
 
@@ -968,6 +970,34 @@ fn opaque_function(node: tree_sitter::Node<'_>) -> bool {
             })
 }
 
+/// 通常の関数が返す値の変化は、その値の型や呼び出し側の auto trait を変えない。
+/// const・async・型別名・マクロ展開・本体の外でも効く impl などは従来どおり伝播させる。
+fn scalar_function_header(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<blake3::Hash> {
+    if node.child_by_field_name("return_type")?.kind() != "primitive_type"
+        || any_node(node, Children::Named, |child| {
+            matches!(
+                child.kind(),
+                "function_modifiers"
+                    | "impl_item"
+                    | "mod_item"
+                    | "foreign_mod_item"
+                    | "attribute_item"
+                    | "inner_attribute_item"
+                    | "macro_definition"
+                    | "macro_invocation"
+            )
+        })
+    {
+        return None;
+    }
+    Some(item_fingerprint(
+        node,
+        source,
+        None,
+        node.child_by_field_name("body"),
+    ))
+}
+
 impl Snapshot {
     /// ファイル `path` の宣言を足す。置いた module が分かれば、テストの module のスコープにある宣言を
     /// 足さない。
@@ -977,6 +1007,7 @@ impl Snapshot {
         source: &[u8],
         strip: &ts_strip_internal::StripInternal,
         file: &FilePlacement<'_, '_, '_>,
+        source_changed: bool,
     ) -> Option<()> {
         // ファイルを置いた module がテストの module なら、中の宣言を比べない。
         if file.excludes(&[]) {
@@ -1345,6 +1376,17 @@ impl Snapshot {
                 kind.to_owned(),
                 name.clone(),
             );
+            if source_changed
+                && kind == "function_item"
+                && macro_attributes.is_empty()
+                && scopes
+                    .last()
+                    .is_none_or(|scope| scope.name.starts_with("mod_item:"))
+                && let Some(module) = file.scope_module(&inline_modules(&scopes))
+                && let Some(header) = scalar_function_header(node, source)
+            {
+                self.scalar_headers.insert(key.clone(), (module, header));
+            }
             if kind == "struct_item"
                 && unconditional
                 && let Some(index) = &file.index
@@ -1665,6 +1707,7 @@ fn changed_names(old: &Snapshot, new: &Snapshot) -> ChangedNames {
 
 fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_>) -> ChangedNames {
     let mut changes = ChangedNames::new();
+    let mut direct = Vec::new();
     let mut pending = VecDeque::new();
     let keys: BTreeSet<_> = old
         .declarations
@@ -1676,17 +1719,27 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
             old.declarations.get(key).map(Vec::as_slice),
             new.declarations.get(key).map(Vec::as_slice),
         ) && before.fingerprint != after.fingerprint
-            && before.local_implementation.is_some()
-            && before.local_implementation == after.local_implementation
             && before.bound_names == after.bound_names
             && before.conditions == after.conditions
         {
+            if let Some(header @ (module, _)) = old.scalar_headers.get(key)
+                && new.scalar_headers.get(key) == Some(header)
+                && old.confines(&key.0, module)
+                && new.confines(&key.0, module)
+            {
+                direct.push(after);
+                continue;
+            }
             // 可視性だけの変更は glob や解決できない名前には伝える。同じ module の
             // 関数に解決済みの呼び出しは専用の鍵を参照しており、従来の実装を呼ぶ。
-            if remember(&mut changes, &before.name, &before.conditions) {
-                pending.push_back((before.name.clone(), before.conditions.clone()));
+            if before.local_implementation.is_some()
+                && before.local_implementation == after.local_implementation
+            {
+                if remember(&mut changes, &before.name, &before.conditions) {
+                    pending.push_back((before.name.clone(), before.conditions.clone()));
+                }
+                continue;
             }
-            continue;
         }
         let fingerprint = |snapshot: &Snapshot| {
             let mut hashes: Vec<_> = snapshot
@@ -1719,6 +1772,12 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
         }
     }
     propagate(dependents, &mut changes, &mut pending, |_| {});
+    // 本体だけが変わった関数を直接参照する候補は残す。use の束縛や戻り値の型の変化としては広げない。
+    for declaration in direct {
+        for name in std::iter::once(&declaration.name).chain(&declaration.bound_names) {
+            remember(&mut changes, name, &declaration.conditions);
+        }
+    }
     changes
 }
 
@@ -1845,6 +1904,7 @@ pub(super) fn record(
             incomplete(state, Some(&package), "more than 64 MiB of source text");
             break;
         }
+        let source_changed = old.as_deref() != new.as_deref();
         for ((snapshot, source), file) in
             [(&mut pair.0, old.as_deref()), (&mut pair.1, new.as_deref())]
                 .into_iter()
@@ -1855,7 +1915,7 @@ pub(super) fn record(
             };
             if source.len() > MAX_FILE_BYTES
                 || snapshot
-                    .add(&path, source, inputs.strip_internal, file)
+                    .add(&path, source, inputs.strip_internal, file, source_changed)
                     .is_none()
             {
                 incomplete(
@@ -2029,6 +2089,45 @@ mod tests {
     }
 
     #[test]
+    fn opaque_returns_distinguish_an_imported_function_body_from_its_return_type() {
+        let root = "pub mod helpers;\npub mod lists;\n";
+        let helpers = "pub fn letter(c: char) -> char { c }\npub fn items() -> impl Iterator<Item = u8> { std::iter::once(1) }\n";
+        let lists = r#"use crate::helpers::{items as make, letter};
+pub fn normalize(c: char) -> char { letter(c) }
+pub fn independent(xs: &[u8]) -> impl Iterator<Item = &u8> { xs.iter() }
+pub fn forwarded() -> impl Iterator<Item = u8> { make() }
+"#;
+        let files = [
+            ("src/lib.rs", root),
+            ("src/helpers.rs", helpers),
+            ("src/lists.rs", lists),
+        ];
+        let changed = helpers.replace("{ c }", "{ c.to_ascii_uppercase() }");
+        let api = changes(&files, &[("src/helpers.rs", &changed)]);
+        assert!(!modified(&api, "independent"), "{api:?}");
+        assert!(!modified(&api, "forwarded"), "{api:?}");
+
+        let non_send = changed.replace(
+            "std::iter::once(1)",
+            "let value = std::rc::Rc::new(1); std::iter::once_with(move || *value)",
+        );
+        let api = changes(&files, &[("src/helpers.rs", &non_send)]);
+        assert!(modified(&api, "forwarded"), "{api:?}");
+    }
+
+    #[test]
+    fn opaque_returns_follow_const_function_bodies_through_aliases() {
+        let root = "mod sizes;\nuse sizes::width as count;\npub fn bytes() -> impl AsRef<[u8]> { [0u8; count()] }\n";
+        let before = "pub const fn width() -> usize { 2 }\n";
+        let after = "pub const fn width() -> usize { 3 }\n";
+        let api = changes(
+            &[("src/lib.rs", root), ("src/sizes.rs", before)],
+            &[("src/sizes.rs", after)],
+        );
+        assert!(modified(&api, "bytes"), "{api:?}");
+    }
+
+    #[test]
     fn opaque_returns_keep_local_calls_when_only_helper_visibility_changes() {
         let before = r#"
 mod keys {
@@ -2188,6 +2287,7 @@ pub mod conditional {
             source.as_bytes(),
             &strip,
             &FilePlacement::unknown(),
+            true,
         )
         .unwrap();
         new.add(
@@ -2195,6 +2295,7 @@ pub mod conditional {
             after.as_bytes(),
             &strip,
             &FilePlacement::unknown(),
+            true,
         )
         .unwrap();
         let changed = changed_names(&old, &new);
@@ -2225,9 +2326,9 @@ pub mod conditional {
         };
         let mut old = Snapshot::default();
         let mut new = Snapshot::default();
-        old.add("src/lib.rs", source.as_bytes(), &strip, &placement)
+        old.add("src/lib.rs", source.as_bytes(), &strip, &placement, true)
             .unwrap();
-        new.add("src/lib.rs", after.as_bytes(), &strip, &placement)
+        new.add("src/lib.rs", after.as_bytes(), &strip, &placement, true)
             .unwrap();
         for declaration in new.declarations.values().flatten() {
             let markers = declaration
@@ -2268,6 +2369,7 @@ pub mod conditional {
             source.as_bytes(),
             &strip,
             &FilePlacement::unknown(),
+            true,
         )
         .unwrap();
         new.add(
@@ -2275,6 +2377,7 @@ pub mod conditional {
             after.as_bytes(),
             &strip,
             &FilePlacement::unknown(),
+            true,
         )
         .unwrap();
         let changed = changed_names(&old, &new);
