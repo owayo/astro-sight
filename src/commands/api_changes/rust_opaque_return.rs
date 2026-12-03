@@ -13,8 +13,12 @@
 //! (展開の見えないマクロの呼び出しと属性は、範囲の glob で意味の変わる宣言があれば届くとする)、旧新のどちらかの
 //! 版で範囲を確かめ切れない (置き場をたどり切れない・lib crate のファイルを全て読めていない・`include!` がある・
 //! glob のファイルを文字列のパスで読み得る・範囲と祖先の `mod` に属性マクロが付く) なら、package 全体に戻す。
+//!
+//! lib crate の module の木に無いファイル (`scripts/` の単独のスクリプト、bin だけが使う module など) は lib の型を
+//! 変えないので、版ごとに、lib 側から取り込み得るものだけを比べる ([`outside_files`]、Issue #684)。
 
 mod clap_help;
+mod outside_files;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
@@ -220,12 +224,16 @@ struct Snapshot {
     /// 決める関数は今の rustc では `#[define_opaque]` が要る (展開の見えない属性で候補から外れる) が、属性の
     /// 要らなかった版の toolchain も考え、書いてあれば型が本体に依存しない関数として扱わない。
     opaque_aliases: bool,
+    /// lib 側のファイルの、ほかのファイルを lib に取り込み得る構成 (Issue #684)。lib crate の木に無いファイルを
+    /// 比べるかを決める。
+    sources: outside_files::Sources,
 }
 
 /// 版での、ファイルの置き場とテストの module の判定。
 struct FilePlacement<'t, 'v, 'a> {
     /// ファイルを置いた module の全て (crate root からの経路)。版の lib crate の木をたどれなければ None、
-    /// どの module にも使われていなければ空。
+    /// どの module にも使われていなければ空 (木に無いファイルは、lib 側から取り込み得るときだけ比べる。
+    /// Issue #684)。
     modules: Option<Vec<Vec<String>>>,
     /// テストの module の判定 (Issue #382)。公開の契約はテストでない build のものなので、旧新の両方で
     /// テストの module のスコープにある宣言は、依存の変化の起点にも伝播の中継にも入れない
@@ -261,7 +269,7 @@ impl<'t, 'v, 'a> FilePlacement<'t, 'v, 'a> {
     }
 
     /// lib crate に置いたファイルか、置き場の分からないファイルか (どの module にも使われていないファイルで
-    /// ない)。
+    /// ない)。木に無いファイルは別に読む (Issue #684)。
     fn in_library(&self) -> bool {
         self.modules
             .as_ref()
@@ -331,8 +339,9 @@ fn child_scope_key(parent: &blake3::Hash, name: &str) -> blake3::Hash {
 
 /// 宣言の位置の印: 置いた module (ファイルを置いた module ごと) の範囲の印。祖先の範囲の変化は、範囲の印の
 /// 子へのつながり ([`Snapshot::scope_children`]) で届く。版の lib crate の木をたどれなければ (`keys` が None)、
-/// どの範囲の glob の変化でも起点に入る印。どの module にも使われていなければ印は無い (lib crate に入るのは
-/// `include!` だけで、その呼び出しは外へ効き得る構成)。
+/// どの範囲の glob の変化でも起点に入る印。どの module にも使われていなければ印は無い (lib crate に入るのは、
+/// `include!` などの取り込みとマクロの中の `mod` だけで、その呼び出しは外へ効き得る構成。木に無いファイルは、lib 側
+/// から取り込み得るときだけ比べる。Issue #684)。
 fn position_markers(keys: Option<&[blake3::Hash]>) -> BTreeSet<String> {
     match keys {
         Some(keys) => keys.iter().map(glob_scope_marker).collect(),
@@ -1246,6 +1255,7 @@ impl Snapshot {
         if root.has_error() {
             return None;
         }
+        self.sources.scan(root, source, path);
         let (symbols, contexts) = extract_deleted_exported_facts(path, source, strip)?;
         let mut exported: BTreeMap<_, _> = symbols
             .into_iter()
@@ -1769,6 +1779,12 @@ impl Snapshot {
     /// 読んだ (テストの module として比べないものを除く)、どの範囲も確かめ切れない構成 ([`Self::unconfined`]) が
     /// 無い。`placements` はこの版の lib crate の置き場。
     fn confinable(&self, placements: Option<&Placements>) -> bool {
+        self.read_library(placements) && !self.unconfined
+    }
+
+    /// この版の lib crate の置き場 `placements` をたどり切れていて (場所を決められない `mod` の宣言が無い)、置いた
+    /// ファイルを全て読んだか (テストの module として比べないものを除く)。
+    fn read_library(&self, placements: Option<&Placements>) -> bool {
         let Some(placements) = placements else {
             return false;
         };
@@ -1779,7 +1795,31 @@ impl Snapshot {
                 .values()
                 .flatten()
                 .all(|placement| placement.index.is_some() && self.added.contains(&placement.file))
-            && !self.unconfined
+    }
+
+    /// lib crate の木に無いファイルの宣言 `other` (別に読んだもの) を足す (Issue #684)。
+    fn absorb(&mut self, other: Snapshot) {
+        for (key, declarations) in other.declarations {
+            self.declarations
+                .entry(key)
+                .or_default()
+                .extend(declarations);
+        }
+        self.transmitters.extend(other.transmitters);
+        self.attributed.extend(other.attributed);
+        self.added.extend(other.added);
+        self.included.extend(other.included);
+        self.unconfined |= other.unconfined;
+        for (marker, children) in other.scope_children {
+            self.scope_children
+                .entry(marker)
+                .or_default()
+                .extend(children);
+        }
+        self.local_functions.extend(other.local_functions);
+        self.clap_help.extend(other.clap_help);
+        self.opaque_aliases |= other.opaque_aliases;
+        self.sources.merge(other.sources);
     }
 
     /// この版で、ファイル `path` の module `scope` の範囲の glob を確かめ切れるか ([`Self::confinable`] の版で):
@@ -2310,6 +2350,8 @@ pub(super) fn record(
     let mut libraries: BTreeMap<String, &LibraryVersions<'_>> = BTreeMap::new();
     // package ごとのテストの module の判定 (旧新の lib crate を開ける package だけ。Issue #382)。
     let mut test_scopes: BTreeMap<String, TestScopes<'_, '_>> = BTreeMap::new();
+    // package ごと、旧新の版ごとの、lib crate の木に無いファイル (Issue #684)。
+    let mut outside: BTreeMap<String, [Vec<outside_files::Outside>; 2]> = BTreeMap::new();
     let mut files = 0usize;
     let mut bytes = 0usize;
     for path in paths {
@@ -2381,19 +2423,35 @@ pub(super) fn record(
             incomplete(state, Some(&package), "more than 64 MiB of source text");
             break;
         }
-        for ((snapshot, source), file) in
+        for (version, ((snapshot, source), file)) in
             [(&mut pair.0, old.as_deref()), (&mut pair.1, new.as_deref())]
                 .into_iter()
                 .zip(&contexts)
+                .enumerate()
         {
             let Some(source) = source else {
                 continue;
             };
+            // lib crate の木に無いファイルは別に読み、lib 側から取り込み得ると分かったときだけ比べる (Issue #684)。
+            if !file.in_library() {
+                let mut alone = Snapshot::default();
+                let read = source.len() <= MAX_FILE_BYTES
+                    && alone
+                        .add(&path, source, inputs.strip_internal, file)
+                        .is_some();
+                outside.entry(package.clone()).or_default()[version].push(outside_files::Outside {
+                    path: path.clone(),
+                    snapshot: read.then_some(alone),
+                });
+                continue;
+            }
             if source.len() > MAX_FILE_BYTES
                 || snapshot
                     .add(&path, source, inputs.strip_internal, file)
                     .is_none()
             {
+                // 読めないファイルがほかのファイルを取り込むかは分からない。
+                snapshot.sources.unresolve();
                 incomplete(
                     state,
                     Some(&path),
@@ -2413,6 +2471,20 @@ pub(super) fn record(
     // module の範囲の glob は、旧新の版の置き場で範囲を確かめ切れなければ package 全体に戻す (Issue #381)。
     for (package, (old, new)) in &mut snapshots {
         let library = libraries.get(package).copied();
+        // lib crate の木に無いファイルは、版ごとに lib 側から取り込み得るものだけを比べる (Issue #684)。
+        let [old_outside, new_outside] = outside.remove(package).unwrap_or_default();
+        for (snapshot, files, version) in [
+            (&mut *old, old_outside, library.map(|library| &library.old)),
+            (&mut *new, new_outside, library.map(|library| &library.new)),
+        ] {
+            for path in outside_files::settle(snapshot, files, version, package) {
+                incomplete(
+                    state,
+                    Some(&path),
+                    "a source exceeds 2 MiB or could not be parsed",
+                );
+            }
+        }
         clap_help::compare(old, new, library, inputs, package);
         confine(old, new, library);
     }
@@ -4081,6 +4153,308 @@ pub mod conditional {
             );
             assert_eq!(reported, expected, "{case}");
         }
+    }
+
+    /// Issue #684 の root。`LEVEL` を参照しない不透明な戻り値の公開の関数 `entries` と、参照する `levels`。
+    const OUTSIDE_ROOT: &str = "pub const LEVEL: u8 = 1;\n\npub fn entries(xs: &[u8]) -> impl Iterator<Item = &u8> {\n    xs.iter()\n}\n\npub fn levels() -> impl Iterator<Item = u8> {\n    std::iter::once(LEVEL)\n}\n";
+    /// lib crate の module の木に無い単独のスクリプト。lib の `LEVEL` を取り込む。
+    const OUTSIDE_SCRIPT: &str =
+        "use opaque_demo::LEVEL;\n\nfn main() {\n    println!(\"{}\", LEVEL);\n}\n";
+    /// `OUT_DIR` に生成物を書く build script (スクリプトを名指さない。書き込む中身の空の文字列は、どこも名指さない)。
+    const OUTSIDE_BUILD: &str = "fn main() {\n    let out = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n    std::fs::write(out.join(\"version.rs\"), \"\\\"1\\\"\").unwrap();\n    std::fs::write(out.join(\"items.rs\"), \"\").unwrap();\n}\n";
+    /// `OUT_DIR` の生成物を取り込む lib の構成 (式の位置と項目の位置)。
+    const OUTSIDE_GENERATED: &str = "pub fn version() -> &'static str {\n    include!(concat!(env!(\"OUT_DIR\"), \"/version.rs\"))\n}\ninclude!(concat!(env!(\"OUT_DIR\"), \"/items.rs\"));\n";
+
+    /// `src/lib.rs` を [`OUTSIDE_ROOT`] と `extra` で、`scripts/probe.rs` を [`OUTSIDE_SCRIPT`] で、`files` も
+    /// コミットし、`LEVEL` の値を変えたとき、`entries` と `levels` のうち modified に出たもの。
+    fn outside_reported(extra: &str, files: &[(&str, &str)]) -> Vec<&'static str> {
+        let root = format!("{OUTSIDE_ROOT}{extra}");
+        let old: Vec<_> = [
+            ("src/lib.rs", root.as_str()),
+            ("scripts/probe.rs", OUTSIDE_SCRIPT),
+        ]
+        .into_iter()
+        .chain(files.iter().copied())
+        .collect();
+        let changed = root.replace("LEVEL: u8 = 1", "LEVEL: u8 = 2");
+        assert_ne!(changed, root);
+        let api = changes(&old, &[("src/lib.rs", &changed)]);
+        ["entries", "levels"]
+            .into_iter()
+            .filter(|name| modified(&api, name))
+            .collect()
+    }
+
+    /// Issue #684: lib crate の module の木に無いファイル (`scripts/` の単独のスクリプトなど) は lib の型を変えない
+    /// ので比べない。そのファイルの use 宣言が取り込む名前の変化は、package 全体に広がらない (対照: 名前を参照する
+    /// `levels` には届く)。木に無いファイルの中の取り込みは lib に入らない。`OUT_DIR` の生成物の取り込みは、build
+    /// script が名指さないファイルを取り込まない。マクロの引数の空・`.` の文字列 (書式に多い) は、書いたファイルの
+    /// ディレクトリ (ここでは `#[path]` で木に入れた `scripts/shared.rs` の `scripts/`) を名指さない。
+    /// `$CARGO_MANIFEST_DIR` で始まるマクロの引数は、package root からのパスだけを名指す。ディレクトリを列挙しない
+    /// build script の package root の参照 (`CARGO_MANIFEST_DIR` につなぐファイルを読む) は、つないだパスだけを名指す。
+    /// 別のディレクトリを列挙する build script の、空・`/` だけの文字列 (書き込む中身など) は package root を指さない。
+    #[test]
+    fn opaque_returns_ignore_files_outside_the_library_tree() {
+        let joining = "fn main() {\n    let manifest = std::path::PathBuf::from(std::env::var_os(\"CARGO_MANIFEST_DIR\").unwrap());\n    let out = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n    let table = std::fs::read_to_string(manifest.join(\"data/table.txt\")).unwrap();\n    std::fs::write(out.join(\"version.rs\"), format!(\"{:?}\", table.len().to_string())).unwrap();\n    std::fs::write(out.join(\"items.rs\"), \"\").unwrap();\n}\n";
+        let listing = "fn main() {\n    let out = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n    let mut names = String::new();\n    for entry in std::fs::read_dir(\"data\").unwrap() {\n        names.push_str(&entry.unwrap().file_name().to_string_lossy());\n        names.push_str(\"/\");\n    }\n    std::fs::write(out.join(\"version.rs\"), format!(\"{:?}\", names)).unwrap();\n    std::fs::write(out.join(\"items.rs\"), \"\").unwrap();\n}\n";
+        for (case, extra, files) in [
+            ("script", "", vec![]),
+            (
+                "build script joining the manifest directory",
+                OUTSIDE_GENERATED,
+                vec![("build.rs", joining)],
+            ),
+            (
+                "build script listing another directory",
+                OUTSIDE_GENERATED,
+                vec![("build.rs", listing)],
+            ),
+            (
+                "macro reading another directory of the manifest directory",
+                "helper::modules!(\"$CARGO_MANIFEST_DIR/assets\");\n",
+                vec![],
+            ),
+            (
+                "build output",
+                OUTSIDE_GENERATED,
+                vec![("build.rs", OUTSIDE_BUILD)],
+            ),
+            (
+                "include in another script",
+                "",
+                vec![("scripts/loader.rs", "include!(\"probe.rs\");\n")],
+            ),
+            (
+                "format strings beside the script",
+                "#[path = \"../scripts/shared.rs\"]\npub mod shared;\n",
+                vec![(
+                    "scripts/shared.rs",
+                    "pub fn label() -> String {\n    format!(\"{}{}\", \"\", \".\")\n}\n",
+                )],
+            ),
+        ] {
+            assert_eq!(outside_reported(extra, &files), ["levels"], "{case}");
+        }
+    }
+
+    /// Issue #684: lib 側から取り込み得る木に無いファイル (`include!` とマクロの引数の文字列が名指すファイルと
+    /// ディレクトリの中。`$CARGO_MANIFEST_DIR` で始まる引数は package root からのパスで、package root そのものも
+    /// 名指し得る) は、今までどおり比べる (スクリプトの use 宣言に届いた変化は package 全体に広がる)。取り込み得る
+    /// ファイルを決め切れない版 (取り込み先の決まらない `include`、比べないファイル (テストのパスなど) の
+    /// `include`、組み込みのマクロを隠し得る名前と `OUT_DIR` の取り込み、build script が無いか、スクリプトを名指すか
+    /// ディレクトリを列挙して package root (`.`・`CARGO_MANIFEST_DIR`・作業ディレクトリ) を読む、マクロの中の
+    /// `mod`、lib のファイルを全て読めない) も、全てのファイルを比べる。
+    #[test]
+    fn opaque_returns_keep_files_the_library_may_include() {
+        let built = |extra: &str| -> (String, Vec<(&str, &str)>) {
+            (
+                format!("{OUTSIDE_GENERATED}{extra}"),
+                vec![("build.rs", OUTSIDE_BUILD)],
+            )
+        };
+        let copying = "fn main() {\n    let out = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n    std::fs::copy(\"scripts/probe.rs\", out.join(\"items.rs\")).unwrap();\n}\n";
+        let listing = "fn main() {\n    for entry in std::fs::read_dir(\"./scripts/\").unwrap() {\n        println!(\"{:?}\", entry.unwrap().path());\n    }\n}\n";
+        // package root のディレクトリを列挙する build script (`.`・`CARGO_MANIFEST_DIR`・作業ディレクトリから読む)
+        let [from_dot, from_manifest, from_working] = [
+            "std::path::PathBuf::from(\".\")",
+            "std::env::var(\"CARGO_MANIFEST_DIR\").unwrap()",
+            "std::env::current_dir().unwrap()",
+        ]
+        .map(|root| {
+            format!(
+                "fn main() {{\n    for entry in std::fs::read_dir({root}).unwrap() {{\n        println!(\"{{:?}}\", entry.unwrap().path());\n    }}\n}}\n"
+            )
+        });
+        for (case, (extra, files)) in [
+            (
+                "literal include",
+                ("include!(\"../scripts/probe.rs\");\n".to_owned(), vec![]),
+            ),
+            (
+                "include spelled in another case",
+                ("include!(\"../Scripts/Probe.rs\");\n".to_owned(), vec![]),
+            ),
+            (
+                "include through an included script",
+                (
+                    "include!(\"../scripts/loader.rs\");\n".to_owned(),
+                    vec![("scripts/loader.rs", "include!(\"probe.rs\");\n")],
+                ),
+            ),
+            (
+                "macro reading the script from the package root",
+                ("helper::embed!(\"scripts/probe.rs\");\n".to_owned(), vec![]),
+            ),
+            (
+                "macro reading the directory",
+                ("helper::modules!(\"scripts/\");\n".to_owned(), vec![]),
+            ),
+            (
+                "macro reading the directory of the manifest directory",
+                (
+                    "helper::modules!(\"$CARGO_MANIFEST_DIR/scripts\");\n".to_owned(),
+                    vec![],
+                ),
+            ),
+            (
+                "macro reading the manifest directory",
+                ("helper::modules!(\"${CARGO_MANIFEST_DIR}\");\n".to_owned(), vec![]),
+            ),
+            (
+                "build output out of the output directory",
+                built(
+                    "include!(concat!(env!(\"OUT_DIR\"), \"/../../../../../scripts/probe.rs\"));\n",
+                ),
+            ),
+            (
+                "escaped parent directory",
+                built("include!(concat!(env!(\"OUT_DIR\"), \"/\\x2e\\x2e/probe.rs\"));\n"),
+            ),
+            (
+                "backslashed parent directory",
+                built("include!(concat!(env!(\"OUT_DIR\"), \"\\\\..\\\\probe.rs\"));\n"),
+            ),
+            (
+                "include from the manifest directory",
+                (
+                    "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/scripts/probe.rs\"));\n"
+                        .to_owned(),
+                    vec![],
+                ),
+            ),
+            (
+                "absolute include",
+                ("include!(\"/work/demo/scripts/probe.rs\");\n".to_owned(), vec![]),
+            ),
+            (
+                "include of a file not compared",
+                (
+                    "include!(\"../tests/common.rs\");\n".to_owned(),
+                    vec![("tests/common.rs", "include!(\"../scripts/probe.rs\");\n")],
+                ),
+            ),
+            (
+                "include of an unparsed file",
+                ("include!(\"generated.in\");\n".to_owned(), vec![]),
+            ),
+            (
+                "renamed include",
+                built("use core::include as load;\nload!(concat!(env!(\"OUT_DIR\"), \"/more.rs\"));\n"),
+            ),
+            (
+                "include of another crate",
+                built("helper::include!(concat!(env!(\"OUT_DIR\"), \"/more.rs\"));\n"),
+            ),
+            (
+                "local env macro",
+                built("macro_rules! env {\n    ($name:literal) => {\n        \"/work/demo\"\n    };\n}\n"),
+            ),
+            (
+                "macro imports of another crate",
+                built("#[macro_use]\nextern crate helper;\n"),
+            ),
+            (
+                "glob of another crate",
+                built("#[allow(unused_imports)]\nuse helper::*;\n"),
+            ),
+            (
+                "build output without a build script",
+                (OUTSIDE_GENERATED.to_owned(), vec![]),
+            ),
+            (
+                "build script naming the script",
+                (OUTSIDE_GENERATED.to_owned(), vec![("build.rs", copying)]),
+            ),
+            (
+                "build script naming the directory",
+                (OUTSIDE_GENERATED.to_owned(), vec![("build.rs", listing)]),
+            ),
+            (
+                "build script reading the package root",
+                (
+                    OUTSIDE_GENERATED.to_owned(),
+                    vec![("build.rs", from_dot.as_str())],
+                ),
+            ),
+            (
+                "build script reading the manifest directory",
+                (
+                    OUTSIDE_GENERATED.to_owned(),
+                    vec![("build.rs", from_manifest.as_str())],
+                ),
+            ),
+            (
+                "build script reading the working directory",
+                (
+                    OUTSIDE_GENERATED.to_owned(),
+                    vec![("build.rs", from_working.as_str())],
+                ),
+            ),
+            (
+                "module in a macro",
+                (
+                    "cfg_if::cfg_if! {\n    if #[cfg(unix)] {\n        mod sys;\n    }\n}\n"
+                        .to_owned(),
+                    vec![("src/sys.rs", "")],
+                ),
+            ),
+            (
+                "module in a macro definition",
+                (
+                    "macro_rules! declare {\n    ($name:ident) => {\n        mod $name;\n    };\n}\ndeclare!(sys);\n"
+                        .to_owned(),
+                    vec![("src/sys.rs", "")],
+                ),
+            ),
+            (
+                "unparsed library file",
+                (
+                    "pub mod broken;\n".to_owned(),
+                    vec![("src/broken.rs", "pub fn (\n")],
+                ),
+            ),
+            (
+                "module spelled in another case",
+                ("pub mod Sys;\n".to_owned(), vec![("src/sys.rs", "")]),
+            ),
+        ] {
+            assert_eq!(
+                outside_reported(&extra, &files),
+                ["entries", "levels"],
+                "{case}"
+            );
+        }
+    }
+
+    /// Issue #684: 木に無いファイルを比べるかは版ごとに決める。中身の変わらないファイルを lib に取り込み始める
+    /// (やめる) 変更は、そのファイルの宣言が片方の版にだけあるので変化になる。
+    #[test]
+    fn opaque_returns_compare_files_included_in_one_version() {
+        let included = format!("{OUTSIDE_ROOT}include!(\"../scripts/probe.rs\");\n");
+        for (case, before, after) in [
+            ("include added", OUTSIDE_ROOT, included.as_str()),
+            ("include removed", included.as_str(), OUTSIDE_ROOT),
+        ] {
+            let api = changes(
+                &[("src/lib.rs", before), ("scripts/probe.rs", OUTSIDE_SCRIPT)],
+                &[("src/lib.rs", after)],
+            );
+            assert!(modified(&api, "entries"), "{case}: {api:?}");
+        }
+    }
+
+    /// Issue #684: 木に無いファイルの中の `include!` は lib に入らないので、範囲の glob を確かめ切れなくしない
+    /// (Issue #381)。
+    #[test]
+    fn opaque_returns_keep_globs_confined_beside_includes_outside_the_library() {
+        assert_eq!(
+            scope_reported(
+                SCOPE_ROOT,
+                SCOPE_MODULE,
+                &[("scripts/expand.rs", "include!(\"generated.rs\");\n")]
+            ),
+            ["outer", "get", "take"]
+        );
     }
 
     /// `mod` の中の取り込みの変化は、マクロが作る見えない項目の代わりに module の名前で伝える (Issue #381 の
