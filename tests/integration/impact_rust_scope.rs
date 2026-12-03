@@ -1595,6 +1595,9 @@ fn impact_rust_scope_excludes_local_patterns_parameters_and_captures() {
             "fn f() { let comments = 1; { comments; } let capture = || comments; }",
             "fn f() { let comments = 1; let capture = async move { comments }; }",
             "fn f() { let comments = 1; for value in values { consume(comments); } }",
+            "fn f(comments: Vec<u8>) { for value in comments { consume(value); } }",
+            "fn f(comments: Vec<u8>) { for value in comments.chunks(2) { consume(value); } }",
+            "fn f(comments: Vec<u8>) { for value in values { for next in comments { consume(next); } } }",
             "mod tests { use super::*; fn f() { let comments = 1; comments; } }",
         ] {
             let repo = rust_scope_repo(&format!("{import}{source}\n"));
@@ -1691,6 +1694,8 @@ fn impact_rust_scope_keeps_actual_calls_and_unproven_positions() {
             "fn f() {\n let comments = 1;\n match value { _ => comments() };\n}",
             3,
         ),
+        // for のパターンの束縛は反復の対象に届かない (Issue #686)。
+        ("fn f() {\n for comments in comments() {}\n}", 2),
         (
             "fn f() {\n let comments = 1;\n comments();\n let broken = ;\n}",
             3,
@@ -2145,4 +2150,122 @@ fn rust_private_function_checks_the_origin_of_json_macro_tokens() {
             assert_eq!(hit, expected, "{context}");
         }
     }
+}
+
+/// 非公開の関数を置いた module の部分木の外では、同じ名前の引数を影響にしない。Cargo.toml に
+/// path の依存 (別の package) があっても、ソースの置き場から部分木の外と証明する。依存の package の
+/// ターゲットの `path` と build script も、そのディレクトリの中なら証明を止めない。for の反復の
+/// 対象は、for のパターンの外で引数に解決する。依存の package がソースの木の中にあるか、root の
+/// ターゲットの `path` があるか、依存のターゲットがそのディレクトリの外を指せば今までどおり証明せず、
+/// 部分木の中の実際の呼び出しは出す (Issue #686)。
+#[test]
+fn impact_rust_private_function_ignores_parameters_outside_its_subtree_with_path_dependencies() {
+    const PARSER: &str = "mod helpers;\n\nfn affected(x: u8) -> bool {\n    x > 0\n}\n\npub fn run() -> bool {\n    affected(1)\n}\n";
+    const TESTS: &str = "\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn sums() {\n        assert_eq!(total(&[1, 2]), 3);\n    }\n}\n";
+    const FOR_BODY: &str = "    let mut n = 0;\n    for value in affected {\n        n += *value as usize;\n    }\n    n\n";
+    const GUARD_BODY: &str = "    match affected.len() {\n        n if n > affected.len() => 0,\n        _ => 1,\n    }\n";
+    const HELPER: &str = "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    const LIBRARY: &str = "pub fn help() {}\n";
+    let impact = |manifest: &str, files: &[(&str, &str)], body: &str| {
+        let repo = TestRepo::new();
+        repo.create_dir_all("src/parser");
+        let engine = format!("pub fn total(affected: &[u8]) -> usize {{\n{body}}}\n{TESTS}");
+        let manifest = format!(
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{manifest}"
+        );
+        for (path, content) in [
+            ("Cargo.toml", manifest.as_str()),
+            ("src/lib.rs", "pub mod engine;\nmod parser;\n"),
+            ("src/parser.rs", PARSER),
+            ("src/parser/helpers.rs", ""),
+            ("src/engine.rs", engine.as_str()),
+        ]
+        .into_iter()
+        .chain(files.iter().copied())
+        {
+            repo.create_dir_all(std::path::Path::new(path).parent().unwrap());
+            repo.write(path, content);
+        }
+        repo.init_git();
+        repo.commit_all("initial");
+        repo.write(
+            "src/parser.rs",
+            PARSER
+                .replace(
+                    "fn affected(x: u8) -> bool {\n    x > 0",
+                    "fn affected(x: u8, strict: bool) -> bool {\n    x > 0 || strict",
+                )
+                .replace("affected(1)", "affected(1, false)"),
+        );
+        let output = cargo_bin()
+            .args(["impact", "--dir", repo.root().to_str().unwrap(), "--git"])
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let dependency = "\n[dependencies]\nhelper = { path = \"helper\" }\n";
+    let helper = [
+        ("helper/Cargo.toml", HELPER),
+        ("helper/src/lib.rs", LIBRARY),
+    ];
+    // vendor した tree-sitter の文法の crate の形 (build script と lib がそのディレクトリの中)。
+    let grammar_manifest = format!(
+        "{HELPER}build = \"bindings/rust/build.rs\"\n\n[lib]\npath = \"bindings/rust/lib.rs\"\n"
+    );
+    let grammar = [
+        ("helper/Cargo.toml", grammar_manifest.as_str()),
+        ("helper/bindings/rust/lib.rs", LIBRARY),
+        ("helper/bindings/rust/build.rs", "fn main() {}\n"),
+    ];
+    // Issue の再現 (for の反復の対象) と、字句では証明しない match の guard の位置。
+    for body in [FOR_BODY, GUARD_BODY] {
+        for (manifest, files) in [
+            ("", &[][..]),
+            (dependency, &helper[..]),
+            (dependency, &grammar[..]),
+        ] {
+            let (code, stderr) = impact(manifest, files, body);
+            assert_eq!(code, Some(0), "{manifest}{files:?}{body}: {stderr}");
+        }
+    }
+    // 対照: 依存の package が src の中にあるか、root のターゲットの `path` があるか、依存の lib が
+    // そのディレクトリの外 (root の src) を指せば、guard の位置は残す。
+    let in_sources = [
+        ("src/helper/Cargo.toml", HELPER),
+        ("src/helper/src/lib.rs", LIBRARY),
+    ];
+    let test_target = [("tests/flow.rs", "#[test]\nfn flow() {}\n")];
+    let escaping_manifest = format!("{HELPER}\n[lib]\npath = \"../src/lib.rs\"\n");
+    let escaping = [("helper/Cargo.toml", escaping_manifest.as_str())];
+    for (manifest, files) in [
+        (
+            "\n[dependencies]\nhelper = { path = \"src/helper\" }\n",
+            &in_sources[..],
+        ),
+        (
+            "\n[[test]]\nname = \"flow\"\npath = \"tests/flow.rs\"\n",
+            &test_target[..],
+        ),
+        (dependency, &escaping[..]),
+    ] {
+        let (code, stderr) = impact(manifest, files, GUARD_BODY);
+        assert_eq!(code, Some(1), "{manifest}: {stderr}");
+        assert!(stderr.contains("src/engine.rs:3"), "{manifest}: {stderr}");
+    }
+    // 対照: 部分木の中 (子の module) の実際の呼び出しは、path の依存があっても出す。
+    let child = [
+        ("helper/Cargo.toml", HELPER),
+        ("helper/src/lib.rs", LIBRARY),
+        (
+            "src/parser/helpers.rs",
+            "use super::*;\n\npub fn check() -> bool {\n    affected(2)\n}\n",
+        ),
+    ];
+    let (code, stderr) = impact(dependency, &child, FOR_BODY);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("src/parser/helpers.rs:4"), "{stderr}");
+    assert!(!stderr.contains("src/engine.rs"), "{stderr}");
 }

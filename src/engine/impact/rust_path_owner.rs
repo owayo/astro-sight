@@ -3667,38 +3667,20 @@ where
             return false;
         }
     }
-    let Some(manifest) = read_input_text_file(&root.join("Cargo.toml")) else {
-        return false;
-    };
-    let Ok(manifest) = toml::from_str::<toml::Value>(&manifest) else {
-        return false;
-    };
-    if manifest_has_source_paths(&manifest)
-        || manifest
-            .get("package")
-            .and_then(|package| package.get("build"))
-            .is_some_and(toml::Value::is_str)
-        || root.join("build.rs").exists()
-        || root.join("src/mod.rs").exists()
-    {
-        return false;
-    }
-    if manifest
-        .get("package")
-        .and_then(|package| package.get("workspace"))
-        .is_some()
-        || ["members", "default-members"].iter().any(|key| {
-            manifest
-                .get("workspace")
-                .and_then(|workspace| workspace.get(key))
-                .is_some_and(|value| {
-                    value.as_array().is_none_or(|members| {
-                        members.iter().any(|member| member.as_str() != Some("."))
-                    })
-                })
-        })
-    {
-        return false;
+    // root の package と、依存の `path` が (推移的に) 指す package。どれも通常の置き場の package
+    // でなければならない。走査ではこれらの manifest だけを許し、ソースは全て同じ述語で確かめる
+    // (別の package のソースも `#[path]` などでこの package のファイルを取り込み得る)。Issue #686。
+    let mut packages = HashSet::from([root.clone()]);
+    let mut unchecked = vec![root.clone()];
+    while let Some(package) = unchecked.pop() {
+        let Some(dependencies) = ordinary_package_dependencies(&root, &package) else {
+            return false;
+        };
+        for dependency in dependencies {
+            if packages.insert(dependency.clone()) {
+                unchecked.push(dependency);
+            }
+        }
     }
     let mut pending = vec![root.to_owned()];
     while let Some(directory) = pending.pop() {
@@ -3723,7 +3705,7 @@ where
             if kind.is_dir() {
                 pending.push(path);
             } else if kind.is_file()
-                && directory != root
+                && !packages.contains(&directory)
                 && name
                     .to_str()
                     .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"))
@@ -3750,6 +3732,186 @@ where
         }
     }
     true
+}
+
+/// package のディレクトリ `package` (root の中の実体) の manifest が、root の package のソースの置き場を
+/// 変えないことを確かめ、依存の `path` が指す package のディレクトリ (実体) を返す (Issue #686)。次のどれか
+/// があれば `None`。
+///
+/// - root の package: 依存のほかの `path` ([`only_dependency_paths`])・build script (`package.build` の真偽値
+///   でない指定か `build.rs`)・`src/mod.rs`。build script の crate の root は package のディレクトリにあり、
+///   `mod` (inline の `mod src { mod parser; }` も) から `src` のファイルへ届く。
+/// - 依存の package: そのディレクトリの外を指す `path` ([`only_package_local_paths`])。依存の package の
+///   ディレクトリはどの package のソースの木の外にあり ([`dependency_package_dir`])、その中の crate
+///   (ターゲットと build script) の root から通常の `mod` でたどれるファイルもその中にある。`#[path]`・
+///   `include!` は全てのソースで拒むので、root のソースに届かない。
+/// - どちらも、別の workspace の指定。
+fn ordinary_package_dependencies(root: &Path, package: &Path) -> Option<Vec<PathBuf>> {
+    let manifest = read_input_text_file(&package.join("Cargo.toml"))?;
+    let manifest = toml::from_str::<toml::Value>(&manifest).ok()?;
+    let metadata = manifest.get("package");
+    let places_sources = if package == root {
+        !only_dependency_paths(&manifest)
+            || metadata
+                .and_then(|package| package.get("build"))
+                .is_some_and(|build| !build.is_bool())
+            || package.join("build.rs").exists()
+            || package.join("src/mod.rs").exists()
+    } else {
+        !only_package_local_paths(&manifest, &relative_to_root(root, package)?)
+    };
+    if places_sources
+        || metadata
+            .and_then(|package| package.get("workspace"))
+            .is_some()
+        || ["members", "default-members"].iter().any(|key| {
+            manifest
+                .get("workspace")
+                .and_then(|workspace| workspace.get(key))
+                .is_some_and(|value| {
+                    value.as_array().is_none_or(|members| {
+                        members.iter().any(|member| member.as_str() != Some("."))
+                    })
+                })
+        })
+    {
+        return None;
+    }
+    package_dependency_dirs(root, &manifest, package)
+}
+
+/// 依存の package (root 相対の `directory`) の manifest の `path` キーが、依存の指定の `path`
+/// ([`only_dependency_paths`]) と、そのディレクトリの中を指すターゲットの `path` (`[lib]`・`[[bin]]`・
+/// `[[test]]`・`[[example]]`・`[[bench]]`) だけで、`package.build` も真偽値かそのディレクトリの中のパス
+/// (複数の build script の配列はどれも) か (Issue #686)。パスは字句の上で畳む。ディレクトリ自身・外を指す
+/// もの・絶対パス・文字列でないものは中と見ない。
+fn only_package_local_paths(manifest: &toml::Value, directory: &Path) -> bool {
+    let inside = |path: &toml::Value| {
+        path.as_str()
+            .and_then(|path| lexical_join(directory, Path::new(path)))
+            .is_some_and(|target| target.as_path() != directory && target.starts_with(directory))
+    };
+    let build = manifest
+        .get("package")
+        .and_then(|package| package.get("build"));
+    if !build.is_none_or(|build| match build {
+        toml::Value::Boolean(_) => true,
+        toml::Value::Array(paths) => paths.iter().all(inside),
+        build => inside(build),
+    }) {
+        return false;
+    }
+    // そのディレクトリの中を指すターゲットの `path` を除いた写しで、残りの `path` を確かめる。
+    let mut manifest = manifest.clone();
+    let Some(table) = manifest.as_table_mut() else {
+        return false;
+    };
+    let unplace = |target: &mut toml::Value| {
+        if let Some(fields) = target.as_table_mut()
+            && fields.get("path").is_some_and(inside)
+        {
+            fields.remove("path");
+        }
+    };
+    if let Some(library) = table.get_mut("lib") {
+        unplace(library);
+    }
+    for key in ["bin", "test", "example", "bench"] {
+        if let Some(toml::Value::Array(targets)) = table.get_mut(key) {
+            targets.iter_mut().for_each(unplace);
+        }
+    }
+    only_dependency_paths(&manifest)
+}
+
+/// manifest の `path` キーが、依存の指定 (依存の表とその `[target.<cfg>]` 版・`[workspace.dependencies]`・
+/// `[patch.<source>]`・`[replace]`) の `path` だけか (Issue #686)。依存の `path` は別の package のディレクトリを
+/// 指し、この package のソースの置き場を変えない。ターゲットの `path` などほかの位置に `path` があるか、表の形が
+/// 違えば偽。
+fn only_dependency_paths(manifest: &toml::Value) -> bool {
+    // 依存の表 (名前から指定へ) で、`path` が指定の直下にだけある。版だけの指定 (`serde = "1"`) は `path` を
+    // 持たない。
+    let specifications = |table: &toml::Value| {
+        table.as_table().is_some_and(|table| {
+            table.values().all(|specification| {
+                specification.as_table().is_none_or(|fields| {
+                    fields
+                        .iter()
+                        .all(|(key, value)| key == "path" || !manifest_has_source_paths(value))
+                })
+            })
+        })
+    };
+    let Some(manifest) = manifest.as_table() else {
+        return false;
+    };
+    manifest.iter().all(|(key, value)| match key.as_str() {
+        "target" => value.as_table().is_some_and(|platforms| {
+            platforms.values().all(|platform| {
+                platform.as_table().is_some_and(|tables| {
+                    tables.iter().all(|(key, value)| {
+                        if DEPENDENCY_TABLES.contains(&key.as_str()) {
+                            specifications(value)
+                        } else {
+                            !manifest_has_source_paths(value)
+                        }
+                    })
+                })
+            })
+        }),
+        "workspace" => value.as_table().is_some_and(|workspace| {
+            workspace.iter().all(|(key, value)| {
+                if key == "dependencies" {
+                    specifications(value)
+                } else {
+                    !manifest_has_source_paths(value)
+                }
+            })
+        }),
+        "patch" => value
+            .as_table()
+            .is_some_and(|sources| sources.values().all(specifications)),
+        "replace" => specifications(value),
+        key if DEPENDENCY_TABLES.contains(&key) => specifications(value),
+        _ => !manifest_has_source_paths(value),
+    })
+}
+
+/// manifest (`directory` は root の中の実体のディレクトリ) の path の依存 ([`manifest_path_dependencies`]) が
+/// 指す package のディレクトリ (実体)。どれかが通常の置き場の package ([`dependency_package_dir`]) を指さないか、
+/// 行き先を決められなければ `None` (Issue #686)。
+fn package_dependency_dirs(
+    root: &Path,
+    manifest: &toml::Value,
+    directory: &Path,
+) -> Option<Vec<PathBuf>> {
+    let directory = relative_to_root(root, directory)?;
+    manifest_path_dependencies(root, manifest, &directory)?
+        .into_iter()
+        .map(|target| dependency_package_dir(root, target?))
+        .collect()
+}
+
+/// 依存の `path` の行き先 `relative` (root 相対) が通常の置き場 ([`package_place`]) の package なら、その
+/// ディレクトリ (Issue #686)。manifest を持つこと。
+fn dependency_package_dir(root: &Path, relative: PathBuf) -> Option<PathBuf> {
+    let directory = root.join(&relative);
+    (package_place(&relative) && directory.join("Cargo.toml").is_file()).then_some(directory)
+}
+
+/// root 相対のディレクトリ `relative` が、package の通常の置き場か (Issue #686)。root 自身と、読み飛ばす root の
+/// 直下の `.git`・`target` の下でなく、root からの途中に `src`・`tests`・`benches`・`examples` が無いこと。
+/// どの package のターゲットのソースの木にも無いので、通常の `mod` で互いのソースに届かない。
+fn package_place(relative: &Path) -> bool {
+    !relative.as_os_str().is_empty()
+        && !under_root_git_or_target(relative)
+        && !relative.components().any(|component| {
+            component.as_os_str().to_str().is_none_or(|name| {
+                ["src", "tests", "benches", "examples"]
+                    .iter()
+                    .any(|sources| name.eq_ignore_ascii_case(sources))
+            })
+        })
 }
 
 fn manifest_has_source_paths(value: &toml::Value) -> bool {
@@ -4089,7 +4251,9 @@ fn scan_safe_source_environment(
 }
 
 /// プロジェクトの Rust ソースを全部読む。`check_manifests` なら、ソースの置き場所を指定する
-/// `path` キーのある Cargo.toml も拒む (依存の `path` も含む)。
+/// `path` キー (ターゲットの `path` など) のある Cargo.toml も拒む。依存の `path` は、root の中で
+/// どの package のソースの木とも重ならない package を指すときだけ許す。そうした置き場の package の
+/// manifest では、そのディレクトリの中を指すターゲットの `path` も許す (Issue #686)。
 fn scan_project_sources(
     root: &Path,
     check_manifests: bool,
@@ -4141,7 +4305,22 @@ fn scan_project_sources(
                 let Ok(manifest) = toml::from_str::<toml::Value>(&manifest) else {
                     return false;
                 };
-                if manifest_has_source_paths(&manifest) {
+                // 依存の package の manifest とソースも、root の中なのでこの走査で確かめる。どの package の
+                // ソースの木の外 (通常の置き場) にある package は、そのディレクトリの中を指すターゲットの `path` と
+                // `package.build` も許す (そこから通常の `mod` でたどれるファイルもその中にある。Issue #686)。
+                // 置き場はディレクトリで決め、manifest の名前の大文字小文字 (ファイルシステムが区別するか) に
+                // 依らない。
+                let Some(relative) = relative_to_root(&root, &directory) else {
+                    return false;
+                };
+                let paths_stay_local = if package_place(&relative) {
+                    only_package_local_paths(&manifest, &relative)
+                } else {
+                    only_dependency_paths(&manifest)
+                };
+                if !paths_stay_local
+                    || package_dependency_dirs(&root, &manifest, &directory).is_none()
+                {
                     return false;
                 }
             } else if kind.is_file()
@@ -4811,10 +4990,11 @@ mod tests {
     use super::{
         FileEvidence, ImportNamespace, RustPathOwnerIndex, RustPathOwnerProjectProof,
         declares_in_namespace, module_wiring, private_module_wiring, scan_macro_definitions,
-        scan_ordinary_sources, scan_safe_private_import_environment, scan_static_module_placement,
-        source_can_retarget_modules, source_can_retarget_private_scope,
-        source_defines_allowed_macro, source_has_external_child_module, source_has_include_macro,
-        source_may_include_elsewhere, unconditional_declaration,
+        scan_ordinary_sources, scan_private_scope_sources, scan_safe_private_import_environment,
+        scan_static_module_placement, source_can_retarget_modules,
+        source_can_retarget_private_scope, source_defines_allowed_macro,
+        source_has_external_child_module, source_has_include_macro, source_may_include_elsewhere,
+        unconditional_declaration,
     };
     use crate::engine::parser;
     use crate::language::LangId;
@@ -4958,15 +5138,25 @@ mod tests {
             }
         }
         assert!(scan_static_module_placement(root.path()).is_some());
-        // 入れ子の manifest の `path` と、祖先の Cargo プロジェクトは従来の環境と同じく拒む。
-        std::fs::create_dir_all(root.path().join("other")).unwrap();
-        std::fs::write(
-            root.path().join("other/cargo.toml"),
-            "[lib]\npath = \"a.rs\"\n",
-        )
-        .unwrap();
-        assert!(scan_static_module_placement(root.path()).is_none());
-        std::fs::remove_file(root.path().join("other/cargo.toml")).unwrap();
+        // 入れ子の manifest の、そのディレクトリの外を指す `path` と、祖先の Cargo プロジェクトは従来の環境と
+        // 同じく拒む。ソースの木の外の入れ子の package の、そのディレクトリの中を指す `path` は許し、ソースの
+        // 木の中の入れ子の package は中を指す `path` も拒む (Issue #686)。置き場はディレクトリで決め、manifest
+        // の名前の大文字小文字に依らない。
+        for (place, manifest, accepted) in [
+            ("other", "[lib]\npath = \"a.rs\"\n", true),
+            ("other", "[lib]\npath = \"../src/a.rs\"\n", false),
+            ("src/other", "[lib]\npath = \"a.rs\"\n", false),
+        ] {
+            let directory = root.path().join(place);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("cargo.toml"), manifest).unwrap();
+            assert_eq!(
+                scan_static_module_placement(root.path()).is_some(),
+                accepted,
+                "{place}: {manifest}"
+            );
+            std::fs::remove_file(directory.join("cargo.toml")).unwrap();
+        }
         assert!(scan_static_module_placement(&root.path().join("src")).is_none());
     }
 
@@ -5320,14 +5510,24 @@ mod tests {
         std::fs::write(root.path().join("src/inc.rſ"), "include!(\"a.rs\");\n").unwrap();
         assert!(!scan_safe_private_import_environment(root.path()));
         std::fs::remove_file(root.path().join("src/inc.rſ")).unwrap();
-        std::fs::create_dir_all(root.path().join("other")).unwrap();
-        std::fs::write(
-            root.path().join("other/cargo.toml"),
-            "[lib]\npath = \"a.rs\"\n",
-        )
-        .unwrap();
-        assert!(!scan_safe_private_import_environment(root.path()));
-        std::fs::remove_file(root.path().join("other/cargo.toml")).unwrap();
+        // 入れ子の manifest の、そのディレクトリの外を指す `path` は拒む。ソースの木の外の入れ子の package の、
+        // そのディレクトリの中を指す `path` は許し、ソースの木の中の入れ子の package は中を指す `path` も拒む
+        // (Issue #686)。置き場はディレクトリで決め、manifest の名前の大文字小文字に依らない。
+        for (place, manifest, accepted) in [
+            ("other", "[lib]\npath = \"a.rs\"\n", true),
+            ("other", "[lib]\npath = \"../src/a.rs\"\n", false),
+            ("src/other", "[lib]\npath = \"a.rs\"\n", false),
+        ] {
+            let directory = root.path().join(place);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("cargo.toml"), manifest).unwrap();
+            assert_eq!(
+                scan_safe_private_import_environment(root.path()),
+                accepted,
+                "{place}: {manifest}"
+            );
+            std::fs::remove_file(directory.join("cargo.toml")).unwrap();
+        }
         assert!(!scan_safe_private_import_environment(
             &root.path().join("src")
         ));
@@ -5357,6 +5557,278 @@ mod tests {
         )
         .unwrap();
         assert!(!scan_safe_private_import_environment(root.path()));
+    }
+
+    /// 依存の `path` は別の package のディレクトリを指し、この package のソースの置き場を変えない。
+    /// root の中で、どの package のソースの木 (`src`・`tests`・`benches`・`examples`) にも無い
+    /// package を指すなら、非公開の範囲の証明に使う走査を止めない。依存の package の manifest も
+    /// 推移的に同じく確かめ、そのソースも同じ述語で読む。依存の package のターゲットの `path` と
+    /// build script は、そのディレクトリの中にあれば root のソースに届かないので許す (Issue #686)。
+    #[test]
+    fn private_scope_scans_accept_dependency_packages_outside_source_trees() {
+        let package = |name: &str, rest: &str| {
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{rest}")
+        };
+        // `project/` を root にした package を作り、(非公開の範囲の走査, 静的な置き場の走査) を返す。
+        let scans = |manifest: &str, files: &[(&str, &str)]| {
+            let base = tempfile::tempdir().unwrap();
+            let manifest = package("sample", manifest);
+            for (path, content) in [
+                ("project/Cargo.toml", manifest.as_str()),
+                (
+                    "project/src/lib.rs",
+                    "#[cfg(test)] mod tests { use super::*; }\nmod a;\n",
+                ),
+                ("project/src/a.rs", "fn helper() {}\n"),
+            ]
+            .into_iter()
+            .chain(files.iter().copied())
+            {
+                let path = base.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, content).unwrap();
+            }
+            let root = base.path().join("project");
+            (
+                scan_private_scope_sources(&root),
+                scan_safe_private_import_environment(&root),
+            )
+        };
+        let helper = package(
+            "helper",
+            "[dependencies]\ninner = { path = \"../inner\" }\n",
+        );
+        let inner = package("inner", "");
+        let packages = [
+            ("project/helper/Cargo.toml", helper.as_str()),
+            ("project/helper/src/lib.rs", "pub fn help() {}\n"),
+            ("project/inner/Cargo.toml", inner.as_str()),
+            ("project/inner/src/lib.rs", "pub fn inner() {}\n"),
+        ];
+        for manifest in [
+            "[dependencies]\nhelper = { path = \"helper\" }\n",
+            "[dependencies.helper]\npath = \"./helper/\"\nversion = \"0.1\"\n",
+            "[dev-dependencies]\nhelper = { path = \"helper\" }\n",
+            "[build-dependencies]\nhelper = { path = \"helper\" }\n",
+            "[target.'cfg(unix)'.dependencies]\nhelper = { path = \"helper\" }\n",
+            "[workspace]\n[workspace.dependencies]\nhelper = { path = \"helper\" }\n[dependencies]\nserde = \"1\"\nhelper = { workspace = true }\n",
+            "[patch.crates-io]\nhelper = { path = \"helper\" }\n",
+            "[replace]\n\"helper:0.1.0\" = { path = \"helper\" }\n",
+        ] {
+            assert_eq!(scans(manifest, &packages), (true, true), "{manifest}");
+        }
+
+        let dependency = "[dependencies]\nhelper = { path = \"helper\" }\n";
+        let plain = package("helper", "");
+        let library = "pub fn help() {}\n";
+        let script = "fn main() {}\n";
+        // 依存の package のターゲットと build script が、そのディレクトリの中にある (vendor した
+        // tree-sitter の文法の crate の形、既定の `build.rs` と `src/mod.rs`、字句で畳むパスと配列)。
+        let grammar = package(
+            "helper",
+            "build = \"bindings/rust/build.rs\"\n\n[lib]\npath = \"bindings/rust/lib.rs\"\n",
+        );
+        let folded = package(
+            "helper",
+            "build = [\"gen/one.rs\", \"gen/../two.rs\"]\n\n[[bin]]\nname = \"tool\"\npath = \"tools/../tool.rs\"\n\n[[test]]\nname = \"flow\"\npath = \"checks/flow.rs\"\n",
+        );
+        for files in [
+            vec![
+                ("project/helper/Cargo.toml", grammar.as_str()),
+                ("project/helper/bindings/rust/lib.rs", library),
+                ("project/helper/bindings/rust/build.rs", script),
+            ],
+            vec![
+                ("project/helper/Cargo.toml", plain.as_str()),
+                ("project/helper/src/lib.rs", library),
+                ("project/helper/src/mod.rs", ""),
+                ("project/helper/build.rs", script),
+            ],
+            vec![
+                ("project/helper/Cargo.toml", folded.as_str()),
+                ("project/helper/src/lib.rs", library),
+                ("project/helper/tool.rs", script),
+                ("project/helper/gen/one.rs", script),
+                ("project/helper/two.rs", script),
+                ("project/helper/checks/flow.rs", "#[test]\nfn flow() {}\n"),
+            ],
+        ] {
+            assert_eq!(scans(dependency, &files), (true, true), "{files:?}");
+        }
+
+        let target_path = package("helper", "[lib]\npath = \"../src/a.rs\"\n");
+        let into_sources = package(
+            "helper",
+            "[dependencies]\ninner = { path = \"../src/inner\" }\n",
+        );
+        let local_library = package("other", "[lib]\npath = \"lib.rs\"\n");
+        let escaping_bin = package(
+            "helper",
+            "[[bin]]\nname = \"tool\"\npath = \"../src/main.rs\"\n",
+        );
+        let escaping_build = package("helper", "build = \"../src/a.rs\"\n");
+        let escaping_builds = package("helper", "build = [\"gen.rs\", \"../build.rs\"]\n");
+        let own_directory = package("helper", "[lib]\npath = \"src/..\"\n");
+        for (manifest, files, expected) in [
+            // 依存の package が、ソースの木・読み飛ばす `target`・root の外にあるか、package でない。
+            (
+                "[dependencies]\nhelper = { path = \"src/helper\" }\n",
+                vec![
+                    ("project/src/helper/Cargo.toml", plain.as_str()),
+                    ("project/src/helper/src/lib.rs", library),
+                ],
+                (false, false),
+            ),
+            (
+                "[dev-dependencies]\nhelper = { path = \"tests/fixture\" }\n",
+                vec![
+                    ("project/tests/fixture/Cargo.toml", plain.as_str()),
+                    ("project/tests/fixture/src/lib.rs", library),
+                ],
+                (false, false),
+            ),
+            (
+                "[dependencies]\nhelper = { path = \"target/helper\" }\n",
+                vec![
+                    ("project/target/helper/Cargo.toml", plain.as_str()),
+                    ("project/target/helper/src/lib.rs", library),
+                ],
+                (false, false),
+            ),
+            (
+                "[dependencies]\nhelper = { path = \"../elsewhere\" }\n",
+                vec![
+                    ("elsewhere/Cargo.toml", plain.as_str()),
+                    ("elsewhere/src/lib.rs", library),
+                ],
+                (false, false),
+            ),
+            (
+                "[dependencies]\nhelper = { path = \"missing\" }\n",
+                vec![],
+                (false, false),
+            ),
+            (
+                "[dependencies]\nhelper = { path = \"plain\" }\n",
+                vec![("project/plain/src/lib.rs", library)],
+                (false, false),
+            ),
+            (
+                "[dependencies]\nhelper = { path = \".\" }\n",
+                vec![],
+                (false, false),
+            ),
+            (
+                "[dependencies]\nhelper = { path = 1 }\n",
+                vec![],
+                (false, false),
+            ),
+            // 依存の package の manifest とソースが、この package のファイルを取り込み得る (ターゲットや
+            // build script がそのディレクトリの外か、ディレクトリ自身を指す)。
+            (
+                dependency,
+                vec![
+                    ("project/helper/Cargo.toml", target_path.as_str()),
+                    ("project/helper/src/lib.rs", library),
+                ],
+                (false, false),
+            ),
+            (
+                dependency,
+                vec![
+                    ("project/helper/Cargo.toml", escaping_bin.as_str()),
+                    ("project/helper/src/lib.rs", library),
+                ],
+                (false, false),
+            ),
+            (
+                dependency,
+                vec![
+                    ("project/helper/Cargo.toml", escaping_build.as_str()),
+                    ("project/helper/src/lib.rs", library),
+                ],
+                (false, false),
+            ),
+            (
+                dependency,
+                vec![
+                    ("project/helper/Cargo.toml", escaping_builds.as_str()),
+                    ("project/helper/src/lib.rs", library),
+                    ("project/helper/gen.rs", script),
+                ],
+                (false, false),
+            ),
+            (
+                dependency,
+                vec![
+                    ("project/helper/Cargo.toml", own_directory.as_str()),
+                    ("project/helper/src/lib.rs", library),
+                ],
+                (false, false),
+            ),
+            (
+                dependency,
+                vec![
+                    ("project/helper/Cargo.toml", into_sources.as_str()),
+                    ("project/helper/src/lib.rs", library),
+                    ("project/src/inner/Cargo.toml", inner.as_str()),
+                    ("project/src/inner/src/lib.rs", library),
+                ],
+                (false, false),
+            ),
+            (
+                dependency,
+                vec![
+                    ("project/helper/Cargo.toml", plain.as_str()),
+                    (
+                        "project/helper/src/lib.rs",
+                        "#[path = \"../../src/a.rs\"]\nmod a;\n",
+                    ),
+                ],
+                (false, false),
+            ),
+            // 依存でない入れ子の package は、従来どおり非公開の範囲の走査だけが拒む。静的な置き場の走査は、
+            // ソースの木の外の package なら、そのディレクトリの中を指すターゲットの `path` も許す。
+            (
+                "",
+                vec![
+                    ("project/other/Cargo.toml", plain.as_str()),
+                    ("project/other/src/lib.rs", library),
+                ],
+                (false, true),
+            ),
+            (
+                "",
+                vec![
+                    ("project/other/Cargo.toml", local_library.as_str()),
+                    ("project/other/lib.rs", library),
+                ],
+                (false, true),
+            ),
+            (
+                "",
+                vec![
+                    ("project/src/inner/Cargo.toml", local_library.as_str()),
+                    ("project/src/inner/lib.rs", library),
+                ],
+                (false, false),
+            ),
+            // root の manifest のターゲットの `path` と build script (複数の build script の配列も) は
+            // 従来どおり拒む。
+            (
+                "[[test]]\nname = \"flow\"\npath = \"tests/flow.rs\"\n",
+                vec![("project/tests/flow.rs", "#[test]\nfn flow() {}\n")],
+                (false, false),
+            ),
+            (
+                "build = [\"gen.rs\"]\n",
+                vec![("project/gen.rs", script)],
+                (false, true),
+            ),
+            ("", vec![("project/build.rs", script)], (false, true)),
+        ] {
+            assert_eq!(scans(manifest, &files), expected, "{manifest} {files:?}");
+        }
     }
 
     #[test]

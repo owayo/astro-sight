@@ -554,6 +554,8 @@ impl RustScopeIndex {
                         .contains(name)
                         .then_some(scope.id());
                 }
+                // for の反復の対象には for のパターンの束縛が届かない (Issue #686)。
+                "for_expression" if field_contains(scope, "value", site) => {}
                 "for_expression" if !self.for_pattern_names.get(&scope.id())?.contains(name) => {}
                 "closure_expression" | "match_arm" | "let_condition"
                     if !self.scoped_patterns.get(&scope.id())?.contains(name) => {}
@@ -705,10 +707,12 @@ impl RustScopeIndex {
         let mut proven = pattern_position;
         let mut child = node;
         while let Some(parent) = ancestry.parent(child) {
-            // match の値には arm の束縛が届かない。for の本体は同名の束縛が無い場合だけ通す。let chain は、
-            // 字句スコープで確かめるとき、鎖のどの let も束縛しない名前だけ通す。
+            // match の値には arm の束縛が届かない。for の反復の対象 (`value`) にも for のパターンの束縛が届かない
+            // (Issue #686)。for の本体は同名の束縛が無い場合だけ通す。let chain は、字句スコープで確かめるとき、
+            // 鎖のどの let も束縛しない名前だけ通す。
             let opaque_scope = OPAQUE_SCOPES.contains(&parent.kind())
                 && !(parent.kind() == "match_expression" && field_contains(parent, "value", node))
+                && !(parent.kind() == "for_expression" && field_contains(parent, "value", node))
                 && !(parent.kind() == "match_expression" && scoped)
                 && !(parent.kind() == "match_arm"
                     && unbound(parent)
@@ -1337,12 +1341,75 @@ mod tests {
             "fn f() { let comments = 1; for (value, r#comments) in values { comments(); } }",
             "fn f() { let comments = 1; for bind!() in values { comments(); } }",
             "fn f() { let comments = 1; for K in values { comments(); } }",
-            "fn f() { let comments = 1; for value in comments() { consume(value); } }",
             "fn f() { let comments = 1; for value in values { let capture = |arg| comments(); } }",
             "fn f() { let comments = 1; for value in values { unknown!(); comments(); } }",
             "fn f() { let comments = 1; for value in values { use crate::api::comments; comments(); } }",
         ] {
             assert_eq!(resolve_last(source), LexicalBinding::Unknown, "{source}");
+        }
+    }
+
+    /// for の反復の対象には、for のパターンの束縛が届かない。match の値と同じく外側の束縛に解決し、
+    /// パターンが同じ名前を束縛していても反復の対象はその束縛を指さない (Issue #686)。
+    #[test]
+    fn rust_scope_resolves_for_iterables_without_entering_pattern_bindings() {
+        for source in [
+            "fn f(comments: Vec<u8>) { for value in comments { consume(value); } }",
+            "fn f() { let comments = 1; for value in comments() { consume(value); } }",
+            "fn f(comments: Vec<u8>) { for comments in comments {} }",
+            "fn f(comments: Vec<u8>) { for value in values { for next in comments {} } }",
+        ] {
+            assert_eq!(
+                resolve_last(source),
+                LexicalBinding::RustValueBinding,
+                "{source}"
+            );
+        }
+        for source in [
+            "fn f() { for value in comments() { consume(value); } }",
+            "fn f() { for comments in comments() {} }",
+            "fn f(comments: Vec<u8>) { for comments in values { for value in comments {} } }",
+        ] {
+            assert_eq!(resolve_last(source), LexicalBinding::Unknown, "{source}");
+        }
+
+        // レシーバーの値の宣言も、反復の対象からはパターンを越えて外側に引く。対照の本体では、
+        // パターンの束縛が名前を隠す。
+        for (source, outer) in [
+            (
+                "fn f(comments: Vec<u8>) { for comments in comments.chunks(2) {} }",
+                true,
+            ),
+            (
+                "fn f(comments: Vec<u8>) { for comments in values { comments.len(); } }",
+                false,
+            ),
+        ] {
+            let tree = parser::parse_source(source.as_bytes(), LangId::Rust).unwrap();
+            assert!(!tree.root_node().has_error(), "{source}");
+            let start = source.rfind("comments").unwrap();
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(start, start + "comments".len())
+                .unwrap();
+            let mut ancestors = Vec::new();
+            let mut current = node.parent();
+            while let Some(parent) = current {
+                ancestors.push(parent);
+                current = parent.parent();
+            }
+            ancestors.reverse();
+            let function = ancestors
+                .iter()
+                .find(|ancestor| ancestor.kind() == "function_item")
+                .unwrap()
+                .id();
+            let index = RustScopeIndex::build(node, source.as_bytes()).unwrap();
+            assert_eq!(
+                index.receiver_binding("comments", node, &ancestors),
+                outer.then_some(function),
+                "{source}"
+            );
         }
     }
 
