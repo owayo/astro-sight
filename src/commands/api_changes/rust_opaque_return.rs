@@ -3408,9 +3408,10 @@ pub mod conditional {
         )
     }
 
-    /// Issue #382: テストの module (旧新の両方で `#[cfg(test)]` の付いた宣言の module か、その中) の変化は、
+    /// Issue #382: テストの module (旧新の両方でテストの build にだけある宣言の module か、その中) の変化は、
     /// テストでない build の公開の契約に関わらないので、依存の変化の起点にも伝播の中継にもしない
-    /// (`rust_dependencies/dependents.rs` と同じ約束)。
+    /// (`rust_dependencies/dependents.rs` と同じ約束)。`#[cfg(test)]` のほか、`test` を `all(..)` の引数に書いた
+    /// 条件の module も同じ (Issue #693)。
     #[test]
     fn opaque_returns_ignore_test_module_changes() {
         let base = [
@@ -3455,6 +3456,28 @@ pub mod conditional {
                 "existing test module gains a glob",
                 &existing[..],
                 vec![("src/other/tests.rs", GLOB_TESTS.to_owned())],
+            ),
+            // `test` を `all(..)` の引数に書いたテストの module (Issue #693)
+            (
+                "inline test module conditioned on all(test, ..)",
+                &base[..],
+                vec![(
+                    "src/other.rs",
+                    other_with(
+                        "#[cfg(all(test, feature = \"wide\"))]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn t() {\n        assert_eq!(helper(), 1);\n    }\n}\n",
+                    ),
+                )],
+            ),
+            (
+                "test module file conditioned on all(.., test)",
+                &base[..],
+                vec![
+                    (
+                        "src/other.rs",
+                        other_with("#[cfg(all(feature = \"wide\", test))]\nmod tests;\n"),
+                    ),
+                    ("src/other/tests.rs", GLOB_TESTS.to_owned()),
+                ],
             ),
             // `#[path]` で置いたテストの module (ファイルの名前によらない)
             (
@@ -3509,6 +3532,17 @@ pub mod conditional {
                     (
                         "src/other.rs",
                         other_with("#[cfg_attr(feature = \"wide\", cfg(test))]\nmod tests;\n"),
+                    ),
+                    ("src/other/tests.rs", GLOB_TESTS.to_owned()),
+                ],
+            ),
+            // `test` が偽でも有る設定のある条件の module は、テストの module ではない (Issue #693 の対照)
+            (
+                "cfg(any(test, ..))",
+                vec![
+                    (
+                        "src/other.rs",
+                        other_with("#[cfg(any(test, feature = \"wide\"))]\nmod tests;\n"),
                     ),
                     ("src/other/tests.rs", GLOB_TESTS.to_owned()),
                 ],

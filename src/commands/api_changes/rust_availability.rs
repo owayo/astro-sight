@@ -71,6 +71,28 @@ pub(crate) fn unsatisfiable(attributes: &[super::AvailabilityAttr]) -> bool {
     !configs.any(|config| predicate.holds(config))
 }
 
+/// 属性 (有る条件の鍵) が全て付いたものが、`test` の cfg が偽のどの設定にも無いと確かめられるか (テストの build
+/// にだけある。`cfg(test)` のほか `cfg(all(test, ..))` など。Issue #693)。`cfg_attr(P, cfg(test))` は P が偽の設定
+/// ではテストでない build にも残るので当たらない (Issue #380)。原子は組み込みの cfg の関係を使わずに独立に扱い
+/// ([`Atoms::independent`])、原子が多すぎて確かめられなければ false。
+pub(crate) fn only_with_test(attributes: &[super::AvailabilityAttr]) -> bool {
+    if attributes.is_empty() {
+        return false;
+    }
+    let mut atoms = Atoms::independent();
+    let present = Predicate::All(
+        attributes
+            .iter()
+            .map(|attribute| atoms.presence(&attribute.key))
+            .collect(),
+    );
+    let test = atoms.predicate(&["test".to_owned()]);
+    let Some(mut configs) = atoms.configs() else {
+        return false;
+    };
+    !configs.any(|config| present.holds(config) && !test.holds(config))
+}
+
 /// 旧新の宣言 (同じキーの宣言をまとめて) の有る設定を比べる。
 pub(crate) fn compare(
     old: &[&RustDeclarationContext],
@@ -286,5 +308,34 @@ mod tests {
         assert_eq!(compare(&[&old], &[&new]), Same);
         let plain = declaration(&[]);
         assert_eq!(compare(&[&old], &[&plain]), Unverified);
+    }
+
+    /// Issue #693: テストの build にだけあるのは、有る条件が `test` を必ず要するとき。`cfg(test)` のほか、
+    /// `all(..)` の引数の `test` と、別々の属性の AND も当たる。
+    #[test]
+    fn only_with_test_requires_the_test_cfg() {
+        let only = |conditions: &[&str]| {
+            only_with_test(declaration(conditions).availability.as_deref().unwrap())
+        };
+        assert!(only(&["cfg ( test )"]));
+        assert!(only(&["cfg ( r#test )"]));
+        assert!(only(&["cfg ( all ( test , feature = \"x\" ) )"]));
+        assert!(only(&[
+            "cfg ( all ( feature = \"x\" , all ( unix , test ) ) )"
+        ]));
+        assert!(only(&["cfg ( feature = \"x\" )", "cfg ( test )"]));
+        // `test` が偽でも有る設定がある: 条件が無い、`any(..)`・`not(..)` の中、`cfg_attr` で足す `cfg(test)`
+        // (述語が偽ならテストでない build にも残る。Issue #380)、`test` を含まない
+        assert!(!only(&[]));
+        assert!(!only(&["cfg ( any ( test , feature = \"x\" ) )"]));
+        assert!(!only(&["cfg ( not ( test ) )"]));
+        assert!(!only(&["cfg_attr ( feature = \"x\" , cfg ( test ) )"]));
+        assert!(!only(&["cfg ( feature = \"x\" )"]));
+        // 原子が多すぎて確かめられなければ、テストの build にだけあるとしない
+        let many: Vec<String> = (0..24)
+            .map(|index| format!("feature = \"f{index}\""))
+            .collect();
+        let wide = format!("cfg ( all ( test , {} ) )", many.join(" , "));
+        assert!(!only(&[wide.as_str()]));
     }
 }

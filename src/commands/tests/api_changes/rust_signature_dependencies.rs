@@ -1320,6 +1320,44 @@ fn cfg_attr_test_conditions_do_not_make_test_modules() {
     }
 }
 
+/// Issue #693: 有る条件が `test` を必ず要する module (`test` を `all(..)` の引数に書いた条件など) も、
+/// `#[cfg(test)]` の module と同じくテストの module。`test` が偽でも有る設定のある条件は、今までどおり比べる。
+#[test]
+fn test_requiring_conditions_make_test_modules() {
+    let changed = Some(Reason::RustSignatureDependencyChanged);
+    for (attributes, expected) in [
+        // Issue の再現: `test` を `all(..)` の引数に書く (入れ子の `all(..)` と、`cfg` の属性を重ねるのも同じ)
+        ("#[cfg(all(test, feature = \"wide\"))]\n", None),
+        ("#[cfg(all(feature = \"wide\", all(unix, test)))]\n", None),
+        (
+            "#[cfg(feature = \"wide\")]\n#[cfg(all(test, unix))]\n",
+            None,
+        ),
+        // 対照: `test` が偽でも有る設定がある
+        ("#[cfg(any(test, feature = \"wide\"))]\n", changed),
+        (
+            "#[cfg_attr(feature = \"wide\", cfg(all(test, unix)))]\n",
+            changed,
+        ),
+    ] {
+        let root = format!(
+            "{attributes}pub mod m;\n\npub fn take(value: m::Value) -> u8 {{\n    let _ = value;\n    0\n}}\n"
+        );
+        let api = api_changes_of_files(
+            &[
+                ("src/lib.rs", &root),
+                ("src/m.rs", "pub type Value = u8;\n"),
+            ],
+            &[("src/m.rs", "pub type Value = u16;\n")],
+        );
+        assert_eq!(
+            dependency_reason(&api, "take"),
+            expected,
+            "{attributes}: {api:?}"
+        );
+    }
+}
+
 /// Issue #312: 宣言の有る条件と両立しない cfg の枝だけを変えても、契約の束縛の変化にしない。両立する
 /// 枝の変化と、両立するか決められない枝は今までどおり比べる。
 #[test]

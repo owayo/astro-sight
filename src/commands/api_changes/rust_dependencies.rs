@@ -392,11 +392,19 @@ impl ModuleDeclaration {
         )
     }
 
-    /// 宣言か囲む inline module に、無条件の `#[cfg(test)]` が付いているか (テストの build にだけある
-    /// module)。属性の先頭 (`#[`、内側の属性は `#![`) の直後がちょうど `cfg(test)` の属性だけを数える。
-    /// `cfg_attr(述語, cfg(test))` の中の `cfg(test)` は、述語が成り立たない設定ではテストでない build
-    /// にも module を残すので数えない (Issue #380)。
+    /// 宣言がテストの build にだけあるか (テストの module)。宣言と囲む inline module (とファイルの先頭) の有る
+    /// 条件が `test` を必ず要するとき: `#[cfg(test)]` のほか、`#[cfg(all(test, feature = "x"))]` なども数える
+    /// ([`super::rust_availability::only_with_test`]。Issue #693)。`cfg_attr(述語, cfg(test))` の中の `cfg(test)`
+    /// は、述語が成り立たない設定ではテストでない build にも module を残すので数えない (Issue #380)。有る条件を
+    /// 読めないときは、属性の先頭 (`#[`、内側の属性は `#![`) の直後がちょうど `cfg(test)` の属性だけを数える。
     pub(crate) fn only_in_tests(&self) -> bool {
+        if self
+            .availability
+            .as_deref()
+            .is_some_and(super::rust_availability::only_with_test)
+        {
+            return true;
+        }
         // `r#cfg`・`r#test` も同じ名前 (raw identifier の `r#` は名前に含まれない)。
         let named = |token: &String, name: &str| {
             token
