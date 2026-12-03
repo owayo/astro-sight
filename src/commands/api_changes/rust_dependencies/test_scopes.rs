@@ -1,11 +1,12 @@
-//! テストの module (`#[cfg(test)]` の付いた宣言の module か、その中) の判定。公開の契約はテストでない
-//! build のものなので、旧新の両方でテストの module のスコープの変化は、シグネチャの依存の比較
-//! (`dependents.rs`) にも、不透明な戻り値の比較 (`rust_opaque_return.rs`。Issue #382) にも入れない。
+//! テストの module (テストの build にだけある宣言の module か、その中。`#[cfg(test)]`・`#[cfg(all(test, ..))]`
+//! など。Issue #693) の判定。公開の契約はテストでない build のものなので、旧新の両方でテストの module の
+//! スコープの変化は、シグネチャの依存の比較 (`dependents.rs`) にも、不透明な戻り値の比較
+//! (`rust_opaque_return.rs`。Issue #382) にも入れない。
 
 use super::crates::{CrateVersion, Located};
 use std::collections::HashMap;
 
-/// 旧新の両方でテストの module (`#[cfg(test)]` の付いた宣言の module か、その中) のスコープ。
+/// 旧新の両方でテストの module (テストの build にだけある宣言の module か、その中) のスコープ。
 pub(crate) struct TestScopes<'v, 'a> {
     old: &'v CrateVersion<'a>,
     new: &'v CrateVersion<'a>,
@@ -40,7 +41,7 @@ impl<'v, 'a> TestScopes<'v, 'a> {
 /// その版での module の様子。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TestModule {
-    /// `#[cfg(test)]` の付いた宣言の module か、その中。
+    /// テストの build にだけある宣言の module か、その中。
     Test,
     /// その経路の module が無い。
     Absent,
@@ -48,8 +49,8 @@ enum TestModule {
     Other,
 }
 
-/// module `module` (crate root からの経路) の、その版での様子。祖先のどれかが `#[cfg(test)]` の付いた
-/// 宣言の module なら Test。
+/// module `module` (crate root からの経路) の、その版での様子。祖先のどれかがテストの build にだけある宣言の
+/// module ([`super::ModuleDeclaration::only_in_tests`]) なら Test。
 fn test_module(version: &CrateVersion<'_>, module: &[String]) -> TestModule {
     for depth in 1..=module.len() {
         let (parent, name) = (&module[..depth - 1], &module[depth - 1]);
