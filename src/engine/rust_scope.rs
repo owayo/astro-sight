@@ -45,6 +45,16 @@ enum Ancestry<'a, 'tree> {
     },
 }
 
+/// クロージャの引数の、本体での出現を引数の束縛と証明する位置。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosureUse {
+    /// データとして使う位置 (メソッド呼び出しのレシーバー・二項演算) だけ。impact の規則で、関数を渡された
+    /// クロージャの引数の呼び出しなどを、型の推論で変化の届き得る影響先に残す (Issue #585)。
+    Data,
+    /// どの位置も (呼び出しの関数の位置も)。名前がどの束縛を指すかだけを問う (Issue #698)。
+    Any,
+}
+
 impl<'tree> Ancestry<'_, 'tree> {
     fn parent(self, child: Node<'tree>) -> Option<Node<'tree>> {
         if let Self::Path { node, ancestors } = self {
@@ -587,22 +597,30 @@ impl RustScopeIndex {
     }
 
     pub(crate) fn resolve(&self, node: Node<'_>, source: &[u8]) -> LexicalBinding {
-        self.resolve_inner(node, source, false, Ancestry::Tree)
+        self.resolve_inner(node, source, false, Ancestry::Tree, ClosureUse::Data)
     }
 
     pub(crate) fn impact_binding(&self, node: Node<'_>, source: &[u8]) -> LexicalBinding {
-        self.impact_binding_in(node, source, Ancestry::Tree)
+        self.impact_binding_in(node, source, Ancestry::Tree, ClosureUse::Data)
     }
 
-    /// [`Self::impact_binding`] の、走査中の祖先の列 `ancestors` (外側から `node` の親まで) を持つ呼び出し元の形。
-    /// `Node::parent` は木の根から下り直すので、部分木の全ての識別子を確かめるときは列でたどる (結果は同じ)。
-    pub(crate) fn impact_binding_along<'tree>(
+    /// 識別子 `node` がどの束縛を指すか (Issue #698)。[`Self::impact_binding`] と同じ規則で、クロージャの引数の
+    /// 本体での出現と、局所の束縛の呼び出し (`f()`) も、位置によらず局所の束縛と証明する。impact の規則は、
+    /// 型の推論で変化の届き得る位置を影響先に残すために、それらを値の束縛と証明しない。走査中の祖先の列
+    /// `ancestors` (外側から `node` の親まで) でたどる (`Node::parent` は木の根から下り直すので、部分木の全ての
+    /// 識別子を確かめるときは列でたどる。たどる先は同じ)。
+    pub(crate) fn value_binding_along<'tree>(
         &self,
         node: Node<'tree>,
         ancestors: &[Node<'tree>],
         source: &[u8],
     ) -> LexicalBinding {
-        self.impact_binding_in(node, source, Ancestry::Path { node, ancestors })
+        self.impact_binding_in(
+            node,
+            source,
+            Ancestry::Path { node, ancestors },
+            ClosureUse::Any,
+        )
     }
 
     fn impact_binding_in<'tree>(
@@ -610,12 +628,13 @@ impl RustScopeIndex {
         node: Node<'tree>,
         source: &[u8],
         ancestry: Ancestry<'_, 'tree>,
+        closures: ClosureUse,
     ) -> LexicalBinding {
-        let binding = self.resolve_inner(node, source, false, ancestry);
+        let binding = self.resolve_inner(node, source, false, ancestry, closures);
         if binding == LexicalBinding::RustValueBinding {
             return binding;
         }
-        let scoped = self.resolve_inner(node, source, true, ancestry);
+        let scoped = self.resolve_inner(node, source, true, ancestry, closures);
         match scoped {
             LexicalBinding::RustValueBinding => LexicalBinding::RustScopedValue,
             LexicalBinding::RustCapturedClosure | LexicalBinding::RustReboundParameter => scoped,
@@ -657,6 +676,7 @@ impl RustScopeIndex {
         source: &[u8],
         scoped: bool,
         ancestry: Ancestry<'_, 'tree>,
+        closures: ClosureUse,
     ) -> LexicalBinding {
         let mut rebound_parameter = scoped && self.rebound_parameters.contains(&node.id());
         if self.unknown_positions.contains(&node.id()) && !rebound_parameter {
@@ -680,8 +700,10 @@ impl RustScopeIndex {
         };
         let normalized = binding_name(name);
         let name = normalized.as_ref();
-        let direct_call =
-            scoped && node_parent.is_some_and(|p| p.child_by_field_name("function") == Some(node));
+        // 局所の束縛の呼び出しは、捕捉した呼び出し先を確かめる (名前の束縛だけを問うときは確かめない)。
+        let direct_call = scoped
+            && closures == ClosureUse::Data
+            && node_parent.is_some_and(|p| p.child_by_field_name("function") == Some(node));
         let mut immutable_closure = false;
         let closure_data = node_parent.is_some_and(|parent| match parent.kind() {
             "field_expression" => {
@@ -765,7 +787,7 @@ impl RustScopeIndex {
                 "closure_expression" => {
                     if scoped && let Some(names) = self.scoped_patterns.get(&parent.id()) {
                         if names.contains(name) && field_contains(parent, "body", node) {
-                            if !proven && !closure_data {
+                            if !proven && !closure_data && closures == ClosureUse::Data {
                                 return LexicalBinding::Unknown;
                             }
                             proven = true;
@@ -1237,6 +1259,84 @@ mod tests {
             "fn f(comments: fn()) { match value { Some(other) => comments(), _ => {} } }",
         ] {
             assert_eq!(resolve_last(source), LexicalBinding::Unknown, "{source}");
+        }
+    }
+
+    /// クロージャの引数の本体での出現は、名前がどの束縛を指すかだけを問う形 (`value_binding_along`) では、位置に
+    /// よらず引数を指す。impact の規則 (`impact_binding`) は、データとして使う位置 (メソッド呼び出しのレシーバー・
+    /// 二項演算) でだけ引数と証明する (Issue #698)。
+    #[test]
+    fn value_bindings_prove_closure_parameters_in_any_position() {
+        let resolve = |source: &str| {
+            let tree = parser::parse_source(source.as_bytes(), LangId::Rust).unwrap();
+            assert!(!tree.root_node().has_error(), "{source}");
+            let start = source.rfind("comments").unwrap();
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(start, start + "comments".len())
+                .unwrap();
+            let index = RustScopeIndex::build(node, source.as_bytes()).unwrap();
+            let mut ancestors = Vec::new();
+            let mut parent = node.parent();
+            while let Some(ancestor) = parent {
+                ancestors.push(ancestor);
+                parent = ancestor.parent();
+            }
+            ancestors.reverse();
+            (
+                index.impact_binding(node, source.as_bytes()),
+                index.value_binding_along(node, &ancestors, source.as_bytes()),
+            )
+        };
+        // データとして使わない位置: 名前の束縛だけを問うときだけ引数と証明する。
+        for source in [
+            "fn f(v: &[u8]) { v.iter().map(|comments| *comments); }",
+            "fn f(v: &[u8]) { v.iter().map(|&comments| comments); }",
+            "fn f(v: &[(u8, u8)]) { v.iter().map(|(comments, _)| *comments); }",
+            "fn f(v: &[u8]) { v.iter().map(|comments: &u8| consume(comments)); }",
+            "fn f(v: &[fn() -> u8]) { v.iter().map(|comments| comments()); }",
+            "fn f(v: &[u8]) { v.iter().map(|comments| v.iter().map(move |x| consume((x, comments)))); }",
+        ] {
+            assert_eq!(
+                resolve(source),
+                (LexicalBinding::Unknown, LexicalBinding::RustScopedValue),
+                "{source}"
+            );
+        }
+        // 局所の束縛の呼び出し: impact は捕捉した呼び出し先を確かめ、名前の束縛だけを問うときは束縛を指すとする。
+        assert_eq!(
+            resolve("fn f() { let comments = |x: u8| x; xs.map(|n| comments(n)); }"),
+            (
+                LexicalBinding::RustCapturedClosure,
+                LexicalBinding::RustScopedValue
+            ),
+        );
+        // データとして使う位置: どちらも証明する。
+        for source in [
+            "fn f(v: &[u8]) { v.iter().map(|comments| comments.count_ones()); }",
+            "fn f(v: &[u8]) { v.iter().map(|&comments| comments + 1); }",
+        ] {
+            assert_eq!(
+                resolve(source),
+                (
+                    LexicalBinding::RustScopedValue,
+                    LexicalBinding::RustScopedValue
+                ),
+                "{source}"
+            );
+        }
+        // 束縛を確かめられない引数 (マクロのパターン)、引数でない名前、マクロの引数の中は、どちらも証明しない
+        // (属性の付いた引数は、tree-sitter が構文の誤りにする。`rust_scope_rejects_errors_and_does_not_reuse_another_walk`)。
+        for source in [
+            "fn f(v: &[u8]) { v.iter().map(|bind!(comments)| *comments); }",
+            "fn f(v: &[u8]) { v.iter().map(|x| comments(*x)); }",
+            "fn f(v: &[u8]) { v.iter().map(|comments| hidden!(comments)); }",
+        ] {
+            assert_eq!(
+                resolve(source),
+                (LexicalBinding::Unknown, LexicalBinding::Unknown),
+                "{source}"
+            );
         }
     }
 
