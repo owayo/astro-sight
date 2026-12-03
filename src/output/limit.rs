@@ -52,15 +52,11 @@ where
         return Ok((total, None));
     }
 
-    // 1. まず件数上限を適用する。
     let capped_by_count = count_capped(total, limits);
-    let mut shown = capped_by_count;
-
-    // 2. 予算上限を適用する。サマリの大きさは `shown` に依存する (省略分の rollup が
-    //    変わる) ため、描画 → 超過量から次の候補件数を見積もる、を収束するまで繰り返す。
-    //    削減幅は必ず 1 件以上とるので、遅くとも shown == 0 で停止する。
-    if let Some(budget) = limits.token_budget {
-        for _ in 0..MAX_SHRINK_ITERATIONS {
+    let ((shown, mut summary), exceeded) = fit_token_budget(
+        capped_by_count,
+        limits.token_budget,
+        |shown| {
             let summary = build_summary(
                 records,
                 shown,
@@ -69,34 +65,12 @@ where
                 capped_by_count,
                 limits.token_budget,
             );
-            let text = render(shown, summary.as_ref())?;
-            let size = estimated_tokens(&text);
-            if size <= budget || shown == 0 {
-                break;
-            }
-            let over = size - budget;
-            // 1 件あたりの平均コストから必要な削減件数を見積もる。
-            let per_record = size / shown.max(1);
-            let step = (over / per_record.max(1)).max(MIN_SHRINK_STEP);
-            shown = shown.saturating_sub(step);
-        }
-    }
-
-    let mut summary = build_summary(
-        records,
-        shown,
-        limits,
-        complete_input,
-        capped_by_count,
-        limits.token_budget,
-    );
-    // 最小まで絞っても予算に収まらなかったなら、そのことを申告する
-    // (無言で超過すると「予算どおりに返った」と読まれる)。
-    if let (Some(budget), Some(sum)) = (limits.token_budget, summary.as_mut()) {
-        let text = render(shown, Some(sum))?;
-        if estimated_tokens(&text) > budget {
-            sum.budget_exceeded = true;
-        }
+            (shown, summary)
+        },
+        |(shown, summary)| render(*shown, summary.as_ref()),
+    )?;
+    if let Some(summary) = &mut summary {
+        summary.budget_exceeded = exceeded;
     }
     Ok((shown, summary))
 }
@@ -126,37 +100,48 @@ where
     }
 
     let plan = GroupedCountPlan::new(groups, limits);
-    let mut budget_slots = plan.capped_by_count;
-
-    if let Some(budget) = limits.token_budget {
-        for _ in 0..MAX_SHRINK_ITERATIONS {
-            let alloc = round_robin_allocate(&plan.counts, budget_slots);
+    let ((alloc, mut summaries), exceeded) = fit_token_budget(
+        plan.capped_by_count,
+        limits.token_budget,
+        |slots| {
+            let alloc = round_robin_allocate(&plan.counts, slots);
             let summaries = plan.summaries(groups, &alloc, limits, complete_input);
-            let text = render(&alloc, &summaries)?;
-            let size = estimated_tokens(&text);
-            if size <= budget || budget_slots == 0 {
-                break;
-            }
-            let over = size - budget;
-            let per_record = size / budget_slots.max(1);
-            let step = (over / per_record.max(1)).max(MIN_SHRINK_STEP);
-            budget_slots = budget_slots.saturating_sub(step);
-        }
-    }
-
-    let alloc = round_robin_allocate(&plan.counts, budget_slots);
-    let mut summaries = plan.summaries(groups, &alloc, limits, complete_input);
+            (alloc, summaries)
+        },
+        |(alloc, summaries)| render(alloc, summaries),
+    )?;
     // 予算に収まらなかったことは呼び出し全体の性質なので、出力される全サマリに
     // 同じ値を立てる (NDJSON はグループごとに 1 行で、呼び出し全体を表す場所が無い)。
-    if let Some(budget) = limits.token_budget {
-        let text = render(&alloc, &summaries)?;
-        if estimated_tokens(&text) > budget {
-            for summary in summaries.iter_mut().flatten() {
-                summary.budget_exceeded = true;
-            }
+    if exceeded {
+        for summary in summaries.iter_mut().flatten() {
+            summary.budget_exceeded = true;
         }
     }
     Ok((alloc, summaries))
+}
+
+/// 件数を減らしながら実際の描画を測り、最後に測った候補と予算超過の有無を返す。
+fn fit_token_budget<T>(
+    mut slots: usize,
+    budget: Option<usize>,
+    prepare: impl Fn(usize) -> T,
+    mut render: impl FnMut(&T) -> Result<String>,
+) -> Result<(T, bool)> {
+    let mut reductions = 0;
+    loop {
+        let candidate = prepare(slots);
+        let Some(budget) = budget else {
+            return Ok((candidate, false));
+        };
+        let size = estimated_tokens(&render(&candidate)?);
+        if size <= budget || slots == 0 || reductions == MAX_SHRINK_ITERATIONS {
+            return Ok((candidate, size > budget));
+        }
+        let per_record = (size / slots).max(1);
+        let step = ((size - budget) / per_record).max(MIN_SHRINK_STEP);
+        slots = slots.saturating_sub(step);
+        reductions += 1;
+    }
 }
 
 /// `RefsResult` 単体へ上限を適用する。
@@ -656,6 +641,40 @@ mod tests {
         let s = summary.expect("summary");
         assert_eq!(s.omitted, 50);
         assert_eq!(s.limited_by, vec![ResultLimitKind::TokenBudget]);
+    }
+
+    #[test]
+    fn shrink_iteration_limit_measures_the_last_prefix() {
+        let records = recs(200);
+        let limits = ResultLimits {
+            max_results: Some(150),
+            token_budget: Some(500),
+        };
+        let last = 150 - MAX_SHRINK_ITERATIONS;
+        for fits_at_last in [true, false] {
+            // 予算を 1 トークンだけ超えて毎回 1 件ずつ削る。最後の候補だけ収まる場合も試す。
+            let render = |shown| {
+                let tokens = if fits_at_last && shown == last {
+                    500
+                } else {
+                    501
+                };
+                Ok("x".repeat(tokens * 3))
+            };
+            let (shown, summary) = apply_limits(&records, limits, true, |n, _| render(n)).unwrap();
+            assert_eq!(shown, last);
+            assert_eq!(summary.unwrap().budget_exceeded, !fits_at_last);
+
+            let (alloc, summaries) =
+                apply_grouped_limits(&[&records, &records], limits, true, |alloc, _| {
+                    render(alloc.iter().sum())
+                })
+                .unwrap();
+            assert_eq!(alloc, [last / 2, last / 2]);
+            for summary in summaries {
+                assert_eq!(summary.unwrap().budget_exceeded, !fits_at_last);
+            }
+        }
     }
 
     /// 入力が不完全なら `complete_input` が false になり、`total` の意味づけが伝わる。

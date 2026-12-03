@@ -123,6 +123,8 @@ python tools/bench-result-summary.py --repeats 9 `
 
 結果、空入力での差、生データは[点検時の測定記録](benchmarks/2026-11-12-result-summary/README.md)にあります。
 
+出力上限の適用には別の計測例があります。`bench-refs-limits` は解析済みの参照を使い、1 名前と複数名前の件数配分・省略集計・JSON 描画にかかる時間を測ります。[測定条件と全試行の結果](benchmarks/2026-12-03-refs-limits/README.md)
+
 ## 依存グラフの性能
 
 `metrics` の依存先数・依存元数を、astro-sight 自身のソースファイルの依存関係を含む6種類のグラフで測定しました。[実行時間・ピークメモリ・全試行の記録](benchmarks/2026-11-28-metrics-reachability/README.md)

@@ -123,6 +123,8 @@ The benchmark measures summary aggregation only; it excludes source parsing, fil
 
 Results, the empty-input tradeoff, and raw samples are in [the measurement record](benchmarks/2026-11-12-result-summary/README.md).
 
+`bench-refs-limits` measures how long it takes to apply output limits to existing reference results, including allocation of result slots, omitted-reference counts, and JSON rendering for single and batched queries. [Benchmark setup and raw samples](benchmarks/2026-12-03-refs-limits/README.md)
+
 ## Dependency Graph Performance
 
 The `metrics` benchmark measures reachability in both directions on six graphs, including the dependencies between this project's source files. [Timings, peak memory and raw samples](benchmarks/2026-11-28-metrics-reachability/README.md).
