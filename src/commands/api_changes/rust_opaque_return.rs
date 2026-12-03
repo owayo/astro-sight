@@ -16,6 +16,10 @@
 //!
 //! lib crate の module の木に無いファイル (`scripts/` の単独のスクリプト、bin だけが使う module など) は lib の型を
 //! 変えないので、版ごとに、lib 側から取り込み得るものだけを比べる ([`outside_files`]、Issue #684)。
+//!
+//! trait の impl は宣言でないので、名前の変化にならない。auto trait (`Send` など) の impl は対象の型の auto trait
+//! を決め、その型を隠れた型に含む不透明な戻り値から外へ漏れるので、追加・削除・変更を対象の型の名前の変化として
+//! 伝える ([`AutoImpl`]、Issue #687)。
 
 mod clap_help;
 mod outside_files;
@@ -200,6 +204,23 @@ struct Transmitter {
     opaque: bool,
 }
 
+/// auto trait ([`AUTO_TRAITS`]) の impl (否定の impl も。Issue #687)。対象の型の auto trait を決め、その型を
+/// 隠れた型に含む不透明な戻り値から外へ漏れる。impl は宣言でないので名前の変化にならず、旧新の片方にだけある
+/// impl を、対象の型の名前の変化として伝える ([`auto_impl_changes`])。
+struct AutoImpl {
+    /// 対象の型の名前 (見出しの型の最後の名前。generics を除く)。書いた名前のまま伝える (型別名や use の `as` の
+    /// 別名で書いた対象から、元の型の名前はたどらない。元の型の変化は今までどおり別名へ伝わる)。
+    target: String,
+    /// impl (付いた属性も) の指紋。
+    fingerprint: blake3::Hash,
+    /// 有る条件。
+    conditions: Vec<AvailabilityAttr>,
+}
+
+/// 対象の型の auto trait を決める trait の名前 (書いたパスの最後の名前で見分ける。別名は見分けない。Issue #687)。
+/// 同じ名前の自作の trait の impl も数える (保守的に変化を多く出すだけ)。
+const AUTO_TRAITS: [&str; 5] = ["Send", "Sync", "Unpin", "UnwindSafe", "RefUnwindSafe"];
+
 #[derive(Default)]
 struct Snapshot {
     declarations: BTreeMap<Key, Vec<Declaration>>,
@@ -207,6 +228,9 @@ struct Snapshot {
     /// どの module にも使われていないファイルの構成は、`include!` で取り込まれてもその呼び出しが展開の見えない
     /// 構成として数えるので持たない。
     transmitters: Vec<Transmitter>,
+    /// auto trait の impl (Issue #687)。lib crate の木に無いファイルのものは、lib 側から取り込み得るときだけ
+    /// 足す ([`Self::absorb`])。
+    auto_impls: Vec<AutoImpl>,
     /// 宣言の `mod` か中身に組み込みでない属性の付いた module の経路。属性マクロが配下ごと書き換え得る
     /// (Issue #381)。
     attributed: BTreeSet<Vec<String>>,
@@ -805,6 +829,45 @@ fn construct(node: tree_sitter::Node<'_>, source: &[u8], nested: bool) -> Constr
     }
 }
 
+/// impl `node` が auto trait ([`AUTO_TRAITS`]) の impl なら、対象の型ごとの [`AutoImpl`] (有る条件
+/// `conditions`。Issue #687)。対象が名前の型でなければ (rustc は auto trait の impl として受理しない)、型に
+/// 書いた名前の全てを対象にする。
+fn auto_impls(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    conditions: &[AvailabilityAttr],
+) -> Vec<AutoImpl> {
+    let auto = node.kind() == "impl_item"
+        && node
+            .child_by_field_name("trait")
+            .and_then(|name| type_name(name, source))
+            .is_some_and(|name| AUTO_TRAITS.contains(&name.as_str()));
+    let Some(ty) = node.child_by_field_name("type").filter(|_| auto) else {
+        return Vec::new();
+    };
+    let targets = type_name(ty, source)
+        .map_or_else(|| identifiers(ty, source), |name| BTreeSet::from([name]));
+    let fingerprint = fingerprint(node, source);
+    targets
+        .into_iter()
+        .map(|target| AutoImpl {
+            target,
+            fingerprint,
+            conditions: conditions.to_vec(),
+        })
+        .collect()
+}
+
+/// 名前の型 `node` の名前 (パスと generics を除いた最後の名前。Issue #687)。名前の型でなければ None。
+fn type_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "type_identifier" => reference_name(node, source),
+        "scoped_type_identifier" => type_name(node.child_by_field_name("name")?, source),
+        "generic_type" => type_name(node.child_by_field_name("type")?, source),
+        _ => None,
+    }
+}
+
 /// 識別子 `node` が `include` か (`r#include` も)。
 fn include_identifier(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
     node.kind() == "identifier"
@@ -909,6 +972,8 @@ fn record_includes(
 struct Nested {
     /// 外へ効き得る構成 (参照する名前と、展開が見えないか)。
     transmitters: Vec<(BTreeSet<String>, bool)>,
+    /// auto trait の impl (有る条件は、impl 自身に付いた属性の分だけ。Issue #687)。
+    auto_impls: Vec<AutoImpl>,
     /// 文字列のパスで取り込み得るファイル。
     included: BTreeSet<String>,
     /// 取り込むファイルを決められない構成がある。
@@ -1020,6 +1085,16 @@ fn nested_constructs(node: tree_sitter::Node<'_>, source: &[u8], path: &str) -> 
                 if opaque {
                     nested.unconfined |=
                         !record_includes(inner, source, path, &mut nested.included);
+                }
+                // auto trait の impl は、外の構成に含まれても覚える (対象の型の auto trait を決める。
+                // Issue #687)。有る条件の分からない impl は、条件を足さない (どの設定にもあるとする)。
+                if kind == "impl_item" {
+                    let conditions =
+                        super::rust_declarations::availability_after(inner, &preceding, source)
+                            .unwrap_or_default();
+                    nested
+                        .auto_impls
+                        .extend(auto_impls(inner, source, &conditions));
                 }
                 if opaque_cover.is_none() && !(kind == "impl_item" && impl_cover.is_some()) {
                     let names = if header {
@@ -1444,6 +1519,9 @@ impl Snapshot {
                     if opaque && !record_includes(node, source, path, &mut self.included) {
                         self.unconfined = true;
                     }
+                    // auto trait の impl は、木に無いファイルのものも覚える (lib 側から取り込み得るときだけ足す。
+                    // Issue #687)。
+                    self.auto_impls.extend(auto_impls(node, source, &available));
                     if file.in_library() {
                         let mut references = if header {
                             header_identifiers(node, source)
@@ -1519,6 +1597,17 @@ impl Snapshot {
                             opaque,
                         });
                     }
+                }
+                // 中の auto trait の impl は、宣言の有る条件を足して覚える (木に無いファイルのものも。Issue #687)。
+                for auto_impl in nested.auto_impls {
+                    self.auto_impls.push(AutoImpl {
+                        conditions: available
+                            .iter()
+                            .cloned()
+                            .chain(auto_impl.conditions)
+                            .collect(),
+                        ..auto_impl
+                    });
                 }
                 self.included.extend(nested.included);
                 self.unconfined |= nested.unconfined;
@@ -1829,6 +1918,7 @@ impl Snapshot {
                 .extend(declarations);
         }
         self.transmitters.extend(other.transmitters);
+        self.auto_impls.extend(other.auto_impls);
         self.attributed.extend(other.attributed);
         self.added.extend(other.added);
         self.included.extend(other.included);
@@ -1958,6 +2048,25 @@ fn remember(
     }
 }
 
+/// 有る条件 `a` と `b` の両方が成り立つ条件 (Issue #687)。片方が空ならもう片方をそのまま使い、両方あれば鍵の
+/// 順にそろえて重複を除く (伝播の輪をめぐっても条件が伸び続けない)。
+fn conjunction(a: &[AvailabilityAttr], b: &[AvailabilityAttr]) -> Vec<AvailabilityAttr> {
+    if a.is_empty() {
+        return b.to_vec();
+    }
+    if b.is_empty() {
+        return a.to_vec();
+    }
+    let mut all: Vec<_> = a.iter().chain(b).cloned().collect();
+    all.sort_by(|left, right| {
+        left.key
+            .cmp(&right.key)
+            .then_with(|| left.shown.cmp(&right.shown))
+    });
+    all.dedup();
+    all
+}
+
 /// 宣言 `declaration` の名前と束縛名を、元の種類 `functions` の変化として覚えて伝える。
 fn remember_declaration(
     changes: &mut ChangedNames,
@@ -1969,21 +2078,21 @@ fn remember_declaration(
         changes,
         pending,
         std::iter::once(&declaration.name).chain(&declaration.bound_names),
-        declaration,
+        &declaration.conditions,
         functions,
     );
 }
 
-/// 宣言 `declaration` の名前 `names` を、宣言の有る条件と元の種類 `functions` の変化として覚えて伝える。
+/// 名前 `names` を、有る条件 `conditions` と元の種類 `functions` の変化として覚えて伝える。
 fn remember_names<'d>(
     changes: &mut ChangedNames,
     pending: &mut VecDeque<(String, Branch)>,
     names: impl IntoIterator<Item = &'d String>,
-    declaration: &Declaration,
+    conditions: &[AvailabilityAttr],
     functions: &Functions,
 ) {
     for name in names {
-        if let Some(branch) = remember(changes, name, &declaration.conditions, functions) {
+        if let Some(branch) = remember(changes, name, conditions, functions) {
             pending.push_back((name.clone(), branch));
         }
     }
@@ -2134,12 +2243,15 @@ fn dependents<'s>(old: &'s Snapshot, new: &'s Snapshot) -> Dependents<'s> {
 }
 
 /// 変更名から逆向きに伝播し、逆順の長い依存連鎖でも全宣言を繰り返し走査しない。変化の届いた宣言ごとに、
-/// 宣言と変化に入れる名前 ([`reached_names`]) で `visit` を呼ぶ。
+/// 宣言と変化に入れる名前 ([`reached_names`]) とその有る条件で `visit` を呼ぶ。届いた宣言の名前は、宣言の
+/// 有る条件と届いた変化の条件の両方が成り立つ条件 ([`conjunction`]) で変わる: 条件の付いた変化 (cfg の付いた
+/// auto trait の impl など) が、条件の無い宣言 (自身の名前を参照する型の宣言や再公開) を経ても全ての設定の変化に
+/// 広がらない (Issue #687)。
 fn propagate(
     dependents: &Dependents<'_>,
     changes: &mut ChangedNames,
     pending: &mut VecDeque<(String, Branch)>,
-    mut visit: impl FnMut(&Declaration, &[&String]),
+    mut visit: impl FnMut(&Declaration, &[&String], &[AvailabilityAttr]),
 ) {
     while let Some((name, branch)) = pending.pop_front() {
         // module の範囲の印の変化は、子の module の範囲にも及ぶ (Issue #381)。
@@ -2174,12 +2286,13 @@ fn propagate(
                     .collect();
                 if !super::rust_availability::unsatisfiable(&combined) {
                     let names = reached_names(declaration, &name);
-                    visit(declaration, &names);
+                    let conditions = conjunction(&declaration.conditions, &branch.conditions);
+                    visit(declaration, &names, &conditions);
                     remember_names(
                         changes,
                         pending,
                         names,
-                        declaration,
+                        &conditions,
                         &Functions::reached(declaration),
                     );
                 }
@@ -2208,21 +2321,26 @@ fn glob_changes(
             }
         }
     }
-    propagate(dependents, &mut glob, &mut pending, |declaration, names| {
-        if declaration.module {
-            return;
-        }
-        for name in names {
-            if !name.starts_with('@') {
-                remember(
-                    &mut items,
-                    name,
-                    &declaration.conditions,
-                    &Functions::reached(declaration),
-                );
+    propagate(
+        dependents,
+        &mut glob,
+        &mut pending,
+        |declaration, names, conditions| {
+            if declaration.module {
+                return;
             }
-        }
-    });
+            for name in names {
+                if !name.starts_with('@') {
+                    remember(
+                        &mut items,
+                        name,
+                        conditions,
+                        &Functions::reached(declaration),
+                    );
+                }
+            }
+        },
+    );
     (glob, items)
 }
 
@@ -2306,7 +2424,19 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
             }
         }
     }
-    propagate(dependents, &mut changes, &mut pending, |_, _| {});
+    // auto trait の impl の追加・削除・変更は、対象の型の auto trait を変える (Issue #687)。型の名前の変化として、
+    // その型を含む宣言と、隠れた型に含み得る不透明な戻り値へ伝える。
+    for auto_impl in auto_impl_changes(&old.auto_impls, &new.auto_impls) {
+        if let Some(branch) = remember(
+            &mut changes,
+            &auto_impl.target,
+            &auto_impl.conditions,
+            &Functions::No,
+        ) {
+            pending.push_back((auto_impl.target.clone(), branch));
+        }
+    }
+    propagate(dependents, &mut changes, &mut pending, |_, _, _| {});
     // 本体だけが変わった関数を直接参照する候補は残す。use の束縛や戻り値の型の変化としては広げない。
     for declaration in direct {
         for name in std::iter::once(&declaration.name).chain(&declaration.bound_names) {
@@ -2319,6 +2449,39 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
         }
     }
     changes
+}
+
+/// 旧新の片方にだけある auto trait の impl (Issue #687)。対象の型・指紋・有る条件の同じ impl を旧新で 1 つずつ
+/// 組にし、組にならないものを返す (同じ impl の数の違いも)。置いた位置は比べない (名前のない定数の本体から
+/// module 直下へ移しても、対象の型の auto trait は変わらない)。
+fn auto_impl_changes<'s>(old: &'s [AutoImpl], new: &'s [AutoImpl]) -> Vec<&'s AutoImpl> {
+    let mut groups: BTreeMap<(&str, [u8; 32]), [Vec<&AutoImpl>; 2]> = BTreeMap::new();
+    for (side, auto_impls) in [old, new].into_iter().enumerate() {
+        for auto_impl in auto_impls {
+            groups
+                .entry((auto_impl.target.as_str(), *auto_impl.fingerprint.as_bytes()))
+                .or_default()[side]
+                .push(auto_impl);
+        }
+    }
+    let mut changed = Vec::new();
+    for [mut before, mut after] in groups.into_values() {
+        before.retain(|previous| {
+            match after
+                .iter()
+                .position(|current| current.conditions == previous.conditions)
+            {
+                Some(index) => {
+                    after.swap_remove(index);
+                    false
+                }
+                None => true,
+            }
+        });
+        changed.extend(before);
+        changed.extend(after);
+    }
+    changed
 }
 
 fn incomplete(state: &mut DetectionState<'_>, path: Option<&str>, reason: &str) {
@@ -4214,6 +4377,177 @@ pub mod conditional {
             reported(&checks.replace("LIMIT: usize = 4", "LIMIT: usize = 5")),
             ["limited"]
         );
+    }
+
+    /// Issue #687: auto trait の impl の追加・削除・変更は、対象の型を隠れた型に含む不透明な戻り値に届く
+    /// (module 直下と、名前のない定数・関数の本体の中。対象の型を含む型を経ても届く)。impl の有る条件 (impl
+    /// 自身と、囲む宣言の条件) と両立しない関数には届かない。ほかの型の impl は、その型を含む戻り値にだけ届く。
+    /// 対照: 置いた位置だけの移動・書式だけの変更・auto trait でない trait の impl は届かない。
+    #[test]
+    fn opaque_returns_follow_auto_trait_impls() {
+        let root = "pub mod wrap;\n";
+        let wrap = "pub struct Wrapper(pub *const u8);\npub struct Outer(pub Wrapper);\npub struct Holder<T>(pub *const T);\npub struct Plain(pub u8);\n\npub fn wrapped(w: Wrapper) -> impl Sized {\n    w\n}\n\npub async fn outer(o: Outer) {\n    drop(o);\n}\n\n#[cfg(not(feature = \"wide\"))]\npub fn narrow(w: Wrapper) -> impl Sized {\n    w\n}\n\npub fn held(h: Holder<u8>) -> impl Sized {\n    h\n}\n\npub fn plain(p: Plain) -> impl Sized {\n    p\n}\n\npub fn generic<T>(t: T) -> impl Sized {\n    t\n}\n";
+        let reported = |before: &str, after: &str| -> Vec<&'static str> {
+            assert_ne!(before, after);
+            let api = changes(
+                &[
+                    ("src/lib.rs", root),
+                    ("src/wrap.rs", &format!("{wrap}{before}")),
+                ],
+                &[("src/wrap.rs", &format!("{wrap}{after}"))],
+            );
+            ["wrapped", "outer", "narrow", "held", "plain", "generic"]
+                .into_iter()
+                .filter(|name| modified(&api, name))
+                .collect()
+        };
+        let send = "unsafe impl Send for Wrapper {}\n";
+        let in_const = "const _: () = {\n    unsafe impl Send for Wrapper {}\n};\n";
+        let in_function = "fn assert_send() {\n    unsafe impl Send for Wrapper {}\n}\n";
+        let conditional_const = format!("#[cfg(feature = \"wide\")]\n{in_const}");
+        for (label, before, after) in [
+            ("module: added", "", send),
+            ("module: removed", send, ""),
+            ("const _: added", "", in_const),
+            ("const _: removed", in_const, ""),
+            ("function body: added", "", in_function),
+            ("function body: removed", in_function, ""),
+            ("trait changed", send, "unsafe impl Sync for Wrapper {}\n"),
+            (
+                "cfg added",
+                send,
+                "#[cfg(feature = \"wide\")]\nunsafe impl Send for Wrapper {}\n",
+            ),
+            (
+                "cfg of the enclosing constant",
+                in_const,
+                conditional_const.as_str(),
+            ),
+            (
+                "paths",
+                "",
+                "unsafe impl core::marker::Send for self::Wrapper {}\n",
+            ),
+            ("Unpin", "", "impl Unpin for Wrapper {}\n"),
+            (
+                "UnwindSafe",
+                "",
+                "impl std::panic::UnwindSafe for Wrapper {}\n",
+            ),
+            (
+                "RefUnwindSafe",
+                "",
+                "impl std::panic::RefUnwindSafe for Wrapper {}\n",
+            ),
+            ("negative", "", "impl !Sync for Wrapper {}\n"),
+        ] {
+            assert_eq!(
+                reported(before, after),
+                ["wrapped", "outer", "narrow"],
+                "{label}"
+            );
+        }
+        // feature = "wide" のときだけある impl は、cfg(not(feature = "wide")) の関数には届かない (impl 自身の条件・
+        // 囲む名前のない定数の条件・名前のない定数の本体の中の impl 自身の条件)
+        for (label, after) in [
+            (
+                "module",
+                "#[cfg(feature = \"wide\")]\nunsafe impl Send for Wrapper {}\n",
+            ),
+            ("enclosing constant", conditional_const.as_str()),
+            (
+                "inside a constant",
+                "const _: () = {\n    #[cfg(feature = \"wide\")]\n    unsafe impl Send for Wrapper {}\n};\n",
+            ),
+        ] {
+            assert_eq!(reported("", after), ["wrapped", "outer"], "{label}");
+        }
+        // ほかの型の impl (generics の型・パスで書いた型)。generics の引数の名前 (`T`) は対象にしない
+        assert_eq!(
+            reported("", "unsafe impl<T: Sync> Send for Holder<T> {}\n"),
+            ["held"]
+        );
+        assert_eq!(
+            reported("", "unsafe impl Sync for crate::wrap::Plain {}\n"),
+            ["plain"]
+        );
+        for (label, before, after) in [
+            ("moved out of const _", in_const, send),
+            ("moved into a function body", send, in_function),
+            (
+                "formatting",
+                send,
+                "unsafe impl Send for Wrapper {\n    // 中身は無い\n}\n",
+            ),
+            (
+                "not an auto trait",
+                "",
+                "impl Clone for Wrapper {\n    fn clone(&self) -> Self {\n        Self(self.0)\n    }\n}\n",
+            ),
+        ] {
+            assert!(reported(before, after).is_empty(), "{label}");
+        }
+    }
+
+    /// Issue #687: lib に取り込むファイル (#684 で比べるファイル) の auto trait の impl は届き、lib crate の木に無い
+    /// 単独のスクリプトの impl は届かない。
+    #[test]
+    fn opaque_returns_follow_auto_trait_impls_only_in_library_files() {
+        let wrap = "pub struct Wrapper(pub *const u8);\n\npub fn wrapped(w: Wrapper) -> impl Sized {\n    w\n}\n";
+        let included = changes(
+            &[
+                ("src/lib.rs", "pub mod wrap;\ninclude!(\"impls.rs\");\n"),
+                ("src/wrap.rs", wrap),
+                (
+                    "src/impls.rs",
+                    "unsafe impl Send for crate::wrap::Wrapper {}\n",
+                ),
+            ],
+            &[("src/impls.rs", "\n")],
+        );
+        assert!(modified(&included, "wrapped"), "{included:?}");
+        let script = changes(
+            &[
+                ("src/lib.rs", "pub mod wrap;\n"),
+                ("src/wrap.rs", wrap),
+                (
+                    "scripts/probe.rs",
+                    "unsafe impl Send for opaque_demo::wrap::Wrapper {}\n",
+                ),
+            ],
+            &[("scripts/probe.rs", "\n")],
+        );
+        assert!(!modified(&script, "wrapped"), "{script:?}");
+    }
+
+    /// Issue #687: 条件の付いた変化は、条件の無い宣言 (再公開の use 宣言) を経ても、その条件と両立しない関数には
+    /// 届かない (届いた宣言の名前は、宣言と変化の両方の条件で変わる)。
+    #[test]
+    fn opaque_returns_keep_conditions_through_unconditional_declarations() {
+        let before = r#"pub mod inner {
+    #[cfg(feature = "wide")]
+    pub type Hidden = ();
+    #[cfg(not(feature = "wide"))]
+    pub type Hidden = ();
+}
+pub use inner::Hidden as Alias;
+#[cfg(not(feature = "wide"))]
+pub fn narrow() -> impl Copy {
+    Alias::default()
+}
+#[cfg(feature = "wide")]
+pub fn wide() -> impl Copy {
+    Alias::default()
+}
+"#;
+        let after = before.replacen(
+            "pub type Hidden = ();",
+            "pub type Hidden = core::marker::PhantomData<std::rc::Rc<()>>;",
+            1,
+        );
+        let api = changes(&[("src/lib.rs", before)], &[("src/lib.rs", &after)]);
+        assert!(modified(&api, "wide"), "{api:?}");
+        assert!(!modified(&api, "narrow"), "{api:?}");
     }
 
     /// Issue #381: 公開の関数は、本体に書かれていない引数の型と、囲む impl の見出し (receiver の型) にも依存
