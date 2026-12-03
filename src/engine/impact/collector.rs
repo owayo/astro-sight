@@ -732,9 +732,17 @@ impl ImpactCollector<'_> {
         let macro_argument = self.ref_lang == Some(LangId::Rust)
             && !rust_macro_callee
             && node.is_some_and(|node| super::rust_path_owner::MacroCopy::candidate(node, source));
+        // 文の位置の標準のマクロの後の束縛も、写しでマクロを普通の式にして確かめ直す。字句スコープで
+        // だけ確かめられる束縛 (クロージャの中の捕捉など。Issue #700) は、この写しでだけ値の束縛にする。
+        // 写しは、本体を書き換え得る属性の付いた項目の中の参照を対応させない。
         let copied_site = node
             .filter(|_| {
-                (macro_argument || lexical_binding == LexicalBinding::RustMacroValueBinding)
+                (macro_argument
+                    || matches!(
+                        lexical_binding,
+                        LexicalBinding::RustMacroValueBinding
+                            | LexicalBinding::RustScopedMacroValue
+                    ))
                     && (self.rust_path_owner_enabled
                         || self.sym_to_fc[ix].iter().any(|&fc| {
                             self.file_contexts[fc as usize]

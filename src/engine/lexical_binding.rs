@@ -15,4 +15,8 @@ pub(crate) enum LexicalBinding {
     RustReboundParameter,
     /// 標準マクロの再束縛検査が必要な値束縛候補。
     RustMacroValueBinding,
+    /// 字句スコープでだけ確かめた、標準マクロの再束縛検査が必要な値束縛候補 (Issue #700)。impact 側は、
+    /// 標準マクロを普通の式に書き換えた写しで束縛を確かめ直したときだけ値束縛とする (写しは囲む属性の
+    /// 書き換えも確かめる)。
+    RustScopedMacroValue,
 }

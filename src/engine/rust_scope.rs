@@ -45,11 +45,11 @@ enum Ancestry<'a, 'tree> {
     },
 }
 
-/// クロージャの引数の、本体での出現を引数の束縛と証明する位置。
+/// クロージャの引数と for のパターンの束縛の、本体での出現を束縛と証明する位置。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClosureUse {
-    /// データとして使う位置 (メソッド呼び出しのレシーバー・二項演算) だけ。impact の規則で、関数を渡された
-    /// クロージャの引数の呼び出しなどを、型の推論で変化の届き得る影響先に残す (Issue #585)。
+    /// データとして使う位置 ([`data_position`]) だけ。impact の規則で、関数を渡されたクロージャの引数の
+    /// 呼び出しなどを、型の推論で変化の届き得る影響先に残す (Issue #585・#700)。
     Data,
     /// どの位置も (呼び出しの関数の位置も)。名前がどの束縛を指すかだけを問う (Issue #698)。
     Any,
@@ -99,6 +99,8 @@ pub(crate) struct RustScopeIndex {
     for_pattern_names: HashMap<usize, HashSet<String>>,
     scoped_patterns: HashMap<usize, HashSet<String>>,
     closure_patterns: HashSet<usize>,
+    /// 確かめられた for のパターンの束縛の位置。関数の項目はパターンに書けないので、関数を指さない (Issue #700)。
+    for_patterns: HashSet<usize>,
     pattern_positions: HashSet<usize>,
     unknown_positions: HashSet<usize>,
     /// 非修飾の同名引数から値を移した let と、その左辺の ID。
@@ -192,6 +194,7 @@ impl RustScopeIndex {
             for_pattern_names: HashMap::new(),
             scoped_patterns: HashMap::new(),
             closure_patterns: HashSet::new(),
+            for_patterns: HashSet::new(),
             pattern_positions: HashSet::new(),
             unknown_positions: HashSet::new(),
             rebound_parameters: HashSet::new(),
@@ -306,6 +309,9 @@ impl RustScopeIndex {
                     if let Some(pattern) = node.child_by_field_name("pattern") {
                         let (names, has_macro) = subtree_names(pattern, source);
                         if !has_macro && names.iter().all(|name| name.is_ascii()) {
+                            index
+                                .for_patterns
+                                .extend(pattern_targets(pattern).iter().map(Node::id));
                             index.for_pattern_names.insert(node.id(), names);
                         }
                     }
@@ -638,6 +644,11 @@ impl RustScopeIndex {
         match scoped {
             LexicalBinding::RustValueBinding => LexicalBinding::RustScopedValue,
             LexicalBinding::RustCapturedClosure | LexicalBinding::RustReboundParameter => scoped,
+            // 字句スコープでだけ確かめられる位置 (クロージャの中の捕捉など) でも、標準のマクロの検査の要る束縛を
+            // 落とさない (Issue #700)。
+            LexicalBinding::RustMacroValueBinding if binding == LexicalBinding::Unknown => {
+                LexicalBinding::RustScopedMacroValue
+            }
             _ => binding,
         }
     }
@@ -684,7 +695,9 @@ impl RustScopeIndex {
         }
         let pattern_position = rebound_parameter
             || self.pattern_positions.contains(&node.id())
-            || (scoped && self.closure_patterns.contains(&node.id()));
+            || (scoped
+                && (self.closure_patterns.contains(&node.id())
+                    || self.for_patterns.contains(&node.id())));
         let node_parent = ancestry.parent(node);
         if !pattern_position && !is_rust_shadowable_value_identifier_under(node, node_parent) {
             return LexicalBinding::Unknown;
@@ -705,17 +718,9 @@ impl RustScopeIndex {
             && closures == ClosureUse::Data
             && node_parent.is_some_and(|p| p.child_by_field_name("function") == Some(node));
         let mut immutable_closure = false;
-        let closure_data = node_parent.is_some_and(|parent| match parent.kind() {
-            "field_expression" => {
-                parent.child_by_field_name("value") == Some(node)
-                    && ancestry.parent(parent).is_some_and(|call| {
-                        call.kind() == "call_expression"
-                            && call.child_by_field_name("function") == Some(parent)
-                    })
-            }
-            "binary_expression" => true,
-            _ => false,
-        });
+        // データとして使う位置かは、impact の規則で字句スコープを確かめるときだけ問う。
+        let data =
+            scoped && closures == ClosureUse::Data && data_position(node, node_parent, ancestry);
         let unbound = |scope: Node<'_>| {
             scoped
                 && name.is_ascii()
@@ -729,6 +734,20 @@ impl RustScopeIndex {
         let mut proven = pattern_position;
         let mut child = node;
         while let Some(parent) = ancestry.parent(child) {
+            // for のパターンが束縛する名前の本体での出現は、クロージャの引数と同じ規則で、その束縛と証明する
+            // (Issue #700)。
+            if scoped
+                && !proven
+                && parent.kind() == "for_expression"
+                && (data || closures == ClosureUse::Any)
+                && field_contains(parent, "body", node)
+                && self
+                    .for_pattern_names
+                    .get(&parent.id())
+                    .is_some_and(|names| names.contains(name))
+            {
+                proven = true;
+            }
             // match の値には arm の束縛が届かない。for の反復の対象 (`value`) にも for のパターンの束縛が届かない
             // (Issue #686)。for の本体は同名の束縛が無い場合だけ通す。let chain は、字句スコープで確かめるとき、
             // 鎖のどの let も束縛しない名前だけ通す。
@@ -787,7 +806,7 @@ impl RustScopeIndex {
                 "closure_expression" => {
                     if scoped && let Some(names) = self.scoped_patterns.get(&parent.id()) {
                         if names.contains(name) && field_contains(parent, "body", node) {
-                            if !proven && !closure_data && closures == ClosureUse::Data {
+                            if !proven && !data && closures == ClosureUse::Data {
                                 return LexicalBinding::Unknown;
                             }
                             proven = true;
@@ -1001,6 +1020,76 @@ fn field_contains(parent: Node<'_>, field: &str, node: Node<'_>) -> bool {
     parent.child_by_field_name(field).is_some_and(|field| {
         field.start_byte() <= node.start_byte() && node.end_byte() <= field.end_byte()
     })
+}
+
+/// 識別子 `node` (親は `parent`) の値をデータとして使う位置か。クロージャの引数と for のパターンの束縛の本体での
+/// 出現を、impact の規則でその束縛と証明する位置 (Issue #585・#700)。
+///
+/// 束縛の値は、渡された関数や、関数を入れた入れ物 (配列・タプル・構造体) でもあり得る。値の一部や参照を取り出す
+/// だけの式 (フィールドの参照 `x.f`・`x.0`、添字の基 `x[i]`、参照外し `*x`、参照 `&x`、括弧) は値を運ぶので
+/// (`x[0]()` は入れ物の中の関数を呼ぶ)、それを越えた先の使い方で決める。`?` は `Err` の側をクロージャの外へ
+/// 返すので、運ぶだけの式に数えない。データとして使うのは、運んだ値を次が消費するか置き換える位置だけ:
+///
+/// - メソッド呼び出しのレシーバー (`x.len()`・`x.f.len()`・`x.parse::<T>()`。#585)。
+/// - 二項演算・複合代入の値 (`x + 1`・`x.kind == 1`・`n += x.kind`) と、単項の `!`・`-` の値。
+/// - 代入の左辺 (`x = v`・`x.f = v`・`*x = v`)。値を置き換える場所で、関数として呼ばない。
+/// - `if`・`while` の条件。条件は `bool` に限る。
+///
+/// 呼び出しの関数・引数・初期化子・戻り値・添字・代入の右辺・キャスト・`?` などは、関数 (やその参照) を運び得る
+/// ので数えない。次は #585 と同じく、変化の届き得る位置でも影響に残さない: 値をそのまま返すメソッド
+/// (`x.f.clone()()`)、変化した関数から型を推論した関数ポインタの比較とその置き場への代入、利用者の演算子の実装。
+/// 関数の項目の名前そのものを問う collector の `rust_not_function_position` とは別の規則で、こちらは同じ名前の
+/// 束縛の値の使い方を問うので、演算子の右辺やメソッドのレシーバーも数える。
+fn data_position<'tree>(
+    node: Node<'tree>,
+    parent: Option<Node<'tree>>,
+    ancestry: Ancestry<'_, 'tree>,
+) -> bool {
+    // 式 `expr` が呼び出しの関数か (`expr()`・`expr::<T>()`)。
+    let called = |expr: Node<'tree>| {
+        let callee = ancestry
+            .parent(expr)
+            .filter(|generic| {
+                generic.kind() == "generic_function"
+                    && generic.child_by_field_name("function") == Some(expr)
+            })
+            .unwrap_or(expr);
+        ancestry.parent(callee).is_some_and(|call| {
+            call.kind() == "call_expression" && call.child_by_field_name("function") == Some(callee)
+        })
+    };
+    let mut value = node;
+    let mut parent = parent;
+    while let Some(outer) = parent {
+        match outer.kind() {
+            "field_expression" if outer.child_by_field_name("value") == Some(value) => {
+                // `x.len()` は x をレシーバーにするメソッド呼び出し。`x.0()` はフィールドの値を呼ぶ。
+                if outer
+                    .child_by_field_name("field")
+                    .is_some_and(|field| field.kind() == "field_identifier")
+                    && called(outer)
+                {
+                    return true;
+                }
+            }
+            "index_expression" if outer.named_child(0) == Some(value) => {}
+            "unary_expression" => match outer.child(0).map(|operator| operator.kind()) {
+                Some("*") => {}
+                Some("!" | "-") => return true,
+                _ => return false,
+            },
+            "reference_expression" | "parenthesized_expression" => {}
+            "binary_expression" | "compound_assignment_expr" => return true,
+            "assignment_expression" => return outer.child_by_field_name("left") == Some(value),
+            "if_expression" | "while_expression" => {
+                return outer.child_by_field_name("condition") == Some(value);
+            }
+            _ => return false,
+        }
+        value = outer;
+        parent = ancestry.parent(outer);
+    }
+    false
 }
 
 fn binding_name(name: &str) -> std::borrow::Cow<'_, str> {
@@ -1263,8 +1352,8 @@ mod tests {
     }
 
     /// クロージャの引数の本体での出現は、名前がどの束縛を指すかだけを問う形 (`value_binding_along`) では、位置に
-    /// よらず引数を指す。impact の規則 (`impact_binding`) は、データとして使う位置 (メソッド呼び出しのレシーバー・
-    /// 二項演算) でだけ引数と証明する (Issue #698)。
+    /// よらず引数を指す。impact の規則 (`impact_binding`) は、データとして使う位置 (引数の値やその一部を
+    /// メソッド呼び出しのレシーバー・演算子・代入の左辺・条件に使う位置) でだけ引数と証明する (Issue #698・#700)。
     #[test]
     fn value_bindings_prove_closure_parameters_in_any_position() {
         let resolve = |source: &str| {
@@ -1296,6 +1385,14 @@ mod tests {
             "fn f(v: &[u8]) { v.iter().map(|comments: &u8| consume(comments)); }",
             "fn f(v: &[fn() -> u8]) { v.iter().map(|comments| comments()); }",
             "fn f(v: &[u8]) { v.iter().map(|comments| v.iter().map(move |x| consume((x, comments)))); }",
+            // 値の一部を取り出すだけの式は、その先の使い方で決める (入れ物の中の関数を運び得る)。
+            "fn f(v: &[(u8, u8)]) { v.iter().map(|comments| comments.0); }",
+            "fn f(v: &[[u8; 2]]) { v.iter().map(|comments| comments[0]); }",
+            "fn f(v: &[[fn() -> u8; 1]]) { v.iter().map(|comments| comments[0]()); }",
+            "fn f(v: &[(fn() -> u8,)]) { v.iter().map(|comments| (comments.0)()); }",
+            "fn f(v: &[(fn() -> u8,)]) { v.iter().map(|comments| comments.0()); }",
+            // `?` は `Err` の側をクロージャの外へ返す。
+            "fn f(v: &[Option<u8>]) { v.iter().map(|&comments| Some(comments?.count_ones())); }",
         ] {
             assert_eq!(
                 resolve(source),
@@ -1315,6 +1412,17 @@ mod tests {
         for source in [
             "fn f(v: &[u8]) { v.iter().map(|comments| comments.count_ones()); }",
             "fn f(v: &[u8]) { v.iter().map(|&comments| comments + 1); }",
+            "fn f(v: &[Item]) { v.iter().filter(|comments| comments.kind == 1); }",
+            "fn f(v: &[(u8, u8)]) { v.iter().map(|comments| comments.0 + 1); }",
+            "fn f(v: &[[u8; 2]]) { v.iter().map(|comments| comments[0] > 0); }",
+            "fn f(v: &[Item]) { v.iter().map(|comments| comments.name.len()); }",
+            "fn f(v: &[Item]) { v.iter().filter(|comments| !comments.hidden); }",
+            "fn f(v: &[Item]) { v.iter().map(|comments| if comments.hidden { 0 } else { 1 }); }",
+            "fn f(v: &[(u8, u8)]) { v.iter().map(|comments| (comments.0) + 1); }",
+            "fn f(v: &[(u8, u8)]) { v.iter().filter(|comments| &comments.0 == &1); }",
+            "fn f(v: &mut [u8]) { v.iter_mut().for_each(|comments| *comments = 0); }",
+            "fn f(v: &mut [u8]) { v.iter_mut().for_each(|comments| *comments += 1); }",
+            "fn f(v: &[u8]) { v.iter().map(|mut comments| { comments = 0; }); }",
         ] {
             assert_eq!(
                 resolve(source),
@@ -1510,6 +1618,131 @@ mod tests {
                 outer.then_some(function),
                 "{source}"
             );
+        }
+    }
+
+    /// for のパターンの束縛は、クロージャの引数と同じ規則で証明する (Issue #700)。パターンの位置そのものは関数を
+    /// 指さない (関数の項目はパターンに書けない)。本体での出現は、名前がどの束縛を指すかだけを問う形
+    /// (`value_binding_along`) では位置によらず、impact の規則 (`impact_binding`) ではデータとして使う位置でだけ、
+    /// その束縛と証明する。
+    #[test]
+    fn rust_scope_proves_for_pattern_bindings_like_closure_parameters() {
+        let resolve = |source: &str| {
+            let tree = parser::parse_source(source.as_bytes(), LangId::Rust).unwrap();
+            assert!(!tree.root_node().has_error(), "{source}");
+            let start = source.rfind("comments").unwrap();
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(start, start + "comments".len())
+                .unwrap();
+            let index = RustScopeIndex::build(node, source.as_bytes()).unwrap();
+            let mut ancestors = Vec::new();
+            let mut parent = node.parent();
+            while let Some(ancestor) = parent {
+                ancestors.push(ancestor);
+                parent = ancestor.parent();
+            }
+            ancestors.reverse();
+            (
+                index.impact_binding(node, source.as_bytes()),
+                index.value_binding_along(node, &ancestors, source.as_bytes()),
+            )
+        };
+        // パターンの位置と、データとして使う位置: どちらも証明する。
+        for source in [
+            "fn f(v: &[u8]) { for comments in v {} }",
+            "fn f(v: &[(u8, u8)]) { for (value, comments) in v {} }",
+            "fn f(v: &[Item]) { for Item { comments, .. } in v {} }",
+            "fn f(v: &[u8]) { for comments in v { comments.count_ones(); } }",
+            "fn f(v: &[&str]) { for comments in v { comments.parse::<u8>(); } }",
+            "fn f(v: &[Item]) { let mut n = 0; for comments in v { n += comments.kind; } }",
+            "fn f(v: &[(u8, u8)]) { for comments in v { if comments.0 > 0 {} } }",
+            "fn f(v: &mut [[u8; 2]]) { for comments in v.iter_mut() { comments[0] += 1; } }",
+            "fn f(v: &mut [Item]) { for comments in v.iter_mut() { comments.name = String::new(); } }",
+            "fn f(v: &[Item]) { for comments in v { if comments.hidden { break; } } }",
+            "fn f(v: &[Item]) { for comments in v { while comments.busy {} } }",
+            "fn f(v: &mut [u8], w: &[u8]) { for (name, comments) in w.iter().zip(v) { *comments = *name; } }",
+            "fn f(v: &[u8]) { for comments in v { if *v.first().unwrap() > 0 { consume(comments + 1); } } }",
+            "fn f(v: &[u8]) { for comments in v { v.iter().map(|x| x + comments.count_ones()); } }",
+        ] {
+            assert_eq!(
+                resolve(source),
+                (
+                    LexicalBinding::RustScopedValue,
+                    LexicalBinding::RustScopedValue
+                ),
+                "{source}"
+            );
+        }
+        // データとして使わない位置 (呼び出しの関数・引数・初期化子・添字・代入の右辺。値の一部や参照を取り出す
+        // 式は、その先の使い方で決める): 名前の束縛だけを問うときだけ証明する。
+        for source in [
+            "fn f(v: &[fn() -> u8]) { for comments in v { comments(); } }",
+            "fn f(v: &[u8]) { for comments in v { consume(comments); } }",
+            "fn f(v: &[&u8]) { for comments in v { consume(*comments); } }",
+            "fn f(v: &[u8]) { for comments in v { consume(&comments); } }",
+            "fn f(v: Vec<usize>, w: &[u8]) { for comments in v { if w[comments] > 0 {} } }",
+            "fn f(v: &[u8]) { let mut last = &0; for comments in v { last = comments; } }",
+            "fn f(v: &[(u8, u8)]) { for comments in v { consume(comments.0); } }",
+            "fn f(v: &[Item]) { for comments in v { consume(comments.name); } }",
+            "fn f(v: &[[fn() -> u8; 1]]) { for comments in v { comments[0](); } }",
+            "fn f(v: &[(fn() -> u8, u8)]) { for comments in v { let call = comments.0; } }",
+        ] {
+            assert_eq!(
+                resolve(source),
+                (LexicalBinding::Unknown, LexicalBinding::RustScopedValue),
+                "{source}"
+            );
+        }
+        // 束縛を確かめられないパターン、パターンが束縛しない名前、束縛と使用の間の文のマクロは、どちらも証明
+        // しない。
+        for source in [
+            "fn f(v: &[u8]) { for bind!(comments) in v { comments.count_ones(); } }",
+            "fn f(v: &[u8]) { for value in v { comments.count_ones(); } }",
+            "fn f(v: &[u8]) { for comments in v { hidden!(); comments.count_ones(); } }",
+        ] {
+            assert_eq!(
+                resolve(source),
+                (LexicalBinding::Unknown, LexicalBinding::Unknown),
+                "{source}"
+            );
+        }
+    }
+
+    /// 文の位置の標準のマクロの後の、クロージャの中の捕捉も、クロージャの外の使用と同じく、マクロの検査の要る
+    /// 束縛として返す (Issue #700)。字句スコープでだけ確かめた束縛なので、impact 側が写しで確かめ直す形で返す。
+    #[test]
+    fn rust_scope_keeps_macro_value_bindings_captured_by_closures() {
+        let resolve = |source: &str| {
+            let tree = parser::parse_source(source.as_bytes(), LangId::Rust).unwrap();
+            assert!(!tree.root_node().has_error(), "{source}");
+            let start = source.rfind("comments").unwrap();
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(start, start + "comments".len())
+                .unwrap();
+            let index = RustScopeIndex::build(node, source.as_bytes()).unwrap();
+            index.impact_binding(node, source.as_bytes())
+        };
+        for (source, expected) in [
+            (
+                "fn f(raw: Vec<u8>) { let comments = raw; debug_assert_eq!(comments.len(), 2); consume(&comments); }",
+                LexicalBinding::RustMacroValueBinding,
+            ),
+            (
+                "fn f(raw: Vec<u8>, old: Option<u8>) { let comments = raw; debug_assert_eq!(comments.len(), 2); old.map(|old| len(&comments)); }",
+                LexicalBinding::RustScopedMacroValue,
+            ),
+            (
+                "fn f(raw: Vec<u8>, old: Option<u8>) { let comments = raw; old.map(|old| len(&comments)); }",
+                LexicalBinding::RustScopedValue,
+            ),
+            (
+                "fn f(raw: Vec<u8>, old: Option<u8>) { let comments = raw; hidden!(); old.map(|old| len(&comments)); }",
+                LexicalBinding::Unknown,
+            ),
+        ] {
+            assert_eq!(resolve(source), expected, "{source}");
         }
     }
 
