@@ -186,21 +186,28 @@ impl<'a> Project<'a> {
     }
 
     fn local_macro(&self, package: &str, head: &str, name: &str) -> bool {
+        let Some([old, new]) = self.cargo_sources(|files| direct_source(files, package, head))
+        else {
+            return false;
+        };
+        old.lines().eq(new.lines()) && declaration_macro(&new, head, name)
+    }
+
+    pub(super) fn cargo_sources<T>(
+        &self,
+        read: impl Fn(&Files<'_>) -> Option<T>,
+    ) -> Option<[T; 2]> {
         if !*self
             .settings_known
             .get_or_init(|| external_settings_known(Path::new(self.checkout)).is_some())
         {
-            return false;
+            return None;
         }
         let root = Path::new(self.dir);
         let view = crate::git_support::tree_view(root);
         let old_files = Files::Base(self.base);
         let new_files = Files::Current(root, &view);
-        let source = |files: &Files<'_>| direct_source(files, package, head);
-        let (Some(old), Some(new)) = (source(&old_files), source(&new_files)) else {
-            return false;
-        };
-        old.lines().eq(new.lines()) && declaration_macro(&new, head, name)
+        Some([read(&old_files)?, read(&new_files)?])
     }
 }
 

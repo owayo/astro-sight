@@ -967,6 +967,10 @@ impl DependencyIndex {
         self.source.len()
     }
 
+    pub(super) fn syntax(&self) -> (tree_sitter::Node<'_>, &[u8]) {
+        (self.tree.root_node(), &self.source)
+    }
+
     /// ファイルの先頭の内側の `cfg` と `cfg` に絞った `cfg_attr` (読めなければ None)。
     pub(crate) fn file_availability(&self) -> Option<&[AvailabilityAttr]> {
         self.file_availability.as_deref()

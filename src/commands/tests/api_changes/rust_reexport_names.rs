@@ -2989,6 +2989,55 @@ fn external_macro_arguments_that_are_not_macros_are_not_inputs() {
 }
 
 #[test]
+fn private_import_in_lazy_static_initializer_is_not_a_public_reexport() {
+    let manifest = "[package]\nname='sample'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlazy_static='1.5'\nobfstr='0.4'\n";
+    let old = "use obfstr::obfstr;\nlazy_static::lazy_static! {\n    pub static ref VALUES: Vec<String> = vec![obfstr!(\"one\").to_owned()];\n}\n";
+    let new = old.replace("];", ", obfstr!(\"two\").to_owned()];");
+    let lib = "pub mod data;\nuse obfstr::obfstr;\npub fn name() -> String { obfstr!(\"stable\").to_owned() }\n";
+    let files = [("src/lib.rs", lib), ("src/data.rs", old)];
+    let changes = [("src/data.rs", new.as_str())];
+    let api = api_changes_with(manifest, &files, &changes);
+    assert_eq!(classify(&api, "obfstr").0, "none", "{api:?}");
+    assert!(!incomplete(&api), "{api:?}");
+
+    // 同名の path 依存のマクロは引数から別の公開宣言を作れる。
+    let macros_manifest = "[package]\nname='other_macros'\nversion='0.1.0'\nedition='2021'\n";
+    let macros = r#"
+#[macro_export]
+macro_rules! lazy_static {
+    (pub static ref $n:ident: $t:ty = vec![$f:ident!($s:literal).to_owned()];) => {
+        pub use ::core::mem::drop as obfstr;
+    };
+    ($($rest:tt)*) => {};
+}
+"#;
+    let alternative = manifest.replace(
+        "lazy_static='1.5'",
+        "lazy_static={package='other_macros',path='macros'}",
+    );
+    let files_with = |data| {
+        [
+            ("src/lib.rs", lib),
+            ("src/data.rs", data),
+            ("macros/Cargo.toml", macros_manifest),
+            ("macros/src/lib.rs", macros),
+        ]
+    };
+    assert!(unverified(
+        &api_changes_with(&alternative, &files_with(old), &changes),
+        "obfstr"
+    ));
+    let shadowed = old.replace("use obfstr", "use another as lazy_static;\nuse obfstr");
+    let shadowed_new = new.replace("use obfstr", "use another as lazy_static;\nuse obfstr");
+    let api = api_changes_with(
+        &format!("{manifest}another={{package='other_macros',path='macros'}}\n"),
+        &files_with(&shadowed),
+        &[("src/data.rs", &shadowed_new)],
+    );
+    assert!(unverified(&api, "obfstr"), "{api:?}");
+}
+
+#[test]
 fn private_module_beside_unchanged_external_macro_preserves_generated_names() {
     let workspace = "[workspace]\nmembers=['commands','viewer']\nresolver='3'\n";
     let commands = "#[macro_export]\nmacro_rules! register { ($name:ident, [$($command:ident),*]) => { pub mod $name { $(pub struct $command;)* } pub use $name::*; }; }\npub mod prelude { pub const PALETTE_SIZE: u8 = 3; }\n";
