@@ -283,18 +283,15 @@ enum Discovery {
 
 /// システムと Git のインストール先の設定を読まない権限で、上へたどって開く。
 fn discover(dir: &Path) -> Result<gix::ThreadSafeRepository, Discovery> {
-    let mut permissions = gix::open::Permissions::default();
-    permissions.config.git_binary = false;
-    permissions.config.system = false;
-    permissions.attributes.git_binary = false;
-    permissions.attributes.system = false;
-    let options = gix::open::Options::default().permissions(permissions);
     gix::ThreadSafeRepository::discover_opts(
         dir,
         gix::discover::upwards::Options::default(),
-        gix::sec::trust::Mapping {
-            full: options.clone(),
-            reduced: options,
+        |mut options, _| {
+            options.permissions.config.git_binary = false;
+            options.permissions.config.system = false;
+            options.permissions.attributes.git_binary = false;
+            options.permissions.attributes.system = false;
+            options
         },
     )
     .map_err(|error| {
