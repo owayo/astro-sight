@@ -124,6 +124,9 @@ struct Scope {
     key: blake3::Hash,
     /// impl・trait の見出し (本体を除く) の識別子。囲む関数の依存に入れる (Issue #381)。
     header: BTreeSet<String>,
+    /// impl・trait の見出し (本体を除く) の指紋。中のメソッドの型が本体に依存しない候補 ([`Stable`]) の指紋に
+    /// 入れる (Issue #692)。module は None。
+    fingerprint: Option<blake3::Hash>,
     /// 展開の見えない属性が付く (中の項目を書き換え得る。Issue #682)。
     opaque: bool,
     /// 中の宣言を置く module の範囲の鍵 (ファイルを置いた module ごと。impl・trait は囲む module のもの。版の
@@ -172,13 +175,14 @@ struct Declaration {
 }
 
 /// 型が本体に依存しない関数の候補 (Issue #682)。async でも const でもなく、戻り値に不透明な型を含まない
-/// 自由関数の型は宣言だけで決まる。本体に外へ効き得る構成 (入れ子の impl・module・`macro_rules!`、マクロの
-/// 呼び出し、展開の見えない属性) が無く、関数と置いた module に属性マクロが付いていなければ、本体の変更も本体が
-/// 参照する名前の変化も、ほかの宣言の型や漏れる auto trait を変えない。
+/// 関数の型は、宣言と囲む impl・trait の見出しだけで決まる (impl・trait の中のメソッドも。Issue #692)。本体に
+/// 外へ効き得る構成 (入れ子の impl・module・`macro_rules!`、マクロの呼び出し、展開の見えない属性) が無く、関数と
+/// 囲む impl・trait と置いた module に属性マクロが付いていなければ、本体の変更も本体が参照する名前の変化も、
+/// ほかの宣言の型や漏れる auto trait を変えない。
 struct Stable {
     /// 置いた module の、crate root からの経路 (属性マクロと文字列のパスでの取り込みを確かめる)。
     module: Vec<String>,
-    /// 本体を除いた宣言 (付いた属性も) の指紋。
+    /// 本体を除いた宣言 (付いた属性も) と、囲む impl・trait の見出しの指紋。
     header: blake3::Hash,
 }
 
@@ -1330,16 +1334,25 @@ impl Snapshot {
                     }
                     hash.update(&(name.len() as u64).to_le_bytes());
                     hash.update(name.as_bytes());
-                    let header = if kind == "mod_item" {
-                        BTreeSet::new()
+                    let (header, fingerprint) = if kind == "mod_item" {
+                        (BTreeSet::new(), None)
                     } else {
-                        header_identifiers(node, source)
+                        (
+                            header_identifiers(node, source),
+                            Some(item_fingerprint(
+                                node,
+                                source,
+                                None,
+                                node.child_by_field_name("body"),
+                            )),
+                        )
                     };
                     scopes.push(Scope {
                         depth,
                         name,
                         key: hash.finalize(),
                         header,
+                        fingerprint,
                         opaque: !macro_attributes.is_empty(),
                         modules,
                     });
@@ -1561,25 +1574,35 @@ impl Snapshot {
                     }
                 }
             }
-            // 型が本体に依存しない関数の候補 (Issue #682): 属性マクロの付かない自由関数 (囲むのは module だけ) で、
-            // 置いた module が 1 つに決まり、有る条件が分かるもの。宣言の分の参照 (シグネチャの型と取り込みと位置の
-            // 印) と本体の分を分けて持つ (関数自身の名前は本体の分に入る)。
+            // 型が本体に依存しない関数の候補 (Issue #682・#692): 属性マクロの付かない関数で、囲むのは module と、
+            // 属性マクロの付かない impl・trait (`#[async_trait]` などは中のメソッドを書き換え得る) だけ。置いた module
+            // が 1 つに決まり、有る条件が分かるもの。宣言の分の参照 (シグネチャの型、囲む impl・trait の見出し、取り込み
+            // と位置の印) と本体の分を分けて持つ (関数自身の名前は本体の分に入る)。
             let stable = (kind == "function_item"
                 && macro_attributes.is_empty()
                 && known_conditions
                 && scopes
                     .iter()
-                    .all(|scope| scope.name.starts_with("mod_item:")))
+                    .all(|scope| scope.name.starts_with("mod_item:") || !scope.opaque))
             .then(|| {
+                let mut header = blake3::Hasher::new();
+                header.update(stable_function(node, source)?.as_bytes());
+                for fingerprint in scopes.iter().filter_map(|scope| scope.fingerprint) {
+                    header.update(fingerprint.as_bytes());
+                }
                 Some(Stable {
                     module: file.scope_module(&inline_modules(&scopes))?,
-                    header: stable_function(node, source)?,
+                    header: header.finalize(),
                 })
             })
             .flatten();
             let mut body_references = BTreeSet::new();
             if stable.is_some() {
                 let mut header = signature_identifiers(node, source);
+                // 囲む impl・trait の見出し (`Self` の型・trait・generics) は、メソッドの型にも効く (Issue #692)。
+                for scope in &scopes {
+                    header.extend(scope.header.iter().cloned());
+                }
                 header.insert(imports.clone());
                 header.extend(markers.iter().cloned());
                 body_references = references.difference(&header).cloned().collect();
@@ -2908,6 +2931,129 @@ pub fn chained(surface: &str) -> impl std::future::Future<Output = usize> + '_ {
             for name in ["entries", "filled"] {
                 assert!(!modified(&api, name), "{name}: {api:?}");
             }
+        }
+    }
+
+    /// Issue #692 の公開ファイル群: 非公開の定数 `CHARS` を本体で読むメソッド `of` と、同じ名前の別の型の
+    /// メソッド `Level::of` を呼ぶ不透明な戻り値の `levels`。`anchored` は `Anchors::of` を呼ぶ。
+    const METHOD_ROOT: &str = "pub mod anchors;\npub mod levels;\n";
+    const METHOD_LEVELS: &str = "pub struct Level(pub u8);\n\nimpl Level {\n    pub fn of(x: u8) -> Self {\n        Self(x)\n    }\n}\n\npub fn levels(xs: &[u8]) -> impl Iterator<Item = Level> + '_ {\n    xs.iter().map(|&x| Level::of(x))\n}\n";
+    /// `CHARS` を読むメソッド `of` の置き方 (inherent impl、trait の impl、trait の既定の本体)。
+    const METHOD_HOLDERS: [(&str, &str); 3] = [
+        (
+            "inherent impl",
+            "impl Anchors<Unit> {\n    pub fn of(c: char) -> Self {\n        Self(CHARS.iter().filter(|&&x| x == c).count())\n    }\n}\n",
+        ),
+        (
+            "trait impl",
+            "pub trait Of {\n    fn of(c: char) -> Self;\n}\n\nimpl Of for Anchors<Unit> {\n    fn of(c: char) -> Self {\n        Self(CHARS.iter().filter(|&&x| x == c).count())\n    }\n}\n",
+        ),
+        (
+            "trait default body",
+            "pub trait Of {\n    fn of(c: char) -> usize {\n        CHARS.iter().filter(|&&x| x == c).count()\n    }\n}\n\nimpl Of for Anchors<Unit> {}\n",
+        ),
+    ];
+
+    /// `CHARS` の値 `chars` と型別名 `Unit` の値 `unit` で、`of` を `holder` に置いた `src/anchors.rs`。
+    fn method_anchors(holder: &str, chars: &str, unit: &str) -> String {
+        format!(
+            "const CHARS: &[char] = {chars};\n\npub type Unit = {unit};\n\npub struct Anchors<T>(pub T);\n\n{holder}\npub fn anchored(text: &str) -> impl Sized + '_ {{\n    text.chars().map(Anchors::of).collect::<Vec<_>>()\n}}\n"
+        )
+    }
+
+    /// Issue #692 のファイル群で、`src/anchors.rs` を (`old`) から (`new`) に変えたときの API の変化。組は
+    /// `of` の置き方、`CHARS` の値、`Unit` の値。
+    fn method_changes(old: (&str, &str, &str), new: (&str, &str, &str)) -> ApiChanges {
+        changes(
+            &[
+                ("src/lib.rs", METHOD_ROOT),
+                ("src/anchors.rs", &method_anchors(old.0, old.1, old.2)),
+                ("src/levels.rs", METHOD_LEVELS),
+            ],
+            &[("src/anchors.rs", &method_anchors(new.0, new.1, new.2))],
+        )
+    }
+
+    /// Issue #692: impl・trait の中のメソッドの型も、宣言と囲む impl・trait の見出しで決まる。本体が読む定数の値の
+    /// 変化はメソッドの名前の変化にせず、同じ名前の別の型のメソッドを呼ぶ `levels` にも、そのメソッドを呼ぶ
+    /// `anchored` にも広げない (inherent impl・trait の impl・trait の既定の本体のどれでも)。
+    #[test]
+    fn opaque_returns_keep_method_bodies_local() {
+        for (case, holder) in METHOD_HOLDERS {
+            let api = method_changes(
+                (holder, "&['a', 'b']", "usize"),
+                (holder, "&['a', 'b', 'c']", "usize"),
+            );
+            for name in ["levels", "anchored"] {
+                assert!(!modified(&api, name), "{case}: {name}: {api:?}");
+            }
+        }
+    }
+
+    /// Issue #692 の対照: メソッドの宣言の分 (囲む impl の見出しの名前を含む) の変化は今までどおり伝える。展開の
+    /// 見えない属性の付く impl (`#[async_trait]` など、中のメソッドを書き換え得る) と、`const`・`async` の
+    /// メソッドは候補にせず、本体に届いた変化をメソッドの名前で伝える。メソッドの本体そのものを変えれば、名前で
+    /// 直接参照する不透明な関数には残す (Issue #682 と同じ)。
+    #[test]
+    fn opaque_returns_follow_method_headers_and_rewritable_methods() {
+        let inherent = METHOD_HOLDERS[0].1;
+        // 囲む impl の見出しだけが名指す型別名を `Send` でない型にすると、`Anchors::of` の戻り値が変わる
+        let api = method_changes(
+            (inherent, "&['a', 'b']", "usize"),
+            (inherent, "&['a', 'b']", "std::rc::Rc<usize>"),
+        );
+        assert!(modified(&api, "anchored"), "{api:?}");
+        for (case, holder) in [
+            (
+                "impl with an attribute macro",
+                inherent.replace("impl Anchors<Unit>", "#[helper::rewrite]\nimpl Anchors<Unit>"),
+            ),
+            (
+                "const method",
+                inherent.replace(
+                    "pub fn of(c: char) -> Self {\n        Self(CHARS.iter().filter(|&&x| x == c).count())",
+                    "pub const fn of(c: char) -> Self {\n        Self(CHARS.len() + c as usize)",
+                ),
+            ),
+            (
+                "async method",
+                inherent.replace("pub fn of", "pub async fn of"),
+            ),
+        ] {
+            let api = method_changes(
+                (&holder, "&['a', 'b']", "usize"),
+                (&holder, "&['a', 'b', 'c']", "usize"),
+            );
+            assert!(modified(&api, "levels"), "{case}: {api:?}");
+        }
+        // 本体そのものの変更は、名前で直接参照する `anchored` に残す
+        let api = method_changes(
+            (inherent, "&['a', 'b']", "usize"),
+            (
+                &inherent.replace("x == c", "x != c"),
+                "&['a', 'b']",
+                "usize",
+            ),
+        );
+        assert!(modified(&api, "anchored"), "{api:?}");
+        // 本体と囲む impl の見出しが一緒に変わった版の組は、本体だけの変更として扱わず、戻り値の型が本体で決まる
+        // 非公開の関数 (`helper`) を経て `indirect` にも伝える。対照: 本体だけの変更は `helper` に伝えない
+        let caller = "fn helper(c: char) -> impl Sized {\n    Anchors::of(c)\n}\n\npub fn indirect(text: &str) -> impl Sized + '_ {\n    text.chars().map(helper).collect::<Vec<_>>()\n}\n";
+        let with_caller = format!("{inherent}\n{caller}");
+        let body = with_caller.replace("x == c", "x != c");
+        let header = body.replace(
+            "impl Anchors<Unit> {",
+            "impl Anchors<Unit>\nwhere\n    Unit: Copy,\n{",
+        );
+        for (case, after, reported) in [
+            ("body only", &body, false),
+            ("body and header", &header, true),
+        ] {
+            let api = method_changes(
+                (&with_caller, "&['a', 'b']", "usize"),
+                (after, "&['a', 'b']", "usize"),
+            );
+            assert_eq!(modified(&api, "indirect"), reported, "{case}: {api:?}");
         }
     }
 
