@@ -90,12 +90,18 @@ struct LetBinding {
     declaration: usize,
     proven: bool,
     immutable_closure: bool,
+    /// 初期化子が束縛と同じ名前のフィールドを読む (`let limit = h.limit;`)。フィールドに同じ名前の関数を
+    /// 入れておけば (`Holder { limit }`)、束縛の呼び出しはその関数に着く (Issue #707)。
+    field_carried: bool,
 }
 
 pub(crate) struct RustScopeIndex {
     blocks: HashMap<usize, BlockFacts>,
     parameters: HashMap<usize, HashSet<String>>,
     assignment_names: HashMap<usize, HashSet<String>>,
+    /// 関数ごとの、同じ名前のフィールドを読む右辺を代入した名前 (`limit = h.limit;`)。呼び出しの位置だけを
+    /// 確かめない ([`LetBinding::field_carried`] と同じ理由)。
+    field_assigned_names: HashMap<usize, HashSet<String>>,
     for_pattern_names: HashMap<usize, HashSet<String>>,
     scoped_patterns: HashMap<usize, HashSet<String>>,
     closure_patterns: HashSet<usize>,
@@ -191,6 +197,7 @@ impl RustScopeIndex {
             blocks: HashMap::new(),
             parameters: HashMap::new(),
             assignment_names: HashMap::new(),
+            field_assigned_names: HashMap::new(),
             for_pattern_names: HashMap::new(),
             scoped_patterns: HashMap::new(),
             closure_patterns: HashSet::new(),
@@ -272,29 +279,35 @@ impl RustScopeIndex {
                         node.child_by_field_name("left"),
                         node.child_by_field_name("right"),
                     ) {
-                        // tuple/field を含む代入も、同名依存があれば束縛を証明しない。
+                        // tuple/field を含む代入も、同名依存があれば束縛を証明しない。右辺のフィールドの
+                        // 名前は外側の名前を指さないので、呼び出しの位置だけを確かめない (Issue #707)。
                         let left_names = subtree_names(left, source).0;
-                        let right_names = subtree_names(right, source).0;
-                        let names: HashSet<_> = left_names
-                            .into_iter()
-                            .filter(|name| right_names.contains(name))
-                            .collect();
-                        if !names.is_empty() {
-                            let mut enclosing = node.parent();
-                            while let Some(parent) = enclosing {
-                                if parent.kind() == "function_item" {
-                                    index
-                                        .assignment_names
-                                        .entry(parent.id())
-                                        .or_default()
-                                        .extend(names);
-                                    break;
-                                }
-                                if ITEM_BOUNDARIES.contains(&parent.kind()) {
-                                    break;
-                                }
-                                enclosing = parent.parent();
-                            }
+                        let right = value_names(right, source);
+                        let (names, carried): (HashSet<_>, HashSet<_>) = (
+                            left_names
+                                .iter()
+                                .filter(|name| right.names.contains(*name))
+                                .cloned()
+                                .collect(),
+                            left_names
+                                .iter()
+                                .filter(|name| right.fields.contains(*name))
+                                .cloned()
+                                .collect(),
+                        );
+                        if (!names.is_empty() || !carried.is_empty())
+                            && let Some(function) = enclosing_function(node)
+                        {
+                            index
+                                .assignment_names
+                                .entry(function.id())
+                                .or_default()
+                                .extend(names);
+                            index
+                                .field_assigned_names
+                                .entry(function.id())
+                                .or_default()
+                                .extend(carried);
                         }
                     }
                 }
@@ -493,11 +506,11 @@ impl RustScopeIndex {
                 let value = statement
                     .child_by_field_name("value")
                     .filter(|value| !data.contains(&value.id()));
-                let (rhs_names, rhs_has_macro) = value
-                    .map(|value| subtree_names(value, source))
+                let rhs = value
+                    .map(|value| value_names(value, source))
                     .unwrap_or_default();
                 let immutable_closure = pattern.kind() == "identifier"
-                    && !rhs_has_macro
+                    && !rhs.has_macro
                     && value.is_some_and(|v| parameter_only_closure(v, source))
                     && !statement
                         .named_children(&mut statement.walk())
@@ -505,7 +518,8 @@ impl RustScopeIndex {
                 for target in pattern_targets(pattern) {
                     if let Ok(name) = target.utf8_text(source) {
                         let name = binding_name(name);
-                        let proven = !attributed && !rhs_names.contains(name.as_ref());
+                        let proven = !attributed && !rhs.names.contains(name.as_ref());
+                        let field_carried = rhs.fields.contains(name.as_ref());
                         facts
                             .lets
                             .entry(name.into_owned())
@@ -515,6 +529,7 @@ impl RustScopeIndex {
                                 declaration: statement.id(),
                                 proven,
                                 immutable_closure,
+                                field_carried,
                             });
                         if proven {
                             self.pattern_positions.insert(target.id());
@@ -713,10 +728,9 @@ impl RustScopeIndex {
         };
         let normalized = binding_name(name);
         let name = normalized.as_ref();
+        let called = node_parent.is_some_and(|p| p.child_by_field_name("function") == Some(node));
         // 局所の束縛の呼び出しは、捕捉した呼び出し先を確かめる (名前の束縛だけを問うときは確かめない)。
-        let direct_call = scoped
-            && closures == ClosureUse::Data
-            && node_parent.is_some_and(|p| p.child_by_field_name("function") == Some(node));
+        let direct_call = scoped && closures == ClosureUse::Data && called;
         let mut immutable_closure = false;
         // データとして使う位置かは、impact の規則で字句スコープを確かめるときだけ問う。
         let data =
@@ -864,6 +878,11 @@ impl RustScopeIndex {
                     if let Some(binding) = latest
                         && !(scoped && proven)
                     {
+                        // 同じ名前のフィールドから読んだ束縛は、フィールドに入れた同じ名前の関数を持ち得る
+                        // ので、呼び出しの位置では確かめない (Issue #707)。
+                        if called && binding.field_carried {
+                            return LexicalBinding::Unknown;
+                        }
                         if !binding.proven {
                             if !scoped || !self.rebound_parameters.contains(&binding.declaration) {
                                 return LexicalBinding::Unknown;
@@ -880,6 +899,11 @@ impl RustScopeIndex {
                         .assignment_names
                         .get(&parent.id())
                         .is_some_and(|names| names.contains(name))
+                        || (called
+                            && self
+                                .field_assigned_names
+                                .get(&parent.id())
+                                .is_some_and(|names| names.contains(name)))
                     {
                         return LexicalBinding::Unknown;
                     }
@@ -1169,6 +1193,45 @@ fn parameter_only_closure(value: Node<'_>, source: &[u8]) -> bool {
 /// 修飾名の末尾や token_tree 内も含め、見えている同名依存は保守的に残す。
 fn subtree_names(root: Node<'_>, source: &[u8]) -> (HashSet<String>, bool) {
     let mut names = HashSet::new();
+    let has_macro = visit_names(root, source, |_, name| {
+        names.insert(name);
+    });
+    (names, has_macro)
+}
+
+/// let の初期化子・代入の右辺の名前 (Issue #707)。
+#[derive(Default)]
+struct ValueNames {
+    /// 外側の束縛や項目を指し得る名前 ([`subtree_names`] と同じく、修飾名の末尾や token_tree の中も含む)。
+    /// 省略形のフィールド (`Data { limit }`) は同じ名前の値を読むので、ここに入る。
+    names: HashSet<String>,
+    /// フィールドの名前 (`self.limit[i]` の `limit`、メソッドの呼び出し `self.limit()` の `limit`、
+    /// `Data { limit: 1 }` の `limit`)。外側の束縛や項目を指さない。
+    fields: HashSet<String>,
+    /// マクロの呼び出し・token tree・属性があるか。
+    has_macro: bool,
+}
+
+fn value_names(root: Node<'_>, source: &[u8]) -> ValueNames {
+    let mut names = HashSet::new();
+    let mut fields = HashSet::new();
+    let has_macro = visit_names(root, source, |node, name| {
+        if node.kind() == "field_identifier" {
+            fields.insert(name);
+        } else {
+            names.insert(name);
+        }
+    });
+    ValueNames {
+        names,
+        fields,
+        has_macro,
+    }
+}
+
+/// `root` の下の識別子ごとに、正規化した名前 (と、`r#` を外した綴りが違えばその綴り) を `visit` に渡し、
+/// マクロの呼び出し・token tree・属性があるかを返す。
+fn visit_names(root: Node<'_>, source: &[u8], mut visit: impl FnMut(Node<'_>, String)) -> bool {
     let mut has_macro = false;
     let mut cursor = root.walk();
     loop {
@@ -1184,9 +1247,9 @@ fn subtree_names(root: Node<'_>, source: &[u8]) -> (HashSet<String>, bool) {
             let spelling = name.strip_prefix("r#").unwrap_or(name);
             // ASCII に限るパターン証明には元の綴りも必要。
             if normalized != spelling {
-                names.insert(spelling.to_owned());
+                visit(node, spelling.to_owned());
             }
-            names.insert(normalized.into_owned());
+            visit(node, normalized.into_owned());
         }
         if cursor.goto_first_child() {
             continue;
@@ -1196,10 +1259,25 @@ fn subtree_names(root: Node<'_>, source: &[u8]) -> (HashSet<String>, bool) {
                 break;
             }
             if !cursor.goto_parent() {
-                return (names, has_macro);
+                return has_macro;
             }
         }
     }
+}
+
+/// `node` を囲む関数の項目。ほかの項目の境界 (impl・mod・const など) を越えては探さない。
+fn enclosing_function(node: Node<'_>) -> Option<Node<'_>> {
+    let mut enclosing = node.parent();
+    while let Some(parent) = enclosing {
+        if parent.kind() == "function_item" {
+            return Some(parent);
+        }
+        if ITEM_BOUNDARIES.contains(&parent.kind()) {
+            return None;
+        }
+        enclosing = parent.parent();
+    }
+    None
 }
 
 fn pattern_targets(node: Node<'_>) -> Vec<Node<'_>> {
@@ -1319,6 +1397,21 @@ mod tests {
                 "fn f() { let comments = 1; }",
                 "fn f(comments: u8) {}",
                 "fn f() { let Data { comments } = value; }",
+                // 初期化子のフィールドの名前は外側の名前を指さない (Issue #707)。
+                "fn f(data: Data, i: usize) { let comments = data.comments[i]; comments; }",
+                "fn f(data: Data) { let comments = data.comments.len(); comments; }",
+                "fn f(data: Data) { let comments = data.comments(); comments; }",
+                "fn f(data: Data) { let comments = data.comments::<u8>(); comments; }",
+                "fn f(data: Data) { let comments: usize = data.comments[0]; comments; }",
+                "fn f() { let comments = Data { comments: 1 }; comments; }",
+                "fn f(data: Data) { let comments = match data { Data { comments: c } => c }; comments; }",
+                // 代入の右辺のフィールドの名前も外側の名前を指さない。
+                "fn f(data: Data, n: usize) { let mut comments = 0; for i in 0..n { comments = data.comments[i]; } comments; }",
+                // 同じ名前のフィールドから読んだ束縛も、呼び出しでなければ値として使う。
+                "fn f(h: Holder) { let comments = h.comments; comments + 1; }",
+                // 別の名前のフィールドから読んだ束縛・代入は、呼び出しでも束縛の値を呼ぶ。
+                "fn f(h: Holder) { let comments = h.other; comments(7); }",
+                "fn f(h: Holder) { let mut comments = h.first; comments = h.other; comments(7); }",
             ] {
                 let source = format!("{prefix}\n{source}");
                 assert_eq!(
@@ -1826,6 +1919,22 @@ mod tests {
             "fn f() { let comments = 1; let pattern!() = value; comments(); }",
             "fn f() { let comments = crate::api::r#comments; comments(); }",
             "fn f() { let r#comments = crate::api::comments; comments(); }",
+            // 省略形のフィールド・フィールドの値・引数・添字は、同じ名前の外側の値を読む (Issue #707)。
+            // 呼び出しでない使用で確かめる (呼び出しは、フィールドから読んだ束縛としても確かめない)。
+            "fn f() { let comments = Data { comments }; comments; }",
+            "fn f() { let comments = Data { comments: comments }; comments; }",
+            "fn f() { let comments = data.get(comments); comments; }",
+            "fn f() { let comments = data.comments(comments); comments; }",
+            "fn f() { let comments = data[comments]; comments; }",
+            "fn f() { let comments = comments; comments; }",
+            "fn f() { let comments = offset_of!(Data, comments); comments; }",
+            // 同じ名前のフィールドから読んだ束縛の呼び出しは、フィールドに入れた同じ名前の関数に着き得る
+            // (`Holder { comments }`)。
+            "fn f(h: Holder) { let comments = h.comments; comments(7); }",
+            "fn f(h: Holder) { let comments = h.comments.clone(); comments::<u8>(); }",
+            "fn f(h: Holder) { let comments = h.comments; xs.map(|n| comments(n)); }",
+            "fn f(h: Holder) { let mut comments = || 1; comments = h.comments; comments(); }",
+            "fn f(mut comments: fn(), h: Holder) { comments = h.comments; comments(); }",
         ] {
             assert_eq!(resolve_last(source), LexicalBinding::Unknown, "{source}");
         }
