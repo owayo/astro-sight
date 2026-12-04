@@ -1093,7 +1093,7 @@ struct InputChanges {
 
 /// package の extern prelude に入り得る crate の名前 (sysroot の crate と、旧新の manifest の依存 (dev・build・
 /// target ごとのものも) の名前。`-` は `_`)。manifest を読めなければ None。
-fn extern_prelude_names(
+pub(crate) fn extern_prelude_names(
     dir: &str,
     package: &str,
     base_blobs: &crate::commands::git_input::GitBlobBatch,

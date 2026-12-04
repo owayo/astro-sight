@@ -20,16 +20,24 @@
 //! trait の impl は宣言でないので、名前の変化にならない。auto trait (`Send` など) の impl は対象の型の auto trait
 //! を決め、その型を隠れた型に含む不透明な戻り値から外へ漏れるので、追加・削除・変更を対象の型の名前の変化として
 //! 伝える ([`AutoImpl`]、Issue #687)。
+//!
+//! 宣言が依存する名前は、識別子の出現の位置で見分けて集める ([`Positions::collect`]、Issue #696)。フィールドの
+//! 位置の名前は参照にしない。メソッドの呼び出しの名前と型の後ろの名前 (`Self::name`・`T::name` など) は関連項目の
+//! 名前 ([`member_name`]) にし、関連項目の変化だけを受ける。前の部分を構文で決められない修飾パス `P::name` は、
+//! ファイルを全て読んだ後に版の crate で `P` を解いて決める ([`resolve_qualified`])。
 
 mod clap_help;
 mod outside_files;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 
 use super::rust_dependencies::crates::{CrateVersion, LibraryVersions};
 use super::rust_dependencies::placements::Placements;
 use super::rust_dependencies::test_scopes::TestScopes;
+use super::rust_dependencies::{
+    Candidate, CrateFiles, Opened, Resolver, Target, candidates_cover, candidates_in_context,
+};
 use super::*;
 use crate::engine::rust_use_tree::{RustPubUseEdge, expand_rust_use_tree_edges_ast};
 use crate::engine::tree_walk::{Children, Walk, any_node, walk_preorder};
@@ -126,8 +134,13 @@ struct Scope {
     depth: usize,
     name: String,
     key: blake3::Hash,
-    /// impl・trait の見出し (本体を除く) の識別子。囲む関数の依存に入れる (Issue #381)。
+    /// impl・trait の見出し (本体を除く) の識別子。囲む関数の依存に入れる (Issue #381)。位置で見分けた名前
+    /// ([`Positions::collect`]。Issue #696)。
     header: BTreeSet<String>,
+    /// impl・trait の見出しの、前の部分を後から解く修飾パス (Issue #696)。
+    header_qualified: BTreeSet<Qualified>,
+    /// impl・trait の generics の引数の名前 (中の項目の `T::name` を関連項目の名前にする。Issue #696)。module は空。
+    generics: BTreeSet<String>,
     /// impl・trait の見出し (本体を除く) の指紋。中のメソッドの型が本体に依存しない候補 ([`Stable`]) の指紋に
     /// 入れる (Issue #692)。module は None。
     fingerprint: Option<blake3::Hash>,
@@ -145,6 +158,9 @@ struct PublicFunction {
     context: RustDeclarationContext,
     body: blake3::Hash,
     references: BTreeSet<String>,
+    /// 前の部分を後から解く修飾パス。解いた名前を [`Self::references`] に入れる ([`resolve_qualified`]。
+    /// Issue #696)。
+    qualified: BTreeSet<Qualified>,
 }
 
 struct Declaration {
@@ -152,13 +168,20 @@ struct Declaration {
     /// 同じ module 内の直接呼び出し先を特定できる自由関数について、可視性以外の宣言を比較する。
     local_implementation: Option<blake3::Hash>,
     name: String,
+    /// impl・trait の中の項目 (関連項目) の、メソッドの呼び出しや型の後ろの名前としての形 ([`member_name`])。
+    /// 変化を名前とこの形の両方で伝える (Issue #696)。関連項目でなければ None。
+    member: Option<String>,
     bound_names: BTreeSet<String>,
     /// 宣言が依存する名前。型が本体に依存しない関数の候補 ([`Self::stable`]) は、宣言 (本体を除く) の分だけを
     /// 持ち、本体の分は [`Self::body_references`] に分ける (Issue #682)。
     references: BTreeSet<String>,
+    /// [`Self::references`] の分の、前の部分を後から解く修飾パス (Issue #696)。
+    qualified: BTreeSet<Qualified>,
     /// 型が本体に依存しない関数の候補の、本体だけが参照する名前 (Issue #682)。候補として扱えない版の組では
     /// [`Self::references`] とともに依存に入れる。
     body_references: BTreeSet<String>,
+    /// [`Self::body_references`] の分の、前の部分を後から解く修飾パス (Issue #696)。
+    body_qualified: BTreeSet<Qualified>,
     /// 全ての出現が局所の値の束縛に解決する名前 ([`local_names`]。Issue #682)。囲む impl・trait の見出し
     /// (const generics の式など) に現れる名前は除く。見出しの名前の変化は、束縛を経ずに見出しの型を変え得る。
     local_names: BTreeSet<String>,
@@ -176,6 +199,15 @@ struct Declaration {
     /// 型が本体に依存しない関数の候補 ([`stable_function`])。旧新の版の条件は [`Dependents::stable`] で
     /// 確かめる (Issue #682)。
     stable: Option<Stable>,
+}
+
+impl Declaration {
+    /// 宣言の変化として伝える名前: 宣言の名前、関連項目の名前 ([`Self::member`]。Issue #696)、束縛名。
+    fn names(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.name)
+            .chain(&self.member)
+            .chain(&self.bound_names)
+    }
 }
 
 /// 型が本体に依存しない関数の候補 (Issue #682)。async でも const でもなく、戻り値に不透明な型を含まない
@@ -598,6 +630,357 @@ fn reference_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> 
     (name != "_").then(|| name.into_owned())
 }
 
+/// 関連項目 (impl・trait の中の項目) だけが指し得る位置の名前 `name` の形 (`.name`。Issue #696)。メソッドの
+/// 呼び出しの名前と、型の後ろの名前 (`Self::name`・`<T>::name`・generics の引数の `T::name`・型に解ける
+/// `Type::name`) は、同じ名前の自由な項目 (関数・型・定数・module) を指さない。関連項目の変化は名前とこの形の
+/// 両方で、自由な項目の変化は名前だけで伝えるので、この形の参照には関連項目の変化だけが届く。識別子は `.` を
+/// 含まないので、名前と印 (`@` で始まる) と混ざらない。
+fn member_name(name: &str) -> String {
+    format!(".{name}")
+}
+
+/// 前の部分 (`P`) を版の crate で後から解く修飾パス `P::X` の出現 (Issue #696)。`P` が型なら `X` は関連項目か
+/// enum の variant で関連項目の名前 ([`member_name`]) に、module などなら名前 (`X`) になる。ファイルを全て読んだ
+/// 後に解く ([`resolve_qualified`])。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Qualified {
+    /// 出現を囲む inline module の経路 (ファイルの中。`P` を引くスコープ)。
+    scope: Vec<String>,
+    /// `P` の区切り (`crate`・`self`・`super` も。`r#` を外す)。
+    prefix: Vec<String>,
+    /// `X` (`r#` を外す)。
+    name: String,
+}
+
+/// 識別子の出現から集めた、宣言が依存する名前 (Issue #696)。
+#[derive(Default)]
+struct Occurrences {
+    /// 名前 (`X`) と、関連項目だけが指し得る位置の名前 ([`member_name`])。
+    names: BTreeSet<String>,
+    /// 前の部分を後から解く修飾パス。
+    qualified: BTreeSet<Qualified>,
+}
+
+impl Occurrences {
+    /// `other` の名前と修飾パスを足す。
+    fn extend(&mut self, other: Self) {
+        self.names.extend(other.names);
+        self.qualified.extend(other.qualified);
+    }
+
+    /// 囲む impl・trait の見出し (`scopes`) の名前と修飾パスを足す (中の項目は見出しの型と trait に依存する)。
+    fn extend_headers(&mut self, scopes: &[Scope]) {
+        for scope in scopes {
+            self.names.extend(scope.header.iter().cloned());
+            self.qualified
+                .extend(scope.header_qualified.iter().cloned());
+        }
+    }
+}
+
+/// 親で決めた、子の識別子の見方 (Issue #696)。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    /// 名前にする (同じ module の関数の呼び出しと確かめた修飾パスの名前)。
+    Bare,
+    /// 関連項目の名前にする (メソッドの呼び出しの名前と、型の束縛 `Item = T` の名前)。
+    Member,
+    /// 参照にしない (修飾パスの連なりとして集め終えたノードと、enum の variant の宣言の名前)。
+    Done,
+}
+
+/// 修飾パスの前の部分の見方 (Issue #696)。
+enum Prefix {
+    /// 型 (`Self`・generics の引数・`<T>`・型の引数を付けた型と、型の関連型)。後ろの名前は関連項目か variant。
+    Type,
+    /// `crate`・`self`・`super` だけの経路 (module)。後ろの名前は module の項目。
+    Module(Vec<String>),
+    /// 版の crate で後から解く経路。
+    Path(Vec<String>),
+    /// 決められない (先頭の `::` の外の crate、ブロックの束縛が隠し得る名前、マクロの変数など)。後ろの名前は名前の
+    /// まま。
+    Unknown,
+}
+
+/// 深さとともに戻す、出現の見方の枠 (Issue #696)。
+enum Frame {
+    /// 位置を見分けない部分木 (属性・マクロの呼び出し・use 宣言など)。
+    Raw,
+    /// 中の修飾パスの前の部分と generics の引数を隠し得るブロック ([`block_shadows`])。
+    Shadowed,
+    /// 足した generics の引数の数。
+    Generics(usize),
+}
+
+/// ブロック `block` の直下に、中の修飾パスの前の部分 (型の名前空間の名前) と generics の引数を隠し得るもの (型・
+/// trait・module・use 宣言・extern crate・extern ブロックの宣言と、展開が項目を作り得るもの (文や末尾のマクロ・
+/// `macro_rules!`・展開の見えない属性)) があるか (Issue #696)。ブロックの中の束縛は、版の crate の束縛の索引に
+/// 無い。
+fn block_shadows(block: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let mut cursor = block.walk();
+    block.named_children(&mut cursor).any(|child| {
+        macro_statement(child)
+            || matches!(
+                child.kind(),
+                "use_declaration"
+                    | "extern_crate_declaration"
+                    | "mod_item"
+                    | "struct_item"
+                    | "enum_item"
+                    | "union_item"
+                    | "type_item"
+                    | "trait_item"
+                    | "foreign_mod_item"
+                    | "macro_definition"
+                    | "macro_invocation"
+            )
+            || (child.kind() == "attribute_item"
+                && !super::rust_declarations::transparent_attribute(child, source))
+    })
+}
+
+/// 識別子の出現の位置を見分ける文脈 (Issue #696)。
+struct Positions<'a> {
+    source: &'a [u8],
+    /// 出現を囲む inline module の経路 (ファイルの中。修飾パスの前の部分を引くスコープ)。
+    scope: &'a [String],
+    /// 出現を囲む module の crate root からの経路 (同じ module の関数の呼び出し
+    /// ([`super::rust_dependencies::local_callee`]) を確かめる。決まらなければ None)。
+    module: Option<&'a [String]>,
+    /// 囲む項目 (impl・trait・関数) の generics の引数の名前。
+    generics: &'a BTreeSet<String>,
+}
+
+impl Positions<'_> {
+    /// ノード `node` の中 (`skip` の部分木を除く) の識別子の出現を、位置で見分けて `found` に集める (Issue #696)。
+    /// フィールドの位置 (フィールドの参照・宣言、構造体の式とパターンのフィールドの名前)、enum の variant の宣言の
+    /// 名前、ライフタイムとラベルは参照にしない。メソッドの呼び出しの名前と型の束縛 (`Item = T`) の名前は関連項目の
+    /// 名前 ([`member_name`]) にする。修飾パス `P::X` の `X` は、`P` が型 ([`Prefix::Type`]) なら関連項目の名前、
+    /// `crate`・`self`・`super` だけなら名前、ほかは `P` を後から解く ([`Qualified`])。同じ module の関数の呼び出しと
+    /// 確かめた修飾パス (`crate::m::f()`) は名前にする (同じ module の束縛に置き換える。[`bind_local_calls`])。
+    /// 項目・use 宣言・文のマクロを持つブロック ([`block_shadows`]) の中は、`P` と generics の引数を構文で決めない
+    /// (`Self` は隠れない)。型の引数の並びの `Item: Send` (関連型の境界) は型の引数と見分けられないので名前にする。
+    /// 属性・マクロの呼び出し・use 宣言・可視性の修飾の中は見分けず、全ての識別子を名前にする (use 宣言の束縛の
+    /// 経路 ([`ImportBindings::routes`]) は書いた名前で引く)。
+    fn collect(
+        &self,
+        node: tree_sitter::Node<'_>,
+        skip: Option<tree_sitter::Node<'_>>,
+        found: &mut Occurrences,
+    ) {
+        let source = self.source;
+        let mut marks: HashMap<usize, Mark> = HashMap::new();
+        let mut frames: Vec<(usize, Frame)> = Vec::new();
+        let (mut raw, mut shadowed) = (0usize, 0usize);
+        let mut generics: Vec<String> = Vec::new();
+        let _: ControlFlow<()> = walk_preorder(node, Children::Named, |node, depth| {
+            while let Some((level, frame)) = frames.last()
+                && *level >= depth
+            {
+                match frame {
+                    Frame::Raw => raw -= 1,
+                    Frame::Shadowed => shadowed -= 1,
+                    Frame::Generics(count) => generics.truncate(generics.len() - count),
+                }
+                frames.pop();
+            }
+            if Some(node) == skip {
+                return ControlFlow::Continue(Walk::Skip);
+            }
+            if raw > 0 {
+                found.names.extend(reference_name(node, source));
+                return ControlFlow::Continue(Walk::Descend);
+            }
+            let kind = node.kind();
+            // generics の引数は、引数の並び (境界) から項目の中まで効く。
+            if matches!(
+                kind,
+                "function_item"
+                    | "function_signature_item"
+                    | "impl_item"
+                    | "trait_item"
+                    | "struct_item"
+                    | "enum_item"
+                    | "union_item"
+                    | "type_item"
+                    | "associated_type"
+            ) {
+                let parameters = super::rust_dependencies::generic_parameter_names(node, source);
+                if !parameters.is_empty() {
+                    frames.push((depth, Frame::Generics(parameters.len())));
+                    generics.extend(parameters);
+                }
+            }
+            match kind {
+                "attribute_item"
+                | "inner_attribute_item"
+                | "macro_invocation"
+                | "use_declaration"
+                | "extern_crate_declaration"
+                | "macro_definition"
+                | "visibility_modifier" => {
+                    raw += 1;
+                    frames.push((depth, Frame::Raw));
+                }
+                "lifetime" | "label" => return ControlFlow::Continue(Walk::Skip),
+                "block" if block_shadows(node, source) => {
+                    shadowed += 1;
+                    frames.push((depth, Frame::Shadowed));
+                }
+                "call_expression" => {
+                    // メソッドの呼び出し (`x.m()`・`x.m::<T>()`) の名前は関連項目の名前にする。
+                    let function = node.child_by_field_name("function");
+                    let method = function.and_then(|function| match function.kind() {
+                        "field_expression" => Some(function),
+                        "generic_function" => function
+                            .child_by_field_name("function")
+                            .filter(|inner| inner.kind() == "field_expression"),
+                        _ => None,
+                    });
+                    if let Some(field) =
+                        method.and_then(|method| method.child_by_field_name("field"))
+                    {
+                        marks.insert(field.id(), Mark::Member);
+                    }
+                    if let Some(callee) = self.module.and_then(|module| {
+                        super::rust_dependencies::local_callee(node, source, module)
+                    }) {
+                        marks.entry(callee.id()).or_insert(Mark::Bare);
+                    }
+                }
+                "type_binding" => {
+                    if let Some(name) = node.child_by_field_name("name") {
+                        marks.insert(name.id(), Mark::Member);
+                    }
+                }
+                "enum_variant" => {
+                    if let Some(name) = node.child_by_field_name("name") {
+                        marks.insert(name.id(), Mark::Done);
+                    }
+                }
+                "scoped_identifier" | "scoped_type_identifier"
+                    if marks.get(&node.id()) != Some(&Mark::Done) =>
+                {
+                    let generic = |name: &str| {
+                        self.generics.contains(name) || generics.iter().any(|known| known == name)
+                    };
+                    self.qualified_path(node, &generic, shadowed > 0, &mut marks, found);
+                }
+                // フィールドの位置の名前は参照にしない (メソッドの呼び出しの名前を除く)。
+                "field_identifier" => {
+                    if marks.remove(&node.id()) == Some(Mark::Member)
+                        && let Some(name) = reference_name(node, source)
+                    {
+                        found.names.insert(member_name(&name));
+                    }
+                    return ControlFlow::Continue(Walk::Skip);
+                }
+                "identifier" | "type_identifier" => {
+                    match marks.remove(&node.id()) {
+                        Some(Mark::Done) => {}
+                        Some(Mark::Member) => found
+                            .names
+                            .extend(reference_name(node, source).map(|name| member_name(&name))),
+                        Some(Mark::Bare) | None => {
+                            found.names.extend(reference_name(node, source));
+                        }
+                    }
+                    return ControlFlow::Continue(Walk::Skip);
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(Walk::Descend)
+        });
+    }
+
+    /// 修飾パスの連なり (外側の `scoped_identifier`・`scoped_type_identifier` の `node` から先頭まで) の、各区切りの
+    /// 後ろの名前を集め、集めたノードを `marks` に済みとして覚える (Issue #696)。`generic` は generics の引数の名前か、
+    /// `shadowed` はブロックの束縛が前の部分を隠し得るか。`marks` の [`Mark::Bare`] の名前 (同じ module の関数の
+    /// 呼び出し) は名前にする。
+    fn qualified_path(
+        &self,
+        node: tree_sitter::Node<'_>,
+        generic: &dyn Fn(&str) -> bool,
+        shadowed: bool,
+        marks: &mut HashMap<usize, Mark>,
+        found: &mut Occurrences,
+    ) {
+        // 深い経路 (`m::m::…::X`) でもスタックを溢れさせないよう、繰り返しでたどる。
+        let mut chain = vec![node];
+        while let Some(path) = chain[chain.len() - 1].child_by_field_name("path")
+            && matches!(path.kind(), "scoped_identifier" | "scoped_type_identifier")
+        {
+            chain.push(path);
+        }
+        let head = chain[chain.len() - 1].child_by_field_name("path");
+        let mut prefix = match head {
+            Some(head) if matches!(head.kind(), "crate" | "self" | "super") => {
+                Prefix::Module(vec![head.kind().to_owned()])
+            }
+            Some(head) if matches!(head.kind(), "identifier" | "type_identifier") => {
+                match reference_name(head, self.source) {
+                    // `Self` はブロックの束縛にも隠れない。
+                    Some(name) if name == "Self" => Prefix::Type,
+                    Some(_) if shadowed => Prefix::Unknown,
+                    Some(name) if generic(&name) => Prefix::Type,
+                    Some(name) => Prefix::Path(vec![name]),
+                    None => Prefix::Unknown,
+                }
+            }
+            Some(head) if matches!(head.kind(), "bracketed_type" | "generic_type") => Prefix::Type,
+            // 先頭の `::` (外の crate の名前) とマクロの変数など。
+            _ => Prefix::Unknown,
+        };
+        for scoped in chain.iter().rev() {
+            marks.insert(scoped.id(), Mark::Done);
+            let Some(name_node) = scoped.child_by_field_name("name") else {
+                prefix = Prefix::Unknown;
+                continue;
+            };
+            if name_node.kind() == "super" {
+                prefix = match prefix {
+                    Prefix::Module(mut segments) => {
+                        segments.push("super".to_owned());
+                        Prefix::Module(segments)
+                    }
+                    _ => Prefix::Unknown,
+                };
+                continue;
+            }
+            let Some(name) = matches!(name_node.kind(), "identifier" | "type_identifier")
+                .then(|| reference_name(name_node, self.source))
+                .flatten()
+            else {
+                prefix = Prefix::Unknown;
+                continue;
+            };
+            let proved = marks.insert(name_node.id(), Mark::Done) == Some(Mark::Bare);
+            match &prefix {
+                Prefix::Type if !proved => {
+                    found.names.insert(member_name(&name));
+                }
+                Prefix::Path(segments) if !proved => {
+                    found.qualified.insert(Qualified {
+                        scope: self.scope.to_vec(),
+                        prefix: segments.clone(),
+                        name: name.clone(),
+                    });
+                }
+                _ => {
+                    found.names.insert(name.clone());
+                }
+            }
+            prefix = match prefix {
+                Prefix::Module(mut segments) | Prefix::Path(mut segments) => {
+                    segments.push(name);
+                    Prefix::Path(segments)
+                }
+                other => other,
+            };
+        }
+    }
+}
+
 /// 関数の中で、名前の出現がすべて直接呼び出しの関数位置なら同じ module の束縛で置き換えられる。
 /// 引数・局所宣言・ほかの修飾パスにも同名があれば残す。名前を展開する use、マクロ、属性も保留する。
 fn retain_direct_calls(
@@ -656,13 +1039,17 @@ fn bind_local_calls(references: &mut BTreeSet<String>, local: &BTreeMap<String, 
 
 /// 関数のシグネチャの型の識別子 (引数の型・型引数・戻り値の型・where 節。Issue #381)。async の future と
 /// 不透明な戻り値は引数を取り込むので、本体に書かれていない引数の型の auto trait にも依存する。引数の
-/// 名前 (パターン) と関数自身の名前は入れない。
-fn signature_identifiers(function: tree_sitter::Node<'_>, source: &[u8]) -> BTreeSet<String> {
+/// 名前 (パターン) と関数自身の名前は入れない。出現の位置で見分ける ([`Positions::collect`]。`positions` の
+/// generics は関数の generics の引数を含む。Issue #696)。
+fn signature_identifiers(
+    function: tree_sitter::Node<'_>,
+    positions: &Positions<'_>,
+) -> Occurrences {
     let skipped = [
         function.child_by_field_name("name"),
         function.child_by_field_name("body"),
     ];
-    let mut names = BTreeSet::new();
+    let mut found = Occurrences::default();
     let mut cursor = function.walk();
     for child in function.named_children(&mut cursor) {
         if skipped.contains(&Some(child))
@@ -674,14 +1061,28 @@ fn signature_identifiers(function: tree_sitter::Node<'_>, source: &[u8]) -> BTre
             let mut parameters = child.walk();
             for parameter in child.named_children(&mut parameters) {
                 if let Some(ty) = parameter.child_by_field_name("type") {
-                    names.extend(identifiers(ty, source));
+                    positions.collect(ty, None, &mut found);
                 }
             }
             continue;
         }
-        names.extend(identifiers(child, source));
+        positions.collect(child, None, &mut found);
     }
-    names
+    found
+}
+
+/// impl・trait `node` の見出し (本体と可視性の修飾を除く) の出現を、位置で見分けて集める (Issue #381・#696)。
+/// `positions` の generics は見出しの generics の引数を含む。
+fn header_occurrences(node: tree_sitter::Node<'_>, positions: &Positions<'_>) -> Occurrences {
+    let body = node.child_by_field_name("body");
+    let mut found = Occurrences::default();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if Some(child) != body && child.kind() != "visibility_modifier" {
+            positions.collect(child, None, &mut found);
+        }
+    }
+    found
 }
 
 /// impl・trait の見出し (本体を除く) の識別子 (Issue #381)。メソッドの receiver は impl の対象の型。
@@ -1409,11 +1810,26 @@ impl Snapshot {
                     }
                     hash.update(&(name.len() as u64).to_le_bytes());
                     hash.update(name.as_bytes());
-                    let (header, fingerprint) = if kind == "mod_item" {
-                        (BTreeSet::new(), None)
+                    let generics: BTreeSet<String> = if kind == "mod_item" {
+                        BTreeSet::new()
                     } else {
+                        super::rust_dependencies::generic_parameter_names(node, source)
+                            .into_iter()
+                            .collect()
+                    };
+                    let (header, fingerprint) = if kind == "mod_item" {
+                        (Occurrences::default(), None)
+                    } else {
+                        let inline = inline_modules(&scopes);
+                        let module = file.scope_module(&inline);
+                        let positions = Positions {
+                            source,
+                            scope: &inline,
+                            module: module.as_deref(),
+                            generics: &generics,
+                        };
                         (
-                            header_identifiers(node, source),
+                            header_occurrences(node, &positions),
                             Some(item_fingerprint(
                                 node,
                                 source,
@@ -1426,7 +1842,9 @@ impl Snapshot {
                         depth,
                         name,
                         key: hash.finalize(),
-                        header,
+                        header: header.names,
+                        header_qualified: header.qualified,
+                        generics,
                         fingerprint,
                         opaque: !macro_attributes.is_empty(),
                         modules,
@@ -1449,10 +1867,14 @@ impl Snapshot {
             if shape == Construct::Inert {
                 return ControlFlow::Continue(Walk::Skip);
             }
+            // trait の本体の必須の関数と関連型 (`fn get(&self) -> u8;`・`type Out;`) と、extern ブロックの関数も
+            // 宣言にする (Issue #696)。trait の宣言は本体を含まないので、そのままでは変化が届かない。
             let declaration = matches!(
                 kind,
                 "function_item"
+                    | "function_signature_item"
                     | "type_item"
+                    | "associated_type"
                     | "struct_item"
                     | "enum_item"
                     | "union_item"
@@ -1624,40 +2046,69 @@ impl Snapshot {
                 crate::language::normalize_identifier(crate::language::LangId::Rust, name)
                     .into_owned()
             };
+            // impl・trait の中の項目 (関連項目) か。
+            let associated = scopes
+                .last()
+                .is_some_and(|scope| !scope.name.starts_with("mod_item:"));
+            // 出現の位置を見分ける文脈 (Issue #696): 囲む inline module・module と、囲む impl・trait と宣言自身の
+            // generics の引数。
+            let inline = inline_modules(&scopes);
+            let path_in_crate = file.scope_module(&inline);
+            let mut generics: BTreeSet<String> = scopes
+                .iter()
+                .flat_map(|scope| scope.generics.iter().cloned())
+                .collect();
+            generics.extend(super::rust_dependencies::generic_parameter_names(
+                node, source,
+            ));
+            let positions = Positions {
+                source,
+                scope: &inline,
+                module: path_in_crate.as_deref(),
+                generics: &generics,
+            };
             // 宣言の名前の依存と、囲む impl・trait の見出し (中の項目は見出しの型と trait に依存する) と、
-            // 置いた位置の印。
-            let mut references = identifiers(node, source);
-            for scope in &scopes {
-                references.extend(scope.header.iter().cloned());
-            }
+            // 置いた位置の印。`mod`・trait の本体の項目は別の宣言にする。関連項目の名前の位置は宣言で参照でないので、
+            // 入れない (同じ名前の自由な項目の変化が、関連項目を経てメソッドの呼び出しの名前に届かない。Issue #696)。
+            let skip = if matches!(kind, "mod_item" | "trait_item") {
+                node.child_by_field_name("body")
+            } else if associated {
+                node.child_by_field_name("name")
+            } else {
+                None
+            };
+            let mut found = Occurrences::default();
+            positions.collect(node, skip, &mut found);
+            found.extend_headers(&scopes);
+            let Occurrences {
+                names: mut references,
+                mut qualified,
+            } = found;
             references.insert(imports.clone());
             references.extend(markers.iter().cloned());
             let mut local = BTreeMap::new();
             let mut private_key = None;
             if kind == "function_item"
-                && scopes
-                    .last()
-                    .is_none_or(|scope| scope.name.starts_with("mod_item:"))
+                && !associated
                 && let (Some(index), Some([module])) = (&file.index, keys.as_deref())
             {
-                let inline = inline_modules(&scopes);
                 let mut candidates: BTreeMap<_, _> = references
                     .iter()
                     .filter(|reference| index.restricted_function_binding(&inline, reference))
                     .map(|name| (name.clone(), format!("@fn:{}:{name}", module.to_hex())))
                     .collect();
                 if !candidates.is_empty()
-                    && let Some(path_in_crate) = file.scope_module(&inline)
+                    && let Some(path_in_crate) = path_in_crate.as_deref()
                 {
                     if let Some(key) = candidates.get(&name) {
                         self.local_functions
-                            .entry((path.to_owned(), path_in_crate.clone()))
+                            .entry((path.to_owned(), path_in_crate.to_vec()))
                             .or_default()
                             .insert(name.clone(), key.clone());
                         private_key = Some(key.clone());
                     }
                     if macro_attributes.is_empty() && available.is_empty() {
-                        retain_direct_calls(node, source, &path_in_crate, &mut candidates);
+                        retain_direct_calls(node, source, path_in_crate, &mut candidates);
                         bind_local_calls(&mut references, &candidates);
                         local = candidates;
                     }
@@ -1680,22 +2131,23 @@ impl Snapshot {
                     header.update(fingerprint.as_bytes());
                 }
                 Some(Stable {
-                    module: file.scope_module(&inline_modules(&scopes))?,
+                    module: path_in_crate.clone()?,
                     header: header.finalize(),
                 })
             })
             .flatten();
             let mut body_references = BTreeSet::new();
+            let mut body_qualified = BTreeSet::new();
             if stable.is_some() {
-                let mut header = signature_identifiers(node, source);
+                let mut header = signature_identifiers(node, &positions);
                 // 囲む impl・trait の見出し (`Self` の型・trait・generics) は、メソッドの型にも効く (Issue #692)。
-                for scope in &scopes {
-                    header.extend(scope.header.iter().cloned());
-                }
-                header.insert(imports.clone());
-                header.extend(markers.iter().cloned());
-                body_references = references.difference(&header).cloned().collect();
-                references = header;
+                header.extend_headers(&scopes);
+                header.names.insert(imports.clone());
+                header.names.extend(markers.iter().cloned());
+                body_references = references.difference(&header.names).cloned().collect();
+                body_qualified = qualified.difference(&header.qualified).cloned().collect();
+                references = header.names;
+                qualified = header.qualified;
             }
             // 関数は、局所の値の束縛だけに解決する名前を覚える (Issue #682)。候補の関数も、旧新の版の条件で候補として
             // 扱えないときは本体の参照を依存に入れるので、同じく覚える。
@@ -1703,8 +2155,14 @@ impl Snapshot {
                 let bindings = bindings.get_or_insert_with(|| FileBindings::build(root, source));
                 let mut locals = local_names(node, source, bindings.as_ref());
                 // 囲む impl・trait の見出しの名前は、見出し (const generics の式も含む) からも依存に入るので、
-                // 関数の中で局所の束縛だけに解決しても局所にしない。
-                locals.retain(|name| scopes.iter().all(|scope| !scope.header.contains(name)));
+                // 関数の中で局所の束縛だけに解決しても局所にしない。見出しの修飾パス (`consts::capacity()`) の
+                // 後ろの名前も、解けば名前になり得るので同じ (Issue #696)。
+                locals.retain(|name| {
+                    scopes.iter().all(|scope| {
+                        !scope.header.contains(name)
+                            && scope.header_qualified.iter().all(|path| path.name != *name)
+                    })
+                });
                 locals
             } else {
                 BTreeSet::new()
@@ -1745,22 +2203,22 @@ impl Snapshot {
                     |((name, kind, signature), context)| {
                         let body = node.child_by_field_name("body")?;
                         // 本体と、取り込む引数の型・囲む impl と trait の見出し (receiver の型) に依存する。
-                        let mut function_references = identifiers(body, source);
-                        bind_local_calls(&mut function_references, &local);
-                        function_references.extend(signature_identifiers(node, source));
-                        for scope in &scopes {
-                            function_references.extend(scope.header.iter().cloned());
-                        }
-                        function_references.insert(imports.clone());
-                        function_references.insert(UNKNOWN_IMPORTS.to_owned());
-                        function_references.extend(markers.iter().cloned());
+                        let mut function_references = Occurrences::default();
+                        positions.collect(body, None, &mut function_references);
+                        bind_local_calls(&mut function_references.names, &local);
+                        function_references.extend(signature_identifiers(node, &positions));
+                        function_references.extend_headers(&scopes);
+                        function_references.names.insert(imports.clone());
+                        function_references.names.insert(UNKNOWN_IMPORTS.to_owned());
+                        function_references.names.extend(markers.iter().cloned());
                         Some(PublicFunction {
                             name,
                             kind,
                             signature,
                             context,
                             body: fingerprint(body, source),
-                            references: function_references,
+                            references: function_references.names,
+                            qualified: function_references.qualified,
                         })
                     },
                 )
@@ -1804,30 +2262,36 @@ impl Snapshot {
             self.declarations.entry(key).or_default().push(Declaration {
                 fingerprint: full_fingerprint,
                 local_implementation,
+                member: associated.then(|| member_name(&name)),
                 name,
                 bound_names,
                 references,
+                qualified,
                 body_references,
+                body_qualified,
                 local_names: locals,
                 conditions: available,
                 public,
                 glob_scope,
                 routes,
                 module: kind == "mod_item",
-                function: (kind == "function_item").then(|| FunctionPlace {
-                    module: file.scope_module(&inline_modules(&scopes)),
-                    associated: scopes
-                        .last()
-                        .is_some_and(|scope| !scope.name.starts_with("mod_item:")),
-                    visibility: {
-                        let mut cursor = node.walk();
-                        node.named_children(&mut cursor)
-                            .find(|child| child.kind() == "visibility_modifier")
-                            .and_then(|visibility| visibility.utf8_text(source).ok())
-                            .map(|visibility| visibility.split_whitespace().collect())
-                    },
-                    opaque: !macro_attributes.is_empty() || scopes.iter().any(|scope| scope.opaque),
-                }),
+                // trait の必須の関数も、関連関数の宣言として伝える (Issue #696)。extern ブロックの関数は、ブロックに付く
+                // 展開の見えない属性を確かめないので、関数だけからの変化にしない。
+                function: (kind == "function_item"
+                    || (kind == "function_signature_item" && associated))
+                    .then(|| FunctionPlace {
+                        module: path_in_crate.clone(),
+                        associated,
+                        visibility: {
+                            let mut cursor = node.walk();
+                            node.named_children(&mut cursor)
+                                .find(|child| child.kind() == "visibility_modifier")
+                                .and_then(|visibility| visibility.utf8_text(source).ok())
+                                .map(|visibility| visibility.split_whitespace().collect())
+                        },
+                        opaque: !macro_attributes.is_empty()
+                            || scopes.iter().any(|scope| scope.opaque),
+                    }),
                 stable,
             });
             ControlFlow::Continue(if matches!(kind, "mod_item" | "trait_item") {
@@ -2021,8 +2485,9 @@ fn remember(
     conditions: &[AvailabilityAttr],
     functions: &Functions,
 ) -> Option<Branch> {
-    // `_` (名前のない定数・`as _` の束縛) は名前で項目を指さないので、変化の名前にしない (Issue #685)。
-    if name == "_" {
+    // `_` (名前のない定数・`as _` の束縛) は名前で項目を指さないので、変化の名前にしない (Issue #685)。関連項目の
+    // 名前の形 ([`member_name`]) も同じ。
+    if matches!(name, "_" | "._") {
         return None;
     }
     let branches = changes.entry(name.to_owned()).or_default();
@@ -2067,7 +2532,7 @@ fn conjunction(a: &[AvailabilityAttr], b: &[AvailabilityAttr]) -> Vec<Availabili
     all
 }
 
-/// 宣言 `declaration` の名前と束縛名を、元の種類 `functions` の変化として覚えて伝える。
+/// 宣言 `declaration` の名前 ([`Declaration::names`]) を、元の種類 `functions` の変化として覚えて伝える。
 fn remember_declaration(
     changes: &mut ChangedNames,
     pending: &mut VecDeque<(String, Branch)>,
@@ -2077,7 +2542,7 @@ fn remember_declaration(
     remember_names(
         changes,
         pending,
-        std::iter::once(&declaration.name).chain(&declaration.bound_names),
+        declaration.names(),
         &declaration.conditions,
         functions,
     );
@@ -2102,13 +2567,12 @@ fn remember_names<'d>(
 /// 宣言は起点として別に覚える)。use 宣言に取り込む module か項目の名前の変化が届いたときは、その名前を通る
 /// 束縛 ([`ImportBindings::routes`]) だけが変わる。置いたスコープの取り込みの印は入れない: 印を参照する同じ
 /// スコープの宣言 (ほかの use 宣言と、範囲の glob も) の名前の解決は変わらない (Issue #683)。印の変化 (範囲の glob の
-/// 変化など) が届いたときと、束縛の経路の分からない use 宣言とほかの宣言は、名前と全ての束縛名を入れる。
+/// 変化など) が届いたときと、束縛の経路の分からない use 宣言とほかの宣言は、名前 ([`Declaration::names`]) を
+/// 全て入れる。
 fn reached_names<'d>(declaration: &'d Declaration, name: &str) -> Vec<&'d String> {
     match &declaration.routes {
         Some(routes) if !name.starts_with('@') => routes.get(name).into_iter().flatten().collect(),
-        _ => std::iter::once(&declaration.name)
-            .chain(&declaration.bound_names)
-            .collect(),
+        _ => declaration.names().collect(),
     }
 }
 
@@ -2439,7 +2903,7 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
     propagate(dependents, &mut changes, &mut pending, |_, _, _| {});
     // 本体だけが変わった関数を直接参照する候補は残す。use の束縛や戻り値の型の変化としては広げない。
     for declaration in direct {
-        for name in std::iter::once(&declaration.name).chain(&declaration.bound_names) {
+        for name in declaration.names() {
             remember(
                 &mut changes,
                 name,
@@ -2482,6 +2946,310 @@ fn auto_impl_changes<'s>(old: &'s [AutoImpl], new: &'s [AutoImpl]) -> Vec<&'s Au
         changed.extend(after);
     }
     changed
+}
+
+/// prelude の名前のうち、型と trait の名前 (言語の基本型と、標準の prelude の型・trait。Issue #696)。版の crate に
+/// 束縛の無いこの名前を前の部分に書いた修飾パス (`u8::MAX`・`Vec::new`・`Default::default`) の後ろの名前は、関連
+/// 項目を指す。
+const PRELUDE_TYPES: [&str; 58] = [
+    "bool",
+    "char",
+    "str",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "f16",
+    "f32",
+    "f64",
+    "f128",
+    "Option",
+    "Result",
+    "Vec",
+    "String",
+    "Box",
+    "Clone",
+    "Copy",
+    "Default",
+    "Drop",
+    "Eq",
+    "Ord",
+    "PartialEq",
+    "PartialOrd",
+    "From",
+    "Into",
+    "TryFrom",
+    "TryInto",
+    "AsRef",
+    "AsMut",
+    "ToOwned",
+    "ToString",
+    "Iterator",
+    "IntoIterator",
+    "DoubleEndedIterator",
+    "ExactSizeIterator",
+    "Extend",
+    "FromIterator",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "AsyncFn",
+    "AsyncFnMut",
+    "AsyncFnOnce",
+    "Send",
+    "Sync",
+    "Sized",
+    "Unpin",
+    "Future",
+    "IntoFuture",
+];
+
+/// 束縛の候補 `candidate` が、項目を置き換え得る属性 (属性マクロなど。`derive` は数えない) の無い型 (構造体・
+/// enum・union・trait) の定義か (Issue #696)。
+fn type_definition(candidate: &Candidate) -> bool {
+    candidate.definition.as_ref().is_some_and(|definition| {
+        !definition.opaque
+            && matches!(
+                definition.kind,
+                "struct_item" | "enum_item" | "union_item" | "trait_item"
+            )
+    })
+}
+
+/// 束縛の候補 `candidate` が、型の定義の候補がどの設定でもあれば効かない、解けない glob・prelude・item 位置の
+/// マクロの候補か (Issue #696)。prelude は glob と明示の束縛に隠れる。解けない glob が同じ名前で別のものを
+/// 指せば、使った所で曖昧としてコンパイルできない。マクロは、明示の束縛と同じ名前空間に同じ名前の項目を足せ
+/// ない。glob で取り込んだ型を、マクロが展開した同じ名前の module が隠す形は見落とす (批評 A3 で受け入れた穴)。
+fn hidden_by_definition(candidate: &Candidate) -> bool {
+    matches!(
+        &candidate.target,
+        Target::Identity(identity)
+            if ["prelude:", "glob:", "macros:"]
+                .iter()
+                .any(|prefix| identity.starts_with(prefix))
+    )
+}
+
+/// 版の crate で開いた module のファイルと、それを置く設定 (Issue #696)。
+#[derive(Clone)]
+struct PlacedFile {
+    file: super::rust_dependencies::File,
+    /// crate root から `mod` をたどる条件の枝 (たどれなければ条件の無い枝 1 つ)。
+    placements: Vec<Vec<String>>,
+}
+
+/// 版の crate での、修飾パスの前の部分が型かの判定 (Issue #696)。開いたファイルと置く設定、prelude の名前の判定を
+/// 覚える。
+struct PrefixTypes<'v, 'a> {
+    version: &'v CrateVersion<'a>,
+    /// extern prelude に入り得る crate の名前 (manifest を読めなければ None)。
+    externs: Option<&'v HashSet<String>>,
+    /// パスごとの、開いたファイルと置く設定。この版の module のファイルとして開けなければ None。
+    files: HashMap<String, Option<PlacedFile>>,
+    /// prelude の名前ごとの、型と trait の名前のまま使えるか。
+    prelude: HashMap<String, bool>,
+}
+
+impl<'v, 'a> PrefixTypes<'v, 'a> {
+    fn new(version: &'v CrateVersion<'a>, externs: Option<&'v HashSet<String>>) -> Self {
+        Self {
+            version,
+            externs,
+            files: HashMap::new(),
+            prelude: HashMap::new(),
+        }
+    }
+
+    /// ファイル `path` の inline module の経路 `scope` で、経路 `prefix` (`crate`・`self`・`super` も) が型 (構造体・
+    /// enum・union・trait・型別名か、prelude の型と trait) にだけ解けるか。解けないか、ほかの候補 (module・外の
+    /// crate・外の glob・マクロ・項目を置き換え得る属性の付いた項目など) があれば偽。ファイルを置くどの設定とも
+    /// 両立しない候補は数えない。置き換え得る属性の無い型の定義の候補が、ファイルを置く全ての設定を覆えば
+    /// ([`candidates_cover`])、解けない glob・prelude・マクロの候補 ([`hidden_by_definition`]) も数えない。
+    /// resolver は `derive` の付いた定義にも、明示の束縛の無い設定の候補としてそれらを足す (`derive` は型を
+    /// 消さない)。
+    fn is_type(&mut self, path: &str, scope: &[String], prefix: &[String]) -> bool {
+        let version = self.version;
+        let opened = self
+            .files
+            .entry(path.to_owned())
+            .or_insert_with(|| match version.open_file(path) {
+                Opened::File(file) => {
+                    let placements =
+                        Resolver::new(Some(version as &dyn CrateFiles), file.clone(), None, None)
+                            .placement_branches(&file)
+                            .unwrap_or_else(|| vec![Vec::new()]);
+                    Some(PlacedFile { file, placements })
+                }
+                Opened::Unparsed(_) | Opened::Unknown => None,
+            })
+            .clone();
+        let Some(PlacedFile { file, placements }) = opened else {
+            return false;
+        };
+        let resolver = Resolver::new(Some(version as &dyn CrateFiles), file.clone(), None, None);
+        let Some(candidates) = resolver.resolve_type_path(&file, scope, prefix) else {
+            return false;
+        };
+        // ファイルを置くどの設定とも両立しない候補は効かない。出現の宣言の有る条件は見ない (置く設定の全てで
+        // 確かめるので、宣言の有る設定より広い)。
+        let own: &[AvailabilityAttr] = &[];
+        let candidates = candidates_in_context(Some(own), &placements, candidates);
+        let definitions: Vec<Candidate> = candidates
+            .iter()
+            .filter(|candidate| type_definition(candidate))
+            .cloned()
+            .collect();
+        let covered =
+            !definitions.is_empty() && candidates_cover(Some(own), &placements, &definitions);
+        !candidates.is_empty()
+            && candidates.iter().all(|candidate| {
+                (covered && hidden_by_definition(candidate)) || self.candidate_type(candidate)
+            })
+    }
+
+    /// 束縛の候補 `candidate` が型か。項目は、置き換え得る属性の無い構造体・enum・union・trait
+    /// ([`type_definition`])。型別名は、置き換え得る属性の無いもの。
+    fn candidate_type(&mut self, candidate: &Candidate) -> bool {
+        if candidate.definition.is_some() {
+            return type_definition(candidate);
+        }
+        match &candidate.target {
+            Target::Identity(identity) if identity.starts_with("alias:") => {
+                candidate.replaceable.is_empty()
+            }
+            Target::Identity(identity) => identity
+                .strip_prefix("prelude:")
+                .is_some_and(|name| self.prelude_type(name)),
+            Target::Module(_) => false,
+        }
+    }
+
+    /// prelude の名前 `name` が、型か trait の名前 ([`PRELUDE_TYPES`]) のままか。extern prelude の crate の名前
+    /// (manifest の依存と、crate root の `extern crate … as name;`) は prelude の名前を隠すので、どちらにも無いと
+    /// 確かめられるときだけ真。
+    fn prelude_type(&mut self, name: &str) -> bool {
+        if !PRELUDE_TYPES.contains(&name)
+            || self.externs.is_none_or(|externs| externs.contains(name))
+        {
+            return false;
+        }
+        if let Some(&known) = self.prelude.get(name) {
+            return known;
+        }
+        let version = self.version;
+        // crate root で引いても prelude の候補だけなら、root に同じ名前の束縛 (`extern crate`・`use`・宣言・glob・
+        // マクロ) は無い。
+        let known = match version.root() {
+            Opened::File(root) => {
+                let resolver =
+                    Resolver::new(Some(version as &dyn CrateFiles), root.clone(), None, None);
+                let prelude = Target::Identity(format!("prelude:{name}"));
+                resolver
+                    .resolve_type_path(&root, &[], &[name.to_owned()])
+                    .is_some_and(|candidates| {
+                        matches!(candidates.as_slice(), [candidate] if candidate.target == prelude)
+                    })
+            }
+            Opened::Unparsed(_) | Opened::Unknown => false,
+        };
+        self.prelude.insert(name.to_owned(), known);
+        known
+    }
+}
+
+/// 前の部分を後から解く修飾パス `P::X` ([`Qualified`]) を、package の旧新の版の crate で解いて名前にする
+/// (Issue #696)。`P` が型 ([`PrefixTypes::is_type`]) とファイルを読んだ全ての版で確かめられれば `X` を関連項目の
+/// 名前 ([`member_name`]) に、ほか (module・外の crate・解けない・版の crate を開けない) は名前 (`X`) にする。
+/// 旧新のどちらかの版で型と言えない `P` の後ろの名前は、自由な項目も指し得る。`library` は旧新の lib crate (開け
+/// なければ None)、`externs` は extern prelude に入り得る crate の名前 (manifest を読めなければ None)。
+fn resolve_qualified(
+    old: &mut Snapshot,
+    new: &mut Snapshot,
+    library: Option<&LibraryVersions<'_>>,
+    externs: Option<&HashSet<String>>,
+) {
+    // (ファイル, inline module の経路, 前の部分) ごとの、型に解けるか。
+    let mut types: HashMap<(String, Vec<String>, Vec<String>), bool> = HashMap::new();
+    for snapshot in [&*old, &*new] {
+        for ((path, ..), declarations) in &snapshot.declarations {
+            for declaration in declarations {
+                let public = declaration
+                    .public
+                    .iter()
+                    .flat_map(|public| &public.qualified);
+                for qualified in declaration
+                    .qualified
+                    .iter()
+                    .chain(&declaration.body_qualified)
+                    .chain(public)
+                {
+                    types
+                        .entry((
+                            path.clone(),
+                            qualified.scope.clone(),
+                            qualified.prefix.clone(),
+                        ))
+                        .or_insert(false);
+                }
+            }
+        }
+    }
+    if let Some(library) = library {
+        let mut versions = [
+            (PrefixTypes::new(&library.old, externs), &old.added),
+            (PrefixTypes::new(&library.new, externs), &new.added),
+        ];
+        for ((path, scope, prefix), typed) in &mut types {
+            let mut read = false;
+            let mut all = true;
+            for (version, added) in &mut versions {
+                if added.contains(path) {
+                    read = true;
+                    all = all && version.is_type(path, scope, prefix);
+                }
+            }
+            *typed = read && all;
+        }
+    }
+    let resolved = |path: &str, qualified: &Qualified| {
+        let place = (
+            path.to_owned(),
+            qualified.scope.clone(),
+            qualified.prefix.clone(),
+        );
+        if types.get(&place).copied().unwrap_or(false) {
+            member_name(&qualified.name)
+        } else {
+            qualified.name.clone()
+        }
+    };
+    for snapshot in [old, new] {
+        for ((path, ..), declarations) in &mut snapshot.declarations {
+            for declaration in declarations {
+                for qualified in std::mem::take(&mut declaration.qualified) {
+                    declaration.references.insert(resolved(path, &qualified));
+                }
+                for qualified in std::mem::take(&mut declaration.body_qualified) {
+                    declaration
+                        .body_references
+                        .insert(resolved(path, &qualified));
+                }
+                if let Some(public) = &mut declaration.public {
+                    for qualified in std::mem::take(&mut public.qualified) {
+                        public.references.insert(resolved(path, &qualified));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn incomplete(state: &mut DetectionState<'_>, path: Option<&str>, reason: &str) {
@@ -2671,6 +3439,15 @@ pub(super) fn record(
                 );
             }
         }
+        // 前の部分を後から解く修飾パスは、比べるファイルを全てそろえてから旧新の版の crate で解く (Issue #696)。
+        let externs = library.and_then(|_| {
+            super::rust_dependencies::crates::extern_prelude_names(
+                inputs.dir,
+                package,
+                inputs.base_blobs,
+            )
+        });
+        resolve_qualified(old, new, library, externs.as_ref());
         clap_help::compare(old, new, library, inputs, package);
         confine(old, new, library);
     }
@@ -5130,5 +5907,291 @@ pub fn wide() -> impl Copy {
             &[("src/lib.rs", &after)],
         );
         assert!(modified(&api, "produce"), "{api:?}");
+    }
+
+    /// Issue #696 の再現の crate。`codec` に非公開の module `varint` を足して `encode` から呼ぶと、足した関数 `push`
+    /// と同じ名前は、`lib.rs` ではフィールド (`Buf::push` の宣言・参照・構造体の式とパターン)、メソッドの呼び出し
+    /// (`Vec::push`・`Stack::push`) の名前と、同じ名前のメソッド (`Stack::push`) の宣言の名前にだけ現れる。
+    const MEMBER_ROOT: &str = "pub mod codec;\n\npub struct Buf {\n    pub push: u8,\n}\n\npub fn items(b: &Buf) -> impl Copy {\n    b.push\n}\n\npub fn pushed(v: &mut Vec<u8>) -> impl Copy {\n    v.push(1);\n    0u8\n}\n\npub fn rebuilt(b: Buf) -> impl Copy {\n    let Buf { push: p } = b;\n    Buf { push: p }.push\n}\n\npub struct Stack(Vec<u8>);\n\nimpl Stack {\n    pub fn push(&mut self, value: u8) {\n        self.0.push(value);\n    }\n}\n\npub fn stacked(s: &mut Stack) -> impl Copy {\n    s.push(1);\n    0u8\n}\n\npub struct Queue(Vec<u8>);\n\nimpl Queue {\n    pub fn push(&mut self, value: u8) -> impl Copy {\n        self.0.push(value);\n        value\n    }\n}\n\npub fn queued(q: &mut Queue) -> impl Copy {\n    q.push(1)\n}\n";
+    const MEMBER_CODEC: &str =
+        "pub fn encode(out: &mut Vec<u8>, value: u8) {\n    out.push(value);\n}\n";
+
+    /// Issue #696: 足した自由関数 `push` は、メソッドの呼び出しの名前とフィールドの位置の名前からは指せないので、
+    /// それらを読むだけの不透明な戻り値の関数に伝えない。同じ名前のメソッドの宣言も、名前の位置では変化を受けない:
+    /// 型が本体に依存しない `Stack::push` も、不透明な戻り値で型が本体の参照にも依存する `Queue::push` も、それを
+    /// 呼ぶ関数も報告しない。
+    #[test]
+    fn opaque_returns_ignore_new_functions_named_like_members_and_fields() {
+        let codec = format!(
+            "mod varint;\n\n{}",
+            MEMBER_CODEC.replace("out.push(value);", "varint::push(out, value);")
+        );
+        let api = changes(
+            &[("src/lib.rs", MEMBER_ROOT), ("src/codec.rs", MEMBER_CODEC)],
+            &[
+                ("src/codec.rs", &codec),
+                (
+                    "src/codec/varint.rs",
+                    "pub(crate) fn push(out: &mut Vec<u8>, value: u8) {\n    out.push(value);\n}\n",
+                ),
+            ],
+        );
+        for name in [
+            "items",
+            "pushed",
+            "rebuilt",
+            "stacked",
+            "Queue.push",
+            "queued",
+        ] {
+            assert!(!modified(&api, name), "{name}: {api:?}");
+        }
+    }
+
+    /// Issue #696 の対照: 関連項目の変化は、メソッドの呼び出し (`p.method()`) と型の後ろの名前 (`Plain::assoc()`・
+    /// `Self::hidden()`・generics の引数の `T::shape(t)`) に届く。自由関数の変化は、module を前に書いた呼び出し
+    /// (`make::helper()`) と名前だけの呼び出し (`inner()`) に届く。enum の変化は、variant のパス (`Mode::Quick`) の
+    /// 前の型の名前で届く。届くのは変わった項目を指し得る関数だけ。
+    #[test]
+    fn opaque_returns_follow_members_and_qualified_items() {
+        let root = "pub mod kinds;\npub mod make;\n\nuse kinds::{Mode, Plain, Shape};\n\npub fn by_method(p: &Plain) -> impl Sized {\n    p.method()\n}\n\npub fn by_type() -> impl Sized {\n    Plain::assoc()\n}\n\npub fn by_generic<T: Shape>(t: &T) -> impl Sized {\n    T::shape(t)\n}\n\npub fn by_module() -> impl Sized {\n    make::helper()\n}\n\npub fn by_variant() -> impl Sized {\n    Mode::Quick\n}\n";
+        let kinds = "pub struct Plain;\n\nimpl Plain {\n    pub fn method(&self) -> impl Sized {\n        1u8\n    }\n\n    pub fn assoc() -> impl Sized {\n        2u8\n    }\n\n    fn hidden() -> impl Sized {\n        3u8\n    }\n\n    pub fn by_self() -> impl Sized {\n        Self::hidden()\n    }\n}\n\npub trait Shape {\n    fn shape(&self) -> impl Sized {\n        4u8\n    }\n}\n\npub enum Mode {\n    Quick,\n    Slow,\n}\n";
+        let make = "pub(crate) fn helper() -> impl Sized {\n    5u8\n}\n\nfn inner() -> impl Sized {\n    6u8\n}\n\npub fn by_bare() -> impl Sized {\n    inner()\n}\n";
+        let files = [
+            ("src/lib.rs", root),
+            ("src/kinds.rs", kinds),
+            ("src/make.rs", make),
+        ];
+        let non_send = |literal: &str| format!("std::rc::Rc::new({literal})");
+        for (path, from, to, reported, untouched) in [
+            (
+                "src/kinds.rs",
+                "1u8",
+                non_send("1u8"),
+                "by_method",
+                "by_type",
+            ),
+            (
+                "src/kinds.rs",
+                "2u8",
+                non_send("2u8"),
+                "by_type",
+                "by_method",
+            ),
+            (
+                "src/kinds.rs",
+                "3u8",
+                non_send("3u8"),
+                "Plain.by_self",
+                "by_type",
+            ),
+            (
+                "src/kinds.rs",
+                "4u8",
+                non_send("4u8"),
+                "by_generic",
+                "by_method",
+            ),
+            (
+                "src/make.rs",
+                "5u8",
+                non_send("5u8"),
+                "by_module",
+                "by_bare",
+            ),
+            (
+                "src/make.rs",
+                "6u8",
+                non_send("6u8"),
+                "by_bare",
+                "by_module",
+            ),
+            (
+                "src/kinds.rs",
+                "Slow,",
+                "Slow(std::rc::Rc<u8>),".to_owned(),
+                "by_variant",
+                "by_method",
+            ),
+        ] {
+            let source = files.iter().find(|(file, _)| *file == path).unwrap().1;
+            let api = changes(&files, &[(path, &source.replace(from, &to))]);
+            assert!(modified(&api, reported), "{from}: {reported}: {api:?}");
+            assert!(!modified(&api, untouched), "{from}: {untouched}: {api:?}");
+        }
+    }
+
+    /// Issue #696: 型の後ろの名前 (enum の variant のパス・`Self::name`、取り込んだ型 (`Meta::default()`・
+    /// `use super::SectionId;` の後の `SectionId::Meta`)・prelude の型 (`Vec::new()`・`u8::MAX`)・generics の引数
+    /// (`T::default()`) の後ろの名前) は、同じ名前の自由な項目 (構造体 `Meta`、足した関数 `new`・`default` と定数
+    /// `MAX`) を指さない。`derive` の付いた型も、item 位置のマクロ (`thread_local!`) を呼ぶ module で定義した型
+    /// (`Meta`) も、cfg の付いた `mod` の中から取り込んだ型も、型と決める (`derive` は型を消さず、マクロは明示の定義
+    /// と同じ名前の項目を足せず、`sections` を置かない設定では使う側も無い)。enum の variant の宣言の名前も参照に
+    /// しない。対照:
+    /// 構造体 `Meta` を使う `read_meta` と `Meta::default()` を返す `fresh` には、`Meta` の変化が届く。
+    #[test]
+    fn opaque_returns_ignore_free_items_named_like_type_members() {
+        let root = "pub mod meta;\n#[cfg(feature = \"wide\")]\npub mod sections;\npub mod tools;\n";
+        let meta = "#[derive(Default)]\npub struct Meta {\n    pub entries: Vec<u8>,\n}\n\nthread_local! {\n    static READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };\n}\n";
+        let sections = "pub mod kinds;\n\nuse crate::meta::Meta;\n\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub enum SectionId {\n    Meta,\n    Body,\n}\n\nimpl SectionId {\n    pub fn all() -> impl Sized {\n        [Self::Meta, Self::Body]\n    }\n}\n\npub fn first() -> impl Sized {\n    SectionId::Meta\n}\n\npub fn read_meta(m: &Meta) -> impl Sized + '_ {\n    &m.entries\n}\n\npub fn fresh() -> impl Sized {\n    Meta::default()\n}\n\npub fn empty() -> impl Sized {\n    let made: Vec<u8> = Vec::new();\n    made\n}\n\npub fn made<T: Default>() -> impl Sized {\n    T::default()\n}\n\npub fn top() -> impl Sized {\n    u8::MAX\n}\n";
+        let kinds =
+            "use super::SectionId;\n\npub fn kind() -> impl Sized {\n    SectionId::Meta\n}\n";
+        let tools = "pub fn tool() {}\n";
+        let files = [
+            ("src/lib.rs", root),
+            ("src/meta.rs", meta),
+            ("src/sections.rs", sections),
+            ("src/sections/kinds.rs", kinds),
+            ("src/tools.rs", tools),
+        ];
+        let api = changes(
+            &files,
+            &[("src/meta.rs", &meta.replace("Vec<u8>", "std::rc::Rc<u8>"))],
+        );
+        for name in ["read_meta", "fresh"] {
+            assert!(modified(&api, name), "{name}: {api:?}");
+        }
+        for name in ["SectionId.all", "first", "kind"] {
+            assert!(!modified(&api, name), "{name}: {api:?}");
+        }
+        let added = format!(
+            "{tools}\nfn new() -> u8 {{\n    0\n}}\n\nfn default() -> u8 {{\n    0\n}}\n\nconst MAX: u8 = 0;\n"
+        );
+        let api = changes(&files, &[("src/tools.rs", &added)]);
+        for name in ["fresh", "empty", "made", "top"] {
+            assert!(!modified(&api, name), "{name}: {api:?}");
+        }
+    }
+
+    /// Issue #696: 後から解く修飾パスの後ろの名前 (`a::id()`・impl の見出しの `consts::capacity()`) は、同じ名前の
+    /// 局所の束縛があっても局所の名前にしない。関数の中身だけの変化 (戻り値の型) は、その出現を経て届く。
+    #[test]
+    fn opaque_returns_follow_qualified_items_named_like_locals() {
+        let root = "pub mod a;\npub mod consts;\n\npub fn pair() -> impl Sized {\n    let id = 3u8;\n    (id, a::id())\n}\n\npub struct Ring<const N: usize>;\n\nimpl Ring<{ consts::capacity() }> {\n    pub fn ring(&self) -> impl Sized {\n        let capacity = 1u8;\n        capacity\n    }\n}\n";
+        let a = "pub fn id() -> u8 {\n    1\n}\n";
+        let consts = "pub const fn capacity() -> usize {\n    4\n}\n";
+        let files = [
+            ("src/lib.rs", root),
+            ("src/a.rs", a),
+            ("src/consts.rs", consts),
+        ];
+        let api = changes(
+            &files,
+            &[(
+                "src/a.rs",
+                "pub fn id() -> std::rc::Rc<u8> {\n    std::rc::Rc::new(1)\n}\n",
+            )],
+        );
+        assert!(modified(&api, "pair"), "{api:?}");
+        let api = changes(&files, &[("src/consts.rs", &consts.replace('4', "8"))]);
+        assert!(modified(&api, "Ring.ring"), "{api:?}");
+    }
+
+    /// Issue #696: 前の部分が型と決められない修飾パスの後ろの名前は名前のまま (自由な項目も指し得る): crate root の
+    /// `extern crate self as root;` の別名 (`root::push()`)、ブロックの use 宣言が型を隠す名前 (`use crate::codec as
+    /// Codec;` の後の `Codec::push()`)、extern prelude に入れた別名が prelude の型を隠す名前 (`extern crate self as
+    /// Vec;` の後の `Vec::new()`)。対照: 隠されない `Codec::push()` は構造体の関連関数だけを指す。
+    #[test]
+    fn opaque_returns_keep_qualified_items_behind_aliases_and_shadows() {
+        let root = "extern crate self as root;\nextern crate self as Vec;\n\npub mod codec;\npub mod users;\n\npub struct Codec;\n\nimpl Codec {\n    pub fn push() -> u8 {\n        0\n    }\n}\n\npub fn push() -> u8 {\n    1\n}\n\npub fn new() -> u8 {\n    2\n}\n";
+        let codec = "pub fn push() -> u8 {\n    3\n}\n";
+        let users = "use crate::Codec;\n\npub fn through_root() -> impl Sized {\n    root::push()\n}\n\npub fn shadowed() -> impl Sized {\n    use crate::codec as Codec;\n    Codec::push()\n}\n\npub fn typed() -> impl Sized {\n    Codec::push()\n}\n\npub fn aliased() -> impl Sized {\n    Vec::new()\n}\n";
+        let files = [
+            ("src/lib.rs", root),
+            ("src/codec.rs", codec),
+            ("src/users.rs", users),
+        ];
+        for (from, to, reported) in [
+            (
+                "pub fn push() -> u8 {\n    1\n}",
+                "pub fn push() -> std::rc::Rc<u8> {\n    std::rc::Rc::new(1)\n}",
+                ["through_root", "shadowed"].as_slice(),
+            ),
+            (
+                "pub fn new() -> u8 {\n    2\n}",
+                "pub fn new() -> std::rc::Rc<u8> {\n    std::rc::Rc::new(2)\n}",
+                ["aliased"].as_slice(),
+            ),
+        ] {
+            let api = changes(&files, &[("src/lib.rs", &root.replace(from, to))]);
+            for name in reported {
+                assert!(modified(&api, name), "{name}: {api:?}");
+            }
+            assert!(!modified(&api, "typed"), "{api:?}");
+        }
+    }
+
+    /// Issue #696: 前の部分を型と確かめられない修飾パスの後ろの名前は名前のまま (自由な項目も指し得る): 項目を
+    /// 置き換え得る属性 (属性マクロ) の付いた構造体 (`Marked::default()`) と型別名 (`Alias::default()`。prelude の
+    /// 型と同じ名前の `Box::default()` も。resolver が足す prelude の候補は型でも、型別名は型と確かめられない)、
+    /// manifest の依存の別名が prelude の型を隠す名前 (`Vec = { package = .. }` の後の `Vec::new()`)。足した自由な
+    /// `default`・`new` は、これらに届く。対照: 属性の無い構造体 (`Meta::default()`) と、依存の別名に無い prelude の
+    /// 型 (`String::new()`) には届かない。
+    #[test]
+    fn opaque_returns_keep_free_names_behind_unproven_types() {
+        let cargo = format!(
+            "{CARGO}\n[dependencies]\nmarker = {{ path = \"marker\" }}\nVec = {{ package = \"vecs\", path = \"vecs\" }}\n"
+        );
+        let root = "pub mod marked;\npub mod meta;\npub mod tools;\npub mod users;\n";
+        let meta = "#[derive(Default)]\npub struct Meta;\n";
+        let marked = "#[marker::mark]\n#[derive(Default)]\npub struct Marked;\n\n#[marker::mark]\npub type Alias = crate::meta::Meta;\n\n#[marker::mark]\npub type Box = crate::meta::Meta;\n";
+        let users = "use crate::marked::{Alias, Box, Marked};\nuse crate::meta::Meta;\n\npub fn by_marked() -> impl Sized {\n    Marked::default()\n}\n\npub fn by_alias() -> impl Sized {\n    Alias::default()\n}\n\npub fn by_prelude_alias() -> impl Sized {\n    Box::default()\n}\n\npub fn by_dependency() -> impl Sized {\n    Vec::new()\n}\n\npub fn by_type() -> impl Sized {\n    Meta::default()\n}\n\npub fn by_prelude() -> impl Sized {\n    String::new()\n}\n";
+        let tools = "pub fn tool() {}\n";
+        let files = [
+            ("Cargo.toml", cargo.as_str()),
+            ("src/lib.rs", root),
+            ("src/marked.rs", marked),
+            ("src/meta.rs", meta),
+            ("src/tools.rs", tools),
+            ("src/users.rs", users),
+        ];
+        let added =
+            format!("{tools}\nfn new() -> u8 {{\n    0\n}}\n\nfn default() -> u8 {{\n    0\n}}\n");
+        let api = changes(&files, &[("src/tools.rs", &added)]);
+        for name in ["by_marked", "by_alias", "by_prelude_alias", "by_dependency"] {
+            assert!(modified(&api, name), "{name}: {api:?}");
+        }
+        for name in ["by_type", "by_prelude"] {
+            assert!(!modified(&api, name), "{name}: {api:?}");
+        }
+    }
+
+    /// Issue #696: trait の必須の関数と extern ブロックの関数も宣言にする。必須の関数の型の変化はメソッドの呼び出し
+    /// (`s.get()`) に、extern ブロックの関数の型の変化は呼び出し (`ext()`) に届く (どちらも今までは宣言に無く、届かな
+    /// かった)。
+    #[test]
+    fn opaque_returns_follow_required_trait_functions_and_extern_functions() {
+        let before = "pub trait Source {\n    fn get(&self) -> u8;\n}\n\npub fn read(s: &dyn Source) -> impl Sized {\n    s.get()\n}\n\nunsafe extern \"C\" {\n    fn ext() -> u8;\n}\n\npub fn called() -> impl Sized {\n    unsafe { ext() }\n}\n";
+        for (from, to, reported, untouched) in [
+            (
+                "fn get(&self) -> u8;",
+                "fn get(&self) -> std::rc::Rc<u8>;",
+                "read",
+                "called",
+            ),
+            ("fn ext() -> u8;", "fn ext() -> *mut u8;", "called", "read"),
+        ] {
+            let api = changes(
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", &before.replace(from, to))],
+            );
+            assert!(modified(&api, reported), "{from}: {api:?}");
+            assert!(!modified(&api, untouched), "{from}: {api:?}");
+        }
+    }
+
+    /// Issue #696: 型の引数の並びの関連型の境界 (`Iterator<Item: Clone>`) は型の引数と見分けられないので名前に、
+    /// 型の束縛 (`Iterator<Item = …>`) の名前と `<Wrap as Iterator>::Item` の後ろの名前は関連項目の名前にする。
+    /// どちらにも関連型 (`type Item`) の変化は届く。
+    #[test]
+    fn opaque_returns_follow_associated_type_bounds_and_bindings() {
+        for bound in ["Item: Clone", "Item = <Wrap as Iterator>::Item"] {
+            let before = format!(
+                "pub struct Wrap;\n\nimpl Iterator for Wrap {{\n    type Item = u8;\n    fn next(&mut self) -> Option<Self::Item> {{\n        None\n    }}\n}}\n\npub fn items() -> impl Iterator<{bound}> {{\n    Wrap\n}}\n"
+            );
+            let after = before.replace("type Item = u8;", "type Item = std::rc::Rc<u8>;");
+            let api = changes(&[("src/lib.rs", &before)], &[("src/lib.rs", &after)]);
+            assert!(modified(&api, "items"), "{bound}: {api:?}");
+        }
     }
 }

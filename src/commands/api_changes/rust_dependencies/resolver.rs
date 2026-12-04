@@ -407,7 +407,7 @@ pub(crate) fn candidates_cover(
 }
 
 /// 宣言と置き場のどの設定とも両立しない候補だけを除く。条件を読めない候補や置き場は残す。
-pub(super) fn candidates_in_context(
+pub(crate) fn candidates_in_context(
     own: Option<&[AvailabilityAttr]>,
     placements: &[Vec<String>],
     candidates: Vec<Candidate>,
