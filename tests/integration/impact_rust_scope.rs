@@ -2359,3 +2359,213 @@ fn impact_rust_private_function_ignores_local_bindings_in_child_modules() {
         );
     }
 }
+
+/// 初期化子で同じ名前のフィールドを読む let の束縛 (`let limit = self.limit[i];`) は値の束縛で、変えた
+/// 関数 `limit` を指さない。別の package (Cargo の到達性を証明できない workspace) でも同じ package の別の
+/// module でも、束縛の位置と使用を影響に出さない (Issue #707)。
+#[test]
+fn impact_rust_let_bindings_reading_same_named_fields_are_local_values() {
+    const SCAN: &str = "pub(crate) fn limit(a: u32) -> u32 {\n    a\n}\n";
+    const WINDOW: &str = "pub struct Window {
+    limit: Vec<usize>,
+    data: Vec<u8>,
+}
+
+impl Window {
+    pub fn head(&self, i: usize) -> &[u8] {
+        let limit = self.limit[i];
+        &self.data[..limit]
+    }
+}
+";
+    const MACRO: &str = "
+macro_rules! square {
+    ($x:expr) => {
+        $x * $x
+    };
+}
+
+pub fn area(x: usize) -> usize {
+    square!(x)
+}
+";
+    const TESTS: &str = "
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_is_cut() {
+        let w = Window { limit: vec![1], data: vec![7, 8] };
+        assert_eq!(w.head(0), &[7]);
+    }
+}
+";
+    const CALLER: &str = "
+pub fn cut(x: u32) -> u32 {
+    crate::scan::limit(x)
+}
+";
+    // 代入の右辺のフィールドの名前も外側の名前を指さない。
+    const TAIL: &str = "
+impl Window {
+    pub fn tail(&self, n: usize) -> &[u8] {
+        let mut limit = 0;
+        for i in 0..n {
+            limit = self.limit[i];
+        }
+        &self.data[..limit]
+    }
+}
+";
+    // 同じ名前のフィールドに入れた関数を、フィールドから読んだ束縛を通して呼ぶ。呼び出し (33 行) は
+    // 変えた関数に着くので出す。
+    const HOLDER: &str = "
+use crate::scan::limit;
+
+pub struct Holder<F> {
+    limit: F,
+}
+
+pub fn run() -> u32 {
+    let h = Holder { limit };
+    let limit = h.limit;
+    limit(7)
+}
+";
+    // フィールドから読んだ値を代入した束縛の呼び出し (36 行) も出す。
+    const ASSIGNED: &str = "
+use crate::scan::limit;
+
+pub struct Holder<F> {
+    limit: F,
+}
+
+pub fn run() -> u32 {
+    let h = Holder { limit };
+    let mut call: fn(u32) -> u32 = |x| x;
+    call(1);
+    let mut limit = call;
+    limit = h.limit;
+    limit(7)
+}
+";
+    let changed = |body: &str| {
+        SCAN.replace("a: u32)", "a: u32, b: u32)")
+            .replace("    a\n", body)
+    };
+    // (説明, 2 つの package か, 束縛の書き方, 足すもの, 変えた本体, 出る行)
+    type FieldCase = (
+        &'static str,
+        bool,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [usize],
+    );
+    let cases: [FieldCase; 10] = [
+        ("issue", true, "", "", "    a / b\n", &[]),
+        (
+            "assert",
+            true,
+            "",
+            "",
+            "    assert!(b > 0);\n    a / b\n",
+            &[],
+        ),
+        ("annotated", true, ": usize", "", "    a / b\n", &[]),
+        ("one package", false, "", "", "    a / b\n", &[]),
+        (
+            "one package, assert",
+            false,
+            "",
+            "",
+            "    assert!(b > 0);\n    a / b\n",
+            &[],
+        ),
+        (
+            "one package, caller",
+            false,
+            "",
+            CALLER,
+            "    a / b\n",
+            &[25],
+        ),
+        ("assignment", true, "", TAIL, "    a / b\n", &[]),
+        (
+            "one package, assignment",
+            false,
+            "",
+            TAIL,
+            "    a / b\n",
+            &[],
+        ),
+        (
+            "one package, field call",
+            false,
+            "",
+            HOLDER,
+            "    a / b\n",
+            &[31, 33],
+        ),
+        (
+            "one package, assigned call",
+            false,
+            "",
+            ASSIGNED,
+            "    a / b\n",
+            &[31, 36],
+        ),
+    ];
+    for (label, workspace, annotation, extra, body, expected) in cases {
+        let window = WINDOW.replace("let limit =", &format!("let limit{annotation} ="));
+        let repo = TestRepo::new();
+        let (scan_path, window_path) = if workspace {
+            repo.create_dir_all("alpha/src");
+            repo.create_dir_all("beta/src");
+            repo.write(
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"alpha\", \"beta\"]\n",
+            );
+            for name in ["alpha", "beta"] {
+                repo.write(
+                    format!("{name}/Cargo.toml"),
+                    format!(
+                        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"
+                    ),
+                );
+            }
+            repo.write("beta/src/lib.rs", format!("{window}{MACRO}{TESTS}{extra}"));
+            ("alpha/src/lib.rs", "beta/src/lib.rs")
+        } else {
+            repo.create_dir_all("src");
+            repo.write(
+                "Cargo.toml",
+                "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            );
+            repo.write("src/lib.rs", "mod scan;\npub mod window;\n");
+            repo.write("src/window.rs", format!("{window}{TESTS}{extra}"));
+            ("src/scan.rs", "src/window.rs")
+        };
+        repo.write(scan_path, SCAN);
+        repo.init_git();
+        repo.commit_all("initial");
+        repo.write(scan_path, changed(body));
+        let output = cargo_bin()
+            .args(["impact", "--dir", repo.root().to_str().unwrap(), "--git"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<usize> = stderr
+            .lines()
+            .filter_map(|line| line.split(&format!("{window_path}:")).nth(1))
+            .filter_map(|rest| rest.split_whitespace().next()?.parse().ok())
+            .collect();
+        assert_eq!(lines, expected, "{label}: {stderr}");
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(!expected.is_empty())),
+            "{label}: {stderr}"
+        );
+    }
+}
