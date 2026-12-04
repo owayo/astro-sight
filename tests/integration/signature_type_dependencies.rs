@@ -58,6 +58,45 @@ fn rust_opaque_return_contracts_block_worktree_and_index_reviews() {
     }
 }
 
+/// Issue #696: 非公開の module に足した自由関数 `push` は、同じ名前のフィールドを読むだけの関数とメソッド
+/// (`Vec::push`) を呼ぶだけの関数の不透明な戻り値を変えないので、`api.mod` に出さず、`review --git --hook` を
+/// 止めない (足したファイルは `git add -N` で差分に入れる)。
+#[test]
+fn rust_opaque_returns_ignore_new_functions_named_like_members() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.create_dir_all("src/codec");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"member_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    repo.write("src/lib.rs", "pub mod codec;\n\npub struct Buf {\n    pub push: u8,\n}\n\npub fn items(b: &Buf) -> impl Copy {\n    b.push\n}\n\npub fn pushed(v: &mut Vec<u8>) -> impl Copy {\n    v.push(1);\n    0u8\n}\n");
+    repo.write(
+        "src/codec.rs",
+        "pub fn encode(out: &mut Vec<u8>, value: u8) {\n    out.push(value);\n}\n",
+    );
+    repo.commit_all("base");
+    repo.write(
+        "src/codec.rs",
+        "mod varint;\n\npub fn encode(out: &mut Vec<u8>, value: u8) {\n    varint::push(out, value);\n}\n",
+    );
+    repo.write(
+        "src/codec/varint.rs",
+        "pub(crate) fn push(out: &mut Vec<u8>, value: u8) {\n    out.push(value);\n}\n",
+    );
+    repo.git(["add", "--intent-to-add", "src/codec/varint.rs"]);
+    let output = cargo_bin()
+        .args(["review", "--git", "--hook", "--dir"])
+        .arg(repo.root())
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap_or_default();
+    assert_eq!(output.status.code(), Some(0), "{json}");
+    for name in ["items", "pushed"] {
+        assert!(!lists(&json["api"]["mod"], name), "{name}: {json}");
+    }
+}
+
 fn lists(items: &serde_json::Value, name: &str) -> bool {
     items
         .as_array()

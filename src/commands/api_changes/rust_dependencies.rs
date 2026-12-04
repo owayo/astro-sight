@@ -46,7 +46,8 @@ pub(crate) mod use_scan;
 pub(crate) use crates::RustCrates;
 pub(crate) use dependents::{ChangeSet, MoveMap};
 pub(crate) use resolver::{
-    Candidate, CrateFiles, File, Opened, Resolver, Target, candidates_cover, conditions_never_hold,
+    Candidate, CrateFiles, File, Opened, Resolver, Target, candidates_cover, candidates_in_context,
+    conditions_never_hold,
 };
 
 /// inherent impl の対象の型のトークン `owner` (`crate::S<T>` など。名前は `type_identifier:S` のように
@@ -2194,7 +2195,10 @@ fn public_field_types<'tree>(
 }
 
 /// 宣言の generics の引数の名前 (型・const・寿命)。
-fn generic_parameter_names(declaration: tree_sitter::Node<'_>, source: &[u8]) -> Vec<String> {
+pub(super) fn generic_parameter_names(
+    declaration: tree_sitter::Node<'_>,
+    source: &[u8],
+) -> Vec<String> {
     let Some(parameters) = declaration.child_by_field_name("type_parameters") else {
         return Vec::new();
     };
