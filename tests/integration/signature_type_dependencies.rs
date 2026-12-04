@@ -97,6 +97,39 @@ fn rust_opaque_returns_ignore_new_functions_named_like_members() {
     }
 }
 
+/// Issue #697: 文面の変わった use 宣言は束縛ごとに比べる。同じものを取り込む束縛 (`LIMIT`) は変化にせず、足した
+/// 定数の束縛 (`OTHER`) は、`a` のほかの宣言 (`keep`) を経る不透明な戻り値 (`items`) を変えないので、`api.mod` に
+/// 出さず、`review --git --hook` を止めない。
+#[test]
+fn rust_opaque_returns_compare_changed_imports_per_binding() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.create_dir_all("src");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"import_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    repo.write("src/lib.rs", "pub mod a;\npub mod b;\n\npub fn items(v: &[u8]) -> impl Iterator<Item = u8> + '_ {\n    v.iter().copied().filter(|&x| a::keep(x))\n}\n");
+    repo.write(
+        "src/a.rs",
+        "use crate::b::LIMIT;\n\npub fn keep(x: u8) -> bool {\n    x < LIMIT\n}\n",
+    );
+    repo.write(
+        "src/b.rs",
+        "pub const LIMIT: u8 = 10;\npub const OTHER: u8 = 3;\n",
+    );
+    repo.commit_all("base");
+    repo.write("src/a.rs", "use crate::b::{LIMIT, OTHER};\n\npub fn keep(x: u8) -> bool {\n    x < LIMIT\n}\n\npub fn other() -> u8 {\n    OTHER\n}\n");
+    let output = cargo_bin()
+        .args(["review", "--git", "--hook", "--dir"])
+        .arg(repo.root())
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap_or_default();
+    assert_eq!(output.status.code(), Some(0), "{json}");
+    assert!(!lists(&json["api"]["mod"], "items"), "{json}");
+}
+
 fn lists(items: &serde_json::Value, name: &str) -> bool {
     items
         .as_array()

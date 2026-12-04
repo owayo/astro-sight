@@ -25,6 +25,16 @@
 //! 位置の名前は参照にしない。メソッドの呼び出しの名前と型の後ろの名前 (`Self::name`・`T::name` など) は関連項目の
 //! 名前 ([`member_name`]) にし、関連項目の変化だけを受ける。前の部分を構文で決められない修飾パス `P::name` は、
 //! ファイルを全て読んだ後に版の crate で `P` を解いて決める ([`resolve_qualified`])。
+//!
+//! 文面の変わった use 宣言は、束縛ごとに旧新を比べる ([`import_changes`]、Issue #697)。同じものを取り込む束縛は
+//! 変化にせず、足した・消した・経路の変わった束縛の名前だけを変化にする。スコープの trait はメソッドの解決を
+//! 名前を書かずに変えるので、trait を取り込み得る束縛 (crate の外の項目、解けない束縛、`_` の取り込み) か glob が
+//! 変わったときだけ、置いた module のメソッドの解決の印 (`@methods:<module の鍵>`) を変化に入れる。印はメソッドの
+//! 呼び出しと型の後ろの名前を持つ宣言だけが参照する ([`classify_imports`])。module の束縛を名前で書かずに使い得る
+//! 展開 (確かめられないマクロと属性) がある module は、今までどおり module の全ての宣言に伝える ([`mark_unseen`])。
+//! 変わった束縛名は、束縛を名指せる module の範囲 (可視性の修飾の無い束縛は置いた module と子孫) の宣言にだけ届け
+//! ([`Branch::within`])、外の crate (extern prelude に入り得る crate の名前) から始まる経路の束縛は、経路の先頭の
+//! 名前の変化でだけ変わるとする。束縛は edition が 2018 以降と決まる版でだけ解く。
 
 mod clap_help;
 mod outside_files;
@@ -39,7 +49,9 @@ use super::rust_dependencies::{
     Candidate, CrateFiles, Opened, Resolver, Target, candidates_cover, candidates_in_context,
 };
 use super::*;
-use crate::engine::rust_use_tree::{RustPubUseEdge, expand_rust_use_tree_edges_ast};
+use crate::engine::rust_use_tree::{
+    RustPubUseEdge, UsePathOrigin, expand_rust_use_tree_edges_marking_self,
+};
 use crate::engine::tree_walk::{Children, Walk, any_node, walk_preorder};
 use crate::models::review::{ApiModificationUnverified, ApiModificationUnverifiedReason};
 use crate::models::truncation::{TruncationInfo, TruncationReason};
@@ -54,6 +66,61 @@ const GLOB_SCOPE: &str = "@glob:";
 /// 版の lib crate の置き場をたどれない宣言が参照する印。どの module の範囲の glob の変化でも起点に入る
 /// (Issue #381)。
 const ANY_GLOB_SCOPE: &str = "@glob-any";
+/// module の取り込みの印の接頭辞 (`@imports:<module の鍵>`。置き場の分からないファイルは
+/// `@imports:<パス>#<inline module の経路>`)。module の全ての宣言が参照し、use 宣言の変化を束縛ごとに比べられない
+/// ときに変化に入れる (Issue #697)。
+const IMPORTS_SCOPE: &str = "@imports:";
+/// module のメソッドの解決の印の接頭辞 (`@methods:<module の鍵>`)。メソッドの呼び出しなど、スコープの trait で
+/// 解決が変わり得る出現を持つ宣言が参照し、trait を取り込み得る束縛か glob が変わると変化に入れる (Issue #697)。
+const METHODS_SCOPE: &str = "@methods:";
+/// 置き場の分からない宣言が参照するメソッドの解決の印。どの module の変化でも起点に入る (Issue #697)。
+const ANY_METHODS_SCOPE: &str = "@methods-any";
+/// module の束縛の印の接頭辞 (`@exports:<module の鍵>`)。その module を取り込む glob だけが参照し、module の
+/// use 宣言の束縛が変わると変化に入れる (Issue #697)。
+const EXPORTS_SCOPE: &str = "@exports:";
+/// 先の分からない glob が参照する束縛の印。どの module の束縛の変化でも起点に入る (Issue #697)。
+const ANY_EXPORTS_SCOPE: &str = "@exports-any";
+/// 展開が束縛を名前で書かずに使わない std の derive (Issue #697)。展開は `::core` の経路と付いた項目のトークン
+/// だけを使う。
+const KNOWN_DERIVES: [&str; 9] = super::rust_declarations::STD_DERIVES;
+/// 展開が束縛を名前で書かずに使わない std のマクロ (Issue #697)。展開は `$crate` の経路と引数のトークン、書式の
+/// 文字列が名指す名前 ([`format_captures`]) と、メソッドの呼び出し (`write!` の `write_fmt`。マクロの呼び出しを
+/// 持つ宣言はメソッドの解決の印を参照する) だけを使う。
+const KNOWN_MACROS: [&str; 33] = [
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "format",
+    "format_args",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "write",
+    "writeln",
+    "panic",
+    "unreachable",
+    "todo",
+    "unimplemented",
+    "vec",
+    "matches",
+    "concat",
+    "stringify",
+    "line",
+    "column",
+    "file",
+    "module_path",
+    "env",
+    "option_env",
+    "cfg",
+    "include_str",
+    "include_bytes",
+    "compile_error",
+    "dbg",
+];
 
 type Key = (String, [u8; 32], String, String);
 /// 変化した名前と、その変化の有る条件ごとの分岐。
@@ -65,6 +132,19 @@ struct Branch {
     conditions: Vec<AvailabilityAttr>,
     /// 変化が局所の値の束縛 ([`Declaration::local_names`]) を経ずに済むと言える範囲 (Issue #682)。
     functions: Functions,
+    /// 変化が届き得る module の範囲 (crate root からの経路。範囲と子孫の外の宣言には届かない)。範囲の限られた use
+    /// の束縛 ([`Imports::within`]) の変化だけが持つ。None なら crate 全体 (Issue #697)。
+    within: Option<BTreeSet<Vec<String>>>,
+}
+
+impl Branch {
+    /// module `module` (crate root からの経路。1 つに決まらなければ None) の宣言に、この分岐の変化が届き得るか
+    /// (Issue #697)。置いた module の決まらない宣言には届き得るとする。
+    fn reaches(&self, module: Option<&[String]>) -> bool {
+        self.within.as_ref().is_none_or(|within| {
+            module.is_none_or(|module| within.iter().any(|scope| module.starts_with(scope)))
+        })
+    }
 }
 
 /// 関数の宣言だけからの変化が、局所の値の束縛を経ずに済むと言える範囲 (Issue #682)。局所の値の束縛は関数を
@@ -139,6 +219,9 @@ struct Scope {
     header: BTreeSet<String>,
     /// impl・trait の見出しの、前の部分を後から解く修飾パス (Issue #696)。
     header_qualified: BTreeSet<Qualified>,
+    /// impl・trait の見出しにスコープの trait で解決が変わり得る出現があるか、展開の見えない属性が付く (中の項目は
+    /// メソッドの解決の印を参照する。Issue #697)。
+    header_methods: bool,
     /// impl・trait の generics の引数の名前 (中の項目の `T::name` を関連項目の名前にする。Issue #696)。module は空。
     generics: BTreeSet<String>,
     /// impl・trait の見出し (本体を除く) の指紋。中のメソッドの型が本体に依存しない候補 ([`Stable`]) の指紋に
@@ -199,15 +282,93 @@ struct Declaration {
     /// 型が本体に依存しない関数の候補 ([`stable_function`])。旧新の版の条件は [`Dependents::stable`] で
     /// 確かめる (Issue #682)。
     stable: Option<Stable>,
+    /// use 宣言の束縛 (use 宣言でなければ None。Issue #697)。
+    imports: Option<Imports>,
+    /// 置いた module のメソッドの解決の印 ([`module_references`])。型に解けた修飾パスの後ろの名前を関連項目の名前に
+    /// したとき、同じ参照に足す ([`resolve_qualified`]。Issue #697)。
+    method_markers: BTreeSet<String>,
+    /// 宣言を置いた module (crate root からの経路。`mod` の宣言は名前を束縛する親の module。1 つに決まるときだけ)。
+    /// 範囲の限られた use の束縛の変化 ([`Branch::within`]) が届くかを決める (Issue #697)。
+    place: Option<Vec<String>>,
 }
 
 impl Declaration {
-    /// 宣言の変化として伝える名前: 宣言の名前、関連項目の名前 ([`Self::member`]。Issue #696)、束縛名。
+    /// 宣言の変化として伝える名前: 宣言の名前、関連項目の名前 ([`Self::member`]。Issue #696)、束縛名と、use 宣言は
+    /// 置いた module の取り込みの印 (Issue #697)。
     fn names(&self) -> impl Iterator<Item = &String> {
         std::iter::once(&self.name)
             .chain(&self.member)
             .chain(&self.bound_names)
+            .chain(self.imports.iter().flat_map(|imports| &imports.markers))
     }
+}
+
+/// use 宣言の束縛 (Issue #697)。文面の変わった use 宣言は束縛ごとに旧新を比べ ([`import_changes`])、取り込む先の
+/// 変わった束縛 (足した・消した・経路の変わった束縛) の名前だけを変化に入れる。変わった束縛が trait を取り込み得るか
+/// glob なら、置いた module のメソッドの解決の印も入れる。束縛ごとに比べられない use 宣言 (束縛を展開できない、
+/// 展開の見えない属性が付く、置いた module が 1 つに決まらない、置いた module の展開を確かめ切れない) は、今までどおり
+/// 置いた module の取り込みの印と全ての束縛名を入れる。
+struct Imports {
+    /// 置いた module の取り込みの印 ([`import_markers`])。
+    markers: BTreeSet<String>,
+    /// 置いた module のメソッドの解決の変化 ([`module_changes`])。
+    methods: BTreeSet<String>,
+    /// 置いた module の束縛の変化 ([`module_changes`])。module を取り込む glob に伝える。
+    exports: BTreeSet<String>,
+    /// 束縛 (glob も)。束縛を展開できない use 宣言 (`_` の取り込み・解けない経路) は None。
+    bindings: Option<Vec<ImportBinding>>,
+    /// 置いたスコープ (ファイルの中の inline module の経路)。
+    scope: Vec<String>,
+    /// 置いた module の crate root からの経路 (置いた module が 1 つに決まるときだけ)。
+    module: Option<Vec<String>>,
+    /// glob を含む (取り込む module の印を参照する)。
+    globs: bool,
+    /// 展開の見えない属性が付く。
+    opaque: bool,
+    /// trait を取り込み得る束縛名 (版の crate で解いて決める。[`classify_imports`])。決められなければ None (全て)。
+    traits: Option<BTreeSet<String>>,
+    /// 旧新のどちらかの版で、置いた module に展開を確かめ切れない構成がある ([`mark_unseen`])。
+    unseen: bool,
+    /// 束縛名を名指せる module の範囲 ([`binding_scope`]。crate root からの経路)。crate 全体なら None。
+    within: Option<Vec<String>>,
+}
+
+impl Imports {
+    /// 束縛名の変化が届き得る module の範囲 (範囲と子孫。crate 全体なら None)。範囲の外の宣言は束縛を名指せない。
+    /// 展開の見えない属性が付く (書き換えた可視性は分からない) か、置いた module の展開を確かめ切れない (展開が
+    /// 束縛を再公開し得る) use 宣言は crate 全体にする。
+    fn within(&self) -> Option<&[String]> {
+        self.within
+            .as_deref()
+            .filter(|_| !self.opaque && !self.unseen)
+    }
+
+    /// 束縛名 `name` が trait を取り込み得るか。
+    fn may_be_trait(&self, name: &str) -> bool {
+        self.traits
+            .as_ref()
+            .is_none_or(|traits| traits.contains(name))
+    }
+
+    /// 束縛ごとに比べられるか。
+    fn comparable(&self) -> bool {
+        self.bindings.is_some() && self.module.is_some() && !self.opaque && !self.unseen
+    }
+}
+
+/// use 宣言の束縛 1 つ (glob も。Issue #697)。
+struct ImportBinding {
+    /// 束縛名・経路の起点 ([`UsePathOrigin`])・経路・可視性と、`self` の取り込み (型の名前空間の名前だけを作る) か。
+    /// 旧新で同じ識別の束縛は同じものを取り込む。
+    identity: String,
+    /// 束縛名 (glob は無く、use 宣言の束縛名の印を使う)。
+    name: Option<String>,
+    /// 経路の名前 (取り込む module の経路と項目の名前。glob は module の経路) と経路の起点。外の crate から始まる
+    /// 経路は、先頭の名前だけを経路にする ([`classify_imports`])。
+    route: Vec<String>,
+    origin: UsePathOrigin,
+    /// 経路の名前の変化で変わる束縛名 (glob は束縛名の印)。
+    bound: Vec<String>,
 }
 
 /// 型が本体に依存しない関数の候補 (Issue #682)。async でも const でもなく、戻り値に不透明な型を含まない
@@ -287,6 +448,46 @@ struct Snapshot {
     /// lib 側のファイルの、ほかのファイルを lib に取り込み得る構成 (Issue #684)。lib crate の木に無いファイルを
     /// 比べるかを決める。
     sources: outside_files::Sources,
+    /// module (取り込みの印 [`import_markers`]) ごとの、展開の見えない構成 (Issue #697)。展開が module の束縛を名前で
+    /// 書かずに使い得るなら、その module の use 宣言の変化を束縛ごとに比べない ([`mark_unseen`])。
+    expansions: BTreeMap<String, Expansions>,
+}
+
+/// module の、展開の見えない構成 (Issue #697)。
+#[derive(Default)]
+struct Expansions {
+    /// 展開を確かめられない構成 (item 位置のマクロの呼び出し、std の外のマクロの呼び出し、属性マクロ、std の外の
+    /// derive、中身の属性) がある。
+    unknown: bool,
+    /// 展開が束縛を名前で書かずに使わない std の derive とマクロ ([`known_attribute`]・[`known_macro`]) の名前。
+    /// 同じ名前のマクロを crate が持ち込み得るなら、確かめられない構成と同じにする。
+    known: BTreeSet<String>,
+}
+
+impl Expansions {
+    /// 展開の見えない属性 `attributes` を数える。
+    fn attributes(&mut self, attributes: &[tree_sitter::Node<'_>], source: &[u8]) {
+        for attribute in attributes {
+            match known_attribute(*attribute, source) {
+                Some(names) => self.known.extend(names),
+                None => self.unknown = true,
+            }
+        }
+    }
+
+    /// マクロの呼び出し `node` を数える。
+    fn macro_call(&mut self, node: tree_sitter::Node<'_>, source: &[u8]) {
+        match known_macro(node, source) {
+            Some(names) => self.known.extend(names),
+            None => self.unknown = true,
+        }
+    }
+
+    /// `other` を足す。
+    fn merge(&mut self, other: Self) {
+        self.unknown |= other.unknown;
+        self.known.extend(other.known);
+    }
 }
 
 /// 版での、ファイルの置き場とテストの module の判定。
@@ -409,6 +610,258 @@ fn position_markers(keys: Option<&[blake3::Hash]>) -> BTreeSet<String> {
     }
 }
 
+/// crate root から module `module` までの範囲の鍵 (範囲の印の子へのつながりは覚えない。[`Snapshot::scope_chain`])。
+fn module_key(module: &[String]) -> blake3::Hash {
+    module
+        .iter()
+        .fold(root_scope_key(), |key, name| child_scope_key(&key, name))
+}
+
+/// 宣言を置いた module の取り込みの印 (Issue #697)。置いた module ごとの鍵 (`keys`。[`Scope::modules`]) の印にする。
+/// 版の lib crate の木をたどれないか、どの module にも使われていなければ、ファイル `path` と inline module の経路
+/// `inline` の印にする。impl・trait の中の項目も、囲む module の印を参照する (impl・trait に use 宣言は置けない)。
+fn import_markers(
+    path: &str,
+    inline: &[String],
+    keys: Option<&[blake3::Hash]>,
+) -> BTreeSet<String> {
+    match keys {
+        Some(keys) if !keys.is_empty() => keys
+            .iter()
+            .map(|key| format!("{IMPORTS_SCOPE}{}", key.to_hex()))
+            .collect(),
+        _ => BTreeSet::from([format!("{IMPORTS_SCOPE}{path}#{}", inline.join("::"))]),
+    }
+}
+
+/// 宣言を置いた module の、接頭辞 `prefix` の印 (参照する側。Issue #697)。置き場の分からない (`keys` が None か
+/// 空の) 宣言は、どの module の変化でも起点に入る印 `any`。
+fn module_references(prefix: &str, any: &str, keys: Option<&[blake3::Hash]>) -> BTreeSet<String> {
+    match keys {
+        Some(keys) if !keys.is_empty() => keys
+            .iter()
+            .map(|key| format!("{prefix}{}", key.to_hex()))
+            .collect(),
+        _ => BTreeSet::from([any.to_owned()]),
+    }
+}
+
+/// use 宣言を置いた module の、接頭辞 `prefix` の変化 (変化に入れる側。Issue #697)。置き場の分からない宣言の参照
+/// する印 `any` も入れる。どの module にも使われていない (lib 側から取り込み得るので比べる。Issue #684) ファイルの
+/// use 宣言は、取り込んだ先の module が分からないので package 全体の印も入れる。
+fn module_changes(prefix: &str, any: &str, keys: Option<&[blake3::Hash]>) -> BTreeSet<String> {
+    let mut changes = BTreeSet::from([any.to_owned()]);
+    match keys {
+        Some([]) => {
+            changes.insert(UNKNOWN_IMPORTS.to_owned());
+        }
+        Some(keys) => changes.extend(keys.iter().map(|key| format!("{prefix}{}", key.to_hex()))),
+        None => {}
+    }
+    changes
+}
+
+/// 可視性の修飾 `visibility` (空白を除いた綴り) の use の束縛を名指せる module の範囲 (Issue #697)。`module` は置いた
+/// module の crate root からの経路。修飾の無い (`pub(self)` と同じ) 束縛は置いた module と子孫から、`pub(super)` の
+/// 束縛は親の module と子孫からだけ名指せる (経路での参照も glob での取り込みも、範囲の外からは可視性の検査で
+/// 通らない。マクロの展開の名前は呼び出した位置で解く)。ほかの修飾は crate 全体として None。
+fn binding_scope(visibility: &str, module: &[String]) -> Option<Vec<String>> {
+    match visibility {
+        "" | "pub(self)" | "pub(inself)" => Some(module.to_vec()),
+        "pub(super)" | "pub(insuper)" => module.split_last().map(|(_, parent)| parent.to_vec()),
+        _ => None,
+    }
+}
+
+/// 書式の文字列 `text` (`{name}`・`{name:>width$}`・`{:.prec$}`) が暗黙に取り込む名前 (Issue #697)。`format!` などの
+/// 引数の文字列が名指す束縛は、識別子として現れない。書式の文字列でない文字列からも拾う (名前が増えるだけ)。
+fn format_captures(text: &str) -> BTreeSet<String> {
+    let identifier = |word: &str| {
+        let mut chars = word.chars();
+        chars
+            .next()
+            .is_some_and(|first| first.is_alphabetic() || first == '_')
+            && chars.all(|c| c.is_alphanumeric() || c == '_')
+            && word != "_"
+    };
+    let mut names = BTreeSet::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        rest = &rest[open + 1..];
+        if let Some(escaped) = rest.strip_prefix('{') {
+            rest = escaped;
+            continue;
+        }
+        let Some(close) = rest.find('}') else {
+            break;
+        };
+        let inner = &rest[..close];
+        rest = &rest[close + 1..];
+        let (argument, spec) = inner.split_once(':').unwrap_or((inner, ""));
+        let argument = argument.trim();
+        if identifier(argument) {
+            names.insert(
+                crate::language::normalize_identifier(crate::language::LangId::Rust, argument)
+                    .into_owned(),
+            );
+        }
+        // 幅と精度の引数 (`width$`・`.prec$`)。
+        for (index, _) in spec.match_indices('$') {
+            let head = &spec[..index];
+            let start = head
+                .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .map_or(0, |position| position + 1);
+            let word = &head[start..];
+            if identifier(word) {
+                names.insert(word.to_owned());
+            }
+        }
+    }
+    names
+}
+
+/// use の経路の先頭の名前を型の名前空間で解いた候補 `candidates` が、外の crate (extern prelude・`::` の経路・
+/// prelude) だけか (Issue #697)。crate の中の項目・module・別名、解けない glob・マクロ・読めないファイルの候補と、
+/// 項目を置き換え得る属性の付いた候補があるか、解けなければ偽。
+fn outside_crate(candidates: Option<Vec<Candidate>>) -> bool {
+    candidates.is_some_and(|candidates| {
+        !candidates.is_empty()
+            && candidates.iter().all(|candidate| {
+                candidate.definition.is_none()
+                    && candidate.replaceable.is_empty()
+                    && matches!(
+                        &candidate.target,
+                        Target::Identity(identity)
+                            if ["extern:", "global:", "prelude:"]
+                                .iter()
+                                .any(|prefix| identity.starts_with(prefix))
+                    )
+            })
+    })
+}
+
+/// 束縛の候補 `candidates` (型の名前空間) のどれかが trait であり得るか (Issue #697)。項目を置き換え得る属性の無い
+/// 構造体・enum・union の定義、属性マクロの付かない module・型別名の束縛は trait でない。置き換え得る属性が derive の
+/// 補助の属性 (`#[serde(..)]`) だけと確かめた構造体・enum・union の定義 (`ItemDefinition::derive_helpers`) も、
+/// crate root も補助の属性をほかの属性マクロに当て得なければ (`helpers`) trait でない。外の crate・読めない
+/// ファイル・解けない glob・マクロ・prelude の候補と、ほかの項目を置き換え得る属性の付いた定義は trait であり得る。
+/// ファイルを置く設定 `placements` のどれとも両立しない候補は数えない。置き換え得る属性の無い型の定義の候補が全ての
+/// 設定を覆えば、解けない glob・prelude・マクロの候補 ([`hidden_by_definition`]) も数えない (同じ名前空間の同じ名前を
+/// 隠すか、足せない。[`PrefixTypes::is_type`] と同じ)。
+fn may_be_trait(candidates: Vec<Candidate>, placements: &[Vec<String>], helpers: bool) -> bool {
+    let own: &[AvailabilityAttr] = &[];
+    let candidates = candidates_in_context(Some(own), placements, candidates);
+    let definitions: Vec<Candidate> = candidates
+        .iter()
+        .filter(|candidate| type_definition(candidate))
+        .cloned()
+        .collect();
+    let covered = !definitions.is_empty() && candidates_cover(Some(own), placements, &definitions);
+    candidates.iter().any(|candidate| {
+        let proven = match (&candidate.definition, &candidate.target) {
+            (Some(definition), _) => {
+                (!definition.opaque || (helpers && definition.derive_helpers))
+                    && matches!(definition.kind, "struct_item" | "enum_item" | "union_item")
+            }
+            (None, Target::Module(_)) => candidate.replaceable.is_empty(),
+            (None, Target::Identity(identity)) => {
+                identity.starts_with("alias:") && candidate.replaceable.is_empty()
+            }
+        };
+        !proven && !(covered && hidden_by_definition(candidate))
+    })
+}
+
+/// 展開の見えない属性 `attribute` (`attribute_item`) が、std の derive ([`KNOWN_DERIVES`]) を名前だけで並べた
+/// `#[derive(..)]` か、`#[derive(Default)]` の variant に付ける `#[default]` なら、その名前 (`derive` も)。ほかは
+/// None (Issue #697)。
+fn known_attribute(attribute: tree_sitter::Node<'_>, source: &[u8]) -> Option<BTreeSet<String>> {
+    let mut cursor = attribute.walk();
+    let inner = attribute
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "attribute")?;
+    let path = inner
+        .named_child(0)
+        .filter(|path| path.kind() == "identifier")?;
+    let name = reference_name(path, source)?;
+    let arguments = inner.child_by_field_name("arguments");
+    if inner.child_by_field_name("value").is_some() {
+        return None;
+    }
+    match (name.as_str(), arguments) {
+        ("default", None) => Some(BTreeSet::from([name])),
+        ("derive", Some(arguments)) => {
+            let mut names = BTreeSet::from([name]);
+            let mut cursor = arguments.walk();
+            let mut expected = true;
+            for token in arguments.children(&mut cursor) {
+                match token.kind() {
+                    "(" | ")" => {}
+                    "," => expected = true,
+                    "identifier" if expected => {
+                        let derive = reference_name(token, source)?;
+                        if !KNOWN_DERIVES.contains(&derive.as_str()) {
+                            return None;
+                        }
+                        names.insert(derive);
+                        expected = false;
+                    }
+                    _ => return None,
+                }
+            }
+            Some(names)
+        }
+        _ => None,
+    }
+}
+
+/// マクロの呼び出し `node` が、std のマクロ ([`KNOWN_MACROS`]) を名前だけで呼び、引数の中でも名前だけの std の
+/// マクロだけを呼ぶなら、それらの名前。ほかは None (Issue #697)。
+fn known_macro(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<BTreeSet<String>> {
+    let name = node
+        .child_by_field_name("macro")
+        .filter(|name| name.kind() == "identifier")
+        .and_then(|name| reference_name(name, source))?;
+    if !KNOWN_MACROS.contains(&name.as_str()) {
+        return None;
+    }
+    let mut names = BTreeSet::from([name]);
+    let mut cursor = node.walk();
+    let mut trees: Vec<tree_sitter::Node<'_>> = node
+        .children(&mut cursor)
+        .filter(|child| child.kind() == "token_tree")
+        .collect();
+    while let Some(tree) = trees.pop() {
+        let mut cursor = tree.walk();
+        let tokens: Vec<_> = tree.children(&mut cursor).collect();
+        for (index, token) in tokens.iter().enumerate() {
+            match token.kind() {
+                "token_tree" => trees.push(*token),
+                "!" if index > 0 => {
+                    let previous = tokens[index - 1];
+                    if previous.kind() != "identifier"
+                        || (index > 1 && tokens[index - 2].kind() == "::")
+                    {
+                        // `!` の前が名前だけでないもの (パスのマクロなど) は決められない。否定の `!` は名前の後に
+                        // 来ない。
+                        if previous.kind() == "identifier" {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let nested = reference_name(previous, source)?;
+                    if !KNOWN_MACROS.contains(&nested.as_str()) {
+                        return None;
+                    }
+                    names.insert(nested);
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(names)
+}
+
 /// スコープの並びのうち、inline module の名前 (ファイルの中の経路)。
 fn inline_modules(scopes: &[Scope]) -> Vec<String> {
     scopes
@@ -455,8 +908,15 @@ struct ImportBindings {
     /// 束縛の経路: 取り込む module と項目の名前 (書いた経路を crate root から並べたもの) から、その名前を通る
     /// 束縛名 (別名も。glob は束縛名の印) へ (Issue #683)。use 宣言の文面が変わらなければ、経路の名前の変化で
     /// 変わるのはその名前を通る束縛だけで、ほかの束縛と置いたスコープの名前の解決は変わらない。展開できない
-    /// use 宣言 (`_` の trait import、解決できない経路) は None。
+    /// use 宣言 (`_` の trait import、解決できない経路) は None。外の crate から始まる経路の束縛は、版の crate で
+    /// 先頭の名前を解いてから先頭の名前だけにする ([`classify_imports`]。Issue #697)。
     routes: Option<BTreeMap<String, BTreeSet<String>>>,
+    /// 束縛 ([`Imports::bindings`]。Issue #697)。展開できない use 宣言は None。
+    bindings: Option<Vec<ImportBinding>>,
+    /// glob を含むか (展開できない use 宣言も、書いた木で見る。Issue #697)。
+    globs: bool,
+    /// 束縛名を名指せる module の範囲 ([`Imports::within`]。Issue #697)。
+    within: Option<Vec<String>>,
 }
 
 /// use 宣言 `node` の束縛名と、module の範囲の印にした glob の module と、束縛の経路。glob は、可視性の修飾が
@@ -476,7 +936,9 @@ fn import_bound_names(
     let mut names = BTreeSet::new();
     let mut routes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut edges = Vec::new();
+    let mut self_edges = Vec::new();
     let scope = file.scope_module(inline);
+    let argument = node.child_by_field_name("argument");
     let expanded = (|| {
         // 置き場の決まらないファイルは、パスの規約の module で展開する。
         let module = match &scope {
@@ -487,8 +949,17 @@ fn import_bound_names(
                 module
             }
         };
-        let argument = node.child_by_field_name("argument")?;
-        expand_rust_use_tree_edges_ast(argument, source, &[], &module, &module, None, &mut edges)?;
+        let argument = argument?;
+        expand_rust_use_tree_edges_marking_self(
+            argument,
+            source,
+            &[],
+            &module,
+            &module,
+            None,
+            &mut edges,
+            &mut self_edges,
+        )?;
         // `_` の trait import は束縛名を作らず、メソッド解決を変え得る。
         (!any_node(argument, Children::Named, |node| {
             node.kind() == "use_as_clause"
@@ -502,23 +973,69 @@ fn import_bound_names(
     if !known {
         names.insert(UNKNOWN_IMPORTS.to_owned());
     }
-    // 可視性の修飾の無い (`pub(self)`・`pub(in self)` と同じ) glob の束縛は、置いた module と子孫からしか
-    // 見えない。
-    let private = {
+    // 可視性の修飾 (空白を除いた綴り。束縛の識別に入れる。Issue #697)。
+    let visibility: String = {
         let mut cursor = node.walk();
         node.named_children(&mut cursor)
             .find(|child| child.kind() == "visibility_modifier")
-            .is_none_or(|visibility| {
-                let text: String = visibility
+            .map(|visibility| {
+                visibility
                     .utf8_text(source)
                     .unwrap_or_default()
                     .split_whitespace()
-                    .collect();
-                matches!(text.as_str(), "pub(self)" | "pub(inself)")
+                    .collect()
             })
+            .unwrap_or_default()
     };
+    // 可視性の修飾の無い (`pub(self)`・`pub(in self)` と同じ) glob の束縛は、置いた module と子孫からしか
+    // 見えない。
+    let private = matches!(visibility.as_str(), "" | "pub(self)" | "pub(inself)");
+    let globs = argument.is_some_and(|argument| {
+        any_node(argument, Children::Named, |node| {
+            node.kind() == "use_wildcard"
+        })
+    });
+    let path_text = |segments: &[String]| {
+        segments
+            .iter()
+            .map(|segment| normalize(segment))
+            .collect::<Vec<_>>()
+            .join("::")
+    };
+    // 束縛名を名指せる module の範囲 (Issue #697。use 宣言の束縛は全て同じ可視性と module を持つ)。
+    let within = scope
+        .as_ref()
+        .and_then(|module| binding_scope(&visibility, module));
+    let mut bindings = Vec::new();
     let mut glob_scope = None;
-    for edge in edges {
+    for (index, edge) in edges.into_iter().enumerate() {
+        // 束縛の識別 (Issue #697)。経路の起点も入れる (`use crate::util::Ext` と 2018 の外の crate の
+        // `use util::Ext` は、同じ経路に展開される)。
+        let origin = edge.origin();
+        let (identity, name) = match &edge {
+            RustPubUseEdge::Named {
+                exported_name,
+                target_module,
+                target_item,
+                ..
+            } => (
+                format!(
+                    "{}\u{1}{origin:?}\u{1}{}\u{1}{}\u{1}{visibility}\u{1}{}",
+                    normalize(exported_name),
+                    path_text(target_module),
+                    normalize(target_item),
+                    self_edges.contains(&index),
+                ),
+                Some(normalize(exported_name)),
+            ),
+            RustPubUseEdge::Wildcard { target_module, .. } => (
+                format!(
+                    "*\u{1}{origin:?}\u{1}{}\u{1}{visibility}",
+                    path_text(target_module)
+                ),
+                None,
+            ),
+        };
         // 束縛 1 つ (glob は束縛名の印) と、その経路の名前。
         let (bound, route) = match edge {
             RustPubUseEdge::Named {
@@ -549,18 +1066,29 @@ fn import_bound_names(
                 (bound, target_module)
             }
         };
+        let route: Vec<String> = route.iter().map(|segment| normalize(segment)).collect();
         for segment in &route {
             routes
-                .entry(normalize(segment))
+                .entry(segment.clone())
                 .or_default()
                 .extend(bound.iter().cloned());
         }
-        names.extend(bound);
+        names.extend(bound.iter().cloned());
+        bindings.push(ImportBinding {
+            identity,
+            name,
+            route,
+            origin,
+            bound,
+        });
     }
     ImportBindings {
         names,
         glob_scope,
         routes: known.then_some(routes),
+        bindings: known.then_some(bindings),
+        globs,
+        within,
     }
 }
 
@@ -659,6 +1187,9 @@ struct Occurrences {
     names: BTreeSet<String>,
     /// 前の部分を後から解く修飾パス。
     qualified: BTreeSet<Qualified>,
+    /// スコープの trait で解決が変わり得る出現 (メソッドの呼び出し、型の後ろの名前 (`<T as Trait>::name` を除く)、
+    /// マクロの呼び出し、展開の見えない属性) があるか (Issue #697)。
+    methods: bool,
 }
 
 impl Occurrences {
@@ -666,6 +1197,7 @@ impl Occurrences {
     fn extend(&mut self, other: Self) {
         self.names.extend(other.names);
         self.qualified.extend(other.qualified);
+        self.methods |= other.methods;
     }
 
     /// 囲む impl・trait の見出し (`scopes`) の名前と修飾パスを足す (中の項目は見出しの型と trait に依存する)。
@@ -674,6 +1206,7 @@ impl Occurrences {
             self.names.extend(scope.header.iter().cloned());
             self.qualified
                 .extend(scope.header_qualified.iter().cloned());
+            self.methods |= scope.header_methods;
         }
     }
 }
@@ -819,6 +1352,27 @@ impl Positions<'_> {
                 | "extern_crate_declaration"
                 | "macro_definition"
                 | "visibility_modifier" => {
+                    // マクロの展開と展開の見えない属性は、スコープの trait でメソッドを解決し得る (`write!` の
+                    // `write_fmt` など)。書式の文字列の名前 (`{name}`) は識別子として現れないので、文字列から拾う
+                    // (Issue #697)。
+                    if kind == "macro_invocation" {
+                        found.methods = true;
+                        let _: ControlFlow<()> =
+                            walk_preorder(node, Children::Named, |inner, _| {
+                                if matches!(inner.kind(), "string_literal" | "raw_string_literal") {
+                                    let text = string_value(inner, source).unwrap_or_else(|| {
+                                        inner.utf8_text(source).unwrap_or_default().to_owned()
+                                    });
+                                    found.names.extend(format_captures(&text));
+                                    return ControlFlow::Continue(Walk::Skip);
+                                }
+                                ControlFlow::Continue(Walk::Descend)
+                            });
+                    } else if matches!(kind, "attribute_item" | "inner_attribute_item")
+                        && !super::rust_declarations::transparent_attribute(node, source)
+                    {
+                        found.methods = true;
+                    }
                     raw += 1;
                     frames.push((depth, Frame::Raw));
                 }
@@ -841,6 +1395,8 @@ impl Positions<'_> {
                         method.and_then(|method| method.child_by_field_name("field"))
                     {
                         marks.insert(field.id(), Mark::Member);
+                        // メソッドはスコープの trait からも解決する (Issue #697)。
+                        found.methods = true;
                     }
                     if let Some(callee) = self.module.and_then(|module| {
                         super::rust_dependencies::local_callee(node, source, module)
@@ -931,7 +1487,20 @@ impl Positions<'_> {
             // 先頭の `::` (外の crate の名前) とマクロの変数など。
             _ => Prefix::Unknown,
         };
+        // `<T as Trait>::name` の `name` は書いた trait の関連項目で、スコープの trait では解決しない (Issue #697)。
+        let mut named_trait = head.is_some_and(|head| {
+            head.kind() == "bracketed_type"
+                && head
+                    .named_child(0)
+                    .is_some_and(|inner| inner.kind() == "qualified_type")
+        });
+        // 先頭の `::` の後ろの名前は crate の名前で、その後ろの名前は crate の root の項目 (どちらもスコープの trait では
+        // 解決しない。Issue #697)。
+        let mut crate_items = if head.is_none() { 2usize } else { 0 };
         for scoped in chain.iter().rev() {
+            let after_trait = std::mem::take(&mut named_trait);
+            let crate_item = crate_items > 0;
+            crate_items = crate_items.saturating_sub(1);
             marks.insert(scoped.id(), Mark::Done);
             let Some(name_node) = scoped.child_by_field_name("name") else {
                 prefix = Prefix::Unknown;
@@ -958,6 +1527,8 @@ impl Positions<'_> {
             match &prefix {
                 Prefix::Type if !proved => {
                     found.names.insert(member_name(&name));
+                    // 型の後ろの名前は、スコープの trait の関連項目にも解決する (Issue #697)。
+                    found.methods |= !after_trait;
                 }
                 Prefix::Path(segments) if !proved => {
                     found.qualified.insert(Qualified {
@@ -965,6 +1536,12 @@ impl Positions<'_> {
                         prefix: segments.clone(),
                         name: name.clone(),
                     });
+                }
+                Prefix::Unknown if !proved => {
+                    found.names.insert(name.clone());
+                    // 決められない前の部分は型かもしれず、後ろの名前はスコープの trait の関連項目にも解決し得る
+                    // (Issue #697)。
+                    found.methods |= !after_trait && !crate_item;
                 }
                 _ => {
                     found.names.insert(name.clone());
@@ -1189,6 +1766,19 @@ fn macro_statement(node: tree_sitter::Node<'_>) -> bool {
     )
 }
 
+/// マクロの呼び出し `node` (それだけの文 ([`macro_statement`]) なら中の呼び出し)。マクロの呼び出しでなければ None。
+fn macro_call(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    if node.kind() == "macro_invocation" {
+        return Some(node);
+    }
+    if !macro_statement(node) {
+        return None;
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| child.kind() == "macro_invocation")
+}
+
 /// ノード `node` の構成。trait の impl は見出しの名前 (中の項目は宣言として持つ)、`nested` (関数の本体などの
 /// 中) の impl は中の項目を宣言として持たないので全体の名前、extern ブロックは全体の名前を参照する。マクロの
 /// 呼び出し (それだけの文も) と、展開しない属性 ([`super::rust_declarations::transparent_attribute`]) でない
@@ -1379,6 +1969,8 @@ struct Nested {
     included: BTreeSet<String>,
     /// 取り込むファイルを決められない構成がある。
     unconfined: bool,
+    /// 展開の見えない構成 (Issue #697)。
+    expansions: Expansions,
 }
 
 impl Nested {
@@ -1396,6 +1988,11 @@ impl Nested {
         let opaque = opaque_attributes(attributes, source);
         if opaque.is_empty() {
             return false;
+        }
+        // 付く項目の無い属性は、展開を確かめられない。
+        match item {
+            Some(_) => self.expansions.attributes(&opaque, source),
+            None => self.expansions.unknown = true,
         }
         for attribute in &opaque {
             self.unconfined |= !record_includes(*attribute, source, path, &mut self.included);
@@ -1486,6 +2083,11 @@ fn nested_constructs(node: tree_sitter::Node<'_>, source: &[u8], path: &str) -> 
                 if opaque {
                     nested.unconfined |=
                         !record_includes(inner, source, path, &mut nested.included);
+                    // マクロの呼び出し (それだけの文も) は std のマクロか確かめ、中身の属性は確かめない (Issue #697)。
+                    match macro_call(inner) {
+                        Some(call) => nested.expansions.macro_call(call, source),
+                        None => nested.expansions.unknown = true,
+                    }
                 }
                 // auto trait の impl は、外の構成に含まれても覚える (対象の型の auto trait を決める。
                 // Issue #687)。有る条件の分からない impl は、条件を足さない (どの設定にもあるとする)。
@@ -1781,6 +2383,9 @@ impl Snapshot {
             let keys = scopes
                 .last()
                 .map_or_else(|| file_keys.clone(), |scope| scope.modules.clone());
+            // 置いた位置の inline module の経路と取り込みの印 (`mod` の宣言も親の module のもの。Issue #697)。
+            let position_inline = inline_modules(&scopes);
+            let here = || import_markers(path, &position_inline, keys.as_deref());
             if matches!(kind, "mod_item" | "impl_item" | "trait_item") {
                 let field = if kind == "impl_item" { "type" } else { "name" };
                 if let Some(name_node) = node.child_by_field_name(field)
@@ -1817,14 +2422,13 @@ impl Snapshot {
                             .into_iter()
                             .collect()
                     };
-                    let (header, fingerprint) = if kind == "mod_item" {
+                    let (mut header, fingerprint) = if kind == "mod_item" {
                         (Occurrences::default(), None)
                     } else {
-                        let inline = inline_modules(&scopes);
-                        let module = file.scope_module(&inline);
+                        let module = file.scope_module(&position_inline);
                         let positions = Positions {
                             source,
-                            scope: &inline,
+                            scope: &position_inline,
                             module: module.as_deref(),
                             generics: &generics,
                         };
@@ -1838,12 +2442,21 @@ impl Snapshot {
                             )),
                         )
                     };
+                    // impl・trait に付いた展開の見えない属性 (`#[async_trait]` など) の名前も見出しの名前にし、中の
+                    // 項目にメソッドの解決の印を参照させる (属性の名前の取り込みの変化が届く。Issue #697)。
+                    if kind != "mod_item" && !macro_attributes.is_empty() {
+                        for attribute in &macro_attributes {
+                            header.names.extend(all_identifiers(*attribute, source));
+                        }
+                        header.methods = true;
+                    }
                     scopes.push(Scope {
                         depth,
                         name,
                         key: hash.finalize(),
                         header: header.names,
                         header_qualified: header.qualified,
+                        header_methods: header.methods,
                         generics,
                         fingerprint,
                         opaque: !macro_attributes.is_empty(),
@@ -1918,6 +2531,13 @@ impl Snapshot {
                         self.unconfined = true;
                     }
                 }
+                // 置いた module の展開の見えない構成として数える (Issue #697)。
+                for marker in here() {
+                    self.expansions
+                        .entry(marker)
+                        .or_default()
+                        .attributes(&macro_attributes, source);
+                }
                 if file.in_library() {
                     let mut references =
                         attribute_identifiers(&macro_attributes, Some(node), source);
@@ -1940,6 +2560,12 @@ impl Snapshot {
                 if satisfiable {
                     if opaque && !record_includes(node, source, path, &mut self.included) {
                         self.unconfined = true;
+                    }
+                    // item 位置のマクロの呼び出しと中身の属性は、展開を確かめられない (Issue #697)。
+                    if opaque {
+                        for marker in here() {
+                            self.expansions.entry(marker).or_default().unknown = true;
+                        }
                     }
                     // auto trait の impl は、木に無いファイルのものも覚える (lib 側から取り込み得るときだけ足す。
                     // Issue #687)。
@@ -1989,12 +2615,33 @@ impl Snapshot {
             let scope = scopes
                 .last()
                 .map_or_else(|| blake3::hash(&[]), |scope| scope.key);
-            // `mod` の宣言は中の取り込みの印も参照する (中の取り込みの変化を、マクロが作る見えない項目の代わりに
-            // module の名前で伝える)。
-            let imports = format!("@imports:{path}:{}", scope.to_hex());
             if !satisfiable {
                 return ControlFlow::Continue(Walk::Skip);
             }
+            // 宣言が参照する取り込みの印 (置いた module のもの。impl・trait の中の項目も)。`mod` の宣言は中の
+            // module の取り込みの印を参照する (中の取り込みの変化を、マクロが作る見えない項目の代わりに module の名前で
+            // 伝える。中身が別のファイルの module も、そのファイルの宣言と同じ module の鍵の印。Issue #697)。
+            let import_marks = if kind == "mod_item" {
+                import_markers(
+                    path,
+                    &inline_modules(&scopes),
+                    scopes.last().and_then(|scope| scope.modules.as_deref()),
+                )
+            } else {
+                here()
+            };
+            // 置いた module のメソッドの解決の印 (Issue #697)。
+            let method_markers =
+                module_references(METHODS_SCOPE, ANY_METHODS_SCOPE, keys.as_deref());
+            // 付いた展開の見えない属性の名前 (属性の名前の取り込みの変化が届く) と、展開がスコープの trait でメソッドを
+            // 解決し得るか (std の derive の展開は trait を経路で名指す。Issue #697)。
+            let attribute_names: BTreeSet<String> = macro_attributes
+                .iter()
+                .flat_map(|attribute| all_identifiers(*attribute, source))
+                .collect();
+            let attribute_methods = macro_attributes
+                .iter()
+                .any(|attribute| known_attribute(*attribute, source).is_none());
             // 宣言を置いた module (`mod` の宣言は、名前を束縛する親の module) の範囲の印。
             let markers = position_markers(keys.as_deref());
             // `macro_rules!` の定義と use 宣言は、`include!` を呼び得る名前と取り込み得るファイルを確かめる。
@@ -2033,9 +2680,19 @@ impl Snapshot {
                 }
                 self.included.extend(nested.included);
                 self.unconfined |= nested.unconfined;
+                // 中の展開の見えない構成も、置いた module のものとして数える (Issue #697)。
+                if nested.expansions.unknown || !nested.expansions.known.is_empty() {
+                    for marker in here() {
+                        let entry = self.expansions.entry(marker).or_default();
+                        entry.unknown |= nested.expansions.unknown;
+                        entry.known.extend(nested.expansions.known.iter().cloned());
+                    }
+                }
             }
+            // use 宣言は置いたスコープごとにまとめて比べる (束縛ごとの比較で、宣言の間を移った束縛を変化にしない。
+            // Issue #697)。この名前を参照する宣言は無い。
             let name = if kind == "use_declaration" {
-                imports.clone()
+                format!("@uses:{path}:{}", scope.to_hex())
             } else {
                 let Some(name) = node
                     .child_by_field_name("name")
@@ -2083,9 +2740,14 @@ impl Snapshot {
             let Occurrences {
                 names: mut references,
                 mut qualified,
+                methods,
             } = found;
-            references.insert(imports.clone());
+            references.extend(import_marks.iter().cloned());
             references.extend(markers.iter().cloned());
+            references.extend(attribute_names.iter().cloned());
+            if methods || attribute_methods {
+                references.extend(method_markers.iter().cloned());
+            }
             let mut local = BTreeMap::new();
             let mut private_key = None;
             if kind == "function_item"
@@ -2142,8 +2804,13 @@ impl Snapshot {
                 let mut header = signature_identifiers(node, &positions);
                 // 囲む impl・trait の見出し (`Self` の型・trait・generics) は、メソッドの型にも効く (Issue #692)。
                 header.extend_headers(&scopes);
-                header.names.insert(imports.clone());
+                header.names.extend(import_marks.iter().cloned());
                 header.names.extend(markers.iter().cloned());
+                // メソッドの解決の印は、宣言の分 (シグネチャと見出し) に出現があるときだけ宣言の分に入れ、ほかは本体の
+                // 分にする (Issue #697)。
+                if header.methods {
+                    header.names.extend(method_markers.iter().cloned());
+                }
                 body_references = references.difference(&header.names).cloned().collect();
                 body_qualified = qualified.difference(&header.qualified).cloned().collect();
                 references = header.names;
@@ -2171,22 +2838,36 @@ impl Snapshot {
                 names: mut bound_names,
                 glob_scope,
                 routes,
+                bindings: import_bindings,
+                globs,
+                within,
             } = if kind == "use_declaration" {
-                import_bound_names(
-                    node,
-                    source,
-                    path,
-                    &inline_modules(&scopes),
-                    file,
-                    keys.as_deref(),
-                )
+                import_bound_names(node, source, path, &inline, file, keys.as_deref())
             } else {
                 ImportBindings {
                     names: BTreeSet::new(),
                     glob_scope: None,
                     routes: None,
+                    bindings: None,
+                    globs: false,
+                    within: None,
                 }
             };
+            // use 宣言の束縛と、置いた module の印 (Issue #697)。置いた module が 1 つに決まるときだけ束縛ごとに
+            // 比べる。
+            let imports = (kind == "use_declaration").then(|| Imports {
+                markers: import_marks.clone(),
+                methods: module_changes(METHODS_SCOPE, ANY_METHODS_SCOPE, keys.as_deref()),
+                exports: module_changes(EXPORTS_SCOPE, ANY_EXPORTS_SCOPE, keys.as_deref()),
+                bindings: import_bindings,
+                scope: inline.clone(),
+                module: path_in_crate.clone(),
+                globs,
+                opaque: !macro_attributes.is_empty(),
+                traits: None,
+                unseen: false,
+                within,
+            });
             let full_fingerprint = fingerprint(node, source);
             let local_implementation = private_key.as_ref().map(|_| {
                 let mut cursor = node.walk();
@@ -2208,9 +2889,20 @@ impl Snapshot {
                         bind_local_calls(&mut function_references.names, &local);
                         function_references.extend(signature_identifiers(node, &positions));
                         function_references.extend_headers(&scopes);
-                        function_references.names.insert(imports.clone());
+                        function_references
+                            .names
+                            .extend(import_marks.iter().cloned());
                         function_references.names.insert(UNKNOWN_IMPORTS.to_owned());
                         function_references.names.extend(markers.iter().cloned());
+                        // 付いた属性の名前と、メソッドの解決の印 (Issue #697)。
+                        function_references
+                            .names
+                            .extend(attribute_names.iter().cloned());
+                        if function_references.methods || attribute_methods {
+                            function_references
+                                .names
+                                .extend(method_markers.iter().cloned());
+                        }
                         Some(PublicFunction {
                             name,
                             kind,
@@ -2293,6 +2985,15 @@ impl Snapshot {
                             || scopes.iter().any(|scope| scope.opaque),
                     }),
                 stable,
+                imports,
+                method_markers,
+                // `macro_rules!` の本体の名前 (`super::Thing`・`self::x` も) は呼び出しの位置で引くので、マクロの
+                // 定義は置き場の外へも届き得る (範囲の限られた use の束縛の変化を、置き場で絞らない)。
+                place: match kind {
+                    "mod_item" => file.scope_module(&position_inline),
+                    "macro_definition" => None,
+                    _ => path_in_crate,
+                },
             });
             ControlFlow::Continue(if matches!(kind, "mod_item" | "trait_item") {
                 Walk::Descend
@@ -2397,6 +3098,9 @@ impl Snapshot {
         self.clap_help.extend(other.clap_help);
         self.opaque_aliases |= other.opaque_aliases;
         self.sources.merge(other.sources);
+        for (marker, expansions) in other.expansions {
+            self.expansions.entry(marker).or_default().merge(expansions);
+        }
     }
 
     /// この版で、ファイル `path` の module `scope` の範囲の glob を確かめ切れるか ([`Self::confinable`] の版で):
@@ -2485,6 +3189,18 @@ fn remember(
     conditions: &[AvailabilityAttr],
     functions: &Functions,
 ) -> Option<Branch> {
+    remember_within(changes, name, conditions, functions, None)
+}
+
+/// [`remember`] の、変化が届き得る module の範囲 `within` (範囲と子孫。None なら crate 全体) を限るもの (Issue #697)。
+/// 同じ条件の分岐の範囲は合わせ、広がったときも伝え直す。
+fn remember_within(
+    changes: &mut ChangedNames,
+    name: &str,
+    conditions: &[AvailabilityAttr],
+    functions: &Functions,
+    within: Option<&[String]>,
+) -> Option<Branch> {
     // `_` (名前のない定数・`as _` の束縛) は名前で項目を指さないので、変化の名前にしない (Issue #685)。関連項目の
     // 名前の形 ([`member_name`]) も同じ。
     if matches!(name, "_" | "._") {
@@ -2497,8 +3213,14 @@ fn remember(
     {
         Some(known) => {
             let merged = known.functions.merge(functions);
-            (merged != known.functions).then(|| {
+            let widened = known.within.as_ref().zip(within).map(|(scopes, scope)| {
+                let mut scopes = scopes.clone();
+                scopes.insert(scope.to_vec());
+                scopes
+            });
+            (merged != known.functions || widened != known.within).then(|| {
                 known.functions = merged;
+                known.within = widened;
                 known.clone()
             })
         }
@@ -2506,6 +3228,7 @@ fn remember(
             let branch = Branch {
                 conditions: conditions.to_vec(),
                 functions: functions.clone(),
+                within: within.map(|scope| BTreeSet::from([scope.to_vec()])),
             };
             branches.push(branch.clone());
             Some(branch)
@@ -2569,15 +3292,60 @@ fn remember_names<'d>(
 /// スコープの宣言 (ほかの use 宣言と、範囲の glob も) の名前の解決は変わらない (Issue #683)。印の変化 (範囲の glob の
 /// 変化など) が届いたときと、束縛の経路の分からない use 宣言とほかの宣言は、名前 ([`Declaration::names`]) を
 /// 全て入れる。
+///
+/// use 宣言の変化は、置いた module のメソッドの解決の印と束縛の印にも入れる (Issue #697): 経路の名前で届いた
+/// use 宣言は、その名前を通る束縛が trait を取り込み得るか glob ならメソッドの解決の印を、束縛の印を足す。取り込む
+/// module のメソッドの解決の印・束縛の印で届いた glob は、置いた module の同じ印を入れる (`use super::*;` の連なり
+/// にも伝わる)。置いた module の展開を確かめ切れない use 宣言は、印で届いたときに置いた module の取り込みの印と、
+/// glob の束縛名の印 (範囲の印。外へ効き得る構成に届くかも確かめる。Issue #381) も入れる。
 fn reached_names<'d>(declaration: &'d Declaration, name: &str) -> Vec<&'d String> {
+    let Some(imports) = &declaration.imports else {
+        return declaration.names().collect();
+    };
+    let unseen = imports
+        .unseen
+        .then(|| {
+            imports.markers.iter().chain(
+                declaration
+                    .bound_names
+                    .iter()
+                    .filter(|bound| bound.starts_with('@')),
+            )
+        })
+        .into_iter()
+        .flatten();
+    if name.starts_with(METHODS_SCOPE) || name == ANY_METHODS_SCOPE {
+        return imports.methods.iter().chain(unseen).collect();
+    }
+    if name.starts_with(EXPORTS_SCOPE) || name == ANY_EXPORTS_SCOPE {
+        return imports.exports.iter().chain(unseen).collect();
+    }
     match &declaration.routes {
-        Some(routes) if !name.starts_with('@') => routes.get(name).into_iter().flatten().collect(),
-        _ => declaration.names().collect(),
+        Some(routes) if !name.starts_with('@') => {
+            let routed: Vec<&String> = routes.get(name).into_iter().flatten().collect();
+            if routed.is_empty() {
+                return routed;
+            }
+            let methods = routed
+                .iter()
+                .any(|bound| bound.starts_with('@') || imports.may_be_trait(bound));
+            routed
+                .into_iter()
+                .chain(&imports.exports)
+                .chain(methods.then_some(&imports.methods).into_iter().flatten())
+                .collect()
+        }
+        _ => declaration
+            .names()
+            .chain(&imports.methods)
+            .chain(&imports.exports)
+            .collect(),
     }
 }
 
 /// 名前 `references` のどれかが、有る条件 `conditions` と両立する分岐で変化したか。全ての出現が局所の値の束縛に
 /// 解決する名前 `local_names` は、module `module` の宣言で局所の束縛を経ずに済む変化を受けない (Issue #682)。
+/// 範囲の限られた use の束縛の変化は、範囲と子孫の外の module の宣言に届かない (Issue #697)。
 fn affected(
     references: &BTreeSet<String>,
     local_names: &BTreeSet<String>,
@@ -2595,6 +3363,7 @@ fn affected(
                     .cloned()
                     .collect();
                 !(local && branch.functions.bypasses(module))
+                    && branch.reaches(module)
                     && !super::rust_availability::unsatisfiable(&combined)
             })
         })
@@ -2710,7 +3479,8 @@ fn dependents<'s>(old: &'s Snapshot, new: &'s Snapshot) -> Dependents<'s> {
 /// 宣言と変化に入れる名前 ([`reached_names`]) とその有る条件で `visit` を呼ぶ。届いた宣言の名前は、宣言の
 /// 有る条件と届いた変化の条件の両方が成り立つ条件 ([`conjunction`]) で変わる: 条件の付いた変化 (cfg の付いた
 /// auto trait の impl など) が、条件の無い宣言 (自身の名前を参照する型の宣言や再公開) を経ても全ての設定の変化に
-/// 広がらない (Issue #687)。
+/// 広がらない (Issue #687)。届いた use 宣言の束縛名は、束縛を名指せる module の範囲 ([`Imports::within`]) の宣言に
+/// だけ届ける (Issue #697)。
 fn propagate(
     dependents: &Dependents<'_>,
     changes: &mut ChangedNames,
@@ -2731,6 +3501,10 @@ fn propagate(
         }
         if let Some(declarations) = dependents.declarations.get(name.as_str()) {
             for declaration in declarations {
+                // 範囲の限られた use の束縛の変化は、範囲と子孫の外の宣言に届かない (Issue #697)。
+                if !branch.reaches(declaration.place.as_deref()) {
+                    continue;
+                }
                 // 局所の値の束縛だけの名前には、局所の束縛を経ずに済む変化は届かない (Issue #682)。
                 if declaration.local_names.contains(&name)
                     && branch.functions.bypasses(
@@ -2752,13 +3526,20 @@ fn propagate(
                     let names = reached_names(declaration, &name);
                     let conditions = conjunction(&declaration.conditions, &branch.conditions);
                     visit(declaration, &names, &conditions);
-                    remember_names(
-                        changes,
-                        pending,
-                        names,
-                        &conditions,
-                        &Functions::reached(declaration),
-                    );
+                    // use 宣言の束縛名は、束縛を名指せる module の範囲にだけ届ける (Issue #697)。
+                    let within = declaration.imports.as_ref().and_then(Imports::within);
+                    for name in names {
+                        let within = within.filter(|_| !name.starts_with('@'));
+                        if let Some(branch) = remember_within(
+                            changes,
+                            name,
+                            &conditions,
+                            &Functions::reached(declaration),
+                            within,
+                        ) {
+                            pending.push_back((name.clone(), branch));
+                        }
+                    }
                 }
             }
         }
@@ -2825,6 +3606,11 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
     for key in keys {
         let olds = old.declarations.get(key).map_or(&[][..], Vec::as_slice);
         let news = new.declarations.get(key).map_or(&[][..], Vec::as_slice);
+        // 文面の変わった use 宣言は、束縛ごとに比べる (Issue #697)。
+        if key.2 == "use_declaration" {
+            import_changes(olds, news, &mut changes, &mut pending);
+            continue;
+        }
         if let ([before], [after]) = (olds, news)
             && before.fingerprint != after.fingerprint
             && before.bound_names == after.bound_names
@@ -2913,6 +3699,126 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
         }
     }
     changes
+}
+
+/// 置いたスコープの同じ use 宣言の旧新 `olds`・`news` の変化を覚えて伝える (Issue #697)。文面の変わった use 宣言
+/// (指紋の数の違う宣言) の束縛を、識別 ([`ImportBinding::identity`]) と有る条件ごとに旧新で数え、数の違う束縛
+/// (足した・消した・経路の変わった束縛) の名前 (束縛を名指せる module の範囲 [`Imports::within`] にだけ届ける) と、
+/// 置いた module の束縛の印を入れる。その束縛が trait を取り込み得るか (消した束縛は旧い版で、足した束縛は新しい版で
+/// 解く。[`classify_imports`]) glob なら、置いた module のメソッドの解決の印も入れる。同じものを取り込む束縛
+/// (書き方を変えた・宣言の間を移った・付いた属性を変えた束縛) は変化にしない。束縛ごとに比べられない宣言
+/// ([`Imports::comparable`]) があれば、今までどおり文面の変わった宣言の名前 (置いた module の取り込みの印と全ての
+/// 束縛名) と、メソッドの解決の印と束縛の印を入れる。
+fn import_changes(
+    olds: &[Declaration],
+    news: &[Declaration],
+    changes: &mut ChangedNames,
+    pending: &mut VecDeque<(String, Branch)>,
+) {
+    // 指紋ごとの旧新の宣言の数。use 宣言の多いスコープ (glob を並べる module) でも、宣言の数に比例する手間で数える。
+    let mut counts: HashMap<[u8; 32], [usize; 2]> = HashMap::new();
+    for (side, declarations) in [olds, news].into_iter().enumerate() {
+        for declaration in declarations {
+            counts
+                .entry(*declaration.fingerprint.as_bytes())
+                .or_default()[side] += 1;
+        }
+    }
+    let changed: [Vec<&Declaration>; 2] = [olds, news].map(|declarations| {
+        declarations
+            .iter()
+            .filter(|declaration| {
+                let [before, after] = counts[declaration.fingerprint.as_bytes()];
+                before != after
+            })
+            .collect()
+    });
+    let comparable = changed.iter().flatten().all(|declaration| {
+        declaration
+            .imports
+            .as_ref()
+            .is_some_and(Imports::comparable)
+    });
+    if !comparable {
+        for declaration in changed.iter().flatten() {
+            let imports = declaration.imports.iter();
+            let names = declaration
+                .names()
+                .chain(imports.flat_map(|imports| imports.methods.iter().chain(&imports.exports)));
+            remember_names(
+                changes,
+                pending,
+                names,
+                &declaration.conditions,
+                &Functions::No,
+            );
+        }
+        return;
+    }
+    // 束縛 (識別と有る条件) ごとの、旧新の版の束縛。
+    type Side<'d> = Vec<(&'d Declaration, &'d Imports, &'d ImportBinding)>;
+    type BindingKey<'d> = (&'d str, Vec<(Vec<String>, String)>);
+    let mut bindings: BTreeMap<BindingKey<'_>, [Side<'_>; 2]> = BTreeMap::new();
+    for (side, declarations) in changed.iter().enumerate() {
+        for declaration in declarations {
+            let Some(imports) = &declaration.imports else {
+                continue;
+            };
+            let conditions: Vec<_> = declaration
+                .conditions
+                .iter()
+                .map(|condition| (condition.key.clone(), condition.shown.clone()))
+                .collect();
+            for binding in imports.bindings.iter().flatten() {
+                bindings
+                    .entry((binding.identity.as_str(), conditions.clone()))
+                    .or_default()[side]
+                    .push((declaration, imports, binding));
+            }
+        }
+    }
+    for [before, after] in bindings.into_values() {
+        if before.len() == after.len() {
+            continue;
+        }
+        for (declaration, imports, binding) in before.into_iter().chain(after) {
+            let globs: Vec<&String> = match &binding.name {
+                // 束縛名は、束縛を名指せる module の範囲にだけ届ける。
+                Some(name) => {
+                    if let Some(branch) = remember_within(
+                        changes,
+                        name,
+                        &declaration.conditions,
+                        &Functions::No,
+                        imports.within(),
+                    ) {
+                        pending.push_back((name.clone(), branch));
+                    }
+                    Vec::new()
+                }
+                // glob は束縛名の印 (置き場で範囲に絞れなければ package 全体の印)。
+                None => declaration
+                    .bound_names
+                    .iter()
+                    .filter(|name| name.starts_with('@'))
+                    .collect(),
+            };
+            let methods = binding
+                .name
+                .as_ref()
+                .is_none_or(|name| imports.may_be_trait(name));
+            remember_names(
+                changes,
+                pending,
+                globs
+                    .into_iter()
+                    .chain(&imports.exports)
+                    .chain(methods.then_some(&imports.methods).into_iter().flatten()),
+                &declaration.conditions,
+                &Functions::No,
+            );
+        }
+    }
 }
 
 /// 旧新の片方にだけある auto trait の impl (Issue #687)。対象の型・指紋・有る条件の同じ impl を旧新で 1 つずつ
@@ -3012,6 +3918,77 @@ const PRELUDE_TYPES: [&str; 58] = [
     "IntoFuture",
 ];
 
+/// std・core の root の、安定した module の名前 (Issue #697)。`std::mem::take` のように、この module を crate の
+/// 名前から書いた前の部分 ([`PrefixTypes::std_module`]) の後ろの名前は module の項目で、スコープの trait では解決
+/// しない。安定した module は型に変わらない (互換を壊す) ので、名前で決まる。unstable の module は入れない (名前や
+/// 形が変わり得る)。
+const STD_MODULES: [&str; 64] = [
+    "alloc",
+    "any",
+    "arch",
+    "array",
+    "ascii",
+    "backtrace",
+    "borrow",
+    "boxed",
+    "cell",
+    "char",
+    "clone",
+    "cmp",
+    "collections",
+    "convert",
+    "default",
+    "env",
+    "error",
+    "f32",
+    "f64",
+    "ffi",
+    "fmt",
+    "fs",
+    "future",
+    "hash",
+    "hint",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "io",
+    "isize",
+    "iter",
+    "marker",
+    "mem",
+    "net",
+    "num",
+    "ops",
+    "option",
+    "os",
+    "panic",
+    "path",
+    "pin",
+    "prelude",
+    "primitive",
+    "process",
+    "ptr",
+    "range",
+    "rc",
+    "result",
+    "slice",
+    "str",
+    "string",
+    "sync",
+    "task",
+    "thread",
+    "time",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "vec",
+];
+
 /// 束縛の候補 `candidate` が、項目を置き換え得る属性 (属性マクロなど。`derive` は数えない) の無い型 (構造体・
 /// enum・union・trait) の定義か (Issue #696)。
 fn type_definition(candidate: &Candidate) -> bool {
@@ -3052,17 +4029,25 @@ struct PrefixTypes<'v, 'a> {
     version: &'v CrateVersion<'a>,
     /// extern prelude に入り得る crate の名前 (manifest を読めなければ None)。
     externs: Option<&'v HashSet<String>>,
+    /// manifest の依存の名前 (manifest を読めなければ None)。std・core の名前を別の crate に付け得るかを決める
+    /// (Issue #697)。
+    dependencies: Option<&'v HashSet<String>>,
     /// パスごとの、開いたファイルと置く設定。この版の module のファイルとして開けなければ None。
     files: HashMap<String, Option<PlacedFile>>,
-    /// prelude の名前ごとの、型と trait の名前のまま使えるか。
+    /// prelude の名前ごとの、crate root で引いても prelude の候補だけか ([`Self::root_prelude`])。
     prelude: HashMap<String, bool>,
 }
 
 impl<'v, 'a> PrefixTypes<'v, 'a> {
-    fn new(version: &'v CrateVersion<'a>, externs: Option<&'v HashSet<String>>) -> Self {
+    fn new(
+        version: &'v CrateVersion<'a>,
+        externs: Option<&'v HashSet<String>>,
+        dependencies: Option<&'v HashSet<String>>,
+    ) -> Self {
         Self {
             version,
             externs,
+            dependencies,
             files: HashMap::new(),
             prelude: HashMap::new(),
         }
@@ -3077,21 +4062,7 @@ impl<'v, 'a> PrefixTypes<'v, 'a> {
     /// 消さない)。
     fn is_type(&mut self, path: &str, scope: &[String], prefix: &[String]) -> bool {
         let version = self.version;
-        let opened = self
-            .files
-            .entry(path.to_owned())
-            .or_insert_with(|| match version.open_file(path) {
-                Opened::File(file) => {
-                    let placements =
-                        Resolver::new(Some(version as &dyn CrateFiles), file.clone(), None, None)
-                            .placement_branches(&file)
-                            .unwrap_or_else(|| vec![Vec::new()]);
-                    Some(PlacedFile { file, placements })
-                }
-                Opened::Unparsed(_) | Opened::Unknown => None,
-            })
-            .clone();
-        let Some(PlacedFile { file, placements }) = opened else {
+        let Some(PlacedFile { file, placements }) = self.placed(path) else {
             return false;
         };
         let resolver = Resolver::new(Some(version as &dyn CrateFiles), file.clone(), None, None);
@@ -3115,6 +4086,75 @@ impl<'v, 'a> PrefixTypes<'v, 'a> {
             })
     }
 
+    /// ファイル `path` を、この版の module のファイルとして開いたものと置く設定 (開けなければ None)。
+    fn placed(&mut self, path: &str) -> Option<PlacedFile> {
+        let version = self.version;
+        self.files
+            .entry(path.to_owned())
+            .or_insert_with(|| match version.open_file(path) {
+                Opened::File(file) => {
+                    let placements =
+                        Resolver::new(Some(version as &dyn CrateFiles), file.clone(), None, None)
+                            .placement_branches(&file)
+                            .unwrap_or_else(|| vec![Vec::new()]);
+                    Some(PlacedFile { file, placements })
+                }
+                Opened::Unparsed(_) | Opened::Unknown => None,
+            })
+            .clone()
+    }
+
+    /// ファイル `path` の inline module の経路 `scope` で、経路 `prefix` が module (項目を置き換え得る属性の付かない
+    /// もの) にだけ解けるか (Issue #697)。module の後ろの名前は module の項目で、スコープの trait では解決しない。
+    /// crate の中の module のほか、std・core の crate と module ([`Self::std_module`]) も module とする。解けないか、
+    /// ほかの候補 (型・外の crate の経路・解けない glob など) があれば偽。ファイルを置くどの設定とも両立しない候補は
+    /// 数えない。
+    fn is_module(&mut self, path: &str, scope: &[String], prefix: &[String]) -> bool {
+        let version = self.version;
+        let Some(PlacedFile { file, placements }) = self.placed(path) else {
+            return false;
+        };
+        let resolver = Resolver::new(Some(version as &dyn CrateFiles), file.clone(), None, None);
+        if self.std_module(&resolver, &file, scope, prefix) {
+            return true;
+        }
+        let Some(candidates) = resolver.resolve_type_path(&file, scope, prefix) else {
+            return false;
+        };
+        let own: &[AvailabilityAttr] = &[];
+        let candidates = candidates_in_context(Some(own), &placements, candidates);
+        !candidates.is_empty()
+            && candidates.iter().all(|candidate| {
+                matches!(candidate.target, Target::Module(_)) && candidate.replaceable.is_empty()
+            })
+    }
+
+    /// ファイル `file` の inline module の経路 `scope` で、経路 `prefix` が std・core の crate (`std`) か、その安定した
+    /// module ([`STD_MODULES`]) を crate の名前から書いたもの (`std::mem`) か (Issue #697)。crate の名前が、その
+    /// スコープで prelude の候補だけに解け ([`prelude_only`]。同じ名前の束縛・glob・マクロが無く、extern prelude の
+    /// crate を指す)、crate root でも prelude の候補だけに解け (root の `extern crate … as std;` が extern prelude の
+    /// 名前を付け替えない)、manifest の依存の名前でもない (sysroot の crate のまま) ときだけ真。
+    fn std_module(
+        &mut self,
+        resolver: &Resolver<'_>,
+        file: &super::rust_dependencies::File,
+        scope: &[String],
+        prefix: &[String],
+    ) -> bool {
+        let (krate, module) = match prefix {
+            [krate] => (krate, None),
+            [krate, module] => (krate, Some(module)),
+            _ => return false,
+        };
+        matches!(krate.as_str(), "std" | "core")
+            && module.is_none_or(|module| STD_MODULES.contains(&module.as_str()))
+            && self
+                .dependencies
+                .is_some_and(|dependencies| !dependencies.contains(krate))
+            && prelude_only(resolver, file, scope, krate)
+            && self.root_prelude(krate)
+    }
+
     /// 束縛の候補 `candidate` が型か。項目は、置き換え得る属性の無い構造体・enum・union・trait
     /// ([`type_definition`])。型別名は、置き換え得る属性の無いもの。
     fn candidate_type(&mut self, candidate: &Candidate) -> bool {
@@ -3136,27 +4176,23 @@ impl<'v, 'a> PrefixTypes<'v, 'a> {
     /// (manifest の依存と、crate root の `extern crate … as name;`) は prelude の名前を隠すので、どちらにも無いと
     /// 確かめられるときだけ真。
     fn prelude_type(&mut self, name: &str) -> bool {
-        if !PRELUDE_TYPES.contains(&name)
-            || self.externs.is_none_or(|externs| externs.contains(name))
-        {
-            return false;
-        }
+        PRELUDE_TYPES.contains(&name)
+            && self.externs.is_some_and(|externs| !externs.contains(name))
+            && self.root_prelude(name)
+    }
+
+    /// crate root で名前 `name` を引いても prelude の候補だけか。そうなら、root に同じ名前の束縛 (`extern crate`・
+    /// `use`・宣言・glob・マクロ) は無い。root を開けなければ偽。
+    fn root_prelude(&mut self, name: &str) -> bool {
         if let Some(&known) = self.prelude.get(name) {
             return known;
         }
         let version = self.version;
-        // crate root で引いても prelude の候補だけなら、root に同じ名前の束縛 (`extern crate`・`use`・宣言・glob・
-        // マクロ) は無い。
         let known = match version.root() {
             Opened::File(root) => {
                 let resolver =
                     Resolver::new(Some(version as &dyn CrateFiles), root.clone(), None, None);
-                let prelude = Target::Identity(format!("prelude:{name}"));
-                resolver
-                    .resolve_type_path(&root, &[], &[name.to_owned()])
-                    .is_some_and(|candidates| {
-                        matches!(candidates.as_slice(), [candidate] if candidate.target == prelude)
-                    })
+                prelude_only(&resolver, &root, &[], name)
             }
             Opened::Unparsed(_) | Opened::Unknown => false,
         };
@@ -3165,19 +4201,40 @@ impl<'v, 'a> PrefixTypes<'v, 'a> {
     }
 }
 
+/// ファイル `file` の inline module の経路 `scope` で、名前 `name` (型の名前空間) が prelude の候補だけに解けるか
+/// (同じ名前の束縛・解けない glob・item 位置のマクロが無いか)。
+fn prelude_only(
+    resolver: &Resolver<'_>,
+    file: &super::rust_dependencies::File,
+    scope: &[String],
+    name: &str,
+) -> bool {
+    let prelude = Target::Identity(format!("prelude:{name}"));
+    resolver
+        .resolve_type_path(file, scope, &[name.to_owned()])
+        .is_some_and(|candidates| {
+            matches!(candidates.as_slice(), [candidate] if candidate.target == prelude)
+        })
+}
+
 /// 前の部分を後から解く修飾パス `P::X` ([`Qualified`]) を、package の旧新の版の crate で解いて名前にする
 /// (Issue #696)。`P` が型 ([`PrefixTypes::is_type`]) とファイルを読んだ全ての版で確かめられれば `X` を関連項目の
 /// 名前 ([`member_name`]) に、ほか (module・外の crate・解けない・版の crate を開けない) は名前 (`X`) にする。
-/// 旧新のどちらかの版で型と言えない `P` の後ろの名前は、自由な項目も指し得る。`library` は旧新の lib crate (開け
-/// なければ None)、`externs` は extern prelude に入り得る crate の名前 (manifest を読めなければ None)。
+/// 旧新のどちらかの版で型と言えない `P` の後ろの名前は、自由な項目も指し得る。`P` が module
+/// ([`PrefixTypes::is_module`]) と全ての版で確かめられなければ、`X` はスコープの trait の関連項目にも解決し得るので、
+/// 宣言を置いた module のメソッドの解決の印 ([`Declaration::method_markers`]) も参照に足す (Issue #697)。`library` は
+/// 旧新の lib crate (開けなければ None)、`externs` は extern prelude に入り得る crate の名前、`dependencies` は
+/// manifest の依存の名前 (どちらも manifest を読めなければ None)。
 fn resolve_qualified(
     old: &mut Snapshot,
     new: &mut Snapshot,
     library: Option<&LibraryVersions<'_>>,
     externs: Option<&HashSet<String>>,
+    dependencies: Option<&HashSet<String>>,
 ) {
-    // (ファイル, inline module の経路, 前の部分) ごとの、型に解けるか。
-    let mut types: HashMap<(String, Vec<String>, Vec<String>), bool> = HashMap::new();
+    // (ファイル, inline module の経路, 前の部分) ごとの、型に解けるかと module に解けるか (Issue #697)。
+    type PrefixPlace = (String, Vec<String>, Vec<String>);
+    let mut types: HashMap<PrefixPlace, (bool, bool)> = HashMap::new();
     for snapshot in [&*old, &*new] {
         for ((path, ..), declarations) in &snapshot.declarations {
             for declaration in declarations {
@@ -3197,56 +4254,341 @@ fn resolve_qualified(
                             qualified.scope.clone(),
                             qualified.prefix.clone(),
                         ))
-                        .or_insert(false);
+                        .or_insert((false, false));
                 }
             }
         }
     }
     if let Some(library) = library {
         let mut versions = [
-            (PrefixTypes::new(&library.old, externs), &old.added),
-            (PrefixTypes::new(&library.new, externs), &new.added),
+            (
+                PrefixTypes::new(&library.old, externs, dependencies),
+                &old.added,
+            ),
+            (
+                PrefixTypes::new(&library.new, externs, dependencies),
+                &new.added,
+            ),
         ];
-        for ((path, scope, prefix), typed) in &mut types {
+        for ((path, scope, prefix), (typed, module)) in &mut types {
             let mut read = false;
             let mut all = true;
+            let mut modules = true;
             for (version, added) in &mut versions {
                 if added.contains(path) {
                     read = true;
                     all = all && version.is_type(path, scope, prefix);
+                    modules = modules && version.is_module(path, scope, prefix);
                 }
             }
             *typed = read && all;
+            *module = read && modules;
         }
     }
-    let resolved = |path: &str, qualified: &Qualified| {
-        let place = (
-            path.to_owned(),
-            qualified.scope.clone(),
-            qualified.prefix.clone(),
-        );
-        if types.get(&place).copied().unwrap_or(false) {
-            member_name(&qualified.name)
-        } else {
-            qualified.name.clone()
+    // 型に解けた後ろの名前は関連項目の名前にする。module と確かめられない前の部分の後ろの名前は、スコープの trait の
+    // 関連項目にも解決し得るので、置いた module のメソッドの解決の印も同じ参照に足す (Issue #697)。
+    let resolve = |path: &str,
+                   qualified: BTreeSet<Qualified>,
+                   markers: &BTreeSet<String>,
+                   references: &mut BTreeSet<String>| {
+        for qualified in qualified {
+            let place = (
+                path.to_owned(),
+                qualified.scope.clone(),
+                qualified.prefix.clone(),
+            );
+            let (typed, module) = types.get(&place).copied().unwrap_or((false, false));
+            if !module {
+                references.extend(markers.iter().cloned());
+            }
+            if typed {
+                references.insert(member_name(&qualified.name));
+            } else {
+                references.insert(qualified.name);
+            }
         }
     };
     for snapshot in [old, new] {
         for ((path, ..), declarations) in &mut snapshot.declarations {
             for declaration in declarations {
-                for qualified in std::mem::take(&mut declaration.qualified) {
-                    declaration.references.insert(resolved(path, &qualified));
-                }
-                for qualified in std::mem::take(&mut declaration.body_qualified) {
-                    declaration
-                        .body_references
-                        .insert(resolved(path, &qualified));
-                }
+                let markers = &declaration.method_markers;
+                resolve(
+                    path,
+                    std::mem::take(&mut declaration.qualified),
+                    markers,
+                    &mut declaration.references,
+                );
+                resolve(
+                    path,
+                    std::mem::take(&mut declaration.body_qualified),
+                    markers,
+                    &mut declaration.body_references,
+                );
                 if let Some(public) = &mut declaration.public {
-                    for qualified in std::mem::take(&mut public.qualified) {
-                        public.references.insert(resolved(path, &qualified));
+                    resolve(
+                        path,
+                        std::mem::take(&mut public.qualified),
+                        markers,
+                        &mut public.references,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// use 宣言の束縛を、それぞれの版の crate で解いて決める (Issue #697)。束縛名ごとに、型の名前空間で trait を取り込み
+/// 得るか ([`Imports::traits`]。[`may_be_trait`]) を決める。解けない束縛名は trait を取り込み得るとする。経路の先頭の
+/// 名前が外の crate だけに解け ([`outside_crate`])、extern prelude に入り得る crate の名前 (`externs`) でもある束縛は、
+/// 経路 ([`Declaration::routes`]) を先頭の名前だけにする (crate の名前の変化は外の crate の中の名前を変えない。版ごとに
+/// 解くので、片方の版で先頭の名前が crate の中を指せば、その版の宣言は経路の全ての名前で届く。`extern crate self as
+/// name;` の `name` は resolver では外の crate に見えるが、依存の名前でないので経路を残す)。glob を含む use 宣言は、
+/// 取り込む module のメソッドの解決の印と束縛の印を参照する (取り込む module の変化を、置いた module のメソッドの解決に
+/// 伝える)。外の crate への glob と enum の glob は参照しない (外の crate は差分で変わらず、enum の変化は名前で届く)。
+/// 先の分からない glob は、置き場の分からない宣言の印を参照する。置いた module が 1 つに決まり、版の crate で
+/// そのファイルを同じ module として開け、package `package` の lib target の edition が 2018 以降と決まる版でだけ
+/// 解く (resolver は use の経路を 2018 以降の読み方で解く。2015 の経路は crate root から読む)。解かない版は、全ての
+/// 束縛名を trait を取り込み得るとし、経路の全ての名前で届け、glob は置き場の分からない宣言の印を参照する。
+/// `library` は旧新の lib crate (開けなければ None)、`externs` は extern prelude に入り得る crate の名前 (manifest を
+/// 読めなければ None で、経路を縮めない)。
+fn classify_imports(
+    old: &mut Snapshot,
+    new: &mut Snapshot,
+    library: Option<&LibraryVersions<'_>>,
+    package: &str,
+    externs: Option<&HashSet<String>>,
+) {
+    for (snapshot, version) in [
+        (old, library.map(|library| &library.old)),
+        (new, library.map(|library| &library.new)),
+    ] {
+        // resolver は use の経路を 2018 以降の読み方で解くので、edition が 2018 以降と決まる版でだけ解く。
+        let version = version.filter(|version| {
+            version.edition(package) == Some(crate::engine::rust_edition::RustEdition::E2018OrLater)
+        });
+        // ファイルごとの、版の crate で開いたファイルとそこから解く resolver と、ファイルを置く設定 (たどれなければ
+        // 条件の無い枝 1 つ)。use 宣言ごとに作り直さない。
+        type FileResolver<'v> = (super::rust_dependencies::File, Resolver<'v>);
+        let mut files: HashMap<String, Option<FileResolver<'_>>> = HashMap::new();
+        let mut placements: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+        // `::` で始まる経路の先頭の名前を引く crate root (crate root の crate の中の束縛に解ける名前は縮めない)。
+        let root = version.and_then(|version| match version.root() {
+            Opened::File(root) => Some((
+                Resolver::new(Some(version as &dyn CrateFiles), root.clone(), None, None),
+                root,
+            )),
+            Opened::Unparsed(_) | Opened::Unknown => None,
+        });
+        // crate root が、derive の補助の属性の名前をほかの属性マクロに当て得ないか (束縛の先の構造体に付いた補助の
+        // 属性を、項目を置き換えないものと決める)。
+        let helpers = root
+            .as_ref()
+            .is_some_and(|(_, root)| root.keeps_attribute_names());
+        for ((path, ..), declarations) in &mut snapshot.declarations {
+            for declaration in declarations {
+                let Some(imports) = &mut declaration.imports else {
+                    continue;
+                };
+                let opened = match version {
+                    Some(version) => files
+                        .entry(path.clone())
+                        .or_insert_with(|| match version.open_file(path) {
+                            Opened::File(file) => Some((
+                                file.clone(),
+                                Resolver::new(Some(version as &dyn CrateFiles), file, None, None),
+                            )),
+                            Opened::Unparsed(_) | Opened::Unknown => None,
+                        })
+                        .as_ref(),
+                    None => None,
+                };
+                // 置いた module と、版の crate で開いたファイルの module が同じときだけ解く。
+                let opened = opened.filter(|(file, _)| {
+                    imports.module.as_ref().is_some_and(|module| {
+                        file.file_module().is_some_and(|file_module| {
+                            file_module.iter().chain(&imports.scope).eq(module.iter())
+                        })
+                    })
+                });
+                if let (Some((file, resolver)), Some(bindings)) = (opened, &imports.bindings) {
+                    let placements: &[Vec<String>] =
+                        placements.entry(path.clone()).or_insert_with(|| {
+                            resolver
+                                .placement_branches(file)
+                                .unwrap_or_else(|| vec![Vec::new()])
+                        });
+                    // 束縛が trait を取り込み得るか、同じスコープの glob が同じ名前の trait を持ち込み得る束縛名。名前の
+                    // 束縛は同じ名前の glob の束縛を隠し、rustc は勝った束縛からスコープの trait を集めるので、名前の
+                    // 束縛の追加・削除は、glob の trait をメソッドの解決から外し、戻す (束縛自身は trait でなくても)。
+                    let trait_like = |candidates: Option<Vec<Candidate>>| {
+                        candidates
+                            .is_none_or(|candidates| may_be_trait(candidates, placements, helpers))
+                    };
+                    let traits = bindings
+                        .iter()
+                        .filter_map(|binding| binding.name.as_ref())
+                        .filter(|name| {
+                            trait_like(resolver.resolve_type_binding(file, &imports.scope, name))
+                                || trait_like(resolver.resolve_type_glob_name(
+                                    file,
+                                    &imports.scope,
+                                    name,
+                                ))
+                        })
+                        .cloned()
+                        .collect();
+                    imports.traits = Some(traits);
+                    // 外の crate から始まる経路 (`std::fmt::Write`・`::serde::Serialize`) の束縛は、crate の変化で
+                    // 先頭の名前のほかの経路の名前が変わっても変わらない (外の crate の中の名前を引く)。経路は先頭の
+                    // 名前だけにする。
+                    if let Some(routes) = &mut declaration.routes {
+                        let mut rebuilt: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                        for binding in bindings {
+                            let outside = binding.route.first().is_some_and(|first| {
+                                // extern prelude に入り得る crate の名前でなければ、外の crate と決めない。
+                                if !externs.is_some_and(|externs| externs.contains(first)) {
+                                    return false;
+                                }
+                                let first = std::slice::from_ref(first);
+                                match binding.origin {
+                                    UsePathOrigin::Anchored => false,
+                                    UsePathOrigin::Bare => outside_crate(
+                                        resolver.resolve_type_path(file, &imports.scope, first),
+                                    ),
+                                    UsePathOrigin::Global => {
+                                        root.as_ref().is_some_and(|(resolver, root)| {
+                                            outside_crate(resolver.resolve_type_path(
+                                                root,
+                                                &[],
+                                                first,
+                                            ))
+                                        })
+                                    }
+                                }
+                            });
+                            let route = if outside {
+                                &binding.route[..1]
+                            } else {
+                                &binding.route[..]
+                            };
+                            for segment in route {
+                                rebuilt
+                                    .entry(segment.clone())
+                                    .or_default()
+                                    .extend(binding.bound.iter().cloned());
+                            }
+                        }
+                        *routes = rebuilt;
                     }
                 }
+                if !imports.globs {
+                    continue;
+                }
+                // 宣言の glob ごとに、その先だけを引く (スコープの glob をまとめて引くと、glob の多いスコープで宣言の
+                // 数との積になる)。束縛を展開できない宣言は、スコープの glob の先をまとめて引く。
+                let mut references = BTreeSet::new();
+                match (opened, &imports.bindings) {
+                    (Some((file, resolver)), Some(bindings)) => {
+                        for binding in bindings.iter().filter(|binding| binding.name.is_none()) {
+                            let targets = resolver.glob_targets_of(
+                                file,
+                                &imports.scope,
+                                &binding.route,
+                                binding.origin,
+                            );
+                            glob_target_markers(targets.as_deref(), &mut references);
+                        }
+                    }
+                    (Some((file, resolver)), None) => {
+                        let targets = resolver.glob_targets(file, &imports.scope);
+                        glob_target_markers(targets.as_deref(), &mut references);
+                    }
+                    (None, _) => glob_target_markers(None, &mut references),
+                }
+                declaration.references.extend(references);
+            }
+        }
+    }
+}
+
+/// glob の先 `targets` の、メソッドの解決の印と束縛の印を `references` に足す (Issue #697)。先の module ごとの印に
+/// し、外の crate・`::` の経路・項目 (enum) の先は足さない (外の crate は差分で変わらず、enum の変化は名前で届く)。
+/// 先が分からなければ (None・ファイルの module の分からない先・ほかの識別)、置き場の分からない宣言の印を足す。
+fn glob_target_markers(targets: Option<&[Target]>, references: &mut BTreeSet<String>) {
+    let unknown = |references: &mut BTreeSet<String>| {
+        references.insert(ANY_METHODS_SCOPE.to_owned());
+        references.insert(ANY_EXPORTS_SCOPE.to_owned());
+    };
+    let Some(targets) = targets else {
+        unknown(references);
+        return;
+    };
+    for target in targets {
+        match target {
+            Target::Module(module) => match module.file.file_module() {
+                Some(file_module) => {
+                    let mut path = file_module.to_vec();
+                    path.extend(module.scope.iter().cloned());
+                    let key = module_key(&path).to_hex();
+                    references.insert(format!("{METHODS_SCOPE}{key}"));
+                    references.insert(format!("{EXPORTS_SCOPE}{key}"));
+                }
+                None => unknown(references),
+            },
+            Target::Identity(identity)
+                if ["extern:", "global:", "item:"]
+                    .iter()
+                    .any(|prefix| identity.starts_with(prefix)) => {}
+            Target::Identity(_) => unknown(references),
+        }
+    }
+}
+
+/// 旧新のどちらかの版で、置いた module に展開を確かめ切れない構成がある use 宣言に印を付ける (Issue #697)。展開が
+/// module の束縛を名前で書かずに使い得るので、その module の use 宣言の変化を束縛ごとに比べず、取り込みの印で
+/// module の全ての宣言に伝える。確かめ切れないのは、展開を確かめられない構成 ([`Expansions::unknown`]) があるか、
+/// std の derive とマクロの名前を crate が別のマクロに当て得る (同じ名前の `macro_rules!`、std の外からの同じ名前の
+/// 取り込み、crate の外への glob、std の外の `#[macro_use] extern crate`) module と、module か祖先に属性マクロが
+/// 付くか、ファイルを文字列のパスで読み得る ([`Snapshot::confines`]) module。
+fn mark_unseen(old: &mut Snapshot, new: &mut Snapshot) {
+    let mut unseen: BTreeSet<String> = BTreeSet::new();
+    for snapshot in [&*old, &*new] {
+        for (marker, expansions) in &snapshot.expansions {
+            let shadowed = !expansions.known.is_empty()
+                && (snapshot.sources.foreign_macros()
+                    || expansions
+                        .known
+                        .iter()
+                        .any(|name| snapshot.sources.macro_name(name)));
+            if expansions.unknown || shadowed {
+                unseen.insert(marker.clone());
+            }
+        }
+    }
+    // 置いた module の範囲を確かめ切れない (ファイル, module)。
+    let mut unconfined: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
+    for snapshot in [&*old, &*new] {
+        for ((path, ..), declarations) in &snapshot.declarations {
+            for imports in declarations.iter().filter_map(|d| d.imports.as_ref()) {
+                if let Some(module) = &imports.module
+                    && !(old.confines(path, module) && new.confines(path, module))
+                {
+                    unconfined.insert((path.clone(), module.clone()));
+                }
+            }
+        }
+    }
+    for snapshot in [old, new] {
+        for ((path, ..), declarations) in &mut snapshot.declarations {
+            for declaration in declarations {
+                let Some(imports) = &mut declaration.imports else {
+                    continue;
+                };
+                imports.unseen = imports.markers.iter().any(|marker| unseen.contains(marker))
+                    || imports
+                        .module
+                        .as_ref()
+                        .is_some_and(|module| unconfined.contains(&(path.clone(), module.clone())));
             }
         }
     }
@@ -3440,16 +4782,22 @@ pub(super) fn record(
             }
         }
         // 前の部分を後から解く修飾パスは、比べるファイルを全てそろえてから旧新の版の crate で解く (Issue #696)。
-        let externs = library.and_then(|_| {
-            super::rust_dependencies::crates::extern_prelude_names(
+        let dependencies = library.and_then(|_| {
+            super::rust_dependencies::crates::manifest_dependency_names(
                 inputs.dir,
                 package,
                 inputs.base_blobs,
             )
         });
-        resolve_qualified(old, new, library, externs.as_ref());
+        let externs = dependencies
+            .as_ref()
+            .map(super::rust_dependencies::crates::possible_extern_prelude);
+        resolve_qualified(old, new, library, externs.as_ref(), dependencies.as_ref());
+        // use 宣言の束縛は、比べるファイルを全てそろえてから旧新の版の crate で解く (Issue #697)。
+        classify_imports(old, new, library, package, externs.as_ref());
         clap_help::compare(old, new, library, inputs, package);
         confine(old, new, library);
+        mark_unseen(old, new);
     }
     for (old, new) in snapshots.values() {
         let dependents = dependents(old, new);
@@ -3687,12 +5035,9 @@ pub fn forwarded() -> impl Iterator<Item = u8> { make() }
             routed_reported(&[], &[("src/lib.rs", &root)]),
             ["forwarded", "other"]
         );
-        // 文面の変わった use 宣言は、今までどおり取り込みの印と全ての束縛名を変化に入れる
+        // 文面の変わった use 宣言は束縛ごとに比べ、同じものを取り込む束縛は変化にしない (Issue #697)
         let lists = ROUTED_LISTS.replace("use crate::b::Token;", "use crate::b::{Token};");
-        assert_eq!(
-            routed_reported(&[], &[("src/lists.rs", &lists)]),
-            ["forwarded", "independent", "sized", "other"]
-        );
+        assert!(routed_reported(&[], &[("src/lists.rs", &lists)]).is_empty());
         // `_` の trait import を含む use 宣言は、束縛の経路を狭めない (メソッドの解決を変え得る)
         let marked = format!("{ROUTED_A}pub trait Marker {{}}\n");
         let lists = ROUTED_LISTS.replace(
@@ -5828,6 +7173,16 @@ pub fn wide() -> impl Copy {
         let api = changes(&[("src/lib.rs", before)], &[("src/lib.rs", &after)]);
         assert!(modified(&api, "produce"), "{api:?}");
         assert!(!modified(&api, "unrelated"), "{api:?}");
+        // ファイルの module (`mod m;`) の宣言も、中の module の取り込みの印を参照する (Issue #697 の批評 B6)
+        let root = "macro_rules! install {\n    () => {\n        pub fn made() -> impl Copy {\n            Hidden::default()\n        }\n    };\n}\npub mod a {\n    pub type Hidden = ();\n}\npub mod b {\n    pub type Hidden = core::marker::PhantomData<std::rc::Rc<()>>;\n}\nmod m;\npub fn produce() -> impl Copy {\n    m::made()\n}\npub fn unrelated() -> impl Copy {\n    0u8\n}\n";
+        let module = "use crate::a::Hidden;\ninstall!();\n";
+        let changed = module.replace("use crate::a::", "use crate::b::");
+        let api = changes(
+            &[("src/lib.rs", root), ("src/m.rs", module)],
+            &[("src/m.rs", &changed)],
+        );
+        assert!(modified(&api, "produce"), "{api:?}");
+        assert!(!modified(&api, "unrelated"), "{api:?}");
     }
 
     /// extern ブロックの中の static は宣言として持ち、型の変化を参照する関数へ伝える (Issue #381 の
@@ -6192,6 +7547,1223 @@ pub fn wide() -> impl Copy {
             let after = before.replace("type Item = u8;", "type Item = std::rc::Rc<u8>;");
             let api = changes(&[("src/lib.rs", &before)], &[("src/lib.rs", &after)]);
             assert!(modified(&api, "items"), "{bound}: {api:?}");
+        }
+    }
+
+    /// Issue #697 の再現の crate。`a` は `b` の定数 `LIMIT` を取り込み、`items` は `a::keep` を呼ぶ。
+    const IMPORT_ROOT: &str = "pub mod a;\npub mod b;\n\npub fn items(v: &[u8]) -> impl Iterator<Item = u8> + '_ {\n    v.iter().copied().filter(|&x| a::keep(x))\n}\n";
+    const IMPORT_A: &str =
+        "use crate::b::LIMIT;\n\npub fn keep(x: u8) -> bool {\n    x < LIMIT\n}\n";
+    const IMPORT_B: &str = "pub const LIMIT: u8 = 10;\npub const OTHER: u8 = 3;\n";
+    const IMPORT: [(&str, &str); 3] = [
+        ("src/lib.rs", IMPORT_ROOT),
+        ("src/a.rs", IMPORT_A),
+        ("src/b.rs", IMPORT_B),
+    ];
+
+    /// `base` の crate を `overrides` で差し替えてコミットし、`edits` を加えたとき、`names` のうち modified に
+    /// 出たもの。
+    fn import_reported<'a>(
+        base: &[(&'a str, &'a str)],
+        overrides: &[(&'a str, &'a str)],
+        edits: &[(&str, &str)],
+        names: &[&'static str],
+    ) -> Vec<&'static str> {
+        let mut files: BTreeMap<&str, &str> = base.iter().copied().collect();
+        files.extend(overrides.iter().copied());
+        let files: Vec<_> = files.into_iter().collect();
+        let api = changes(&files, edits);
+        names
+            .iter()
+            .copied()
+            .filter(|name| modified(&api, name))
+            .collect()
+    }
+
+    /// Issue #697: 文面の変わった use 宣言は束縛ごとに比べる。同じものを取り込む束縛 (`LIMIT`) は変化にせず、足した
+    /// 束縛 (`OTHER`) の名前だけを変化に入れるので、`a` のほかの宣言を経る `items` に届かない。
+    #[test]
+    fn opaque_returns_compare_changed_imports_per_binding() {
+        // Issue の再現
+        let a = "use crate::b::{LIMIT, OTHER};\n\npub fn keep(x: u8) -> bool {\n    x < LIMIT\n}\n\npub fn other() -> u8 {\n    OTHER\n}\n";
+        assert!(import_reported(&IMPORT, &[], &[("src/a.rs", a)], &["items"]).is_empty());
+        // 書き方を変えた・組み込みの属性を付けた束縛も、同じものを取り込むので変化にしない
+        for a in [
+            IMPORT_A.replace("use crate::b::LIMIT;", "use crate::b::{LIMIT};"),
+            IMPORT_A.replace(
+                "use crate::b::LIMIT;",
+                "#[allow(unused_imports)]\nuse crate::b::LIMIT;",
+            ),
+        ] {
+            let reported = import_reported(&IMPORT, &[], &[("src/a.rs", &a)], &["items"]);
+            assert!(reported.is_empty(), "{a}");
+        }
+        // 宣言の間を移った束縛も変化にしない
+        let split = IMPORT_A.replace(
+            "use crate::b::LIMIT;",
+            "use crate::b::LIMIT;\nuse crate::b::OTHER;",
+        );
+        let joined = IMPORT_A.replace("use crate::b::LIMIT;", "use crate::b::{LIMIT, OTHER};");
+        let reported = import_reported(
+            &IMPORT,
+            &[("src/a.rs", &split)],
+            &[("src/a.rs", &joined)],
+            &["items"],
+        );
+        assert!(reported.is_empty());
+        // std の derive (展開が束縛を名前で書かずに使わない) がある module も束縛ごとに比べる
+        let derived = format!("{IMPORT_A}\n#[derive(Clone, Debug)]\npub struct Pair;\n");
+        let joined = derived.replace("use crate::b::LIMIT;", "use crate::b::{LIMIT, OTHER};");
+        let reported = import_reported(
+            &IMPORT,
+            &[("src/a.rs", &derived)],
+            &[("src/a.rs", &joined)],
+            &["items"],
+        );
+        assert!(reported.is_empty());
+        // 対照: 経路の変わった束縛 (`LIMIT` を別の定数にする) と、有る条件の変わった束縛 (`#[cfg]` を付けた) は、
+        // その名前を参照する宣言 (`limit`) に届く
+        let a = format!("{IMPORT_A}\npub fn limit() -> impl Copy {{\n    LIMIT\n}}\n");
+        for to in [
+            "use crate::b::OTHER as LIMIT;",
+            "#[cfg(feature = \"wide\")]\nuse crate::b::LIMIT;",
+        ] {
+            let edited = a.replace("use crate::b::LIMIT;", to);
+            let reported = import_reported(
+                &IMPORT,
+                &[("src/a.rs", &a)],
+                &[("src/a.rs", &edited)],
+                &["items", "limit"],
+            );
+            assert_eq!(reported, ["limit"], "{to}");
+        }
+        // 対照: `self` の取り込み (型の名前空間だけ) に変えた束縛は、値の名前空間の同じ名前の関数を参照する宣言に届く
+        let b = format!("{IMPORT_B}pub mod helper {{}}\n\npub fn helper() -> u8 {{\n    1\n}}\n");
+        let a = format!(
+            "use crate::b::helper;\n{IMPORT_A}\npub fn helped() -> impl Copy {{\n    helper()\n}}\n"
+        );
+        let narrowed = a.replace("use crate::b::helper;", "use crate::b::helper::{self};");
+        let reported = import_reported(
+            &IMPORT,
+            &[("src/a.rs", &a), ("src/b.rs", &b)],
+            &[("src/a.rs", &narrowed)],
+            &["items", "helped"],
+        );
+        assert_eq!(reported, ["helped"]);
+        // 対照: 置いた module が 1 つに決まらないファイル (`#[path]` で 2 度使う) の use 宣言は、束縛ごとに比べない
+        let root = IMPORT_ROOT.replace(
+            "pub mod a;\n",
+            "pub mod a;\n#[path = \"a.rs\"]\npub mod again;\n",
+        );
+        let joined = IMPORT_A.replace("use crate::b::LIMIT;", "use crate::b::{LIMIT, OTHER};");
+        let reported = import_reported(
+            &IMPORT,
+            &[("src/lib.rs", &root)],
+            &[("src/a.rs", &joined)],
+            &["items"],
+        );
+        assert_eq!(reported, ["items"]);
+        // 対照: 展開の見えない属性の付いた use 宣言は束縛ごとに比べず、今までどおり module の全ての宣言に伝える
+        let attributed = IMPORT_A.replace(
+            "use crate::b::LIMIT;",
+            "#[visible::trace]\nuse crate::b::LIMIT;",
+        );
+        let reported = import_reported(&IMPORT, &[], &[("src/a.rs", &attributed)], &["items"]);
+        assert_eq!(reported, ["items"]);
+    }
+
+    /// メソッドを呼ぶ不透明な戻り値の関数 (`doubled`) と、書いた trait の関連項目だけを呼ぶ関数 (`named`) と、
+    /// どちらも呼ばない関数を経る `items` を持つ crate (Issue #697)。
+    const METHOD_IMPORT_ROOT: &str = "pub mod a;\npub mod b;\npub mod ext;\n\npub fn items(v: &[u8]) -> impl Iterator<Item = u8> + '_ {\n    v.iter().copied().filter(|&x| a::keep(x))\n}\n";
+    const METHOD_IMPORT_A: &str = "use crate::b::LIMIT;\nuse crate::ext::Ext;\n\npub fn keep(x: u8) -> bool {\n    x < LIMIT\n}\n\npub fn doubled(v: &[u8]) -> impl Iterator<Item = u8> + '_ {\n    v.iter().map(|&x| x.twice())\n}\n\npub fn named() -> impl Sized {\n    <u8 as Ext>::twice(1)\n}\n";
+    const METHOD_IMPORT_B: &str = "pub const LIMIT: u8 = 10;\npub const OTHER: u8 = 3;\npub struct Plain;\npub fn helper() {}\npub type Alias = u8;\n";
+    const METHOD_IMPORT_EXT: &str = "pub trait Ext {\n    fn twice(self) -> u8;\n}\n\nimpl Ext for u8 {\n    fn twice(self) -> u8 {\n        self * 2\n    }\n}\n";
+    const METHOD_IMPORT: [(&str, &str); 4] = [
+        ("src/lib.rs", METHOD_IMPORT_ROOT),
+        ("src/a.rs", METHOD_IMPORT_A),
+        ("src/b.rs", METHOD_IMPORT_B),
+        ("src/ext.rs", METHOD_IMPORT_EXT),
+    ];
+    const METHOD_IMPORT_OPAQUE: [&str; 3] = ["items", "doubled", "named"];
+
+    /// [`METHOD_IMPORT`] の crate (`overrides` で差し替える) の、`src/a.rs` の最初の use 宣言を `to` に書き換えた
+    /// とき、[`METHOD_IMPORT_OPAQUE`] のうち modified に出たもの。
+    fn method_import_reported(overrides: &[(&'static str, &str)], to: &str) -> Vec<&'static str> {
+        let a = overrides
+            .iter()
+            .find(|(path, _)| *path == "src/a.rs")
+            .map_or(METHOD_IMPORT_A, |(_, source)| source);
+        let edited = a.replacen("use crate::b::LIMIT;", to, 1);
+        assert_ne!(edited, a);
+        import_reported(
+            &METHOD_IMPORT,
+            overrides,
+            &[("src/a.rs", &edited)],
+            &METHOD_IMPORT_OPAQUE,
+        )
+    }
+
+    /// Issue #697: trait を取り込み得る束縛 (crate の外の項目・解けない経路) の変化は、置いた module のメソッドの
+    /// 解決の印で、メソッドを呼ぶ宣言 (`doubled`) に届く。trait でないと確かめた束縛 (定数・構造体・関数・module・
+    /// 型別名) の変化は届かない。書いた trait の関連項目 (`<u8 as Ext>::twice`) はスコープの trait で解決しないので、
+    /// 印を参照しない。`_` の取り込みと glob は、今までどおり module の全ての宣言に伝える (`_` は束縛を展開できない。
+    /// glob は module の範囲の印)。
+    #[test]
+    fn opaque_returns_follow_import_changes_that_may_bring_traits() {
+        for to in [
+            "use crate::b::{LIMIT, OTHER};",
+            "use crate::b::{LIMIT, Plain};",
+            "use crate::b::{LIMIT, helper};",
+            "use crate::b::{self, LIMIT};",
+            "use crate::b::{LIMIT, Alias};",
+        ] {
+            assert!(method_import_reported(&[], to).is_empty(), "{to}");
+        }
+        for to in [
+            "use crate::b::LIMIT;\nuse std::fmt::Write;",
+            "use crate::b::LIMIT;\nuse serde::Serialize;",
+            "use crate::b::LIMIT;\nuse crate::missing::Thing;",
+        ] {
+            assert_eq!(method_import_reported(&[], to), ["doubled"], "{to}");
+        }
+        // 解けない束縛 (cfg の枝ごとの候補が多すぎて resolver が解くのをやめる名前): 全て構造体でも、解けなければ
+        // trait を取り込み得るとする
+        let many: String = (0..65)
+            .map(|index| format!("#[cfg(feature = \"f{index}\")]\npub struct Many;\n"))
+            .collect();
+        let b = format!("{METHOD_IMPORT_B}{many}");
+        assert_eq!(
+            method_import_reported(&[("src/b.rs", &b)], "use crate::b::{LIMIT, Many};"),
+            ["doubled"]
+        );
+        for to in [
+            "use crate::b::LIMIT;\nuse crate::b::Plain as _;",
+            "use crate::b::*;",
+        ] {
+            assert_eq!(
+                method_import_reported(&[], to),
+                METHOD_IMPORT_OPAQUE,
+                "{to}"
+            );
+        }
+        // 前の部分を版の crate で解く修飾パスは、module と確かめた前の部分 (`tools`) の後ろの名前なら印を参照せず、型の
+        // 前の部分 (`u8`) の後ろの名前なら印を参照する。std のマクロの呼び出し (`write!` は `write_fmt` を呼ぶ) も印を
+        // 参照する
+        let a = format!(
+            "{METHOD_IMPORT_A}\nuse crate::b as tools;\n\npub fn moduled() -> impl Sized {{\n    tools::helper()\n}}\n\npub fn typed() -> impl Sized {{\n    u8::twice(1)\n}}\n\npub fn written(text: &mut String) -> impl Sized {{\n    write!(text, \"x\")\n}}\n"
+        );
+        let edited = a.replacen(
+            "use crate::b::LIMIT;",
+            "use crate::b::LIMIT;\nuse std::fmt::Write;",
+            1,
+        );
+        let reported = import_reported(
+            &METHOD_IMPORT,
+            &[("src/a.rs", &a)],
+            &[("src/a.rs", &edited)],
+            &["doubled", "moduled", "typed", "written"],
+        );
+        assert_eq!(reported, ["doubled", "typed", "written"]);
+    }
+
+    /// Issue #697: std・core の安定した module を crate の名前から書いた前の部分 (`std::mem`・`core::future`) の後ろの
+    /// 名前は module の項目で、スコープの trait では解決しないので、メソッドの解決の印を参照しない。型の前の部分
+    /// (`std::rc::Rc`)、std・core でない crate の module (`tokio::task`)、一覧に無い unstable の module
+    /// (`std::random`) の後ろの名前と、`std` が sysroot の crate と確かめられないとき (manifest の依存に `std` の名前を
+    /// 付けた・crate root の `extern crate … as std;`・スコープの解けない glob が持ち込み得る) は印を参照する。
+    #[test]
+    fn opaque_returns_keep_std_module_paths_out_of_method_markers() {
+        /// `files` で差し替えた [`METHOD_IMPORT`] の crate で、`src/a.rs` に trait を取り込み得る束縛を足したとき、
+        /// modified に出た関数。
+        fn reported(files: &[(&str, &str)]) -> Vec<&'static str> {
+            let a = files
+                .iter()
+                .find(|(path, _)| *path == "src/a.rs")
+                .map(|&(_, source)| source)
+                .expect("src/a.rs");
+            let edited = a.replacen(
+                "use crate::b::LIMIT;",
+                "use crate::b::LIMIT;\nuse std::fmt::Write;",
+                1,
+            );
+            assert_ne!(edited, a);
+            import_reported(
+                &METHOD_IMPORT,
+                files,
+                &[("src/a.rs", &edited)],
+                &["doubled", "taken", "ready", "shared", "spawned", "drawn"],
+            )
+        }
+        let a = format!(
+            "{METHOD_IMPORT_A}\npub fn taken(v: &mut u8) -> impl Sized {{\n    std::mem::take(v)\n}}\n\npub fn ready() -> impl Sized {{\n    core::future::ready(0)\n}}\n\npub fn shared() -> impl Sized {{\n    std::rc::Rc::new(1)\n}}\n\npub fn spawned() -> impl Sized {{\n    tokio::task::yield_now()\n}}\n\npub fn drawn() -> impl Sized {{\n    std::random::random::<u8>()\n}}\n"
+        );
+        assert_eq!(
+            reported(&[("src/a.rs", &a)]),
+            ["doubled", "shared", "spawned", "drawn"]
+        );
+        // manifest の依存に `std` の名前を付けた crate では、`std::mem` は別の crate の項目
+        let cargo =
+            format!("{CARGO}[dependencies]\nstd = {{ package = \"watch\", version = \"1\" }}\n");
+        assert_eq!(
+            reported(&[("src/a.rs", &a), ("Cargo.toml", &cargo)]),
+            ["doubled", "taken", "shared", "spawned", "drawn"]
+        );
+        // crate root の `extern crate … as std;` も extern prelude の `std` を付け替える (`core` はそのまま)
+        let root = format!("#![no_std]\nextern crate watch as std;\n{METHOD_IMPORT_ROOT}");
+        assert_eq!(
+            reported(&[("src/a.rs", &a), ("src/lib.rs", &root)]),
+            ["doubled", "taken", "shared", "spawned", "drawn"]
+        );
+        // スコープの解けない glob は `std`・`core` の名前を持ち込み得る
+        let globbed = a.replacen(
+            "use crate::ext::Ext;",
+            "use crate::ext::Ext;\nuse watch::*;",
+            1,
+        );
+        assert_eq!(
+            reported(&[("src/a.rs", &globbed)]),
+            ["doubled", "taken", "ready", "shared", "spawned", "drawn"]
+        );
+    }
+
+    /// derive の補助の属性 (`#[serde(..)]`) の付いた構造体 `Settings` を子の module (`config`) に置き、取り込む crate
+    /// (Issue #697)。`open` は `Settings` を名指し、`names` はメソッドを呼ぶだけ。
+    const HELPER_ROOT: &str = "pub mod api;\n";
+    const HELPER_API: &str = "pub mod config;\n\nuse self::config::Settings;\n\npub fn open(settings: Settings) -> impl Sized {\n    settings.limit\n}\n\npub fn names() -> impl Iterator<Item = usize> {\n    [1usize].into_iter()\n}\n";
+    const HELPER_CONFIG: &str = "#[derive(serde::Serialize)]\n#[serde(rename_all = \"camelCase\")]\npub struct Settings {\n    pub limit: u16,\n}\n";
+    const HELPER: [(&str, &str); 3] = [
+        ("src/lib.rs", HELPER_ROOT),
+        ("src/api.rs", HELPER_API),
+        ("src/api/config.rs", HELPER_CONFIG),
+    ];
+
+    /// [`HELPER`] の crate を `overrides` で差し替え、`src/api/config.rs` の `Settings` のフィールドの型を変えたとき、
+    /// `open`・`names` のうち modified に出たもの (Issue #697)。`Settings` の変化は、`src/api.rs` の use 宣言に経路の
+    /// 名前で届く (批評 B5)。
+    fn helper_reported(overrides: &[(&str, &str)]) -> Vec<&'static str> {
+        let config = overrides
+            .iter()
+            .find(|(path, _)| *path == "src/api/config.rs")
+            .map_or(HELPER_CONFIG, |&(_, source)| source);
+        let edited = config.replacen("u16", "u32", 1);
+        assert_ne!(edited, config);
+        import_reported(
+            &HELPER,
+            overrides,
+            &[("src/api/config.rs", &edited)],
+            &["open", "names"],
+        )
+    }
+
+    /// Issue #697: 構造体に付いた derive の補助の属性 (std の外の derive の後ろの名前 1 つの属性で、置いたスコープと
+    /// crate root でほかの属性マクロに当たり得ないもの) は構造体を置き換えないので、構造体は trait でない。構造体の
+    /// 変化が経路で届いた use 宣言 (批評 B5) と、文面の変わった use 宣言に足した構造体の束縛は、メソッドの解決の印を
+    /// 入れない (`names`・`doubled` に届かない)。`cfg_attr` (入れ子も) の中の補助の属性と derive、同じ module の
+    /// ほかの構造体の補助の属性も同じ。
+    #[test]
+    fn opaque_returns_keep_derive_helper_structs_out_of_method_markers() {
+        let other = "#[cfg_attr(feature = \"wide\", derive(clap::Args), command(about = \"other\"))]\npub struct Other {\n    #[arg(long)]\n    pub wide: bool,\n}\n";
+        for config in [
+            HELPER_CONFIG.to_owned(),
+            HELPER_CONFIG.replace(
+                "#[serde(rename_all = \"camelCase\")]",
+                "#[cfg_attr(feature = \"wide\", serde(rename_all = \"camelCase\"))]",
+            ),
+            HELPER_CONFIG.replace(
+                "#[serde(rename_all = \"camelCase\")]",
+                "#[cfg_attr(feature = \"wide\", cfg_attr(all(), serde(rename_all = \"camelCase\")))]",
+            ),
+            format!("{HELPER_CONFIG}{other}"),
+        ] {
+            assert_eq!(
+                helper_reported(&[("src/api/config.rs", &config)]),
+                ["open"],
+                "{config}"
+            );
+        }
+        let b = format!(
+            "{METHOD_IMPORT_B}#[derive(serde::Serialize)]\n#[serde(transparent)]\npub struct Shown(u8);\n"
+        );
+        assert!(
+            method_import_reported(&[("src/b.rs", &b)], "use crate::b::{LIMIT, Shown};").is_empty()
+        );
+    }
+
+    /// Issue #697: 構造体に付いた属性が属性マクロであり得る形 (std の外の derive より前・std の derive だけの後ろの
+    /// 属性、経路の属性 (`cfg_attr` の中も)、`unsafe(..)` の中の名前) か、構造体を囲む inline module に属性マクロが
+    /// 付いていれば、構造体は trait であり得るので、経路で届いた use 宣言はメソッドの解決の印を入れる。
+    #[test]
+    fn opaque_returns_follow_structs_with_attributes_that_may_be_macros() {
+        let api = HELPER_API.replace("self::config::Settings", "self::config::inner::Settings");
+        for config in [
+            HELPER_CONFIG.replace(
+                "#[derive(serde::Serialize)]\n#[serde(rename_all = \"camelCase\")]",
+                "#[serde(rename_all = \"camelCase\")]\n#[derive(serde::Serialize)]",
+            ),
+            HELPER_CONFIG.replace("serde::Serialize", "Debug"),
+            HELPER_CONFIG.replace("#[serde(rename_all = \"camelCase\")]", "#[visible::trace]"),
+            HELPER_CONFIG.replace(
+                "#[serde(rename_all = \"camelCase\")]",
+                "#[cfg_attr(feature = \"wide\", visible::trace)]",
+            ),
+            HELPER_CONFIG.replace("#[serde(rename_all = \"camelCase\")]", "#[unsafe(visible)]"),
+            format!("#[visible::wrap]\npub mod inner {{\n{HELPER_CONFIG}}}\n"),
+        ] {
+            let mut overrides = vec![("src/api/config.rs", config.as_str())];
+            if config.contains("pub mod inner") {
+                overrides.push(("src/api.rs", &api));
+            }
+            assert_eq!(helper_reported(&overrides), ["open", "names"], "{config}");
+        }
+    }
+
+    /// Issue #697: 構造体を置いたスコープに、補助の属性の名前か `derive` を取り込む use 宣言、glob (crate の中の
+    /// module への glob も)、item 位置のマクロ、属性マクロの付いた兄弟の項目があれば、補助の属性の名前が属性マクロに
+    /// 当たり得るので、構造体は trait であり得る。
+    #[test]
+    fn opaque_returns_follow_scopes_that_may_bind_helper_names() {
+        let mut configs: Vec<String> = [
+            "use visible::serde;\n",
+            "use visible::derive;\n",
+            "use visible::*;\n",
+            "use crate::*;\n",
+        ]
+        .into_iter()
+        .map(|prefix| format!("{prefix}{HELPER_CONFIG}"))
+        .collect();
+        configs.extend(
+            ["make_others!();\n", "#[trace]\npub fn traced() {}\n"]
+                .into_iter()
+                .map(|suffix| format!("{HELPER_CONFIG}{suffix}")),
+        );
+        // crate の中の glob (`use crate::*;`) は、crate root が再公開した属性マクロを持ち込む
+        let root = format!("{HELPER_ROOT}pub use visible::serde;\n");
+        for config in configs {
+            let mut overrides = vec![("src/api/config.rs", config.as_str())];
+            if config.starts_with("use crate::*;") {
+                overrides.push(("src/lib.rs", &root));
+            }
+            assert_eq!(helper_reported(&overrides), ["open", "names"], "{config}");
+        }
+    }
+
+    /// Issue #697: crate root に、名前 1 つの属性を属性マクロに当て得る構成 (`#[macro_use] extern crate` の macro_use
+    /// prelude、`macro_rules!`・`macro` の属性マクロと内側の属性マクロの feature、それらを作り得る item 位置の
+    /// マクロ) があれば、補助の属性の付いた構造体は trait であり得る。
+    #[test]
+    fn opaque_returns_follow_crate_roots_that_may_bind_helper_names() {
+        for root in [
+            "#[macro_use]\nextern crate visible;\npub mod api;\n",
+            "#![feature(macro_attr)]\npub mod api;\n",
+            "#![feature(decl_macro)]\npub mod api;\n",
+            "#![feature(custom_inner_attributes)]\npub mod api;\n",
+            "pub mod api;\nmake_root!();\n",
+        ] {
+            assert_eq!(
+                helper_reported(&[("src/lib.rs", root)]),
+                ["open", "names"],
+                "{root}"
+            );
+        }
+    }
+
+    /// Issue #697 (批評 B8): 束縛の識別には経路の起点も入れる。`use crate::ext::Ext` と 2018 の外の crate の
+    /// `use ext::Ext` は同じ経路に展開されるが、別のものを取り込む。
+    #[test]
+    fn opaque_returns_follow_import_origins() {
+        let a = METHOD_IMPORT_A.replace("use crate::ext::Ext;", "use ext::Ext;");
+        let reported = import_reported(
+            &METHOD_IMPORT,
+            &[],
+            &[("src/a.rs", &a)],
+            &METHOD_IMPORT_OPAQUE,
+        );
+        assert_eq!(reported, ["doubled", "named"]);
+    }
+
+    /// Issue #697 (批評 B9): trait でないと言えるのは、型の名前空間の全ての候補 (cfg の枝も) が、項目を置き換え得る
+    /// 属性の無い構造体・enum・union と module のときだけ。同じ名前の関数と trait、cfg の枝の trait、属性マクロの
+    /// 付いた構造体、マクロが作り得る項目は trait であり得る。消した束縛は旧い版で、足した束縛は新しい版で解く。
+    #[test]
+    fn opaque_returns_resolve_import_bindings_in_each_version() {
+        for twice in [
+            "#[allow(non_snake_case)]\npub fn Twice() {}\npub trait Twice {}\n",
+            "#[cfg(feature = \"wide\")]\npub struct Twice;\n#[cfg(not(feature = \"wide\"))]\npub trait Twice {}\n",
+            "#[visible::trace]\npub struct Twice;\n",
+            "make_twice!();\n",
+        ] {
+            let b = format!("{METHOD_IMPORT_B}{twice}");
+            let reported =
+                method_import_reported(&[("src/b.rs", &b)], "use crate::b::{LIMIT, Twice};");
+            assert_eq!(reported, ["doubled"], "{twice}");
+        }
+        // 対照: 構造体だけなら届かない (同じ module の item 位置のマクロも、同じ名前の型の定義を隠せない)
+        for twice in [
+            "pub struct Twice;\n",
+            "pub struct Twice;\nmake_others!();\n",
+        ] {
+            let b = format!("{METHOD_IMPORT_B}{twice}");
+            let reported =
+                method_import_reported(&[("src/b.rs", &b)], "use crate::b::{LIMIT, Twice};");
+            assert!(reported.is_empty(), "{twice}");
+        }
+        // 消した束縛は旧い版で解く: 旧い版の trait `Twice` の取り込みを消し、同時に `Twice` を構造体に変える
+        let old_b = format!("{METHOD_IMPORT_B}pub trait Twice {{}}\n");
+        let new_b = format!("{METHOD_IMPORT_B}pub struct Twice;\n");
+        let old_a =
+            METHOD_IMPORT_A.replace("use crate::b::LIMIT;", "use crate::b::{LIMIT, Twice};");
+        let reported = import_reported(
+            &METHOD_IMPORT,
+            &[("src/a.rs", &old_a), ("src/b.rs", &old_b)],
+            &[("src/a.rs", METHOD_IMPORT_A), ("src/b.rs", &new_b)],
+            &METHOD_IMPORT_OPAQUE,
+        );
+        assert_eq!(reported, ["doubled"]);
+    }
+
+    /// trait を取り込み直す crate (Issue #697 の批評 B1・B4・B5)。`plain` の構造体 `Plain` を `ext` の trait `Ext`
+    /// (`twice`) に替えると、`1u8.twice()` の解決が変わる。
+    const TRAIT_SWAP_EXT: &str = "pub trait Ext {\n    fn twice(self) -> std::rc::Rc<u8>;\n}\n\nimpl Ext for u8 {\n    fn twice(self) -> std::rc::Rc<u8> {\n        std::rc::Rc::new(self * 2)\n    }\n}\n";
+    const TRAIT_SWAP_PLAIN: &str = "pub struct Plain;\n";
+    const TRAIT_SWAP_GET: &str = "pub fn get() -> impl Sized {\n    1u8.twice()\n}\n\npub fn unrelated() -> impl Copy {\n    0u8\n}\n";
+
+    /// Issue #697 (批評 B1): impl の中のメソッドも、囲む module のメソッドの解決の印を参照する (impl の鍵の印は
+    /// どの use 宣言も変えない)。
+    #[test]
+    fn opaque_returns_follow_trait_imports_into_impl_methods() {
+        let root = "pub mod client;\npub mod ext;\npub mod plain;\npub mod types;\n";
+        let client = "use crate::plain::Plain;\n\nimpl crate::types::Client {\n    pub fn get(&self) -> impl Sized {\n        1u8.twice()\n    }\n}\n";
+        let files = [
+            ("src/lib.rs", root),
+            ("src/client.rs", client),
+            ("src/ext.rs", TRAIT_SWAP_EXT),
+            ("src/plain.rs", TRAIT_SWAP_PLAIN),
+            ("src/types.rs", "pub struct Client;\n"),
+        ];
+        let changed = client.replace("use crate::plain::Plain;", "use crate::ext::Ext;");
+        let api = changes(&files, &[("src/client.rs", &changed)]);
+        assert!(modified(&api, "get"), "{api:?}");
+    }
+
+    /// Issue #697: lib に取り込むファイル (どの module にも置かず、取り込んだ先の module が分からない) の use 宣言の
+    /// 変化は、package 全体の印でメソッドを呼ぶ宣言に届く。
+    #[test]
+    fn opaque_returns_follow_trait_imports_in_included_files() {
+        let root = "pub mod ext;\npub mod plain;\ninclude!(\"imports.rs\");\n\npub fn get() -> impl Sized {\n    1u8.twice()\n}\n";
+        let api = changes(
+            &[
+                ("src/lib.rs", root),
+                ("src/ext.rs", TRAIT_SWAP_EXT),
+                ("src/plain.rs", TRAIT_SWAP_PLAIN),
+                ("src/imports.rs", "use crate::plain::Plain;\n"),
+            ],
+            &[("src/imports.rs", "use crate::ext::Ext;\n")],
+        );
+        assert!(modified(&api, "get"), "{api:?}");
+        // 外の crate の trait (trait の名前もメソッドの名前も crate の中の宣言に届かず、package 全体の印でだけ届く)
+        let root = "include!(\"imports.rs\");\n\npub fn written() -> impl Sized {\n    let mut text = String::new();\n    let _ = text.write_str(\"x\");\n    text\n}\n";
+        let api = changes(
+            &[
+                ("src/lib.rs", root),
+                ("src/imports.rs", "use std::fmt::Write;\n"),
+            ],
+            &[("src/imports.rs", "use std::fmt::{Debug, Write};\n")],
+        );
+        assert!(modified(&api, "written"), "{api:?}");
+    }
+
+    /// Issue #697: 名前の取り込みは、同じスコープの glob が持ち込む同じ名前の trait を隠す (rustc は名前の勝った
+    /// 束縛からスコープの trait を集める)。trait でない構造体 `Ext` の取り込みを足す・消すと、glob の trait `Ext` が
+    /// メソッドの解決から外れ・戻り、`get` の戻り値の型が変わる (`Rc<u8>` と `u8`。子の `use super::*;` も同じ)。
+    /// glob が同じ名前の trait を持ち込まない名前の取り込みは、メソッドの解決に届かない。
+    #[test]
+    fn opaque_returns_follow_imports_that_shadow_glob_traits() {
+        let api = "use crate::ext::*;\n\npub trait Fallback {\n    fn twice(&self) -> u8 {\n        0\n    }\n}\n\nimpl Fallback for u8 {}\n\npub fn get() -> impl Sized {\n    1u8.twice()\n}\n\npub fn unrelated() -> impl Copy {\n    0u8\n}\n";
+        let shadowed = api.replace(
+            "use crate::ext::*;\n",
+            "use crate::ext::*;\nuse crate::shapes::Ext;\n",
+        );
+        let other = api.replace(
+            "use crate::ext::*;\n",
+            "use crate::ext::*;\nuse crate::shapes::Other;\n",
+        );
+        let shapes = "pub struct Ext;\npub struct Other;\n";
+        let files = [
+            (
+                "src/lib.rs",
+                "pub mod api;\npub mod ext;\npub mod shapes;\n",
+            ),
+            ("src/api.rs", api),
+            ("src/ext.rs", TRAIT_SWAP_EXT),
+            ("src/shapes.rs", shapes),
+        ];
+        // 足す・消す
+        for (before, after) in [(api, shadowed.as_str()), (shadowed.as_str(), api)] {
+            let reported = import_reported(
+                &files,
+                &[("src/api.rs", before)],
+                &[("src/api.rs", after)],
+                &["get", "unrelated"],
+            );
+            assert_eq!(reported, ["get"], "{after}");
+        }
+        // glob が同じ名前の trait を持ち込まない名前
+        let reported = import_reported(
+            &files,
+            &[],
+            &[("src/api.rs", other.as_str())],
+            &["get", "unrelated"],
+        );
+        assert!(reported.is_empty(), "{reported:?}");
+        // 子の `use super::*;` (親の取り込みが隠した glob の trait は、子のスコープの trait にも入らない)
+        let child = api.replace("use crate::ext::*;", "use super::*;");
+        let files = [
+            (
+                "src/lib.rs",
+                "pub mod api;\npub mod ext;\npub mod shapes;\n",
+            ),
+            ("src/api.rs", "use crate::ext::*;\n\npub mod child;\n"),
+            ("src/api/child.rs", child.as_str()),
+            ("src/ext.rs", TRAIT_SWAP_EXT),
+            ("src/shapes.rs", shapes),
+        ];
+        let reported = import_reported(
+            &files,
+            &[],
+            &[(
+                "src/api.rs",
+                "use crate::ext::*;\nuse crate::shapes::Ext;\n\npub mod child;\n",
+            )],
+            &["get", "unrelated"],
+        );
+        assert_eq!(reported, ["get"]);
+        // 外の crate の glob (`use std::fmt::*;` の trait `Write`)。glob が持ち込む名前を引けないので、同じ名前の
+        // trait を持ち込み得るとする
+        let api = "use std::fmt::*;\n\npub trait Fallback {\n    fn write_str(&self, _: &str) -> u8 {\n        0\n    }\n}\n\nimpl Fallback for str {}\n\npub fn written() -> impl Sized {\n    let mut text = String::new();\n    text.write_str(\"x\")\n}\n\npub fn unrelated() -> impl Copy {\n    0u8\n}\n";
+        let shadowed = api.replace(
+            "use std::fmt::*;\n",
+            "use std::fmt::*;\nuse crate::shapes::Write;\n",
+        );
+        let files = [
+            ("src/lib.rs", "pub mod api;\npub mod shapes;\n"),
+            ("src/api.rs", api),
+            ("src/shapes.rs", "pub struct Write;\n"),
+        ];
+        let reported = import_reported(
+            &files,
+            &[],
+            &[("src/api.rs", shadowed.as_str())],
+            &["written", "unrelated"],
+        );
+        assert_eq!(reported, ["written"]);
+    }
+
+    /// Issue #697: `macro_rules!` の本体の名前は呼び出しの位置で引くので、crate root のマクロの本体の
+    /// `super::Thing` は、`p::c` で呼べば `p` の非公開の取り込みを指す。`p` の取り込みの先を `Rc` を持つ型に替えると、
+    /// マクロの定義を経て、呼ぶ関数 `f` に届く (Send でなくなる)。
+    #[test]
+    fn opaque_returns_follow_private_imports_into_macro_bodies() {
+        let files = [
+            (
+                "src/lib.rs",
+                "macro_rules! make {\n    () => {\n        super::Thing::default()\n    };\n}\n\npub mod a;\npub mod b;\npub mod p;\n",
+            ),
+            (
+                "src/a.rs",
+                "#[derive(Default)]\npub struct Thing(pub u8);\n",
+            ),
+            (
+                "src/b.rs",
+                "#[derive(Default)]\npub struct Thing(pub std::rc::Rc<u8>);\n",
+            ),
+            ("src/p.rs", "use crate::a::Thing;\n\npub mod c;\n"),
+            (
+                "src/p/c.rs",
+                "pub fn f() -> impl Sized {\n    make!()\n}\n\npub fn unrelated() -> impl Copy {\n    0u8\n}\n",
+            ),
+        ];
+        let reported = import_reported(
+            &files,
+            &[],
+            &[("src/p.rs", "use crate::b::Thing;\n\npub mod c;\n")],
+            &["f", "unrelated"],
+        );
+        assert_eq!(reported, ["f"]);
+    }
+
+    /// Issue #697 (批評 B4・B5): 取り込む module の use 宣言の変化は、glob の取り込み (inline の module も
+    /// ファイルの module も) と、経路の名前で届いた use 宣言を経て、取り込む側の module のメソッドの解決に届く。
+    /// glob で取り込まない module の変化は届かない。
+    #[test]
+    fn opaque_returns_follow_trait_imports_through_globs_and_routes() {
+        let prelude = "pub use crate::plain::Plain;\n";
+        for (import, rewritten) in [
+            ("use crate::prelude::*;", "pub use crate::ext::Ext;\n"),
+            (
+                "use crate::prelude::Plain;",
+                "pub use crate::ext::Ext as Plain;\n",
+            ),
+        ] {
+            let api_source = format!("{import}\n\n{TRAIT_SWAP_GET}");
+            let inline = format!(
+                "pub mod api;\npub mod ext;\npub mod plain;\npub mod prelude {{\n    {prelude}}}\n"
+            );
+            let files = [
+                ("src/lib.rs", inline.as_str()),
+                ("src/api.rs", &api_source),
+                ("src/ext.rs", TRAIT_SWAP_EXT),
+                ("src/plain.rs", TRAIT_SWAP_PLAIN),
+            ];
+            let rewritten_inline = inline.replace(prelude, rewritten);
+            let reported = import_reported(
+                &files,
+                &[],
+                &[("src/lib.rs", &rewritten_inline)],
+                &["get", "unrelated"],
+            );
+            assert_eq!(reported, ["get"], "inline {import}");
+            // ファイルの module
+            let root = "pub mod api;\npub mod ext;\npub mod plain;\npub mod prelude;\n";
+            let files = [
+                ("src/lib.rs", root),
+                ("src/api.rs", &api_source),
+                ("src/ext.rs", TRAIT_SWAP_EXT),
+                ("src/plain.rs", TRAIT_SWAP_PLAIN),
+                ("src/prelude.rs", prelude),
+            ];
+            let reported = import_reported(
+                &files,
+                &[],
+                &[("src/prelude.rs", rewritten)],
+                &["get", "unrelated"],
+            );
+            assert_eq!(reported, ["get"], "file {import}");
+        }
+        // 外の crate の trait を足した module を glob で取り込む module (trait の名前もメソッドの名前も crate の中の
+        // 宣言に届かず、取り込む module のメソッドの解決の印でだけ届く)
+        let api = "use crate::prelude::*;\n\npub fn written() -> impl Sized {\n    let mut text = String::new();\n    let _ = text.write_str(\"x\");\n    text\n}\n\npub fn unrelated() -> impl Copy {\n    0u8\n}\n";
+        let files = [
+            ("src/lib.rs", "pub mod api;\npub mod prelude;\n"),
+            ("src/api.rs", api),
+            ("src/prelude.rs", "pub use std::fmt::Write;\n"),
+        ];
+        let reported = import_reported(
+            &files,
+            &[],
+            &[("src/prelude.rs", "pub use std::fmt::{Debug, Write};\n")],
+            &["written", "unrelated"],
+        );
+        assert_eq!(reported, ["written"]);
+        // glob で取り込まない module (`other`) の trait の取り込みの変化は、glob で取り込む module (`api`) のメソッドの
+        // 解決に届かない (glob の use 宣言は、その glob で取り込む module の印だけを参照する。束縛を展開できない use
+        // 宣言も)
+        let root = "pub mod api;\npub mod other;\npub mod prelude;\n";
+        for import in [
+            "use crate::prelude::*;",
+            "use crate::prelude::{*, Write as _};",
+        ] {
+            let api = api.replace("use crate::prelude::*;", import);
+            let files = [
+                ("src/lib.rs", root),
+                ("src/api.rs", api.as_str()),
+                ("src/other.rs", "use std::fmt::Write;\n"),
+                ("src/prelude.rs", "pub use std::fmt::Write;\n"),
+            ];
+            for (path, rewritten, expected) in [
+                (
+                    "src/prelude.rs",
+                    "pub use std::fmt::{Debug, Write};\n",
+                    &["written"][..],
+                ),
+                ("src/other.rs", "use std::fmt::{Debug, Write};\n", &[]),
+            ] {
+                let reported =
+                    import_reported(&files, &[], &[(path, rewritten)], &["written", "unrelated"]);
+                assert_eq!(reported, expected, "{import} {path}");
+            }
+        }
+    }
+
+    /// Issue #697 (批評 B6): 展開を確かめられない構成 (item 位置のマクロ、std の外のマクロの呼び出し、std の名前を
+    /// 当て得るマクロ、文や式に付いた属性) のある module と、module か祖先に属性マクロが付く module の use 宣言は、
+    /// 束縛ごとに比べず module の全ての宣言に伝える。展開は module の束縛を名前で書かずに使い得る。glob で取り込む
+    /// module の束縛の変化 (経路の名前で届いた use 宣言の変化も) も、取り込む側の module の全ての宣言に伝える。束縛
+    /// ごとに比べない use 宣言の変化は、glob で取り込む module のメソッドの解決にも伝える。std のマクロの書式の文字列が
+    /// 名指す名前は、識別子の参照として数える。
+    #[test]
+    fn opaque_returns_keep_import_markers_for_unseen_expansions() {
+        let root = "pub mod a;\npub mod b;\npub mod m;\n\npub fn produce() -> impl Sized {\n    m::made()\n}\n";
+        let a = "pub type Hidden = ();\npub const LEVEL: u8 = 1;\n";
+        let b = "pub type Hidden = core::marker::PhantomData<std::rc::Rc<()>>;\npub const LEVEL: u8 = 2;\n";
+        let made = "pub fn made() -> impl Copy {\n    0u8\n}\n";
+        let asserted = "use crate::a::Hidden;\n\npub fn made() -> impl Copy {\n    assert!(true);\n    0u8\n}\n";
+        let glob_root = format!("#[allow(unused_imports)]\nuse helpers::*;\n{root}");
+        let macro_root = format!("#[macro_use]\nextern crate checks;\n{root}");
+        let attributed_root = root.replace("pub mod m;", "#[other::trace]\npub mod m;");
+        for (root, module, reported) in [
+            // ファイルの module の item 位置のマクロ (inline の module は
+            // `opaque_returns_follow_module_names_through_imports_inside_modules`)
+            (root, format!("use crate::a::Hidden;\ninstall!();\n{made}"), true),
+            // std の外のマクロの呼び出し
+            (
+                root,
+                "use crate::a::Hidden;\n\npub fn made() -> impl Copy {\n    other::hidden!()\n}\n"
+                    .to_owned(),
+                true,
+            ),
+            // 文に付いた展開の見えない属性
+            (
+                root,
+                "use crate::a::Hidden;\n\npub fn made() -> impl Copy {\n    #[other::trace]\n    let x = 0u8;\n    x\n}\n"
+                    .to_owned(),
+                true,
+            ),
+            // std のマクロは展開が束縛を名前で書かずに使わない
+            (root, asserted.to_owned(), false),
+            // std のマクロの名前を std の外のマクロに当て得る (同じ名前の取り込み・`macro_rules!`、crate の外への
+            // glob、std の外の `#[macro_use] extern crate`)
+            (
+                root,
+                asserted.replace(
+                    "use crate::a::Hidden;\n",
+                    "use crate::a::Hidden;\nuse checks::assert;\n",
+                ),
+                true,
+            ),
+            (
+                root,
+                format!("macro_rules! assert {{\n    ($e:expr) => {{}};\n}}\n\n{asserted}"),
+                true,
+            ),
+            (glob_root.as_str(), asserted.to_owned(), true),
+            (macro_root.as_str(), asserted.to_owned(), true),
+            // 属性マクロの付いた module
+            (attributed_root.as_str(), asserted.to_owned(), true),
+            // 書式の文字列が名指す名前
+            (
+                root,
+                "use crate::a::LEVEL;\n\npub fn made() -> impl Sized {\n    format!(\"{LEVEL}\")\n}\n"
+                    .to_owned(),
+                true,
+            ),
+        ] {
+            let files = [
+                ("src/lib.rs", root),
+                ("src/a.rs", a),
+                ("src/b.rs", b),
+                ("src/m.rs", module.as_str()),
+            ];
+            let changed = module.replace("use crate::a::", "use crate::b::");
+            let api = changes(&files, &[("src/m.rs", &changed)]);
+            assert_eq!(
+                modified(&api, "produce"),
+                reported,
+                "{root}{module}: {api:?}"
+            );
+        }
+        // glob で取り込む module (`a`) の束縛の変化 (足した束縛と、可視性の変わった束縛) は、展開を確かめられない
+        // 取り込む側の module (`m`) の全ての宣言に伝える
+        let b = "pub const LEVEL: u8 = 2;\npub const OTHER: u8 = 3;\n";
+        for (before, after) in [
+            (
+                "pub use crate::b::LEVEL;\n",
+                "pub use crate::b::{LEVEL, OTHER};\n",
+            ),
+            ("use crate::b::LEVEL;\n", "pub use crate::b::LEVEL;\n"),
+            (
+                "pub use crate::b::LEVEL;\n",
+                "pub use crate::b::{LEVEL, OTHER as EXTRA};\n",
+            ),
+        ] {
+            for (module, reported) in [
+                (format!("use crate::a::*;\ninstall!();\n{made}"), true),
+                (format!("use crate::a::*;\n{made}"), false),
+            ] {
+                let files = [
+                    ("src/lib.rs", root),
+                    ("src/a.rs", before),
+                    ("src/b.rs", b),
+                    ("src/m.rs", module.as_str()),
+                ];
+                let api = changes(&files, &[("src/a.rs", after)]);
+                assert_eq!(
+                    modified(&api, "produce"),
+                    reported,
+                    "{before}{module}: {api:?}"
+                );
+            }
+        }
+        // glob で取り込む module (`a`) の use 宣言に経路の名前で届いた変化 (`b` の型別名 `Hidden` の変更) も、展開を
+        // 確かめられない取り込む側の module (`m`) の全ての宣言に伝える
+        let module = format!("use crate::a::*;\ninstall!();\n{made}");
+        let api = changes(
+            &[
+                ("src/lib.rs", root),
+                ("src/a.rs", "pub use crate::b::Hidden;\n"),
+                ("src/b.rs", "pub type Hidden = ();\n"),
+                ("src/m.rs", &module),
+            ],
+            &[(
+                "src/b.rs",
+                "pub type Hidden = core::marker::PhantomData<std::rc::Rc<()>>;\n",
+            )],
+        );
+        assert!(modified(&api, "produce"), "{api:?}");
+        // 展開を確かめられない module (crate root) の use 宣言の変化 (束縛ごとに比べない) も、glob で取り込む module
+        // (経路の名前の無い `use super::*;` の `m`) のメソッドの解決に伝える
+        let b = "pub const LEVEL: u8 = 2;\npub trait Ext {\n    fn twice(self) -> u8;\n}\n";
+        let root = "install!();\npub use crate::b::LEVEL;\npub mod b;\npub mod m;\n";
+        let module = "use super::*;\n\npub fn made() -> impl Copy {\n    0u8.twice()\n}\n";
+        for imports in ["{Ext, LEVEL}", "{Ext as Twice, LEVEL}"] {
+            let api = changes(
+                &[("src/lib.rs", root), ("src/b.rs", b), ("src/m.rs", module)],
+                &[(
+                    "src/lib.rs",
+                    &root.replace("LEVEL;", &format!("{imports};")),
+                )],
+            );
+            assert!(modified(&api, "made"), "{imports}: {api:?}");
+        }
+    }
+
+    /// Issue #697 (批評 B7): 展開の見えない属性の名前 (derive の並びも) は、付いた項目と impl の中の項目の参照に
+    /// 入れる。別の module の取り込みの変化が経路の名前で届いても、属性の名前で付いた項目に届く。
+    #[test]
+    fn opaque_returns_follow_attribute_names_through_imports() {
+        let root = "pub mod attrs;\npub mod model;\npub mod other_attrs;\npub mod reexports;\n";
+        for (model, name) in [
+            (
+                "use crate::reexports::tracing;\n\n#[tracing::instrument]\npub fn get() -> impl Sized {\n    0u8\n}\n",
+                "get",
+            ),
+            (
+                "use crate::reexports::tracing;\n\n#[derive(tracing::Builder)]\npub struct Event;\n\npub fn get() -> impl Sized {\n    Event\n}\n",
+                "get",
+            ),
+            (
+                "use crate::reexports::tracing;\n\npub struct Event;\n\n#[tracing::instrument]\nimpl Event {\n    pub fn get(&self) -> impl Sized {\n        0u8\n    }\n}\n",
+                "Event.get",
+            ),
+        ] {
+            let files = [
+                ("src/lib.rs", root),
+                (
+                    "src/attrs.rs",
+                    "pub use instrumenting::{Builder, instrument};\n",
+                ),
+                (
+                    "src/other_attrs.rs",
+                    "pub use counting::{Builder, instrument};\n",
+                ),
+                ("src/model.rs", model),
+                ("src/reexports.rs", "pub use crate::attrs as tracing;\n"),
+            ];
+            let api = changes(
+                &files,
+                &[(
+                    "src/reexports.rs",
+                    "pub use crate::other_attrs as tracing;\n",
+                )],
+            );
+            assert!(modified(&api, name), "{model}: {api:?}");
+        }
+        // 展開の見えない属性の付いた項目と、展開の見えない属性を中に持つ宣言は、置いた module のメソッドの解決の印も
+        // 参照する (展開がスコープの trait でメソッドを解決し得る)
+        let traits = "pub trait Plain {}\npub trait Fancy {}\n";
+        for model in [
+            "use crate::reexports::Plain;\n\n#[instrumenting::instrument]\npub fn get() -> impl Sized {\n    0u8\n}\n",
+            "use crate::reexports::Plain;\n\npub fn get() -> impl Sized {\n    #[instrumenting::instrument]\n    let x = 0u8;\n    x\n}\n",
+        ] {
+            let api = changes(
+                &[
+                    (
+                        "src/lib.rs",
+                        "pub mod model;\npub mod reexports;\npub mod traits;\n",
+                    ),
+                    ("src/model.rs", model),
+                    ("src/reexports.rs", "pub use crate::traits::Plain;\n"),
+                    ("src/traits.rs", traits),
+                ],
+                &[(
+                    "src/reexports.rs",
+                    "pub use crate::traits::Fancy as Plain;\n",
+                )],
+            );
+            assert!(modified(&api, "get"), "{model}: {api:?}");
+        }
+        // 同じ module の取り込みの変化は、展開の見えない derive がある module なので module の全ての宣言に伝える
+        let model = "use derive_builder::Builder;\n\n#[derive(Builder)]\npub struct Event;\n\npub fn get() -> impl Sized {\n    Event\n}\n";
+        let changed = model.replace(
+            "use derive_builder::Builder;",
+            "use other_builder::Builder;",
+        );
+        let api = changes(
+            &[("src/lib.rs", "pub mod model;\n"), ("src/model.rs", model)],
+            &[("src/model.rs", &changed)],
+        );
+        assert!(modified(&api, "get"), "{api:?}");
+    }
+
+    /// Issue #697 (批評 B2・B3): メソッドの解決の印は、スコープの trait で解決が変わり得る出現 (メソッドの呼び出し、
+    /// 型の後ろの名前、module と確かめられない修飾パスの後ろの名前) を持つ宣言だけが参照する。型が本体に依存しない
+    /// 関数は出現のある分 (宣言の分か本体の分) に入れ、公開の不透明な戻り値の関数は自身の参照にも入れる。
+    #[test]
+    fn method_markers_follow_their_occurrences() {
+        let source = "pub struct Wide;\n\nimpl Wide {\n    pub fn header(&self) -> [u8; Self::N] {\n        [0; 2]\n    }\n\n    pub fn body(&self) -> u8 {\n        1u8.twice()\n    }\n}\n\npub fn plain(v: &[u8]) -> usize {\n    v[0] as usize\n}\n\npub fn opaque(v: &[u8]) -> impl Sized + '_ {\n    v.iter()\n}\n\npub fn qualified() -> u8 {\n    Wide::make()\n}\n\npub fn module() -> u8 {\n    crate::make()\n}\n\npub fn global() -> u8 {\n    ::helpers::Wide::make()\n}\n\npub fn global_function() -> u8 {\n    ::helpers::make()\n}\n";
+        let strip = ts_strip_internal::StripInternal::disabled();
+        let placement = FilePlacement {
+            modules: Some(vec![Vec::new()]),
+            tests: None,
+            index: None,
+        };
+        let mut snapshot = Snapshot::default();
+        snapshot
+            .add("src/lib.rs", source.as_bytes(), &strip, &placement)
+            .unwrap();
+        resolve_qualified(&mut snapshot, &mut Snapshot::default(), None, None, None);
+        let marked = |references: &BTreeSet<String>| {
+            references
+                .iter()
+                .any(|name| name.starts_with(METHODS_SCOPE))
+        };
+        let declaration = |name: &str| {
+            snapshot
+                .declarations
+                .values()
+                .flatten()
+                .find(|declaration| declaration.name == name)
+                .unwrap()
+        };
+        let header = declaration("header");
+        assert!(header.stable.is_some() && marked(&header.references));
+        let body = declaration("body");
+        assert!(body.stable.is_some() && !marked(&body.references));
+        assert!(marked(&body.body_references));
+        let plain = declaration("plain");
+        assert!(!marked(&plain.references) && !marked(&plain.body_references));
+        let opaque = declaration("opaque");
+        assert!(marked(&opaque.public.as_ref().unwrap().references));
+        // 前の部分を版の crate で解けない修飾パス (`Wide::make`) は module と確かめられないので印を参照し、
+        // `crate::make` は module の項目なので参照しない
+        let qualified = declaration("qualified");
+        assert!(marked(&qualified.references) || marked(&qualified.body_references));
+        let module = declaration("module");
+        assert!(!marked(&module.references) && !marked(&module.body_references));
+        // 先頭の `::` の後ろは crate の名前で、その後ろは型かもしれないので印を参照する
+        let global = declaration("global");
+        assert!(marked(&global.references) || marked(&global.body_references));
+        let global_function = declaration("global_function");
+        assert!(!marked(&global_function.references) && !marked(&global_function.body_references));
+    }
+
+    /// Issue #697: 書式の文字列が暗黙に取り込む名前は、名前の引数と幅・精度の引数 (`width$`・`.prec$`)。`{{` の中と
+    /// 位置の引数と `_` は名前にしない。
+    #[test]
+    fn format_captures_follow_named_arguments() {
+        let captured = format_captures("{a} {{b}} {{{z}}} {c:>w$} {:.p$} {0} {_}");
+        assert_eq!(
+            captured,
+            BTreeSet::from(["a", "c", "p", "w", "z"].map(str::to_owned))
+        );
+    }
+
+    /// 束縛の範囲を確かめる crate (Issue #697)。`a` と子の `a::inner` は `a` の非公開の束縛 `LIMIT` を名指せる
+    /// (`inner` は `super::LIMIT` で)。`c` は自分の束縛 `LIMIT` を持つ。`d` は別の定数 `LIMIT` を持つ。
+    const SCOPED_IMPORT_ROOT: &str = "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n";
+    const SCOPED_IMPORT_A: &str = "use crate::b::LIMIT;\n\npub mod inner;\n\npub fn keep(x: u8) -> bool {\n    x < LIMIT\n}\n";
+    const SCOPED_IMPORT_INNER: &str = "pub fn bounded(v: &[u8]) -> impl Iterator<Item = u8> + '_ {\n    v.iter().copied().filter(|&x| x < super::LIMIT)\n}\n";
+    const SCOPED_IMPORT_C: &str = "use crate::b::LIMIT;\n\npub fn limited(v: &[u8]) -> impl Iterator<Item = u8> + '_ {\n    v.iter().copied().filter(|&x| x < LIMIT)\n}\n";
+    const SCOPED_IMPORT: [(&str, &str); 6] = [
+        ("src/lib.rs", SCOPED_IMPORT_ROOT),
+        ("src/a.rs", SCOPED_IMPORT_A),
+        ("src/a/inner.rs", SCOPED_IMPORT_INNER),
+        ("src/b.rs", IMPORT_B),
+        ("src/c.rs", SCOPED_IMPORT_C),
+        ("src/d.rs", "pub const LIMIT: u8 = 3;\n"),
+    ];
+
+    /// Issue #697: 変わった use の束縛名は、束縛を名指せる module の範囲の宣言にだけ届く。可視性の修飾の無い束縛は
+    /// 置いた module と子孫 (`a::inner::bounded`) に、`pub(super)` の束縛は親の module と子孫 (`a::wide`) に届き、
+    /// ほかの module の同じ名前の束縛を参照する宣言 (`c::limited`・`c::capped`) には届かない。経路に同じ名前を持つ
+    /// use 宣言に届いて束縛名を伝え直しても、範囲を保つ。`pub(crate)` の束縛と、置いた module の展開を確かめ切れない
+    /// use 宣言と、展開の見えない属性の付いた use 宣言の変化 (経路の名前で届いた変化も) は crate 全体に届く。同じ名前の
+    /// crate 全体の変化が同時にあれば範囲を広げ、置いた module の決まらない宣言には範囲の限られた変化も届き得るとする。
+    #[test]
+    fn opaque_returns_keep_private_import_changes_in_their_modules() {
+        let names = ["bounded", "limited", "wide", "capped"];
+        // 経路の変わった非公開の束縛 (新しい経路も `LIMIT` を通り、use 宣言自身に届く) と、別名に変えた束縛
+        for to in ["use crate::d::LIMIT;", "use crate::b::OTHER as LIMIT;"] {
+            let edited = SCOPED_IMPORT_A.replace("use crate::b::LIMIT;", to);
+            let reported = import_reported(&SCOPED_IMPORT, &[], &[("src/a.rs", &edited)], &names);
+            assert_eq!(reported, ["bounded"], "{to}");
+        }
+        // `pub(super)` の束縛は、親の module と子孫からだけ名指せる
+        let a = format!(
+            "{SCOPED_IMPORT_A}\npub fn wide(v: &[u8]) -> impl Iterator<Item = u8> + '_ {{\n    v.iter().copied().filter(|&x| x < inner::CAP)\n}}\n"
+        );
+        let inner = format!("pub(super) use crate::b::LIMIT as CAP;\n\n{SCOPED_IMPORT_INNER}");
+        let c = format!(
+            "use crate::b::OTHER as CAP;\n{SCOPED_IMPORT_C}\npub fn capped(v: &[u8]) -> impl Iterator<Item = u8> + '_ {{\n    v.iter().copied().filter(|&x| x < CAP)\n}}\n"
+        );
+        let edited = inner.replace("crate::b::LIMIT as CAP", "crate::d::LIMIT as CAP");
+        let reported = import_reported(
+            &SCOPED_IMPORT,
+            &[
+                ("src/a.rs", &a),
+                ("src/a/inner.rs", &inner),
+                ("src/c.rs", &c),
+            ],
+            &[("src/a/inner.rs", &edited)],
+            &names,
+        );
+        assert_eq!(reported, ["wide"]);
+        // 対照: crate 全体から名指せる束縛、置いた module に確かめられない展開 (item 位置のマクロ) がある use 宣言、
+        // 展開の見えない属性の付いた use 宣言は、範囲に絞らない
+        for (from, to) in [
+            (
+                "pub(crate) use crate::b::LIMIT;",
+                "pub(crate) use crate::d::LIMIT;",
+            ),
+            (
+                "use crate::b::LIMIT;\ninstall!();",
+                "use crate::d::LIMIT;\ninstall!();",
+            ),
+            (
+                "#[visible::trace]\nuse crate::b::LIMIT;",
+                "#[visible::trace]\nuse crate::d::LIMIT;",
+            ),
+        ] {
+            let a = SCOPED_IMPORT_A.replace("use crate::b::LIMIT;", from);
+            let edited = SCOPED_IMPORT_A.replace("use crate::b::LIMIT;", to);
+            let reported = import_reported(
+                &SCOPED_IMPORT,
+                &[("src/a.rs", &a)],
+                &[("src/a.rs", &edited)],
+                &names,
+            );
+            assert_eq!(reported, ["bounded", "limited"], "{to}");
+        }
+        // 経路の名前 (`b` の定数 `OTHER` の型の変更) で届いた、展開の見えない属性の付いた use 宣言と、置いた module に
+        // 確かめられない展開がある use 宣言の束縛名も、範囲に絞らない
+        let b = IMPORT_B.replace("pub const OTHER: u8", "pub const OTHER: u16");
+        for import in [
+            "#[visible::trace]\nuse crate::b::OTHER as LIMIT;",
+            "use crate::b::OTHER as LIMIT;\ninstall!();",
+        ] {
+            let a = SCOPED_IMPORT_A.replace("use crate::b::LIMIT;", import);
+            let reported = import_reported(
+                &SCOPED_IMPORT,
+                &[("src/a.rs", &a)],
+                &[("src/b.rs", &b)],
+                &names,
+            );
+            assert_eq!(reported, ["bounded", "limited"], "{import}");
+        }
+        // 同じ名前の crate 全体の変化 (`b` の定数 `LIMIT` の型) が同時にあれば、範囲を広げて全ての宣言に伝える
+        let b = IMPORT_B.replace("pub const LIMIT: u8", "pub const LIMIT: u16");
+        let edited = SCOPED_IMPORT_A.replace("use crate::b::LIMIT;", "use crate::d::LIMIT;");
+        let reported = import_reported(
+            &SCOPED_IMPORT,
+            &[],
+            &[("src/a.rs", &edited), ("src/b.rs", &b)],
+            &names,
+        );
+        assert_eq!(reported, ["bounded", "limited"]);
+        // 置いた module が 1 つに決まらない宣言 (`#[path]` で 2 度使う `c.rs`) には、範囲の限られた変化も届き得るとする
+        let root = SCOPED_IMPORT_ROOT.replace(
+            "pub mod c;\n",
+            "pub mod c;\n#[path = \"c.rs\"]\npub mod again;\n",
+        );
+        let reported = import_reported(
+            &SCOPED_IMPORT,
+            &[("src/lib.rs", &root)],
+            &[("src/a.rs", &edited)],
+            &names,
+        );
+        assert_eq!(reported, ["bounded", "limited"]);
+    }
+
+    /// Issue #697: 外の crate から始まる経路 (`std::fmt::Write`・`::std::fmt::Write`) の束縛は、経路の先頭の名前の
+    /// ほかの名前の変化 (crate の関数 `fmt` の変更) では変わらないので、届かない (メソッドの解決の印も伝えない)。
+    /// 先頭の名前が crate の中の module の束縛に解ける経路 (`use crate::tools;` の後の `tools::Write`) は、経路の
+    /// 後ろの名前の変化 (`tools` の再公開の変更) で変わり得る。
+    #[test]
+    fn opaque_returns_route_external_imports_through_their_crate_names() {
+        let root = "pub mod m;\npub mod tools;\n\npub fn fmt() -> u8 {\n    1\n}\n";
+        let tools = "pub use std::fmt::Write;\n";
+        let m = |imports: &str| {
+            format!(
+                "{imports}\n\npub fn written() -> impl Sized {{\n    let mut text = String::new();\n    let _ = text.write_str(\"x\");\n    text\n}}\n"
+            )
+        };
+        let changed = root.replace("-> u8", "-> u16");
+        for imports in ["use std::fmt::Write;", "use ::std::fmt::Write;"] {
+            let m = m(imports);
+            let files = [
+                ("src/lib.rs", root),
+                ("src/tools.rs", tools),
+                ("src/m.rs", m.as_str()),
+            ];
+            let reported = import_reported(&files, &[], &[("src/lib.rs", &changed)], &["written"]);
+            assert!(reported.is_empty(), "{imports}");
+        }
+        // 対照: 先頭の名前が crate の中の module に解ける経路 (extern prelude に入り得る名前 (build の依存) と同じでも、
+        // 置いたスコープの束縛で決める)
+        let manifest = format!("{CARGO}[build-dependencies]\ntools = \"1\"\n");
+        let m = m("use crate::tools;\nuse tools::Write;");
+        let files = [
+            ("Cargo.toml", manifest.as_str()),
+            ("src/lib.rs", root),
+            ("src/tools.rs", tools),
+            ("src/m.rs", m.as_str()),
+        ];
+        let reported = import_reported(
+            &files,
+            &[],
+            &[("src/tools.rs", "pub use std::io::Write;\n")],
+            &["written"],
+        );
+        assert_eq!(reported, ["written"]);
+    }
+
+    /// Issue #697: 経路を先頭の名前だけにするのは、edition が 2018 以降の版で、先頭の名前が外の crate だけに解け、
+    /// extern prelude に入り得る crate の名前でもあるときだけ。2015 の use の経路は crate root から読み (依存と同じ
+    /// 名前の crate root の module も指す)、`extern crate self as demo;` の `demo` は crate 自身を指すので、経路の
+    /// 全ての名前で届ける。
+    #[test]
+    fn opaque_returns_keep_import_routes_into_the_crate() {
+        let shapes = "pub fn make() -> u8 {\n    0\n}\n";
+        let changed = shapes.replace("-> u8", "-> u16");
+        let lists = |imports: &str| {
+            format!("{imports}\n\npub fn items() -> impl Copy {{\n    build()\n}}\n")
+        };
+        // 2015: `shapes` は依存の名前でもあるが、crate root の module を指す
+        let manifest = "[package]\nname = \"opaque_demo\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\nshapes = \"1\"\n";
+        let old = lists("use shapes::make as build;");
+        let files = [
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", "pub mod shapes;\npub mod lists;\n"),
+            ("src/shapes.rs", shapes),
+            ("src/lists.rs", old.as_str()),
+        ];
+        let reported = import_reported(&files, &[], &[("src/shapes.rs", &changed)], &["items"]);
+        assert_eq!(reported, ["items"]);
+        // 2018 以降: `extern crate self as demo;` の `demo` は crate 自身
+        for imports in [
+            "use demo::shapes::make as build;",
+            "use ::demo::shapes::make as build;",
+        ] {
+            let old = lists(imports);
+            let files = [
+                (
+                    "src/lib.rs",
+                    "extern crate self as demo;\n\npub mod shapes;\npub mod lists;\n",
+                ),
+                ("src/shapes.rs", shapes),
+                ("src/lists.rs", old.as_str()),
+            ];
+            let reported = import_reported(&files, &[], &[("src/shapes.rs", &changed)], &["items"]);
+            assert_eq!(reported, ["items"], "{imports}");
         }
     }
 }

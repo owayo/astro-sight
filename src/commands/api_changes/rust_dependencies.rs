@@ -323,6 +323,9 @@ struct ItemDeclaration {
     /// 自身か囲む inline module に、項目そのもの (種類・名前・公開範囲) を置き換え得る属性 (属性マクロなど。
     /// 項目を足すだけの `derive` は数えない。[`item_replacing_preceding_attributes`]) が付いているか (Issue #315)。
     replacing_attributes: bool,
+    /// 自身に付いた、項目そのものを置き換え得る属性がどれも derive の補助の属性になり得る形なら、その名前
+    /// ([`derive_helper_names`]。Issue #697)。
+    derive_helpers: Option<std::collections::BTreeSet<String>>,
 }
 
 /// `mod` の宣言 (Issue #300)。
@@ -470,6 +473,10 @@ struct ScopeBindings {
     /// スコープの直下の、項目を置き換え得る属性 (属性マクロ・`derive` など) の付いた項目ごとの条件 (展開は
     /// 兄弟の名前も作り得る。Issue #314)。
     attributed: Vec<Vec<String>>,
+    /// スコープの直下に、項目そのものを置き換え得る属性のうち derive の補助の属性になり得ない形のもの (属性
+    /// マクロなど。[`derive_helper_names`]) の付いた項目があるか (展開は兄弟の項目の属性の名前に当たる属性マクロも
+    /// 取り込み得る。Issue #697)。
+    attribute_macros: bool,
     /// スコープの直下の item 位置のマクロの呼び出しごとの条件 (展開は兄弟の名前も作り得る。Issue #314)。
     macro_conditions: Vec<Vec<String>>,
     /// `impl`・trait・`extern` ブロックの中の、マクロの呼び出しごとの条件 (展開は関連項目を作り得るが、
@@ -504,6 +511,7 @@ impl ScopeBindings {
         self.invokes_macros |= other.invokes_macros;
         self.opaque.extend(other.opaque);
         self.attributed.extend(other.attributed);
+        self.attribute_macros |= other.attribute_macros;
         self.macro_conditions.extend(other.macro_conditions);
         self.body_macro_conditions
             .extend(other.body_macro_conditions);
@@ -520,6 +528,24 @@ impl ScopeBindings {
             .chain(self.uses.keys())
             .map(String::as_str)
             .collect()
+    }
+
+    /// 項目に付いた、derive の補助の属性になり得る名前 `names` ([`derive_helper_names`]) が、このスコープでほかの
+    /// 属性マクロに当たり得ないか (Issue #697)。名前 1 つの属性は、derive の補助の属性のほかは、スコープの束縛
+    /// (展開が作るものも)・macro_use prelude・組み込みの属性・std の prelude から引く。名前か `derive` を取り込む
+    /// use 宣言、glob、item 位置のマクロの呼び出しと展開できない use、属性マクロの付いた兄弟の項目、囲む inline
+    /// module の属性マクロが無く、crate root も当て得なければ ([`DependencyIndex::keeps_attribute_names`])、
+    /// コンパイルできる crate では付いた項目の derive の補助の属性に決まる (組み込みの属性と std の prelude の
+    /// 属性マクロは、付いた構造体を別の種類の項目に替えない)。std の外の derive の展開が同じ名前の属性マクロを
+    /// 取り込む形は見ない。
+    fn keeps_derive_helpers(&self, names: &std::collections::BTreeSet<String>) -> bool {
+        self.opaque.is_empty()
+            && !self.attribute_macros
+            && self.macros.is_empty()
+            && self.macro_conditions.is_empty()
+            && self.globs.is_empty()
+            && !self.uses.contains_key("derive")
+            && names.iter().all(|name| !self.uses.contains_key(name))
     }
 }
 
@@ -671,6 +697,27 @@ impl DependencyIndex {
                     && !bindings.aliases.contains_key(name)
                     && !bindings.uses.contains_key(name)
             })
+    }
+
+    /// crate root のファイル (この索引) が、名前 1 つの属性をほかの属性マクロに当て得る構成を持たないか (Issue #697。
+    /// [`ScopeBindings::keeps_derive_helpers`] の残り)。`#[macro_use] extern crate` の macro_use prelude (crate root
+    /// にしか書けない)、`macro_rules!`・`macro` の属性マクロ (`macro_attr`・`decl_macro`)、内側の属性マクロ
+    /// (`custom_inner_attributes`) の綴りが無く (コメントや文字列の中も数える)、それらを作り得る crate root の item
+    /// 位置のマクロの呼び出しも無いか。
+    pub(crate) fn keeps_attribute_names(&self) -> bool {
+        std::str::from_utf8(&self.source).is_ok_and(|text| {
+            [
+                "macro_use",
+                "macro_attr",
+                "decl_macro",
+                "custom_inner_attributes",
+            ]
+            .iter()
+            .all(|word| !text.contains(word))
+        }) && self
+            .scopes
+            .get(&[] as &[String])
+            .is_some_and(|root| root.macros.is_empty() && root.macro_conditions.is_empty())
     }
 
     pub(super) fn keeps_macro_prelude(&self) -> bool {
@@ -1550,6 +1597,10 @@ fn collect_scope<'tree>(
             }
             own
         };
+        // 項目そのものを置き換え得る属性が付いているか (Issue #315) と、それがどれも derive の補助の属性になり得る
+        // 形なら、その名前 (Issue #697)。
+        let mut replacing = false;
+        let mut derive_helpers = None;
         // 項目を置き換え得る属性の付いた項目 (展開は兄弟の名前も作り得る)。属性ごとに、項目自身の条件と
         // 適用の条件 (`cfg_attr` の述語) を合わせて数える (Issue #314)。
         if !matches!(
@@ -1560,6 +1611,13 @@ fn collect_scope<'tree>(
                 let mut all = own_conditions();
                 all.extend(applied);
                 bindings.attributed.push(all);
+            }
+            replacing = item_replacing_preceding_attributes(item, source);
+            if replacing {
+                derive_helpers = derive_helper_names(item, source);
+                // derive の補助の属性になり得ない属性 (属性マクロなど) の展開は、兄弟の項目の属性の名前に当たる
+                // 属性マクロも取り込み得る (Issue #697)。
+                bindings.attribute_macros |= derive_helpers.is_none();
             }
         }
         // `impl`・trait・`extern` ブロックの中のマクロの呼び出しと属性の付いた関連項目は、ブロックの条件と
@@ -1724,8 +1782,8 @@ fn collect_scope<'tree>(
                                     .child_by_field_name("body")
                                     .is_some_and(|body| body.kind() == "field_declaration_list"),
                             visibility: visibility(item, source, &current_module),
-                            replacing_attributes: !opaque.is_empty()
-                                || item_replacing_preceding_attributes(item, source),
+                            replacing_attributes: !opaque.is_empty() || replacing,
+                            derive_helpers,
                         });
                 }
             }
@@ -2988,5 +3046,58 @@ mod tests {
             )
         };
         assert_eq!(compare(&issue("u32"), &issue("u64"), "run"), Same);
+    }
+
+    /// Issue #697: 構造体に付いた derive の補助の属性の名前 (`serde`) は、置いたスコープにその名前を属性マクロに
+    /// 当て得る構成 (名前か `derive` を取り込む use 宣言、glob、item 位置のマクロの呼び出し、属性マクロの付いた
+    /// 兄弟の項目、囲む inline module の属性マクロ) が無いときだけ補助の属性に決まる
+    /// ([`ScopeBindings::keeps_derive_helpers`])。resolver も、解けない glob・マクロ・属性マクロの付いた module の
+    /// 先を不確かな候補にして trait であり得るとするが、その扱いに頼らないよう述語をじかに確かめる。
+    #[test]
+    fn derive_helper_names_are_kept_only_where_nothing_else_may_bind_them() {
+        const SETTINGS: &str = "#[derive(serde::Serialize)]\n#[serde(rename_all = \"camelCase\")]\npub struct Settings {\n    pub limit: u16,\n}\n";
+        // ファイルの中の inline module の経路 `scope` に置いた `Settings` の補助の属性を、そのスコープが保つか
+        let kept = |source: &str, scope: &[&str]| {
+            let index = DependencyIndex::new(source.as_bytes(), "src/lib.rs").expect("index");
+            let scope: Vec<String> = scope.iter().map(|name| (*name).to_owned()).collect();
+            let bindings = &index.scopes[&scope];
+            let [settings] = bindings.items["Settings"].as_slice() else {
+                panic!("Settings: {source}");
+            };
+            let names = settings
+                .derive_helpers
+                .as_ref()
+                .expect("derive helper names");
+            assert!(names.iter().eq(["serde"]), "{source}");
+            bindings.keeps_derive_helpers(names)
+        };
+        let inline = |attributes: &str| format!("{attributes}pub mod inner {{\n{SETTINGS}}}\n");
+        // 別の名前の取り込みと std の derive は当てない
+        let kept_cases: [(String, &[&str]); 3] = [
+            (SETTINGS.to_owned(), &[]),
+            (
+                format!("use visible::other;\n#[derive(Clone)]\npub struct Plain;\n{SETTINGS}"),
+                &[],
+            ),
+            (inline(""), &["inner"]),
+        ];
+        for (source, scope) in kept_cases {
+            assert!(kept(&source, scope), "{source}");
+        }
+        let bound_cases: [(String, &[&str]); 7] = [
+            (format!("use visible::serde;\n{SETTINGS}"), &[]),
+            (format!("use visible::derive;\n{SETTINGS}"), &[]),
+            (format!("use visible::*;\n{SETTINGS}"), &[]),
+            (
+                format!("pub mod other {{}}\nuse self::other::*;\n{SETTINGS}"),
+                &[],
+            ),
+            (format!("{SETTINGS}make_others!();\n"), &[]),
+            (format!("{SETTINGS}#[trace]\npub fn traced() {{}}\n"), &[]),
+            (inline("#[visible::wrap]\n"), &["inner"]),
+        ];
+        for (source, scope) in bound_cases {
+            assert!(!kept(&source, scope), "{source}");
+        }
     }
 }

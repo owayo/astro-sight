@@ -1117,10 +1117,27 @@ pub(crate) fn extern_prelude_names(
     package: &str,
     base_blobs: &crate::commands::git_input::GitBlobBatch,
 ) -> Option<HashSet<String>> {
-    let mut names: HashSet<String> = ["std", "core", "alloc", "proc_macro", "test"]
+    manifest_dependency_names(dir, package, base_blobs).map(|names| possible_extern_prelude(&names))
+}
+
+/// manifest の依存の名前 `dependencies` ([`manifest_dependency_names`]) に sysroot の crate の名前を足した、
+/// extern prelude に入り得る crate の名前 ([`extern_prelude_names`])。
+pub(crate) fn possible_extern_prelude(dependencies: &HashSet<String>) -> HashSet<String> {
+    ["std", "core", "alloc", "proc_macro", "test"]
         .into_iter()
         .map(str::to_owned)
-        .collect();
+        .chain(dependencies.iter().cloned())
+        .collect()
+}
+
+/// package の旧新の manifest の依存 (dev・build・target ごとのものも) の名前 (`-` は `_`。sysroot の crate は
+/// 入れない。Issue #697)。manifest を読めなければ None。
+pub(crate) fn manifest_dependency_names(
+    dir: &str,
+    package: &str,
+    base_blobs: &crate::commands::git_input::GitBlobBatch,
+) -> Option<HashSet<String>> {
+    let mut names = HashSet::new();
     let manifest = manifest_path(package);
     let versions = [
         base_blobs.read(&manifest),
