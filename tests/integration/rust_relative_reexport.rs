@@ -803,3 +803,69 @@ fn review_staged_bare_pub_use_in_edition_2015_resolves_from_crate_root() {
         "{review}"
     );
 }
+
+/// 子の module (`use super::*;`) の関数を親が名前で再公開しても、関数の無い名前空間 (型・マクロ) の取り込みが
+/// 循環で決まらないまま、比べられない変更 (`api.mod`) で hook を止めない (Issue #705)。公開の再公開は追加だけに
+/// なる。
+#[test]
+fn review_rust_named_reexports_of_parent_glob_children_do_not_block() {
+    for (lib, deps_old, deps_new, first, second_old, second_new, added) in [
+        (
+            "mod deps;\n\npub(crate) use deps::*;\n",
+            "pub(crate) use resolver::first;",
+            "pub(crate) use resolver::{first, second};",
+            "pub(crate) fn first() {}",
+            "pub(super) fn second() {}",
+            "pub(crate) fn second() {}",
+            false,
+        ),
+        (
+            "pub mod deps;\n",
+            "pub use resolver::first;",
+            "pub use resolver::{first, second};",
+            "pub fn first() {}",
+            "fn second() {}",
+            "pub fn second() {}",
+            true,
+        ),
+    ] {
+        let repo = TestRepo::new();
+        repo.create_dir_all("src/deps");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        repo.write("src/lib.rs", lib);
+        repo.write("src/deps.rs", format!("mod resolver;\n\n{deps_old}\n"));
+        repo.write(
+            "src/deps/resolver.rs",
+            format!("use super::*;\n\n{first}\n\n{second_old}\n"),
+        );
+        repo.init_git();
+        repo.commit_all("base");
+        repo.write("src/deps.rs", format!("mod resolver;\n\n{deps_new}\n"));
+        repo.write(
+            "src/deps/resolver.rs",
+            format!("use super::*;\n\n{first}\n\n{second_new}\n"),
+        );
+        let output = cargo_bin()
+            .args(["review", "--git", "--hook", "--dir"])
+            .arg(repo.root())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{lib}: {stderr}");
+        let hook: serde_json::Value = if stderr.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(&stderr).unwrap()
+        };
+        assert!(hook["api"]["mod"].is_null(), "{lib}: {hook}");
+        let reported_added = hook["api"]["add"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|item| item["n"] == "second");
+        assert_eq!(reported_added, added, "{lib}: {hook}");
+    }
+}

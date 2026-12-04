@@ -8,20 +8,37 @@
 //! - explicit が無ければ、glob の先の束縛のうち取り込む module から見えるものを持ち込む。同じ先は見える
 //!   範囲を合わせ、違う先は曖昧にする。外部 crate・決められない先の glob、名前を列挙できない項目があれば
 //!   決められない
+//! - named の取り込みは rustc と同じく、取り込む module から見える先の束縛だけを引き、解いている途中の
+//!   取り込み自身を先の候補に数えない。先が決まらなくても、取り込む module から見える束縛を作り得るもの
+//!   (たどった先が束縛の元 (宣言・外部 crate・決められないもの) に着くもの) が無ければ、その名前空間には
+//!   何も作らない (Issue #705)
+//! - 一要素の取り込み (`use serde;`) は名前空間ごとに解く。2018 以降は、型の名前空間の名前を宣言・named の
+//!   取り込みが作り得なければ extern prelude の crate (crate root の `extern crate` と manifest の依存) を
+//!   指す (glob が違うものを持ち込めば rustc は曖昧さのエラーにする)。経路の先頭の名前も同じ。manifest を
+//!   読めなければ、rustc がビルドできる取り込みに求めること (どれかの名前空間で解け、そのどれかは取り込みの
+//!   見える範囲で再公開できる) から決める。マクロの名前空間は、写していない textual scope の `macro_rules!`
+//!   を指し得るなら決められず、どの名前空間にも解けなければ写していないスコープ (std の prelude など) の
+//!   名前なので決められない
+//! - 取り込みが作る束縛の見える範囲は、取り込みと先の束縛の狭いほう (外部の項目の束縛も同じ)
 //! - 決まるものを繰り返し決め、進まなくなったら、glob だけで回る循環を最小不動点で閉じる (先の決まった
-//!   束縛を、循環の中で見える範囲を狭めながら持ち込む)。named の取り込みを含む循環は決められない
+//!   束縛を、循環の中で見える範囲を狭めながら持ち込む)。それでも残る named の取り込みは、その取り込みを
+//!   数えない入れ子の解決で先を求める (循環の外の glob が名前を持ち込むもの)。入れ子の中では、rustc と
+//!   同じく、未確定の取り込みの名前の glob の束縛を glob の取り込み先へ伝えない。入れ子の解決の仕事には
+//!   版ごとの上限があり、超えれば残りの取り込みの先は決められないままにする
 //! - module に公開の経路で届くかは、その module を型の名前空間で `pub` に束縛する (module, 名前) から、
 //!   正に伝わる最小不動点で求める (確かに届く・届き得る)。名前を列挙できない項目 (マクロ) がその module の
 //!   名前を字面に持てば、届き得るとする
 //! - 名前を列挙できない項目や場所の分からない module のために決められない名前は、取り込みの作る名前と分けて
 //!   [`State::Opaque`] にする (宣言の変化は宣言の報告に任せる)
+//! - 束縛を決められない (曖昧な) 名前も、`pub` の束縛を作り得るもの (たどった先が `pub` の束縛の元に着く
+//!   もの) が無ければ、crate の外から使えない
 
 use super::super::rust_cfg_predicate::Predicate;
-use super::super::rust_dependencies::exports::{ProviderKind, narrower};
+use super::super::rust_dependencies::exports::{Glob, ProviderKind, narrower};
 use super::index::{Entry, Index, Key, NAMESPACES, Place, visible};
 use crate::engine::rust_edition::RustEdition;
 use crate::engine::rust_use_tree::UsePathOrigin;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 束縛の先。
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -126,15 +143,21 @@ enum ModuleOf {
 }
 
 /// named の取り込みの先。
+#[derive(Clone)]
 enum Import {
     Bound(Target, Option<Vec<String>>),
-    /// 外部 crate の項目 (経路) の、名前空間の分からない束縛。
-    Foreign(Vec<String>),
+    /// 外部 crate の項目 (経路) の、名前空間の分からない束縛 (と見える範囲)。
+    Foreign(Vec<String>, Option<Vec<String>>),
     /// この名前空間には名前を作らない。
     Missing,
     Pending,
     Unknown,
+    /// 束縛を決められないが、`pub` ではない (先が `pub` の束縛を作り得ない)。
+    Hidden,
 }
+
+/// 解いている named の取り込み ((module, 名前), 名前を作るもの)。
+type Importer<'k> = (&'k Key, Entry);
 
 /// 循環を閉じるときに足す持ち込み ((名前, 名前空間), 先, 見える範囲, glob)。
 type CandidateUpdate = ((Key, usize), Target, Option<Vec<String>>, Via);
@@ -166,6 +189,15 @@ pub(super) struct Resolver<'a, 'p> {
     config: u64,
     states: HashMap<Key, [State; 3]>,
     reach: HashMap<Vec<String>, Reach>,
+    /// 先の候補に数えない named の取り込み (入れ子の解決で、その取り込みの先を求めているもの)。
+    ignored: Option<(Key, Entry)>,
+    /// 入れ子の解決で、無視した取り込みの (module, 名前) の名前空間のうち、入れ子にしたとき未確定だったもの。
+    /// その名前の glob の束縛は、glob の取り込み先へ伝えない。
+    gate: [bool; 3],
+    /// 入れ子の解決の仕事の上限を超えた (進まなくなったとはみなさない)。
+    over: bool,
+    /// 入れ子の解決で決めた named の取り込みの先 ((module, 名前), 名前を作るもの, 名前空間)。
+    decided: HashMap<(Key, Entry, usize), Import>,
 }
 
 impl<'a, 'p> Resolver<'a, 'p> {
@@ -187,27 +219,12 @@ impl<'a, 'p> Resolver<'a, 'p> {
             config,
             states: keys.iter().map(|key| (key.clone(), pending())).collect(),
             reach: HashMap::new(),
+            ignored: None,
+            gate: [false; 3],
+            over: false,
+            decided: HashMap::new(),
         };
-        loop {
-            let mut progress = false;
-            for key in resolver.keys {
-                for namespace in 0..NAMESPACES.len() {
-                    if resolver.states[key][namespace] != State::Pending {
-                        continue;
-                    }
-                    let next = resolver.compute(key, namespace);
-                    if next != State::Pending {
-                        if let Some(states) = resolver.states.get_mut(key) {
-                            states[namespace] = next;
-                        }
-                        progress = true;
-                    }
-                }
-            }
-            if !progress && !resolver.close_cycles() {
-                break;
-            }
-        }
+        resolver.settle();
         for states in resolver.states.values_mut() {
             for state in states.iter_mut() {
                 if *state == State::Pending {
@@ -217,6 +234,165 @@ impl<'a, 'p> Resolver<'a, 'p> {
         }
         resolver.compute_reach();
         resolver
+    }
+
+    /// 決まるものを繰り返し決める。進まなくなったら glob だけで回る循環を閉じ、それでも残る named の取り込みの
+    /// 先を入れ子の解決で求める (入れ子の解決の中では、さらに入れ子にしない)。入れ子の解決の仕事を使い切れば、
+    /// 残りは未確定のままにする (途中で止めた解決の循環は閉じない)。
+    fn settle(&mut self) {
+        loop {
+            if self.step() {
+                continue;
+            }
+            if self.over {
+                return;
+            }
+            if self.close_cycles() {
+                continue;
+            }
+            if self.ignored.is_none() && self.decide_stalled_imports() {
+                continue;
+            }
+            return;
+        }
+    }
+
+    /// 未確定の名前空間を 1 巡し、決まるものを決める。決めたものがあれば真。入れ子の解決では、1 巡ごとに
+    /// (module, 名前) の数だけ仕事を使う。
+    fn step(&mut self) -> bool {
+        if self.ignored.is_some() && !self.index.spend_nested(self.keys.len()) {
+            self.over = true;
+            return false;
+        }
+        let mut progress = false;
+        for key in self.keys {
+            for namespace in 0..NAMESPACES.len() {
+                if self.states[key][namespace] != State::Pending {
+                    continue;
+                }
+                let next = self.compute(key, namespace);
+                if next != State::Pending {
+                    if let Some(states) = self.states.get_mut(key) {
+                        states[namespace] = next;
+                    }
+                    progress = true;
+                }
+            }
+        }
+        progress
+    }
+
+    /// 進まなくなった named の取り込みの先を、その取り込みを数えない入れ子の解決で求める (rustc は取り込みを
+    /// 解くとき、解いている途中の取り込み自身を先の候補に数えない)。循環の外の glob が名前を持ち込むなら
+    /// (`use super::*;` の先で親の取り込みを待つ module の、別の glob の名前)、その束縛が先になる。同じ取り込み
+    /// の名前空間は 1 回の入れ子でまとめて求める。入れ子の解決は 1 回ごとに (module, 名前) の数だけ仕事を
+    /// 使い、使い切れば残りの取り込みの先は決められないままにする。決めたものがあれば真。
+    fn decide_stalled_imports(&mut self) -> bool {
+        let mut stalled: BTreeMap<(Key, Entry), Vec<usize>> = BTreeMap::new();
+        for key in self.keys {
+            for namespace in 0..NAMESPACES.len() {
+                if self.states[key][namespace] != State::Pending {
+                    continue;
+                }
+                let bit = NAMESPACES[namespace];
+                for &entry in self.index.entries(key) {
+                    let (_, provider) = self.index.provider(&key.0, entry);
+                    if provider.namespaces & bit == 0
+                        || self.entry_present(&key.0, entry) != Some(true)
+                        || self.decided.contains_key(&(key.clone(), entry, namespace))
+                    {
+                        continue;
+                    }
+                    if matches!(
+                        self.import_of((key, entry), namespace),
+                        Some(Import::Pending)
+                    ) {
+                        stalled
+                            .entry((key.clone(), entry))
+                            .or_default()
+                            .push(namespace);
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for ((key, entry), namespaces) in stalled {
+            if !self.index.spend_nested(self.keys.len()) {
+                break;
+            }
+            let gate =
+                std::array::from_fn(|namespace| self.states[&key][namespace] == State::Pending);
+            let mut nested = Resolver {
+                index: self.index,
+                conditions: self.conditions,
+                keys: self.keys,
+                binders: self.binders,
+                config: self.config,
+                states: self.states.clone(),
+                reach: HashMap::new(),
+                ignored: Some((key.clone(), entry)),
+                gate,
+                over: false,
+                decided: self.decided.clone(),
+            };
+            nested.settle();
+            for namespace in namespaces {
+                match nested.import_of((&key, entry), namespace) {
+                    Some(Import::Pending) | None => {}
+                    Some(import) => found.push(((key.clone(), entry, namespace), import)),
+                }
+            }
+        }
+        let progress = !found.is_empty();
+        self.decided.extend(found);
+        progress
+    }
+
+    /// 入れ子の解決で、glob の持ち込み元 `source` の名前空間 `namespace` を持ち込まないか。rustc は named の
+    /// 取り込みが未確定の間、同じ module の同じ名前の glob の束縛を glob の取り込み先へ伝えない
+    /// (`NameResolution::determined_decl`)。無視した取り込みのほかに名前を作り得るもの (宣言・named の取り込み)
+    /// があれば、その名前は glob の束縛ではないので伝える。
+    fn gated(&self, source: &Key, namespace: usize) -> bool {
+        self.gate[namespace]
+            && self.ignored.as_ref().is_some_and(|(key, ignored)| {
+                key == source
+                    && !self.index.entries(source).iter().any(|&entry| {
+                        entry != *ignored
+                            && self.index.provider(&source.0, entry).1.namespaces
+                                & NAMESPACES[namespace]
+                                != 0
+                            && self.entry_present(&source.0, entry) != Some(false)
+                    })
+            })
+    }
+
+    /// (module, 名前) の名前を作るもの `entry` が named の取り込みなら、名前空間 `namespace` に作る束縛
+    /// (入れ子の解決で決めたものを優先する)。取り込みでなければ None。
+    fn import_of(&self, (key, entry): Importer, namespace: usize) -> Option<Import> {
+        let (_, provider) = self.index.provider(&key.0, entry);
+        let ProviderKind::Use {
+            module: path,
+            item,
+            origin,
+        } = &provider.kind
+        else {
+            return None;
+        };
+        if !self.decided.is_empty()
+            && let Some(import) = self.decided.get(&(key.clone(), entry, namespace))
+        {
+            return Some(import.clone());
+        }
+        Some(self.import(&key.0, path, item, *origin, namespace, (key, entry)))
+    }
+
+    /// 名前を作るもの `entry` ((module, 名前) `key` の) を、解いている途中として数えないか。
+    fn ignores(&self, key: &Key, entry: Entry, also: Option<Importer>) -> bool {
+        also.is_some_and(|(other, ignored)| other == key && ignored == entry)
+            || self
+                .ignored
+                .as_ref()
+                .is_some_and(|(other, ignored)| other == key && *ignored == entry)
     }
 
     /// (module, 名前) の名前空間 `namespace` (添字) の状態。比べる範囲に無ければ決められない。
@@ -256,7 +432,144 @@ impl<'a, 'p> Resolver<'a, 'p> {
             | State::Ambiguous
             | State::Unknown
             | State::Opaque
-            | State::Foreign(..) => (!possible).then_some(false),
+            | State::Foreign(..) => {
+                (!possible || !self.can_bind(key, namespace, None, None)).then_some(false)
+            }
+        }
+    }
+
+    /// (module, 名前) の名前空間 `namespace` に、`viewer` (None は crate の外) から見える束縛ができ得るか
+    /// (Issue #705)。束縛は名前を作るもの (宣言・named の取り込み・`extern crate`)・glob・名前を列挙できない
+    /// 項目のどれかが作り、その見える範囲より広くならない。取り込みの先の束縛は、取り込む module と viewer の
+    /// 両方から見えなければならないので、先へは viewer をその共通の祖先に狭めてたどる。`ignore` の取り込み
+    /// (解いている途中のもの) は数えない。たどった先が束縛の元 (宣言・外部 crate・決められないもの) に
+    /// 着かない循環は、何も作らない (最小不動点)。
+    fn can_bind(
+        &self,
+        key: &Key,
+        namespace: usize,
+        viewer: Option<&[String]>,
+        ignore: Option<Importer>,
+    ) -> bool {
+        let bit = NAMESPACES[namespace];
+        let mut seen: HashSet<(Key, Option<Vec<String>>)> = HashSet::new();
+        let mut stack = vec![(key.clone(), viewer.map(<[String]>::to_vec))];
+        while let Some((key, viewer)) = stack.pop() {
+            if !seen.insert((key.clone(), viewer.clone())) {
+                continue;
+            }
+            let shown = |scope: &Option<Vec<String>>| match &viewer {
+                None => scope.is_none(),
+                Some(viewer) => visible(scope, viewer),
+            };
+            match self.state(&key, namespace) {
+                State::Resolved(binding) => {
+                    if shown(&binding.scope) {
+                        return true;
+                    }
+                    continue;
+                }
+                State::Foreign(_, scope) => {
+                    if shown(scope) {
+                        return true;
+                    }
+                    continue;
+                }
+                State::Absent => continue,
+                State::Hidden if viewer.is_none() => continue,
+                _ => {}
+            }
+            let (module, name) = &key;
+            if self.uncertain(module) != Some(false) {
+                return true;
+            }
+            // 先の束縛は、この module (取り込むところ) と viewer の両方から見えなければならない。
+            let next = viewer
+                .as_deref()
+                .map(|viewer| common_prefix(viewer, module));
+            for &entry in self.index.entries(&key) {
+                let (_, provider) = self.index.provider(module, entry);
+                if provider.namespaces & bit == 0
+                    || self.entry_present(module, entry) == Some(false)
+                    || !shown(&provider.scope)
+                    || self.ignores(&key, entry, ignore)
+                {
+                    continue;
+                }
+                let ProviderKind::Use {
+                    module: path,
+                    item,
+                    origin,
+                } = &provider.kind
+                else {
+                    return true;
+                };
+                let target = if item.is_empty() {
+                    // 先の名前の無い取り込み (`use crate as x;`) は型の名前空間の module を作る。
+                    if namespace == 0 {
+                        return true;
+                    }
+                    continue;
+                } else if path.is_empty() && *origin == UsePathOrigin::Bare {
+                    let Some(scope) = self.bare_scope(module) else {
+                        return true;
+                    };
+                    // 一要素の取り込みは、スコープの外の名前も指し得る。
+                    if self.single_escapes(&(scope.clone(), item.clone()), namespace, module) {
+                        return true;
+                    }
+                    scope
+                } else {
+                    match self.module_of(module, path, *origin, Some((&key, entry))) {
+                        ModuleOf::Module(target) => target,
+                        ModuleOf::External(_) | ModuleOf::Pending | ModuleOf::Unknown => {
+                            return true;
+                        }
+                    }
+                };
+                stack.push(((target, item.clone()), next.clone()));
+            }
+            for (scope_index, position, glob) in self.index.globs(module) {
+                if !shown(&glob.scope)
+                    || self.own_present(module, scope_index, 1, position) == Some(false)
+                    || self.glob_skips(module, glob, namespace, name)
+                {
+                    continue;
+                }
+                match self.module_of(module, &glob.module, glob.origin, None) {
+                    ModuleOf::Module(source) => {
+                        let source = (source, name.clone());
+                        if !self.gated(&source, namespace) {
+                            stack.push((source, next.clone()));
+                        }
+                    }
+                    ModuleOf::External(_) | ModuleOf::Pending | ModuleOf::Unknown => return true,
+                }
+            }
+            if self.index.opaque_affecting(module, name).into_iter().any(
+                |(scope_index, position)| {
+                    self.own_present(module, scope_index, 2, position) != Some(false)
+                },
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// module `module` の glob が、型の名前空間に自分の経路の先頭の名前 `name` を持ち込まない場面か (持ち込めば
+    /// 自分の解決に依る。Rust ではそうならない)。経路は型の名前空間で解くので、値・マクロの名前空間には持ち込み
+    /// 得る (`mod foo { pub fn foo() {} } pub use foo::*;` の関数 `foo`)。
+    fn glob_skips(&self, module: &[String], glob: &Glob, namespace: usize, name: &str) -> bool {
+        if namespace != 0 || glob.module.first().map(String::as_str) != Some(name) {
+            return false;
+        }
+        match glob.origin {
+            UsePathOrigin::Bare => self.bare_scope(module).as_deref() == Some(module),
+            UsePathOrigin::Global => {
+                self.index.edition == Some(RustEdition::E2015) && module.is_empty()
+            }
+            UsePathOrigin::Anchored => module.is_empty(),
         }
     }
 
@@ -288,7 +601,7 @@ impl<'a, 'p> Resolver<'a, 'p> {
         path: &[String],
         origin: UsePathOrigin,
     ) -> Option<Option<Vec<String>>> {
-        match self.module_of(module, path, origin) {
+        match self.module_of(module, path, origin, None) {
             ModuleOf::Module(target) => Some(Some(target)),
             ModuleOf::External(_) => Some(None),
             ModuleOf::Pending | ModuleOf::Unknown => None,
@@ -379,7 +692,7 @@ impl<'a, 'p> Resolver<'a, 'p> {
         let mut foreign: Vec<(Vec<String>, Option<Vec<String>>)> = Vec::new();
         for &entry in self.index.entries(key) {
             let (_, provider) = self.index.provider(module, entry);
-            if provider.namespaces & bit == 0 {
+            if provider.namespaces & bit == 0 || self.ignores(key, entry, None) {
                 continue;
             }
             let mut undecided = || {
@@ -424,21 +737,21 @@ impl<'a, 'p> Resolver<'a, 'p> {
                     via: Via::Entry(entry),
                     imported: true,
                 }),
-                ProviderKind::Use {
-                    module: path,
-                    item,
-                    origin,
-                } => match self.import(module, path, item, *origin, namespace) {
-                    Import::Bound(target, target_scope) => explicit.push(Binding {
+                ProviderKind::Use { .. } => match self.import_of((key, entry), namespace) {
+                    Some(Import::Bound(target, target_scope)) => explicit.push(Binding {
                         target,
                         scope: narrower(provider.scope.clone(), target_scope),
                         via: Via::Entry(entry),
                         imported: true,
                     }),
-                    Import::Foreign(path) => foreign.push((path, provider.scope.clone())),
-                    Import::Missing => {}
-                    Import::Pending => pending = true,
-                    Import::Unknown => undecided(),
+                    Some(Import::Foreign(path, target_scope)) => {
+                        foreign.push((path, narrower(provider.scope.clone(), target_scope)));
+                    }
+                    Some(Import::Missing) | None => {}
+                    Some(Import::Pending) => pending = true,
+                    Some(Import::Unknown) => undecided(),
+                    // 先が `pub` の束縛を作り得なければ、取り込みも `pub` の名前を作らない。
+                    Some(Import::Hidden) => hidden = true,
                 },
             }
         }
@@ -512,19 +825,7 @@ impl<'a, 'p> Resolver<'a, 'p> {
             sources: Vec::new(),
         };
         for (scope_index, position, glob) in self.index.globs(module) {
-            // glob は自分の経路の先頭の名前を型の名前空間に持ち込まない (持ち込めば自分の解決に依る。Rust では
-            // そうならない)。経路は型の名前空間で解くので、値・マクロの名前空間には持ち込み得る
-            // (`mod foo { pub fn foo() {} } pub use foo::*;` の関数 `foo`)。
-            let head_here = match glob.origin {
-                UsePathOrigin::Bare => {
-                    self.bare_scope(module).as_deref() == Some(module.as_slice())
-                }
-                UsePathOrigin::Global => {
-                    self.index.edition == Some(RustEdition::E2015) && module.is_empty()
-                }
-                UsePathOrigin::Anchored => module.is_empty(),
-            };
-            if namespace == 0 && head_here && glob.module.first() == Some(name) {
+            if self.glob_skips(module, glob, namespace, name) {
                 continue;
             }
             // `pub` でない glob の決められない持ち込みは、`pub` の名前を作らない。
@@ -538,12 +839,15 @@ impl<'a, 'p> Resolver<'a, 'p> {
             };
             let via = Via::Glob(scope_index, position);
             // 先の名前がこの名前空間に無ければ、glob の有無を問わず何も持ち込まない (glob の条件は、名前を
-            // 持ち込み得るときだけ組んである)。
-            let found = self.module_of(module, &glob.module, glob.origin);
-            if let ModuleOf::Module(target) = &found
-                && *self.state(&(target.clone(), name.clone()), namespace) == State::Absent
-            {
-                continue;
+            // 持ち込み得るときだけ組んである)。入れ子の解決で伝えない glob の束縛も持ち込まない。
+            let found = self.module_of(module, &glob.module, glob.origin, None);
+            if let ModuleOf::Module(target) = &found {
+                let source = (target.clone(), name.clone());
+                if self.gated(&source, namespace)
+                    || *self.state(&source, namespace) == State::Absent
+                {
+                    continue;
+                }
             }
             match self.own_present(module, scope_index, 1, position) {
                 Some(false) => continue,
@@ -719,35 +1023,45 @@ impl<'a, 'p> Resolver<'a, 'p> {
         let bit = NAMESPACES[namespace];
         for &entry in self.index.entries(key) {
             let (_, provider) = self.index.provider(module, entry);
-            if provider.namespaces & bit == 0 || self.entry_present(module, entry) == Some(false) {
+            if provider.namespaces & bit == 0
+                || self.entry_present(module, entry) == Some(false)
+                || self.ignores(key, entry, None)
+            {
                 continue;
             }
-            match &provider.kind {
-                ProviderKind::Use {
-                    module: path,
-                    item,
-                    origin,
-                } => {
-                    if !matches!(
-                        self.import(module, path, item, *origin, namespace),
-                        Import::Missing
-                    ) {
-                        return false;
-                    }
-                }
-                _ => return false,
+            if !matches!(
+                self.import_of((key, entry), namespace),
+                Some(Import::Missing)
+            ) {
+                return false;
             }
         }
         true
     }
 
-    /// module `module` で書いた経路 `path` (起点 `origin`) の module。
-    fn module_of(&self, module: &[String], path: &[String], origin: UsePathOrigin) -> ModuleOf {
+    /// module `module` で書いた経路 `path` (起点 `origin`) の module。経路が名前の取り込み `importer` のものなら、
+    /// rustc と同じく、経路の先頭の名前はその取り込み自身を除いて解く (`use anyhow::anyhow;` の先頭は crate)。
+    fn module_of(
+        &self,
+        module: &[String],
+        path: &[String],
+        origin: UsePathOrigin,
+        importer: Option<Importer>,
+    ) -> ModuleOf {
         match origin {
             UsePathOrigin::Anchored => self.walk(Vec::new(), path),
             UsePathOrigin::Global => match self.index.edition {
                 Some(RustEdition::E2015) => self.walk(Vec::new(), path),
-                Some(RustEdition::E2018OrLater) => ModuleOf::External(path.to_vec()),
+                // `::name` は extern prelude の crate だけを指す。crate root の `extern crate` が入れた名前なら、
+                // その先 (`extern crate self as name;` は crate root)。
+                Some(RustEdition::E2018OrLater) => match path.split_first() {
+                    Some((head, rest)) => match self.root_extern_crate(head) {
+                        Some(Some(target)) => self.follow(&target, rest),
+                        Some(None) => ModuleOf::External(path.to_vec()),
+                        None => ModuleOf::Unknown,
+                    },
+                    None => ModuleOf::External(Vec::new()),
+                },
                 None => ModuleOf::Unknown,
             },
             UsePathOrigin::Bare => {
@@ -757,30 +1071,43 @@ impl<'a, 'p> Resolver<'a, 'p> {
                 let Some((head, rest)) = path.split_first() else {
                     return ModuleOf::Module(scope);
                 };
-                match self.state(&(scope, head.clone()), 0) {
-                    State::Resolved(binding) => match &binding.target {
-                        Target::Module(target) => self.walk(target.clone(), rest),
-                        Target::External(external) => {
-                            ModuleOf::External(external.iter().chain(rest).cloned().collect())
-                        }
-                        Target::Item(..) => ModuleOf::Unknown,
-                    },
+                let key = (scope, head.clone());
+                let modern = self.index.edition != Some(RustEdition::E2015);
+                // 2018 以降、スコープの宣言・named の取り込みが作り得ない先頭の名前が extern prelude の crate なら、
+                // その crate (glob が違うものを持ち込めば rustc は曖昧さのエラーにする)。
+                if modern
+                    && !self.local_explicit(&key, importer)
+                    && let Some(Some(target)) = self.extern_prelude_crate(head)
+                {
+                    return self.follow(&target, rest);
+                }
+                match self.state(&key, 0) {
+                    State::Resolved(binding) => self.follow(&binding.target, rest),
                     // スコープに無い先頭の名前は、2018 以降は外部 crate (extern prelude)。
-                    State::Absent => {
-                        if self.index.edition == Some(RustEdition::E2015) {
-                            ModuleOf::Unknown
-                        } else {
-                            ModuleOf::External(path.to_vec())
-                        }
-                    }
+                    State::Absent if modern => match self.extern_prelude_crate(head) {
+                        Some(Some(target)) => self.follow(&target, rest),
+                        _ => ModuleOf::External(path.to_vec()),
+                    },
                     State::Pending => ModuleOf::Pending,
-                    State::Ambiguous
+                    State::Absent
+                    | State::Ambiguous
                     | State::Unknown
                     | State::Hidden
                     | State::Opaque
                     | State::Foreign(..) => ModuleOf::Unknown,
                 }
             }
+        }
+    }
+
+    /// 束縛の先 `target` から、名前 `rest` を型の名前空間の module として順にたどる。
+    fn follow(&self, target: &Target, rest: &[String]) -> ModuleOf {
+        match target {
+            Target::Module(module) => self.walk(module.clone(), rest),
+            Target::External(external) => {
+                ModuleOf::External(external.iter().chain(rest).cloned().collect())
+            }
+            Target::Item(..) => ModuleOf::Unknown,
         }
     }
 
@@ -827,7 +1154,8 @@ impl<'a, 'p> Resolver<'a, 'p> {
         ModuleOf::Module(current)
     }
 
-    /// module `module` の named の取り込み `path::item` (起点 `origin`) が名前空間 `namespace` に作る束縛。
+    /// module `module` の named の取り込み `path::item` (起点 `origin`。取り込み自身は `importer`) が名前空間
+    /// `namespace` に作る束縛。
     fn import(
         &self,
         module: &[String],
@@ -835,10 +1163,11 @@ impl<'a, 'p> Resolver<'a, 'p> {
         item: &str,
         origin: UsePathOrigin,
         namespace: usize,
+        importer: Importer,
     ) -> Import {
         // 先の名前の無い取り込み (`use crate as x;`) は、経路の module そのもの。
         if item.is_empty() {
-            return match self.module_of(module, path, origin) {
+            return match self.module_of(module, path, origin, Some(importer)) {
                 ModuleOf::Module(target) if namespace == 0 => {
                     Import::Bound(Target::Module(target), None)
                 }
@@ -850,33 +1179,42 @@ impl<'a, 'p> Resolver<'a, 'p> {
                 ModuleOf::Unknown => Import::Unknown,
             };
         }
-        // 一要素の取り込み (`use item as x;`) は、スコープの名前か外部 crate。
+        // 一要素の取り込み (`use item as x;`) は、名前空間ごとにスコープの名前か、スコープの外の名前。スコープの
+        // 名前は取り込み自身を数えないので、`pub use serde;` は外部 crate の `serde` を指す。
         if path.is_empty() && origin == UsePathOrigin::Bare {
             let Some(scope) = self.bare_scope(module) else {
                 return Import::Unknown;
             };
             let key = (scope, item.to_owned());
-            if !self.absent_everywhere(&key) {
-                return self.lookup(&key, namespace);
-            }
-            // スコープに無い名前は、2018 以降は外部 crate (extern prelude)。
-            return if self.index.edition == Some(RustEdition::E2015) {
-                Import::Missing
-            } else if namespace == 0 {
-                Import::Bound(Target::External(vec![item.to_owned()]), None)
-            } else {
-                Import::Missing
+            return match self.single(&key, namespace, importer) {
+                Import::Missing => self.unmodeled(&key, namespace, importer),
+                found => found,
             };
         }
-        match self.module_of(module, path, origin) {
-            ModuleOf::Module(target) => self.lookup(&(target, item.to_owned()), namespace),
+        // 2018 以降の `use ::item;` は extern prelude の crate。crate root の `extern crate` が入れた名前なら、
+        // その先 (extern prelude の名前は型の名前空間にだけある)。
+        if path.is_empty()
+            && origin == UsePathOrigin::Global
+            && self.index.edition == Some(RustEdition::E2018OrLater)
+        {
+            match self.root_extern_crate(item) {
+                Some(Some(target)) if namespace == 0 => return Import::Bound(target, None),
+                Some(Some(_)) => return Import::Missing,
+                None => return Import::Unknown,
+                Some(None) => {}
+            }
+        }
+        match self.module_of(module, path, origin, Some(importer)) {
+            ModuleOf::Module(target) => {
+                self.lookup(&(target, item.to_owned()), namespace, importer)
+            }
             // 外部 crate の項目の名前空間は分からない (型には有るとみなす)。項目は別名を解いた経路で示す。
             ModuleOf::External(mut full) => {
                 full.push(item.to_owned());
                 if namespace == 0 {
                     Import::Bound(Target::External(full), None)
                 } else {
-                    Import::Foreign(full)
+                    Import::Foreign(full, None)
                 }
             }
             ModuleOf::Pending => Import::Pending,
@@ -884,30 +1222,229 @@ impl<'a, 'p> Resolver<'a, 'p> {
         }
     }
 
-    /// crate の module の (module, 名前) の名前空間の束縛を取り込みの先として引く。crate の module の名前は
-    /// 索引で全て分かる (分からない module は決められない状態になる) ので、無ければ取り込みは名前を作らない
-    /// (この設定ではビルドできない)。
-    fn lookup(&self, key: &Key, namespace: usize) -> Import {
+    /// 一要素の取り込み `importer` が、スコープの名前 `key` として名前空間 `namespace` に作る束縛 (rustc の
+    /// `ScopeSet::All` の、写したスコープの分)。2015 はスコープ (crate root) の名前だけ。2018 以降は:
+    ///
+    /// - 型の名前空間: スコープの宣言・named の取り込みが作り得ない名前が extern prelude の crate なら、その
+    ///   crate (glob が違うものを持ち込めば rustc は曖昧さのエラーにする)。スコープに名前が無ければ extern
+    ///   prelude の crate。manifest を読めなければ推測する ([`Self::infer_extern_crate`])
+    /// - マクロの名前空間: スコープに名前が無く、写していない textual scope の `macro_rules!` か macro_use
+    ///   prelude のマクロであり得るなら決められない
+    fn single(&self, key: &Key, namespace: usize, importer: Importer) -> Import {
+        if self.index.edition == Some(RustEdition::E2015) {
+            return self.lookup(key, namespace, importer);
+        }
+        match namespace {
+            0 => {
+                let prelude = self.extern_prelude_crate(&key.1);
+                if let Some(Some(target)) = &prelude
+                    && !self.local_explicit(key, Some(importer))
+                {
+                    return Import::Bound(target.clone(), None);
+                }
+                match (self.lookup(key, namespace, importer), prelude) {
+                    (Import::Missing, Some(Some(target))) => Import::Bound(target, None),
+                    (local @ (Import::Missing | Import::Hidden | Import::Unknown), None) => {
+                        self.infer_extern_crate(key, local, importer)
+                    }
+                    (local, _) => local,
+                }
+            }
+            2 => match self.lookup(key, namespace, importer) {
+                Import::Missing if self.index.may_be_textual_macro(&importer.0.0, &key.1) => {
+                    Import::Unknown
+                }
+                local => local,
+            },
+            _ => self.lookup(key, namespace, importer),
+        }
+    }
+
+    /// 一要素の取り込み `importer` が名前空間 `namespace` に名前を作らないとき (Missing)。ビルドできる取り込みは
+    /// どれかの名前空間で解けるので、ほかの名前空間も作らなければ、写していないスコープ (std の prelude・
+    /// 組み込みの型など) の名前として決められない。ほかの名前空間で解けるなら、名前を作らない。
+    fn unmodeled(&self, key: &Key, namespace: usize, importer: Importer) -> Import {
+        let (_, provider) = self.index.provider(&importer.0.0, importer.1);
+        let mut pending = false;
+        for other in (0..NAMESPACES.len()).filter(|&other| other != namespace) {
+            // 同じ `use` のほかの取り込み (同じスコープで export したマクロの、crate root の名前) が解ける。
+            if provider.namespaces & NAMESPACES[other] == 0 {
+                return Import::Missing;
+            }
+            match self.single(key, other, importer) {
+                Import::Missing => {}
+                Import::Pending => pending = true,
+                _ => return Import::Missing,
+            }
+        }
+        if pending {
+            Import::Pending
+        } else {
+            Import::Unknown
+        }
+    }
+
+    /// manifest を読めないときの、一要素の取り込み `importer` の型の名前空間 (スコープの束縛は `local`)。
+    /// rustc がビルドできる取り込みに求めること (どれかの名前空間で解け、そのどれかの束縛は取り込みの見える
+    /// 範囲以上に見える) をほかの名前空間の束縛が満たすなら同じ名前の crate は無いとみなし (`local` のまま)、
+    /// どれも満たさなければ外部 crate を指す。スコープの束縛が決められないなら決められず、`pub` でない
+    /// 取り込みの、`pub` でない束縛は、どちらでも `pub` にならない。
+    fn infer_extern_crate(&self, key: &Key, local: Import, importer: Importer) -> Import {
+        let (_, provider) = self.index.provider(&importer.0.0, importer.1);
+        let public = provider.scope.is_none();
+        match local {
+            Import::Unknown => return Import::Unknown,
+            Import::Hidden if !public => return Import::Hidden,
+            _ => {}
+        }
+        let (mut pending, mut unknown) = (false, false);
+        for (namespace, &bit) in NAMESPACES.iter().enumerate().skip(1) {
+            // 同じ `use` のほかの取り込み (同じスコープで export したマクロの、`pub` の名前) が再公開する。
+            if provider.namespaces & bit == 0 {
+                return local;
+            }
+            match self.single(key, namespace, importer) {
+                Import::Missing => {}
+                Import::Bound(_, scope) => {
+                    if reexportable(&scope, &provider.scope) {
+                        return local;
+                    }
+                }
+                // 外部の項目は、この名前空間に有るかが分からない。
+                Import::Foreign(_, scope) => {
+                    unknown |= reexportable(&scope, &provider.scope);
+                }
+                Import::Pending => pending = true,
+                Import::Hidden if public => {}
+                Import::Unknown | Import::Hidden => unknown = true,
+            }
+        }
+        if pending {
+            Import::Pending
+        } else if unknown {
+            Import::Unknown
+        } else {
+            Import::Bound(Target::External(vec![key.1.clone()]), None)
+        }
+    }
+
+    /// 2018 以降の extern prelude の crate `name` の先 (crate root の `extern crate` が入れる名前と、manifest の
+    /// 依存と sysroot の crate)。`Some(None)` は無い、None は決められない (manifest を読めない、crate root の
+    /// `extern crate` の有無を決められない)。
+    fn extern_prelude_crate(&self, name: &str) -> Option<Option<Target>> {
+        if let Some(target) = self.root_extern_crate(name)? {
+            return Some(Some(target));
+        }
+        let names = self.index.extern_prelude.as_ref()?;
+        Some(
+            names
+                .contains(name)
+                .then(|| Target::External(vec![name.to_owned()])),
+        )
+    }
+
+    /// crate root の `extern crate` が extern prelude に入れる名前 `name` の先 (`extern crate self as name;` は
+    /// crate root)。`Some(None)` は無い、None は有るかを決められない。
+    fn root_extern_crate(&self, name: &str) -> Option<Option<Target>> {
+        let root = (Vec::new(), name.to_owned());
+        let mut undecided = false;
+        for &entry in self.index.entries(&root) {
+            let (_, provider) = self.index.provider(&root.0, entry);
+            let ProviderKind::ExternCrate(crate_name) = &provider.kind else {
+                continue;
+            };
+            match self.entry_present(&root.0, entry) {
+                Some(true) => {
+                    return Some(Some(if crate_name == "self" {
+                        Target::Module(Vec::new())
+                    } else {
+                        Target::External(vec![crate_name.clone()])
+                    }));
+                }
+                None => undecided = true,
+                Some(false) => {}
+            }
+        }
+        (!undecided).then_some(None)
+    }
+
+    /// スコープ `key` の型の名前空間に、宣言・named の取り込み・`extern crate` (`importer` を除く) か、中身を
+    /// 決められない module のために、名前ができ得るか (できれば extern prelude の crate より先になる)。
+    fn local_explicit(&self, key: &Key, importer: Option<Importer>) -> bool {
+        self.uncertain(&key.0) != Some(false)
+            || self.index.entries(key).iter().any(|&entry| {
+                self.index.provider(&key.0, entry).1.namespaces & NAMESPACES[0] != 0
+                    && self.entry_present(&key.0, entry) != Some(false)
+                    && !self.ignores(key, entry, importer)
+            })
+    }
+
+    /// module `importer` に置いた一要素の取り込みの、スコープの名前 `source` が、名前空間 `namespace` にスコープ
+    /// の外の名前 (extern prelude の crate、写していない textual scope のマクロ、写していないスコープの名前) の
+    /// 束縛を作り得るか。
+    fn single_escapes(&self, source: &Key, namespace: usize, importer: &[String]) -> bool {
+        let modern = self.index.edition != Some(RustEdition::E2015);
+        let prelude = if modern {
+            self.extern_prelude_crate(&source.1)
+        } else {
+            Some(None)
+        };
+        if namespace == 0 && prelude != Some(None) {
+            return true;
+        }
+        if namespace == 2 && modern && self.index.may_be_textual_macro(importer, &source.1) {
+            return true;
+        }
+        // crate でなく、確かに有る宣言・`extern crate` も名前を作らなければ、どの名前空間にも解けず、写して
+        // いないスコープの名前かもしれない。
+        !matches!(prelude, Some(Some(_)))
+            && !self.index.entries(source).iter().any(|&entry| {
+                matches!(
+                    self.index.provider(&source.0, entry).1.kind,
+                    ProviderKind::Declared(_) | ProviderKind::ExternCrate(_)
+                ) && self.entry_present(&source.0, entry) == Some(true)
+            })
+    }
+
+    /// crate の module の (module, 名前) の名前空間の束縛を、取り込み `importer` の先として引く。crate の module
+    /// の名前は索引で全て分かる (分からない module は決められない状態になる) ので、無ければ取り込みは名前を
+    /// 作らない (この設定ではビルドできない)。rustc と同じく、取り込む module から見えない束縛は引かず、
+    /// 先が決まらなくても、取り込む module から見える束縛を (取り込み自身を数えずに) 作り得なければ、何も
+    /// 作らない (Issue #705)。
+    fn lookup(&self, key: &Key, namespace: usize, importer: Importer) -> Import {
+        let viewer = importer.0.0.as_slice();
         match self.state(key, namespace) {
             State::Resolved(binding) => {
-                Import::Bound(binding.target.clone(), binding.scope.clone())
-            }
-            State::Pending => Import::Pending,
-            State::Foreign(path, _) => Import::Foreign(path.clone()),
-            State::Ambiguous | State::Unknown | State::Hidden | State::Opaque => Import::Unknown,
-            State::Absent => {
-                if (0..NAMESPACES.len()).any(|other| self.state(key, other) == &State::Pending) {
-                    Import::Pending
+                if visible(&binding.scope, viewer) {
+                    Import::Bound(binding.target.clone(), binding.scope.clone())
                 } else {
                     Import::Missing
                 }
             }
+            State::Foreign(path, scope) => {
+                if visible(scope, viewer) {
+                    Import::Foreign(path.clone(), scope.clone())
+                } else {
+                    Import::Missing
+                }
+            }
+            State::Absent => Import::Missing,
+            state @ (State::Pending
+            | State::Ambiguous
+            | State::Unknown
+            | State::Hidden
+            | State::Opaque) => {
+                if !self.can_bind(key, namespace, Some(viewer), Some(importer)) {
+                    Import::Missing
+                } else if *state == State::Pending {
+                    Import::Pending
+                } else if !self.can_bind(key, namespace, None, Some(importer)) {
+                    Import::Hidden
+                } else {
+                    Import::Unknown
+                }
+            }
         }
-    }
-
-    /// (module, 名前) がどの名前空間にも無いか。
-    fn absent_everywhere(&self, key: &Key) -> bool {
-        (0..NAMESPACES.len()).all(|namespace| self.state(key, namespace) == &State::Absent)
     }
 
     /// 束縛の決まった後で、比べる範囲の module の公開の到達性を求める。
@@ -1048,18 +1585,30 @@ impl Soft {
     }
 }
 
+/// 見える範囲 `binding` の束縛を、見える範囲 `import` の取り込みで再公開できるか (rustc と同じく、束縛が
+/// 取り込み以上に見えるか)。
+fn reexportable(binding: &Option<Vec<String>>, import: &Option<Vec<String>>) -> bool {
+    match import {
+        None => binding.is_none(),
+        Some(import) => visible(binding, import),
+    }
+}
+
 /// 2 つの見える範囲の広いほう (共通の祖先)。
 fn wider(a: Option<Vec<String>>, b: Option<Vec<String>>) -> Option<Vec<String>> {
     match (a, b) {
         (None, _) | (_, None) => None,
-        (Some(a), Some(b)) => Some(
-            a.iter()
-                .zip(&b)
-                .take_while(|(x, y)| x == y)
-                .map(|(x, _)| x.clone())
-                .collect(),
-        ),
+        (Some(a), Some(b)) => Some(common_prefix(&a, &b)),
     }
+}
+
+/// 2 つの module の共通の祖先 (両方から見える範囲のうち最も狭いもの)。
+fn common_prefix(a: &[String], b: &[String]) -> Vec<String> {
+    a.iter()
+        .zip(b)
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.clone())
+        .collect()
 }
 
 /// explicit な束縛をまとめる (同じ先は広い見える範囲、違う先は曖昧)。

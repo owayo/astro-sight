@@ -3320,3 +3320,844 @@ fn scoped_path_users_keep_public_alias_and_glob_changes() {
         assert!(!incomplete(&api), "{api:?}");
     }
 }
+
+/// named の取り込みと、その先の module の `use super::*;` が回る循環 (Issue #705)。rustc は取り込みを解くとき、
+/// 取り込む module から見えない束縛 (子の非公開の glob の持ち込み) と、解いている途中の取り込み自身を先の
+/// 候補に数えないので、関数 `second` の取り込みは型・マクロの名前空間に何も作らない。crate の中だけの再公開は
+/// 何も報告せず、公開の再公開は追加にする。
+#[test]
+fn named_imports_through_parent_globs_settle_the_namespaces_they_do_not_bind() {
+    let api = api_changes(
+        &[
+            ("src/lib.rs", "mod deps;\n\npub(crate) use deps::*;\n"),
+            (
+                "src/deps.rs",
+                "mod resolver;\n\npub(crate) use resolver::first;\n",
+            ),
+            (
+                "src/deps/resolver.rs",
+                "use super::*;\n\npub(crate) fn first() {}\n\npub(super) fn second() {}\n",
+            ),
+        ],
+        &[
+            (
+                "src/deps.rs",
+                "mod resolver;\n\npub(crate) use resolver::{first, second};\n",
+            ),
+            (
+                "src/deps/resolver.rs",
+                "use super::*;\n\npub(crate) fn first() {}\n\npub(crate) fn second() {}\n",
+            ),
+        ],
+    );
+    assert!(api.added.is_empty(), "{api:?}");
+    assert!(api.removed.is_empty(), "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+
+    let api = api_changes(
+        &[
+            ("src/lib.rs", "pub mod deps;\n"),
+            ("src/deps.rs", "mod resolver;\n\npub use resolver::first;\n"),
+            (
+                "src/deps/resolver.rs",
+                "use super::*;\n\npub fn first() {}\n\nfn second() {}\n",
+            ),
+        ],
+        &[
+            (
+                "src/deps.rs",
+                "mod resolver;\n\npub use resolver::{first, second};\n",
+            ),
+            (
+                "src/deps/resolver.rs",
+                "use super::*;\n\npub fn first() {}\n\npub fn second() {}\n",
+            ),
+        ],
+    );
+    assert_eq!(classify(&api, "second").0, "add", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// named の取り込みの循環でも、循環の外の glob が名前を持ち込めば、取り込み自身を数えない解決でその束縛を
+/// 先にする (rustc と同じ)。子の `pub use crate::other::*;` が持ち込む `Thing` を親が名前で再公開すると、
+/// 比べられない変更ではなく追加になる。
+#[test]
+fn named_import_cycles_with_a_source_take_the_binding_from_outside_the_cycle() {
+    let api = api_changes(
+        &[
+            ("src/lib.rs", "pub mod deps;\npub mod other;\n"),
+            ("src/other.rs", "pub struct Thing {}\n"),
+            ("src/deps.rs", "mod resolver;\n"),
+            (
+                "src/deps/resolver.rs",
+                "use super::*;\npub use crate::other::*;\n",
+            ),
+        ],
+        &[("src/deps.rs", "mod resolver;\n\npub use resolver::Thing;\n")],
+    );
+    assert_eq!(classify(&api, "Thing").0, "add", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// 子の module の外部 crate の glob は、親から見えなければ (非公開) 親の取り込みの先にならず、見えても
+/// `pub` でなければ (`pub(crate)`) 親の公開の再公開を `pub` にしない。循環 (`use super::*;`) があっても無くても、
+/// 関数 `second` の公開の再公開は追加だけになる。`pub` の glob は外部 crate の項目を公開し得るので、今までどおり
+/// 比べられない変更として出す。
+#[test]
+fn external_globs_of_the_child_follow_their_visibility() {
+    for (cycle, glob, public) in [
+        ("", "use std::fmt::*;", false),
+        ("", "pub(crate) use std::fmt::*;", false),
+        ("use super::*;\n", "use std::fmt::*;", false),
+        ("use super::*;\n", "pub(crate) use std::fmt::*;", false),
+        ("", "pub use std::fmt::*;", true),
+        ("use super::*;\n", "pub use std::fmt::*;", true),
+    ] {
+        let child = |second: &str| format!("{cycle}{glob}\n\npub fn first() {{}}\n\n{second}\n");
+        let api = api_changes(
+            &[
+                ("src/lib.rs", "pub mod deps;\n"),
+                ("src/deps.rs", "mod resolver;\n\npub use resolver::first;\n"),
+                ("src/deps/resolver.rs", child("fn second() {}").as_str()),
+            ],
+            &[
+                (
+                    "src/deps.rs",
+                    "mod resolver;\n\npub use resolver::{first, second};\n",
+                ),
+                ("src/deps/resolver.rs", child("pub fn second() {}").as_str()),
+            ],
+        );
+        assert_eq!(unverified(&api, "second"), public, "{cycle}{glob}: {api:?}");
+        if !public {
+            assert_eq!(classify(&api, "second").0, "add", "{cycle}{glob}: {api:?}");
+            assert!(api.modified.is_empty(), "{cycle}{glob}: {api:?}");
+        }
+    }
+}
+
+/// 取り込む module から見えない先の束縛 (子の非公開の取り込み) は、名前の取り込みの先にならない (rustc と
+/// 同じ)。その名前空間には glob の持ち込む公開の名前が出るので、見落とさない。
+#[test]
+fn imports_skip_bindings_the_importer_cannot_see() {
+    let api = api_changes(
+        &[
+            ("src/lib.rs", "pub mod deps;\nmod util;\n"),
+            ("src/util.rs", "pub struct Helper {}\n"),
+            (
+                "src/deps.rs",
+                "mod other;\nmod resolver;\n\npub use resolver::Helper;\n",
+            ),
+            (
+                "src/deps/resolver.rs",
+                "use crate::util::Helper;\n\n#[allow(non_snake_case)]\npub fn Helper() {}\n",
+            ),
+            ("src/deps/other.rs", "pub struct Helper {}\n"),
+        ],
+        &[(
+            "src/deps.rs",
+            "mod other;\nmod resolver;\n\npub use other::*;\npub use resolver::Helper;\n",
+        )],
+    );
+    assert_eq!(classify(&api, "Helper").0, "add", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+
+    // 外部の項目の非公開の取り込み (名前空間の分からない束縛) も同じ。関数 `helper` の公開の再公開だけになる。
+    let api = api_changes(
+        &[
+            ("src/lib.rs", "pub mod deps;\n"),
+            ("src/deps.rs", "mod resolver;\n\npub use resolver::first;\n"),
+            (
+                "src/deps/resolver.rs",
+                "use std::fmt::Write as helper;\n\npub fn first() {}\n\npub fn helper() {}\n",
+            ),
+        ],
+        &[(
+            "src/deps.rs",
+            "mod resolver;\n\npub use resolver::{first, helper};\n",
+        )],
+    );
+    assert_eq!(classify(&api, "helper").0, "add", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+
+    // 見えない外部の項目の取り込み (名前空間の分からない束縛) は、同じ module の glob が持ち込む公開のマクロも
+    // 隠さない (取り込みはマクロの名前空間に何も作らない)。
+    let lib = "#[macro_export]\nmacro_rules! helper {\n    () => {};\n}\n\npub mod deps;\n";
+    let api = api_changes(
+        &[
+            ("src/lib.rs", lib),
+            (
+                "src/deps.rs",
+                "mod other;\nmod resolver;\n\npub use other::*;\npub use resolver::first;\n",
+            ),
+            ("src/deps/other.rs", "pub use crate::helper;\n"),
+            (
+                "src/deps/resolver.rs",
+                "use std::fmt::Write as helper;\n\npub fn first() {}\n\npub fn helper() {}\n",
+            ),
+        ],
+        &[(
+            "src/deps.rs",
+            "mod other;\nmod resolver;\n\npub use other::*;\npub use resolver::{first, helper};\n",
+        )],
+    );
+    assert!(!unverified(&api, "helper"), "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// 名前の取り込みの先が決められなくても、`pub` の束縛を作り得なければ (子の `pub(crate)` の外部 crate の glob)、
+/// 取り込みはその名前空間に `pub` の名前を作らない (rustc は先の狭い見える範囲にする)。同じ名前の公開の関数の
+/// 再公開は、追加だけになる。
+#[test]
+fn undecided_targets_without_public_bindings_stay_inside() {
+    let child = "pub(crate) use std::fmt::*;\n\n#[allow(non_snake_case)]\npub fn Write() {}\n";
+    let api = api_changes(
+        &[("src/lib.rs", "mod child;\n"), ("src/child.rs", child)],
+        &[("src/lib.rs", "mod child;\n\npub use child::Write;\n")],
+    );
+    assert_eq!(classify(&api, "Write").0, "add", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// 名前の取り込みの先が決められなくても (子の非公開の外部の glob)、取り込む module から見える束縛を作り
+/// 得なければ、その名前空間には何も作らず、同じ module の glob が持ち込む公開の名前がそのまま出る (rustc と
+/// 同じ)。型の名前空間は変わらず、値の名前空間の再公開の追加だけになる。
+#[test]
+fn undecided_targets_the_importer_cannot_see_let_globs_through() {
+    let api = api_changes(
+        &[
+            ("src/lib.rs", "pub mod deps;\n"),
+            (
+                "src/deps.rs",
+                "mod other;\nmod resolver;\n\npub use other::*;\n",
+            ),
+            (
+                "src/deps/other.rs",
+                "#[allow(non_camel_case_types)]\npub struct second {}\n",
+            ),
+            (
+                "src/deps/resolver.rs",
+                "use std::fmt::*;\n\npub fn second() {}\n",
+            ),
+        ],
+        &[(
+            "src/deps.rs",
+            "mod other;\nmod resolver;\n\npub use other::*;\npub use resolver::second;\n",
+        )],
+    );
+    assert_eq!(classify(&api, "second").0, "add", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// lib の依存に `serde`・`inner`・`log`・`md-5` (lib の名前は `md5`) と、unix だけの `sys-info` を持ち、dev の依存に
+/// `helper` を持つ package の manifest。
+const DEPENDENT_CARGO: &str = "[package]\nname = \"notes\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nserde = \"1\"\ninner = \"1\"\nlog = \"0.4\"\nmd-5 = \"0.10\"\n\n[dev-dependencies]\nhelper = \"1\"\n\n[target.'cfg(unix)'.dependencies]\nsys-info = \"1\"\n";
+
+/// 一要素の取り込みは名前空間ごとに、取り込み自身を数えずにスコープの名前を引く。型の名前空間の名前を
+/// スコープの宣言・named の取り込みが作らず、manifest の依存にある名前なら、2018 以降は extern prelude の
+/// crate を指す (rustc と同じ)。`pub use serde;` と、同じ module の `pub` でないマクロと同じ名前の
+/// `pub use inner;` (依存の crate `inner`) は、外部 crate の公開の再公開 (追加) になる (以前は自分自身を
+/// 待って決められなかった)。
+#[test]
+fn single_segment_imports_resolve_each_namespace_without_themselves() {
+    let api = api_changes_with(
+        DEPENDENT_CARGO,
+        &[("src/lib.rs", "pub fn keep() {}\n")],
+        &[("src/lib.rs", "pub fn keep() {}\n\npub use serde;\n")],
+    );
+    assert_eq!(classify(&api, "serde").0, "add", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+
+    let api = api_changes_with(
+        DEPENDENT_CARGO,
+        &[
+            ("src/lib.rs", "pub mod a;\n"),
+            ("src/a.rs", "macro_rules! inner {\n    () => {};\n}\n"),
+        ],
+        &[(
+            "src/a.rs",
+            "macro_rules! inner {\n    () => {};\n}\n\npub use inner;\n",
+        )],
+    );
+    assert_eq!(classify(&api, "inner").0, "add", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// extern prelude の依存の名前は、cargo と同じく target ごとの依存の表も読み、`-` を `_` と読む。
+#[test]
+fn target_dependencies_with_hyphens_are_crates() {
+    let api = api_changes_with(
+        DEPENDENT_CARGO,
+        &[("src/lib.rs", "pub fn keep() {}\n")],
+        &[("src/lib.rs", "pub fn keep() {}\n\npub use sys_info;\n")],
+    );
+    assert_eq!(classify(&api, "sys_info").0, "add", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// どの名前空間にも解けない一要素の取り込みは、写していないスコープの名前 (std の prelude、package の名前と lib の
+/// 名前が違う依存の crate (`md-5` の `md5`) など) を指すので、決められない (比べられない変更)。
+#[test]
+fn single_segment_imports_of_unmodeled_names_stay_unverified() {
+    let api = api_changes_with(
+        DEPENDENT_CARGO,
+        &[("src/lib.rs", "pub fn keep() {}\n")],
+        &[("src/lib.rs", "pub fn keep() {}\n\npub use md5;\n")],
+    );
+    assert!(unverified(&api, "md5"), "{api:?}");
+    assert_eq!(classify(&api, "md5").0, "mod", "{api:?}");
+}
+
+/// 一要素の取り込みの textual scope に届かない `macro_rules!` (祖先でない module のもの、祖先でも取り込む module
+/// の宣言より後のもの、`#[macro_use]` の無い module のもの) は、取り込みの読み方を変えない (rustc の textual scope
+/// は字面の順に、定義の後の項目と、その後に宣言した子の module へ届く)。crate のどこかに同じ名前のマクロを足した
+/// だけで、`pub use log;` を比べられない変更にしない。
+#[test]
+fn textual_macros_outside_the_textual_scope_leave_imports_alone() {
+    let rules = "macro_rules! log {\n    () => {};\n}\n";
+    let later = format!(
+        "pub mod m;\n\nmod later {{\n    {}}}\n",
+        rules.replace('\n', "\n    ")
+    );
+    let after = format!("pub mod m;\n\n{rules}");
+    for changes in [
+        vec![("src/lib.rs", later.as_str())],
+        vec![("src/lib.rs", after.as_str())],
+        vec![
+            ("src/lib.rs", "mod macros;\n\npub mod m;\n"),
+            ("src/macros.rs", rules),
+        ],
+    ] {
+        let api = api_changes_with(
+            DEPENDENT_CARGO,
+            &[
+                ("src/lib.rs", "pub mod m;\n"),
+                ("src/m.rs", "pub use log;\n"),
+            ],
+            &changes,
+        );
+        assert!(api.modified.is_empty(), "{changes:?}: {api:?}");
+    }
+}
+
+/// `#[macro_use]` の module (中の `#![macro_use]` も) の `macro_rules!` は、親の module のその宣言の後の textual
+/// scope に出るので、後に宣言した module の一要素の取り込みも指し得る。`macros` に `#[macro_export]` の `log` を
+/// 足すと、後の `mod m;` の `pub use log;` は依存の crate `log` に加えてそのマクロも公開し得る (決められない)。
+#[test]
+fn macro_use_modules_carry_textual_macros_to_later_modules() {
+    let rules = "#[macro_export]\nmacro_rules! log {\n    () => {};\n}\n";
+    for (lib, header) in [
+        ("#[macro_use]\nmod macros;\n\npub mod m;\n", ""),
+        ("mod macros;\n\npub mod m;\n", "#![macro_use]\n\n"),
+    ] {
+        let old = format!("{header}pub fn keep() {{}}\n");
+        let new = format!("{header}pub fn keep() {{}}\n\n{rules}");
+        let api = api_changes_with(
+            DEPENDENT_CARGO,
+            &[
+                ("src/lib.rs", lib),
+                ("src/macros.rs", old.as_str()),
+                ("src/m.rs", "pub use log;\n"),
+            ],
+            &[("src/macros.rs", new.as_str())],
+        );
+        assert!(unverified(&api, "log"), "{lib}: {api:?}");
+    }
+}
+
+/// 一要素の取り込みがマクロの名前空間で、写していない textual scope の `macro_rules!` を指し得るようになれば、取り込み
+/// 自身が変わらなくても比べ直す。crate root に `#[macro_export]` の `log` を足すと、後の `mod m;` の textual scope に
+/// 入るので、`m` の `pub use log;` は依存の crate `log` に加えてそのマクロも公開し得る (決められない)。
+#[test]
+fn textual_macros_reach_single_segment_imports() {
+    let api = api_changes_with(
+        DEPENDENT_CARGO,
+        &[
+            ("src/lib.rs", "pub mod m;\n"),
+            ("src/m.rs", "pub use log;\n"),
+        ],
+        &[(
+            "src/lib.rs",
+            "#[macro_export]\nmacro_rules! log {\n    () => {};\n}\n\npub mod m;\n",
+        )],
+    );
+    assert!(unverified(&api, "log"), "{api:?}");
+}
+
+/// 依存の crate の名前は、同じスコープの非公開の外部 crate の glob (`use std::fmt::*;`。子の `use super::*;` から
+/// 届くものも) が持ち込み得ても、その crate を指す (glob が違うものを持ち込めば rustc は曖昧さのエラーにする)。
+/// 一要素の取り込みの削除を、見落とさず、比べられない変更にもしない。
+#[test]
+fn dependency_crates_beside_external_globs_are_compared() {
+    for (old, name) in [
+        (
+            "use std::fmt::*;
+
+pub use serde;
+",
+            "serde",
+        ),
+        (
+            "use std::fmt::*;
+
+pub use serde as s;
+",
+            "s",
+        ),
+    ] {
+        let api = api_changes_with(
+            DEPENDENT_CARGO,
+            &[("src/lib.rs", old)],
+            &[(
+                "src/lib.rs",
+                "use std::fmt::*;
+",
+            )],
+        );
+        assert!(
+            matches!(classify(&api, name).0, "rm" | "rm_dead"),
+            "{old}: {api:?}"
+        );
+        assert!(api.modified.is_empty(), "{old}: {api:?}");
+    }
+    let api = api_changes_with(
+        DEPENDENT_CARGO,
+        &[
+            (
+                "src/lib.rs",
+                "use std::fmt::*;
+
+pub mod child;
+",
+            ),
+            (
+                "src/child.rs",
+                "use super::*;
+
+pub use serde;
+",
+            ),
+        ],
+        &[(
+            "src/child.rs",
+            "use super::*;
+",
+        )],
+    );
+    assert!(
+        matches!(classify(&api, "serde").0, "rm" | "rm_dead"),
+        "{api:?}"
+    );
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// 経路の先頭の名前も、2018 以降はスコープの宣言・named の取り込みが作らなければ extern prelude の crate を
+/// 指す。crate root の `extern crate self as my;` は自分の crate を extern prelude に入れるので、子の module の
+/// `pub use my::Item;` は crate の `Item` の再公開になる (外部 crate の項目とみなして比べられない変更にしない)。
+#[test]
+fn extern_prelude_aliases_of_the_crate_itself_are_followed() {
+    // 同じスコープの非公開の外部 crate の glob が `my` を持ち込み得ても、extern prelude の crate が先になる (glob が
+    // 違うものを持ち込めば rustc は曖昧さのエラーにする)。
+    for prefix in ["", "use std::fmt::*;\n\n"] {
+        let old = format!("{prefix}pub fn keep() {{}}\n");
+        let new = format!("{prefix}pub fn keep() {{}}\n\npub use my::detail::Item;\n");
+        let api = api_changes(
+            &[
+                (
+                    "src/lib.rs",
+                    "extern crate self as my;\n\npub mod m;\n\nmod detail {\n    pub struct Item {}\n}\n",
+                ),
+                ("src/m.rs", old.as_str()),
+            ],
+            &[("src/m.rs", new.as_str())],
+        );
+        assert_eq!(classify(&api, "Item").0, "add", "{prefix}: {api:?}");
+        assert!(api.modified.is_empty(), "{prefix}: {api:?}");
+    }
+}
+
+/// 経路の先頭と同じ名前を取り込む `use log::log;` は、rustc と同じく経路の先頭を取り込み自身を除いて解くので、
+/// 依存の crate を指してすぐ決まる (以前は自分を待ち、入れ子の解決に回した)。入れ子の解決の仕事には版ごとの上限が
+/// あるので、そうした取り込みが多く、設定 (cfg の組み合わせ) の多い crate では仕事を使い切り、入れ子の解決の要る
+/// ほかの取り込み (子の `use super::*;` を通る循環) を比べられない変更にしていた。
+#[test]
+fn same_name_crate_imports_settle_without_nested_resolution() {
+    let mut manifest = String::from(
+        "[package]\nname = \"notes\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\n",
+    );
+    let mut crates = String::new();
+    for feature in 0..8 {
+        manifest.push_str(&format!("f{feature} = []\n"));
+        crates.push_str(&format!(
+            "#[cfg(feature = \"f{feature}\")]\npub(crate) use log::log as l{feature};\n"
+        ));
+    }
+    manifest.push_str("\n[dependencies]\nlog = \"0.4\"\n");
+    for module in 0..100 {
+        crates.push_str(&format!(
+            "mod m{module} {{\n    pub(crate) use log::log;\n}}\n"
+        ));
+    }
+    let api = api_changes_with(
+        &manifest,
+        &[
+            ("src/lib.rs", "pub mod deps;\npub mod other;\n"),
+            ("src/other.rs", "pub struct Thing {}\n"),
+            ("src/deps.rs", "mod resolver;\n"),
+            (
+                "src/deps/resolver.rs",
+                "use super::*;\npub use crate::other::*;\n",
+            ),
+        ],
+        &[
+            ("src/lib.rs", "mod aa;\npub mod deps;\npub mod other;\n"),
+            ("src/aa.rs", crates.as_str()),
+            ("src/deps.rs", "mod resolver;\n\npub use resolver::Thing;\n"),
+        ],
+    );
+    assert_eq!(classify(&api, "Thing").0, "add", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// 子の module の一要素の取り込み (`pub use codec as format;`) も、crate root の `extern crate` が extern prelude に
+/// 入れた名前を指す。crate root の `extern crate` の先を変えると、子の再公開の先も変わる (以前は crate root の名前
+/// だけを比べ、子の再公開を比べなかった)。
+#[test]
+fn child_single_segment_imports_follow_root_extern_crates() {
+    let lib = |krate: &str| {
+        format!(
+            "pub extern crate {krate} as codec;\n\npub mod reexports {{\n    pub use codec as format;\n}}\n"
+        )
+    };
+    let api = api_changes_with(
+        DEPENDENT_CARGO,
+        &[("src/lib.rs", lib("serde").as_str())],
+        &[("src/lib.rs", lib("log").as_str())],
+    );
+    assert!(unverified(&api, "codec"), "{api:?}");
+    assert!(unverified(&api, "format"), "{api:?}");
+}
+
+/// 2018 以降の `::name` は extern prelude の crate だけを指し、crate root の `extern crate self as my;` があれば
+/// `::my` は自分の crate root を指す。`pub use ::my::sub::a;` は crate の項目の再公開 (追加) になり、crate root の
+/// `sub` の先を変えると `pub use ::my::sub;` の先も変わる。一要素の `pub use ::my as root;` も crate root を指し、
+/// crate root の `extern crate` の先を変えると変わる (以前は外部 crate の項目とみなし、最初を比べられない変更に
+/// し、後の 2 つを見落とした)。
+#[test]
+fn global_paths_follow_root_extern_crates() {
+    let lib = "extern crate self as my;\n\npub mod sub {\n    pub fn a() {}\n}\n\npub mod m;\n";
+    let api = api_changes(
+        &[("src/lib.rs", lib), ("src/m.rs", "pub fn keep() {}\n")],
+        &[("src/m.rs", "pub fn keep() {}\n\npub use ::my::sub::a;\n")],
+    );
+    assert_eq!(classify(&api, "a").0, "add", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+
+    let api = api_changes(
+        &[("src/lib.rs", lib), ("src/m.rs", "pub use ::my::sub;\n")],
+        &[(
+            "src/lib.rs",
+            "extern crate self as my;\n\npub mod real {\n    pub fn a() {}\n}\n\npub use real as sub;\n\npub mod m;\n",
+        )],
+    );
+    assert!(
+        api.modified
+            .iter()
+            .any(|change| change.name == "sub" && change.file == "src/m.rs"),
+        "{api:?}"
+    );
+
+    // 非公開の `extern crate` は `pub use` で再公開できない (rustc の E0365) ので、`pub extern crate` にする。
+    let lib = |krate: &str| format!("pub extern crate {krate} as my;\n\npub mod m;\n");
+    let api = api_changes_with(
+        DEPENDENT_CARGO,
+        &[
+            ("src/lib.rs", lib("self").as_str()),
+            ("src/m.rs", "pub use ::my as root;\n"),
+        ],
+        &[("src/lib.rs", lib("serde").as_str())],
+    );
+    assert!(
+        api.modified
+            .iter()
+            .any(|change| change.name == "root" && change.file == "src/m.rs"),
+        "{api:?}"
+    );
+}
+
+/// `[dev-dependencies]` の crate は lib target の extern prelude に入らない (cargo は lib に渡さない)。dev の依存と
+/// 同じ名前を一要素で取り込む `pub use helper;` は、同じ module の glob が持ち込む module を指し (dev の依存を
+/// crate とみなすと、rustc なら glob との曖昧さのエラーになる形)、その module の先を変えると比べ直す。
+#[test]
+fn dev_dependencies_stay_out_of_the_extern_prelude() {
+    let lib = |detail: &str| format!("pub mod m;\n\nmod detail {{\n{detail}}}\n");
+    let api = api_changes_with(
+        DEPENDENT_CARGO,
+        &[
+            (
+                "src/lib.rs",
+                lib("    pub mod helper {\n        pub fn a() {}\n    }\n").as_str(),
+            ),
+            ("src/m.rs", "pub use crate::detail::*;\n\npub use helper;\n"),
+        ],
+        &[(
+            "src/lib.rs",
+            lib(
+                "    pub mod real {\n        pub fn a() {}\n    }\n\n    pub use real as helper;\n",
+            )
+            .as_str(),
+        )],
+    );
+    assert!(
+        api.modified
+            .iter()
+            .any(|change| change.name == "helper" && change.file == "src/m.rs"),
+        "{api:?}"
+    );
+}
+
+/// 宣言だけを変えても、その名前が crate root の `extern crate` の入れた名前なら、経路の先頭の読み方が変わり得る
+/// (rustc は module の名前を extern prelude より先に引く)。`extern crate self as my;` の crate の子の module に
+/// `mod my` を足すと、`pub use my::util;` は crate の `util` から子の `my::util` に変わる (以前は、宣言の変化で
+/// 名前の再公開を調べるかを manifest の依存の名前だけで決め、比べなかった)。
+#[test]
+fn declarations_shadowing_root_extern_crates_are_compared() {
+    let api = api_changes(
+        &[
+            (
+                "src/lib.rs",
+                "extern crate self as my;\n\npub mod util {\n    pub fn a() {}\n}\n\npub mod m;\n",
+            ),
+            ("src/m.rs", "pub use my::util;\n"),
+        ],
+        &[(
+            "src/m.rs",
+            "pub use my::util;\n\nmod my {\n    pub mod util {\n        pub fn b() {}\n    }\n}\n",
+        )],
+    );
+    assert!(
+        api.modified
+            .iter()
+            .any(|change| change.name == "util" && change.file == "src/m.rs"),
+        "{api:?}"
+    );
+}
+
+/// 値の名前空間にだけ名前を作る取り込み (関数 `my` を取り込む `use crate::other::my;`) は、型の名前空間の extern
+/// prelude の crate を隠さない (rustc は経路の先頭を型の名前空間で引く)。`pub use my::detail::Item;` は、crate
+/// root の `extern crate self as my;` を通る crate の `Item` の再公開 (追加) になる。
+#[test]
+fn value_imports_do_not_hide_extern_prelude_crates_from_paths() {
+    let api = api_changes(
+        &[
+            (
+                "src/lib.rs",
+                "extern crate self as my;\n\npub mod m;\n\nmod detail {\n    pub struct Item {}\n}\n\nmod other {\n    pub fn my() {}\n}\n",
+            ),
+            (
+                "src/m.rs",
+                "use crate::other::my;\n\npub fn keep() {\n    my();\n}\n",
+            ),
+        ],
+        &[(
+            "src/m.rs",
+            "use crate::other::my;\n\npub use my::detail::Item;\n\npub fn keep() {\n    my();\n}\n",
+        )],
+    );
+    assert_eq!(classify(&api, "Item").0, "add", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// manifest を読めない版 (manifest を足す前の版) の一要素の取り込みは、rustc がビルドできる取り込みに求めること
+/// から crate を指すかを推測する。どの名前空間にもスコープの名前の無い `pub use serde;` は外部 crate の再公開に
+/// なり、manifest を足して依存から読んだ版と同じなので、何も報告しない。推測しなければ、manifest の無い版の
+/// `serde` は決められず、比べられない変更になる。
+#[test]
+fn single_segment_imports_without_a_manifest_infer_crates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    init_git_repo_for_test(repo);
+    git_commit_files(
+        repo,
+        &[("src/lib.rs", "pub fn keep() {}\n\npub use serde;\n")],
+        "base",
+    );
+    fs::write(repo.join("Cargo.toml"), DEPENDENT_CARGO).expect("write");
+    // 未追跡のファイルは言語の分かるものだけを差分に合成するので、manifest は index に載せて差分に入れる
+    // (入れなければ manifest の変更に気づかず、名前の再公開を比べない)。
+    git_in(repo, &["add", "Cargo.toml"]);
+    let api = detect_api_changes_from_worktree(repo);
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// manifest の依存だけが変わっても、一要素の取り込みの型の名前空間の先が変われば比べる。依存の `log` を足すと、
+/// 値の名前空間で関数を指していた `pub use log;` は、型の名前空間で crate `log` も公開する (追加)。
+#[test]
+fn dependency_changes_reach_single_segment_imports() {
+    let files = [
+        (
+            "src/lib.rs",
+            "mod helpers;\n\npub use helpers::*;\npub use log;\n",
+        ),
+        ("src/helpers.rs", "pub fn log() {}\n"),
+    ];
+    let api = api_changes_with(CARGO, &files, &[("Cargo.toml", DEPENDENT_CARGO)]);
+    assert_eq!(classify(&api, "log").0, "add", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// 依存の crate と同じ名前の関数を glob が持ち込むとき、その関数の見える範囲が変わっても、型の名前空間の crate の
+/// 再公開は変わらず、値の名前空間の公開の追加だけになる (依存を読まずに推測すると、型の名前空間の crate が
+/// 消えたと誤った)。
+#[test]
+fn dependency_crates_keep_their_namespace_beside_same_named_items() {
+    let api = api_changes_with(
+        DEPENDENT_CARGO,
+        &[
+            (
+                "src/lib.rs",
+                "mod helpers;\n\npub use helpers::*;\npub use log;\n",
+            ),
+            ("src/helpers.rs", "pub(crate) fn log() {}\n"),
+        ],
+        &[("src/helpers.rs", "pub fn log() {}\n")],
+    );
+    assert_eq!(classify(&api, "log").0, "add", "{api:?}");
+    assert!(api.removed.is_empty(), "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// 一要素の取り込みがマクロの名前空間で、写していない textual scope の `macro_rules!` (crate root で `#[macro_export]`
+/// したマクロ) を指し得るなら、依存に無い名前を外部 crate とはみなさない。`pub use helper;` を
+/// `pub use crate::helper;` に書き換えても、型の名前空間の名前が消えたとは報告しない (`helper` は dev の依存
+/// だけにあり、lib の extern prelude には入らない)。
+#[test]
+fn textual_macros_are_not_taken_for_crates() {
+    let lib = "#[macro_export]\nmacro_rules! helper {\n    () => {};\n}\n\npub mod m;\n";
+    let api = api_changes_with(
+        DEPENDENT_CARGO,
+        &[("src/lib.rs", lib), ("src/m.rs", "pub use helper;\n")],
+        &[("src/m.rs", "pub use crate::helper;\n")],
+    );
+    assert!(
+        !matches!(classify(&api, "helper").0, "rm" | "rm_dead"),
+        "{api:?}"
+    );
+    assert!(
+        api.modified
+            .iter()
+            .filter(|change| change.name == "helper")
+            .all(|change| change.unverified.is_some()),
+        "{api:?}"
+    );
+}
+
+/// 取り込み自身を数えない入れ子の解決でも、rustc と同じく、未確定の取り込みの名前の glob の束縛を glob の取り込み
+/// 先 (`pub use super::*;`) へ伝えない。子の `t` の型の `Name` は自分の glob の束縛 (`x::Name`) だけになるので、その
+/// glob を `pub(crate)` に狭めると、親の `pub use t::Name;` の型の名前は crate の外から使えなくなる (削除)。どちらの
+/// 版でも crate の中だけなら、子の `pub use super::*;` を消しても何も報告しない。
+#[test]
+fn nested_resolution_keeps_glob_bindings_of_pending_imports_home() {
+    let t = |glob: &str, cycle: &str| {
+        format!(
+            "{glob} use crate::m::x::*;\n{cycle}\n#[allow(non_snake_case)]\npub fn Name() {{}}\n"
+        )
+    };
+    let files = |t: &str| {
+        vec![
+            ("src/lib.rs", "pub mod m;\n".to_owned()),
+            (
+                "src/m.rs",
+                "mod t;\nmod x;\n\npub use t::Name;\npub use x::*;\n".to_owned(),
+            ),
+            ("src/m/x.rs", "pub struct Name {}\n".to_owned()),
+            ("src/m/t.rs", t.to_owned()),
+        ]
+    };
+    let run = |old: &str, new: &str| {
+        let old = files(old);
+        let old: Vec<(&str, &str)> = old
+            .iter()
+            .map(|(path, text)| (*path, text.as_str()))
+            .collect();
+        api_changes(&old, &[("src/m/t.rs", new)])
+    };
+    let api = run(
+        &t("pub", "pub use super::*;\n"),
+        &t("pub(crate)", "pub use super::*;\n"),
+    );
+    assert!(
+        matches!(classify(&api, "Name").0, "rm" | "rm_dead"),
+        "{api:?}"
+    );
+    assert!(api.modified.is_empty(), "{api:?}");
+
+    let api = run(
+        &t("pub(super)", "pub use super::*;\n"),
+        &t("pub(super)", ""),
+    );
+    assert!(api.added.is_empty(), "{api:?}");
+    assert!(api.removed.is_empty(), "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// 取り込みが作る外部の項目の束縛の見える範囲は、取り込みと先の束縛の狭いほう (rustc と同じ)。子の
+/// `pub(crate)` の取り込みが持ち込む外部の項目 (名前空間の分からないもの) は、親が同じ名前の公開の関数と
+/// いっしょに `pub use` で再公開しても `pub` にならないので、その先が変わっても公開の API は変わらない。
+#[test]
+fn reexported_foreign_items_keep_the_narrower_visibility() {
+    let child = |source: &str| {
+        format!(
+            "pub(crate) use {source}::Serialize;\n\n#[allow(non_snake_case)]\npub fn Serialize() {{}}\n"
+        )
+    };
+    let api = api_changes_with(
+        DEPENDENT_CARGO,
+        &[
+            ("src/lib.rs", "mod child;\n\npub use child::Serialize;\n"),
+            ("src/child.rs", child("serde").as_str()),
+        ],
+        &[("src/child.rs", child("inner").as_str())],
+    );
+    assert_eq!(classify(&api, "Serialize").0, "none", "{api:?}");
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+/// 曖昧な名前 (2 つの glob が違う先を持ち込む) でも、名前を作り得るものがどれも `pub` でなければ、crate の
+/// 外から使えない (Issue #705)。別の名前空間 (型) の `pub` の宣言と、どの設定にも無い `pub` の取り込み
+/// (`cfg(any())`) は、値の名前空間の名前を公開しない。
+#[test]
+fn ambiguous_names_from_restricted_globs_are_not_public() {
+    let globs = "mod a;\nmod b;\n\npub(crate) use a::*;\npub(crate) use b::*;\n";
+    for module in [
+        globs.to_owned(),
+        format!("{globs}\npub struct x {{}}\n"),
+        format!("{globs}\n#[cfg(any())]\npub use a::*;\n"),
+        format!("{globs}\n#[cfg(any())]\npub use a::x;\n"),
+    ] {
+        let api = api_changes(
+            &[
+                ("src/lib.rs", "pub mod m;\n"),
+                ("src/m.rs", module.as_str()),
+                ("src/m/a.rs", "pub(super) fn x() {}\n"),
+                ("src/m/b.rs", "pub(crate) fn x() {}\n"),
+            ],
+            &[("src/m/a.rs", "pub(crate) fn x() {}\n")],
+        );
+        assert!(api.added.is_empty(), "{module}: {api:?}");
+        assert!(api.removed.is_empty(), "{module}: {api:?}");
+        assert!(api.modified.is_empty(), "{module}: {api:?}");
+    }
+}
+
+/// 対照: 決められない束縛でも、`pub` の glob (外部 crate のもの) が作り得るなら公開し得る。非公開の宣言が
+/// その名前を隠すと、比べられない変更として出す。
+#[test]
+fn undecided_names_from_public_globs_stay_unverified() {
+    let api = api_changes_with(
+        DEPENDENT_CARGO,
+        &[("src/lib.rs", "pub use serde::*;\n")],
+        &[("src/lib.rs", "pub use serde::*;\n\npub(crate) fn x() {}\n")],
+    );
+    assert!(unverified(&api, "x"), "{api:?}");
+}
