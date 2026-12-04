@@ -72,6 +72,12 @@ pub(super) struct Sources {
     shadowed: bool,
     /// マクロの中に `mod <名前>;` がある (`cfg_if!` などの中の module は木に無い)。
     modules: bool,
+    /// std の derive とマクロを別のマクロに当て得る名前 (Issue #697): `macro_rules!` の名前と、core・std・alloc の外
+    /// からの取り込みの束縛名。
+    macro_names: BTreeSet<String>,
+    /// どの名前のマクロも持ち込み得る構成がある (Issue #697): この crate の外の glob と、core・std・alloc の外の
+    /// `#[macro_use] extern crate`。
+    foreign_macros: bool,
 }
 
 impl Sources {
@@ -90,6 +96,18 @@ impl Sources {
         self.unresolved |= other.unresolved;
         self.shadowed |= other.shadowed;
         self.modules |= other.modules;
+        self.macro_names.extend(other.macro_names);
+        self.foreign_macros |= other.foreign_macros;
+    }
+
+    /// std の derive かマクロの名前 `name` を、crate が別のマクロに当て得るか (Issue #697)。
+    pub(super) fn macro_name(&self, name: &str) -> bool {
+        self.macro_names.contains(name)
+    }
+
+    /// どの名前のマクロも持ち込み得る構成があるか (Issue #697)。
+    pub(super) fn foreign_macros(&self) -> bool {
+        self.foreign_macros
     }
 
     /// ファイル `path` の構文木 `root` の構成を足す。
@@ -130,6 +148,7 @@ impl Sources {
                             self.shadowed = true;
                             self.unresolved |= name == "include";
                         }
+                        self.macro_names.insert(name);
                     }
                     let mut cursor = node.walk();
                     for rule in node.named_children(&mut cursor) {
@@ -166,6 +185,7 @@ impl Sources {
                         && !name.is_some_and(|name| STANDARD_CRATES.contains(&name.as_str()))
                     {
                         self.shadowed = true;
+                        self.foreign_macros = true;
                     }
                     Walk::Skip
                 }
@@ -179,6 +199,7 @@ impl Sources {
                 || declared.contains(root))
         }) {
             self.shadowed = true;
+            self.foreign_macros = true;
         }
     }
 
@@ -340,6 +361,12 @@ impl Sources {
             if BUILTIN_MACROS.contains(&bound.as_str()) && !builtin {
                 self.shadowed = true;
                 self.unresolved |= bound == "include";
+            }
+            if !root
+                .as_deref()
+                .is_some_and(|root| STANDARD_CRATES.contains(&root))
+            {
+                self.macro_names.insert(bound.clone());
             }
             declared.insert(bound.clone());
         }

@@ -107,6 +107,10 @@ pub(crate) struct ItemDefinition {
     /// 自身か囲む inline module に、項目そのもの (種類・名前・公開範囲) を置き換え得る属性 (属性マクロなど。
     /// 項目を足すだけの `derive` は数えない) が付いているか。
     pub(crate) opaque: bool,
+    /// 自身に付いた、項目そのものを置き換え得る属性が、どれも定義のスコープでほかの属性マクロに当たり得ない derive の
+    /// 補助の属性か (Issue #697。`ScopeBindings::keeps_derive_helpers`)。crate root の構成は見ない
+    /// ([`DependencyIndex::keeps_attribute_names`] で確かめる)。
+    pub(crate) derive_helpers: bool,
 }
 
 impl Candidate {
@@ -234,6 +238,9 @@ pub(crate) struct Resolver<'c> {
     /// module の経路を通った候補に、経路で入ったファイルの条件 (`entered`) を引き継ぐか (Issue #315。impl の
     /// 対象の型を解く間だけ。候補の有る条件を、宣言の有る条件と比べる)。
     keep_entered: std::cell::Cell<bool>,
+    /// 引く名前空間だけを引く間か ([`Self::resolve_type_binding`]。Issue #697)。型の名前空間で値の名前空間の項目を
+    /// 引かず、明示の束縛が無いときに prelude を引かない。
+    namespace_only: std::cell::Cell<bool>,
 }
 
 /// 有る条件の属性の鍵の並び (`cfg` と、`cfg` だけに絞った `cfg_attr`)。
@@ -596,6 +603,7 @@ impl<'c> Resolver<'c> {
             reached: std::cell::RefCell::new(Vec::new()),
             searching: std::cell::Cell::new(false),
             keep_entered: std::cell::Cell::new(false),
+            namespace_only: std::cell::Cell::new(false),
         }
     }
 }
@@ -1477,7 +1485,10 @@ impl Resolver<'_> {
         if depth > MAX_DEPTH {
             return None;
         }
+        let only = [namespace];
         let namespaces: &[Namespace] = match namespace {
+            // 引く名前空間だけを引く間は、値の名前空間の項目で型の名前空間の glob の候補を隠さない (Issue #697)。
+            _ if self.namespace_only.get() => &only,
             Namespace::Type => &[Namespace::Type, Namespace::Value],
             Namespace::Value => &[Namespace::Value],
         };
@@ -1513,6 +1524,43 @@ impl Resolver<'_> {
                 module.scope.join("::")
             ))));
         };
+        let (mut certain, mut uncertain) =
+            self.glob_name_candidates(module, bindings, name, namespaces, depth)?;
+        if !bindings.macros.is_empty() {
+            uncertain.push(Candidate::new(
+                &[],
+                Target::Identity(format!(
+                    "macros:{}{SEPARATOR}{}",
+                    bindings.macros.join(" "),
+                    module.file.macro_definitions.join(" ")
+                )),
+            ));
+        }
+        // glob で見つかり、外の glob とマクロが無ければ、その先だけにする。
+        if certain.is_empty() || !uncertain.is_empty() {
+            certain.extend(uncertain);
+            // use の束縛の先 (module の経路の名前) を引く間は、prelude を引かない (経路の名前は prelude に解けない。
+            // Issue #697)。
+            if !self.namespace_only.get() {
+                certain.push(Candidate::new(
+                    &[],
+                    Target::Identity(format!("prelude:{name}")),
+                ));
+            }
+        }
+        (certain.len() <= MAX_CANDIDATES).then_some(Resolved(certain))
+    }
+
+    /// スコープ `bindings` (`module` のもの) の glob が、名前 `name` を名前空間 `namespaces` に持ち込む候補。確かな先の
+    /// 候補と、解けない glob (外の crate など) の識別の候補を分けて返す。glob の先を解けなければ None。
+    fn glob_name_candidates(
+        &self,
+        module: &ModuleRef,
+        bindings: &ScopeBindings,
+        name: &str,
+        namespaces: &[Namespace],
+        depth: usize,
+    ) -> Option<(Vec<Candidate>, Vec<Candidate>)> {
         let mut certain = Vec::new();
         let mut uncertain = Vec::new();
         for (index, glob) in bindings.globs.iter().enumerate() {
@@ -1555,25 +1603,7 @@ impl Resolver<'_> {
                 }
             }
         }
-        if !bindings.macros.is_empty() {
-            uncertain.push(Candidate::new(
-                &[],
-                Target::Identity(format!(
-                    "macros:{}{SEPARATOR}{}",
-                    bindings.macros.join(" "),
-                    module.file.macro_definitions.join(" ")
-                )),
-            ));
-        }
-        // glob で見つかり、外の glob とマクロが無ければ、その先だけにする。
-        if certain.is_empty() || !uncertain.is_empty() {
-            certain.extend(uncertain);
-            certain.push(Candidate::new(
-                &[],
-                Target::Identity(format!("prelude:{name}")),
-            ));
-        }
-        (certain.len() <= MAX_CANDIDATES).then_some(Resolved(certain))
+        Some((certain, uncertain))
     }
 
     /// ファイル `file` のスコープ `scope` の glob の先 (module のスコープか、外のパスの識別)。解け
@@ -1590,6 +1620,33 @@ impl Resolver<'_> {
             }
         }
         Some(targets)
+    }
+
+    /// ファイル `file` のスコープ `scope` の glob のうち、経路の起点 `origin` から module の経路 `path` (crate root
+    /// から並べたもの) を取り込むものの先 (Issue #697。use 宣言ごとに、その宣言の glob の先だけを引く)。同じ
+    /// glob が無いか、解けなければ None。
+    pub(crate) fn glob_targets_of(
+        &self,
+        file: &File,
+        scope: &[String],
+        path: &[String],
+        origin: UsePathOrigin,
+    ) -> Option<Vec<Target>> {
+        let module = ModuleRef {
+            file: file.clone(),
+            scope: scope.to_vec(),
+        };
+        let mut targets = None;
+        for (index, glob) in file.scopes.get(scope)?.globs.iter().enumerate() {
+            if glob.module != path || glob.origin != origin {
+                continue;
+            }
+            let found = targets.get_or_insert_with(Vec::new);
+            for branch in self.glob_modules(&module, index, glob, 0)? {
+                found.push(branch.target);
+            }
+        }
+        targets
     }
 
     /// スコープ `module` の `index` 番目の glob `glob` の経路の module を解いた枝。経路を解いている
@@ -1935,6 +1992,10 @@ impl Resolver<'_> {
                         kind: item.kind,
                         public: item.visibility == Visibility::Public,
                         opaque: item.replacing_attributes,
+                        derive_helpers: item
+                            .derive_helpers
+                            .as_ref()
+                            .is_some_and(|names| bindings.keeps_derive_helpers(names)),
                     })),
                     ..Candidate::definition(
                         &item.conditions,
@@ -2216,6 +2277,57 @@ impl Resolver<'_> {
             }
         }
         (Some(identities.join("||")), modules)
+    }
+
+    /// ファイル `file` のスコープ `scope` の明示の束縛 (`use` など) の名前 `name` を、型の名前空間だけで解いた
+    /// 候補 (Issue #697。束縛が trait を取り込み得るかを決める)。束縛の先でも型の名前空間だけを引き (値の
+    /// 名前空間の同じ名前の定数で、型の名前空間の glob の候補を隠さない)、prelude を足さない。型の名前空間に
+    /// 何も無ければ空。解けなければ None。
+    pub(crate) fn resolve_type_binding(
+        &self,
+        file: &File,
+        scope: &[String],
+        name: &str,
+    ) -> Option<Vec<Candidate>> {
+        let module = ModuleRef {
+            file: file.clone(),
+            scope: scope.to_vec(),
+        };
+        let _skip = self.skipping_renders();
+        let saved = self.namespace_only.replace(true);
+        let found = self.lookup(&module, name, Namespace::Type, 0, false, None);
+        self.namespace_only.set(saved);
+        Some(found?.map_or_else(Vec::new, |resolved| resolved.0))
+    }
+
+    /// ファイル `file` のスコープ `scope` の glob が、名前 `name` を型の名前空間に持ち込む候補 (Issue #697)。明示の
+    /// 束縛 (`use`・宣言)・マクロ・prelude は引かない。明示の束縛は同じ名前の glob の束縛を隠し、rustc はスコープの
+    /// trait を勝った束縛から集める (prelude の trait は隠されない) ので、名前の取り込みの追加・削除は、glob が持ち込む
+    /// 同じ名前の trait をメソッドの解決から外し、戻し得る。glob の先でも型の名前空間だけを引く。glob が無ければ空。
+    /// 解けなければ None。
+    pub(crate) fn resolve_type_glob_name(
+        &self,
+        file: &File,
+        scope: &[String],
+        name: &str,
+    ) -> Option<Vec<Candidate>> {
+        let bindings = file.scopes.get(scope)?;
+        if bindings.globs.is_empty() {
+            return Some(Vec::new());
+        }
+        let module = ModuleRef {
+            file: file.clone(),
+            scope: scope.to_vec(),
+        };
+        let _skip = self.skipping_renders();
+        // glob の先は直接の定義でないので、その先は絞らない ([`Self::resolve_fallback_name`] と同じ)。
+        let _off = self.swap_filter(None);
+        let saved = self.namespace_only.replace(true);
+        let found = self.glob_name_candidates(&module, bindings, name, &[Namespace::Type], 0);
+        self.namespace_only.set(saved);
+        let (mut certain, uncertain) = found?;
+        certain.extend(uncertain);
+        Some(certain)
     }
 }
 

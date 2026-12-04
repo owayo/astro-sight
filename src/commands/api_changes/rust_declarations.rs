@@ -223,6 +223,112 @@ pub(crate) fn item_replacing_preceding_attributes(
         })
 }
 
+/// std の derive の名前 (Issue #697)。どれも付いた項目に付ける補助の属性を宣言しない (`Default` の `#[default]` は
+/// variant に付ける)。
+pub(crate) const STD_DERIVES: [&str; 9] = [
+    "Clone",
+    "Copy",
+    "Debug",
+    "Default",
+    "Eq",
+    "Hash",
+    "Ord",
+    "PartialEq",
+    "PartialOrd",
+];
+
+/// `item` の直前に並ぶ外側の属性のうち、項目そのものを置き換え得るもの ([`item_replacing_preceding_attributes`]) が
+/// どれも、std の外の derive ([`STD_DERIVES`] の名前だけでないもの) を並べた `derive` より後ろの、名前 1 つの属性
+/// (`#[serde(..)]`・`#[command(..)]`・`#[error = ..]`。`cfg_attr` の中も) なら、その名前 (Issue #697)。derive の補助の
+/// 属性になり得る形で、名前が項目のスコープでほかの属性マクロに当たり得なければ補助の属性に決まり、項目を置き換え
+/// ない (確かめるのは resolver。`ScopeBindings::keeps_derive_helpers`)。置き換え得る属性が無いか、ほかの形の属性
+/// (経路の属性・std の外の derive より前の属性・読めない属性) があれば None。
+pub(crate) fn derive_helper_names(
+    item: tree_sitter::Node<'_>,
+    source: &[u8],
+) -> Option<std::collections::BTreeSet<String>> {
+    let mut helpers = DeriveHelpers::default();
+    for attribute_item in preceding_attribute_items(item).into_iter().rev() {
+        let mut cursor = attribute_item.walk();
+        let attribute = attribute_item
+            .named_children(&mut cursor)
+            .find(|child| child.kind() == "attribute")?;
+        let path = attribute.named_child(0)?;
+        let arguments = attribute.child_by_field_name("arguments");
+        if plain_identifier(path, source) == Some("cfg_attr") {
+            helpers.cfg_attr(arguments?, source)?;
+        } else {
+            helpers.attribute(path, arguments.as_slice(), source)?;
+        }
+    }
+    (!helpers.names.is_empty()).then_some(helpers.names)
+}
+
+/// [`derive_helper_names`] の、項目の属性を前から読んだ途中の状態 (Issue #697)。
+#[derive(Default)]
+struct DeriveHelpers {
+    /// std の外の derive を読んだか (後ろの名前 1 つの属性は、その補助の属性になり得る)。
+    derived: bool,
+    /// 補助の属性になり得る、項目そのものを置き換え得る属性の名前。
+    names: std::collections::BTreeSet<String>,
+}
+
+impl DeriveHelpers {
+    /// `cfg_attr(述語, 属性, ..)` の引数 `arguments` (`token_tree`) の属性を前から読む (入れ子もたどる)。ほかの形の
+    /// 属性か、読めない引数があれば None。
+    fn cfg_attr(&mut self, arguments: tree_sitter::Node<'_>, source: &[u8]) -> Option<()> {
+        let groups = argument_groups(arguments)?;
+        for group in groups.iter().skip(1) {
+            let Some((first, rest)) = group.split_first() else {
+                continue;
+            };
+            if nested_cfg_attr(*first, rest, source) {
+                match rest {
+                    [nested] if nested.kind() == "token_tree" => self.cfg_attr(*nested, source)?,
+                    _ => return None,
+                }
+            } else {
+                self.attribute(*first, rest, source)?;
+            }
+        }
+        Some(())
+    }
+
+    /// `cfg_attr` 以外の属性 (経路の先頭のノード `first` と、続くノード `rest`) を読む。項目そのものを置き換えない
+    /// 属性は飛ばし (std の外の derive なら覚える)、置き換え得る属性は、std の外の derive の後ろの名前 1 つの属性
+    /// なら名前を足す。ほかの形なら None。
+    fn attribute(
+        &mut self,
+        first: tree_sitter::Node<'_>,
+        rest: &[tree_sitter::Node<'_>],
+        source: &[u8],
+    ) -> Option<()> {
+        if inert_plain(first, rest, source, &ITEM_KEEPING_ATTRIBUTES) {
+            if plain_identifier(first, source) == Some("derive")
+                && let [arguments] = rest
+                && arguments.kind() == "token_tree"
+            {
+                self.derived |= argument_groups(*arguments).is_some_and(|groups| {
+                    groups.iter().any(|group| match group.as_slice() {
+                        [] => false,
+                        [name] => plain_identifier(*name, source)
+                            .is_none_or(|name| !STD_DERIVES.contains(&name)),
+                        _ => true,
+                    })
+                });
+            }
+            return Some(());
+        }
+        let name = plain_identifier(first, source).filter(|_| {
+            self.derived
+                && !unsafe_keyword(first, source)
+                && !rest.first().is_some_and(|next| next.kind() == "::")
+        })?;
+        self.names.insert(name.to_owned());
+        Some(())
+    }
+}
+
 /// `item` の直前に並ぶ外側の属性に、項目を置き換え得るもの ([`INERT_ATTRIBUTES`] に無い属性。属性
 /// マクロなど。`cfg_attr` で付けるものも) があるか (Issue #312)。
 pub(crate) fn opaque_preceding_attributes(item: tree_sitter::Node<'_>, source: &[u8]) -> bool {
