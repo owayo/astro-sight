@@ -1598,6 +1598,10 @@ fn impact_rust_scope_excludes_local_patterns_parameters_and_captures() {
             "fn f(comments: Vec<u8>) { for value in comments { consume(value); } }",
             "fn f(comments: Vec<u8>) { for value in comments.chunks(2) { consume(value); } }",
             "fn f(comments: Vec<u8>) { for value in values { for next in comments { consume(next); } } }",
+            // クロージャの引数と for のパターンの束縛の、データとして使う位置 (Issue #700)。
+            "fn f(items: &[Item]) -> usize { items.iter().filter(|comments| comments.kind == 1).count() }",
+            "fn f(items: &[Item]) -> u8 { let mut n = 0; for comments in items { n += comments.kind; } n }",
+            "fn f(slots: &mut [u8], names: &[u8]) { for (name, comments) in names.iter().zip(slots.iter_mut()) { *comments = *name; } }",
             "mod tests { use super::*; fn f() { let comments = 1; comments; } }",
         ] {
             let repo = rust_scope_repo(&format!("{import}{source}\n"));
@@ -2268,4 +2272,90 @@ fn impact_rust_private_function_ignores_parameters_outside_its_subtree_with_path
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("src/parser/helpers.rs:4"), "{stderr}");
     assert!(!stderr.contains("src/engine.rs"), "{stderr}");
+}
+
+/// 非公開の関数の名前が見える子の module (`use super::*;`) でも、同じ名前の局所の束縛を指す次の位置は影響に
+/// しない (Issue #700)。クロージャの引数のフィールドの参照、for のパターンの束縛の位置と、本体でのフィールドの
+/// 参照・フィールドと参照外しへの代入、文の位置の標準のマクロの後のクロージャの中の捕捉。対照の実際の呼び出しと、
+/// for の束縛・クロージャの引数の呼び出しと、入れ物から取り出した関数の呼び出し (関数を渡され得る)、本体を
+/// 書き換え得る属性の付いた関数の中の束縛は今までどおり出す。マクロの後の捕捉は標準のマクロの写しで確かめ
+/// 直すので、写しを作れない (ファイルの直下の項目に本体を書き換え得る属性がある) ときも出す。
+#[test]
+fn impact_rust_private_function_ignores_local_bindings_in_child_modules() {
+    const LIB: &str = "mod child;\n\npub struct Item {\n    pub kind: u8,\n    pub name: u8,\n}\n\nfn affected(x: u8) -> bool {\n    x > 0\n}\n\npub fn run() -> bool {\n    affected(1)\n}\n\nfn len(v: &[u8]) -> usize {\n    v.len()\n}\n";
+    const CHILD: &str = "use super::*;\n\npub fn count(items: &[Item]) -> usize {\n    items.iter().filter(|affected| affected.kind == 1).count()\n}\n\npub fn total(items: &[Item]) -> u8 {\n    let mut n = 0;\n    for affected in items {\n        n += affected.kind;\n    }\n    n\n}\n\npub fn fill(slots: &mut [u8], names: &[u8]) {\n    for (name, affected) in names.iter().zip(slots.iter_mut()) {\n        *affected = *name;\n    }\n}\n\npub fn sizes(raw: Vec<u8>, old: Option<u8>) -> usize {\n    let affected = raw;\n    debug_assert_eq!(affected.len(), 2);\n    old.map(|old| old as usize + len(&affected)).unwrap_or_default()\n}\n";
+    for (extra, expected) in [
+        ("", &[][..]),
+        // 子の module からの実際の呼び出し。
+        (
+            "\npub fn check() -> bool {\n    affected(2)\n}\n",
+            &[28][..],
+        ),
+        // for の束縛とクロージャの引数の呼び出し。束縛の位置そのものは出さない。
+        (
+            "\npub fn each(checks: &[fn(u8) -> bool]) {\n    for affected in checks {\n        affected(3);\n    }\n}\n",
+            &[29][..],
+        ),
+        (
+            "\npub fn apply(checks: &[fn(u8) -> bool]) -> usize {\n    checks.iter().filter(|affected| affected(4)).count()\n}\n",
+            &[28][..],
+        ),
+        // 束縛のフィールドへの代入はデータとして使う。入れ物から取り出した関数の呼び出しは出す。
+        (
+            "\npub fn mark(items: &mut [Item]) {\n    for affected in items.iter_mut() {\n        affected.name = 0;\n    }\n}\n",
+            &[][..],
+        ),
+        (
+            "\npub fn first(checks: &[[fn(u8) -> bool; 1]]) -> usize {\n    checks.iter().filter(|affected| affected[0](5)).count()\n}\n",
+            &[28][..],
+        ),
+        // 本体を書き換え得る属性の付いた関数の中は、束縛を確かめられないので出す。ファイルの直下の項目の
+        // 属性はファイルの標準のマクロの同定も崩す (展開が `use` を足し得る) ので、標準のマクロの写しを
+        // 作れず、ほかの関数のマクロの後の捕捉 (`sizes` の 23・24 行) も確かめ直せずに出す。
+        (
+            "\n#[tracing::instrument]\npub fn traced(raw: Vec<u8>, old: Option<u8>) -> usize {\n    let affected = raw;\n    debug_assert_eq!(affected.len(), 2);\n    old.map(|old| old as usize + len(&affected)).unwrap_or_default()\n}\n",
+            &[23, 24, 29, 30, 31][..],
+        ),
+        // impl の中の項目の属性は、その項目の中だけを確かめられなくする。写しはほかの関数のマクロの後の
+        // 捕捉を確かめ直すので、出すのは属性の付いたメソッドの中だけ。
+        (
+            "\npub struct Tracer;\n\nimpl Tracer {\n    #[tracing::instrument]\n    pub fn traced(raw: Vec<u8>, old: Option<u8>) -> usize {\n        let affected = raw;\n        debug_assert_eq!(affected.len(), 2);\n        old.map(|old| old as usize + len(&affected)).unwrap_or_default()\n    }\n}\n",
+            &[32, 33, 34][..],
+        ),
+    ] {
+        let repo = TestRepo::new();
+        repo.create_dir_all("src");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        repo.write("src/lib.rs", LIB);
+        repo.write("src/child.rs", format!("{CHILD}{extra}"));
+        repo.init_git();
+        repo.commit_all("initial");
+        repo.write(
+            "src/lib.rs",
+            LIB.replace(
+                "fn affected(x: u8) -> bool {\n    x > 0",
+                "fn affected(x: u8, strict: bool) -> bool {\n    x > 0 || strict",
+            )
+            .replace("affected(1)", "affected(1, false)"),
+        );
+        let output = cargo_bin()
+            .args(["impact", "--dir", repo.root().to_str().unwrap(), "--git"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<usize> = stderr
+            .lines()
+            .filter_map(|line| line.split("src/child.rs:").nth(1))
+            .filter_map(|rest| rest.split_whitespace().next()?.parse().ok())
+            .collect();
+        assert_eq!(lines, expected, "{extra}: {stderr}");
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(!expected.is_empty())),
+            "{extra}: {stderr}"
+        );
+    }
 }

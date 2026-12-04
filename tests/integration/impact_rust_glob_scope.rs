@@ -595,13 +595,15 @@ fn unchanged_method_can_observe_the_free_function_signature() {
 }
 
 const TRAY_METHOD: &str = "command.run(1) + Command::Open.run(2)";
-const TRAY_LOW: &[&str] = &[
-    "runs.iter().any(|run| *run + 1 <= now)",
-    "Some(run) => run + 1,",
-];
+/// クロージャの引数をデータとして使う行 (参照外しの値の演算)。引数の束縛と証明するので、どちらの
+/// caller にも出さない。
+const TRAY_BINDING: &str = "runs.iter().any(|run| *run + 1 <= now)";
+const TRAY_LOW: &[&str] = &["Some(run) => run + 1,"];
 
+/// クロージャの引数をデータとして使う行 (フィールドの値のメソッド呼び出し)。`TRAY_BINDING` と同じく
+/// どちらの caller にも出さない。
+const STORE_BINDING: &str = "runs.iter().map(|run| run.id.clone()).collect()";
 const STORE_LOW: &[&str] = &[
-    "runs.iter().map(|run| run.id.clone()).collect()",
     "format!(\"{}\", run.id)",
     "runs.into_iter().map(|run| run.id).collect()",
 ];
@@ -611,8 +613,9 @@ const SHAPES_LOW: &[&str] = &[
     "fn shapes() -> bool { matches!(1, 1) && matches!(2, 2) && matches!(3, 3) && matches!(4, 4) && matches!(5, 5) && matches!(6, 6) } } pub fn after(runs: &[(u32, u32)]) -> Vec<String> { runs.iter().map(|run| format!(\"é{}\", run.1)).collect()",
 ];
 
-/// テストモジュール外の束縛や値の参照は低確信度にする。標準マクロの引数は、
-/// 展開による列のずれ・CRLF・多バイト文字があっても元の参照に対応させる。
+/// テストモジュール外の束縛や値の参照は低確信度にする。ただし、クロージャの引数をデータとして使う
+/// 位置 (参照外しの値の演算、フィールドの値のメソッド呼び出し) は引数の束縛と証明し、どちらにも出さない。
+/// 標準マクロの引数は、展開による列のずれ・CRLF・多バイト文字があっても元の参照に対応させる。
 /// 所有値のメソッドと同名の自由関数がある場合、型の証拠を指定しなければ未解決に残す。
 #[test]
 fn test_module_glob_does_not_promote_outer_references() {
@@ -646,9 +649,9 @@ fn test_module_glob_does_not_promote_outer_references() {
     // refs は出現をそのまま返す (判定は impact の側だけで変える)。
     let refs = repo.run_json("refs", &["--name", "run"]);
     for (path, line) in [
-        ("app/src/tray.rs", line_of(TRAY, TRAY_LOW[0])),
+        ("app/src/tray.rs", line_of(TRAY, TRAY_BINDING)),
         ("app/src/tray.rs", line_of(TRAY, TRAY_METHOD)),
-        ("store/src/lib.rs", line_of(STORE, STORE_LOW[0])),
+        ("store/src/lib.rs", line_of(STORE, STORE_BINDING)),
     ] {
         assert!(
             refs["refs"]
