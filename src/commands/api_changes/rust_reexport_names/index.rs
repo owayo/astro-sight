@@ -119,6 +119,13 @@ pub(super) struct Index<'p> {
     pub(super) placements: &'p Placements,
     /// lib target の edition (分からなければ None)。
     pub(super) edition: Option<RustEdition>,
+    /// lib target の extern prelude に入る crate の名前 (sysroot と manifest の通常の依存。crate root の
+    /// `extern crate` が入れる名前は含めない)。manifest を読めなければ None。
+    pub(super) extern_prelude: Option<HashSet<String>>,
+    /// `#[macro_use]` の `extern crate` があり、ほかの crate のマクロが macro_use prelude に入り得る。
+    macro_use_crates: bool,
+    /// 取り込みを数えない入れ子の解決に使える仕事 (解く名前の数) の残り。
+    nested_budget: std::cell::Cell<usize>,
     pub(super) modules: BTreeMap<Vec<String>, Vec<Scope>>,
     /// `#[macro_export]` のマクロを置いた (module, スコープの添字) (crate root の名前)。
     exported_macro_scopes: Vec<(Vec<String>, usize)>,
@@ -155,6 +162,9 @@ pub(super) struct Index<'p> {
     /// 同名の定義・マクロを定義するマクロ・`#[macro_use]` のために要る、crate の並びの指紋。
     /// 同名の定義はそのマクロの入力へ、影響する名前を絞れない場合は全呼び出しへ含める。
     textual_order: Option<String>,
+    /// crate の全てのスコープのマクロの定義・呼び出しと `mod` の宣言の並びの指紋 (写していない textual scope の
+    /// マクロを指し得るかを決める入力)。
+    textual_inputs: String,
     /// module → スコープごとの置き場 (ファイル・inline module・着く条件) の短い指紋 (長い条件を項目ごとに
     /// 写さない)。
     placed: HashMap<Vec<String>, Vec<String>>,
@@ -181,6 +191,8 @@ pub(super) struct Index<'p> {
 struct MacroDefinition {
     /// 同じ名前の定義の数。
     count: usize,
+    /// 定義のある module。
+    modules: BTreeSet<Vec<String>>,
     /// 本体 (規則の右辺) に現れる名前。
     mentions: BTreeSet<String>,
     /// 本体で呼ぶマクロの名前。
@@ -366,6 +378,10 @@ const MAX_MACRO_NAMES: usize = 2_000_000;
 /// 探し切れなかったとする。
 pub(super) const MAX_MODULE_PATHS: usize = 1_000_000;
 
+/// 取り込みを数えない入れ子の解決に使える仕事 (版ごと。入れ子の解決の 1 巡ごとに、解く名前の数を使う) の
+/// 上限。超えれば、残りの取り込みの先は決められないままにする。
+const MAX_NESTED_WORK: usize = 4_000_000;
+
 /// module の名前の表を広げる作業 (写す経路と、印を伝える名前の数) の上限。
 const MAX_MODULE_WORK: usize = 20_000_000;
 
@@ -396,6 +412,7 @@ impl<'p> Index<'p> {
     pub(super) fn new(
         placements: &'p Placements,
         edition: Option<RustEdition>,
+        extern_prelude: Option<HashSet<String>>,
         cache: &mut ExportsCache,
     ) -> Self {
         let mut modules: BTreeMap<Vec<String>, Vec<Scope>> = BTreeMap::new();
@@ -434,6 +451,9 @@ impl<'p> Index<'p> {
         let mut index = Self {
             placements,
             edition,
+            extern_prelude,
+            macro_use_crates: false,
+            nested_budget: std::cell::Cell::new(MAX_NESTED_WORK),
             modules,
             exported_macro_scopes: Vec::new(),
             providers: HashMap::new(),
@@ -451,6 +471,7 @@ impl<'p> Index<'p> {
             macro_closures: RefCell::new(HashMap::new()),
             bodies_memo: RefCell::new(HashMap::new()),
             textual_order: None,
+            textual_inputs: String::new(),
             placed: HashMap::new(),
             macro_key_memo: RefCell::new(HashMap::new()),
             glob_sources: HashMap::new(),
@@ -554,6 +575,7 @@ impl<'p> Index<'p> {
         // crate の全てのスコープのマクロの並び (module の経路の順。置き場も)。
         let mut orders: Vec<String> = Vec::new();
         let mut macro_use = false;
+        let mut macro_use_crates = false;
         for (module, scopes) in &index.modules {
             for (scope_index, scope) in scopes.iter().enumerate() {
                 let placed = &index.placed[module][scope_index];
@@ -566,9 +588,15 @@ impl<'p> Index<'p> {
                     .macro_order
                     .iter()
                     .any(|entry| entry.starts_with("use-"));
+                macro_use_crates |= scope
+                    .exports
+                    .macro_order
+                    .iter()
+                    .any(|entry| entry.starts_with("use-crate "));
                 for body in &scope.exports.macro_bodies {
                     let definition = macro_definitions.entry(body.name.clone()).or_default();
                     definition.count += 1;
+                    definition.modules.insert(module.clone());
                     definition.mentions.extend(body.mentions.iter().cloned());
                     definition.calls.extend(body.calls.iter().cloned());
                     definition.dynamic |= body.dynamic;
@@ -579,15 +607,17 @@ impl<'p> Index<'p> {
         // 同じ名前のマクロを 2 度以上定義するか、マクロを定義するマクロか `#[macro_use]` があれば、呼び出しの
         // 見る定義は crate の並びに依る (textual scope。`#[macro_use]` の module の定義は、後の module で取り込み
         // より先に見る)。必要なマクロの入力へ伝えるため、その並びを覚える。
+        orders.sort();
+        index.textual_inputs = text_digest(&orders.join("\n"));
         if macro_use
             || macro_definitions.values().any(|definition| {
                 definition.count >= 2 || definition.mentions.contains("macro_rules")
             })
         {
-            orders.sort();
-            index.textual_order = Some(text_digest(&orders.join("\n")));
+            index.textual_order = Some(index.textual_inputs.clone());
         }
         index.macro_definitions = macro_definitions;
+        index.macro_use_crates = macro_use_crates;
         // マクロの別名の候補は、先が (別名をたどって) マクロの定義の名前に着き得るもの (型や値の別名の長い
         // 連なりはたどらない)。
         let mut reachable: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -691,6 +721,108 @@ impl<'p> Index<'p> {
     /// マクロの呼び出しが作り得る名前が多過ぎて、求め切れなかったか。
     pub(super) fn table_over(&self) -> bool {
         self.table_over.get()
+    }
+
+    /// module `importer` に置いた一要素の取り込みの名前 `name` が、写していない textual scope の `macro_rules!`
+    /// か macro_use prelude のマクロであり得るか。macro_use prelude は、`#[macro_use]` の `extern crate` があれば
+    /// どの名前でもあり得る。`macro_rules!` の textual scope は字面の順に、定義の後の項目と、その後に宣言した子の
+    /// module へ届き、`#[macro_use]` の module の定義は、親の module のその宣言の後へ出る (rustc)。そこで、定義
+    /// した module から `#[macro_use]` の宣言をたどって出た先が `importer` 自身か祖先で、`importer` へ向かう子の
+    /// module の宣言より前に定義か `#[macro_use]` の宣言があるものだけを数える。
+    pub(super) fn may_be_textual_macro(&self, importer: &[String], name: &str) -> bool {
+        self.macro_use_crates
+            || self.macro_definitions.get(name).is_some_and(|definition| {
+                definition
+                    .modules
+                    .iter()
+                    .any(|module| self.textual_reaches(module, name, importer))
+            })
+    }
+
+    /// module `defining` の `macro_rules! name` が、module `importer` の textual scope に入り得るか。`importer`
+    /// 自身の定義は `use` との前後を見ずに数え、並びの無いスコープの前後は決めない。
+    fn textual_reaches(&self, defining: &[String], name: &str, importer: &[String]) -> bool {
+        let mut current = defining;
+        let mut marker = format!("def {name} ");
+        loop {
+            if importer.starts_with(current) {
+                return match importer.get(current.len()) {
+                    Some(next) => self.declared_before(current, &marker, next),
+                    None => true,
+                };
+            }
+            // `#[macro_use]` の module の定義は、親の module のその宣言の後へ出る (中の `#![macro_use]` も)。
+            let Some((last, parent)) = current.split_last() else {
+                return false;
+            };
+            let declared = format!("use-mod {last} ");
+            if self
+                .order_entries(parent)
+                .any(|entry| entry.starts_with(&declared))
+            {
+                marker = declared;
+            } else if self
+                .order_entries(current)
+                .any(|entry| entry.starts_with("use-scope "))
+            {
+                marker = format!("mod {last} ");
+            } else {
+                return false;
+            }
+            current = parent;
+        }
+    }
+
+    /// module `module` の並びで、`marker` で始まる項目 (定義か `#[macro_use]` の宣言) が、子の module `next` の
+    /// 宣言のどれかより前にあり得るか (並びに無ければ決めない)。
+    fn declared_before(&self, module: &[String], marker: &str, next: &str) -> bool {
+        let child = [format!("mod {next} "), format!("use-mod {next} ")];
+        let mut found = false;
+        for scope in self.modules.get(module).into_iter().flatten() {
+            // cfg で分けた同じ経路の inline module の並びは `--` で区切る。
+            for segment in scope.exports.macro_order.split(|entry| entry == "--") {
+                let Some(at) = segment.iter().position(|entry| entry.starts_with(marker)) else {
+                    continue;
+                };
+                found = true;
+                let declared = segment.iter().rposition(|entry| {
+                    child
+                        .iter()
+                        .any(|prefix| entry.starts_with(prefix.as_str()))
+                });
+                if declared.is_none_or(|declared| at < declared) {
+                    return true;
+                }
+            }
+        }
+        !found
+    }
+
+    /// module `module` のスコープの、マクロの定義・呼び出しと `mod` の宣言の並びの項目。
+    fn order_entries<'a>(&'a self, module: &[String]) -> impl Iterator<Item = &'a String> + 'a {
+        self.modules
+            .get(module)
+            .into_iter()
+            .flatten()
+            .flat_map(|scope| scope.exports.macro_order.iter())
+    }
+
+    /// 写していない textual scope のマクロを指し得るかを決める入力 (crate の全てのスコープのマクロの定義・
+    /// 呼び出しと `mod` の宣言の並びと、`#[macro_use]` の `extern crate` があるか) が、版 `other` と同じか。
+    pub(super) fn same_textual_macros(&self, other: &Index<'_>) -> bool {
+        self.macro_use_crates == other.macro_use_crates
+            && self.textual_inputs == other.textual_inputs
+    }
+
+    /// 入れ子の解決の仕事を `amount` 使う。残りが足りなければ使い切ったことにし、偽。
+    pub(super) fn spend_nested(&self, amount: usize) -> bool {
+        let left = self.nested_budget.get();
+        if left < amount {
+            self.nested_budget.set(0);
+            return false;
+        }
+        self.nested_budget.set(left - amount);
+        true
     }
 
     /// マクロの呼び出しが作り得る名前が多過ぎて、求め切れなかったか。
@@ -1358,7 +1490,8 @@ impl<'p> Index<'p> {
     }
 
     /// (module, 名前) `importer` の named の取り込みのうち、先の名前 `item` を module `module` から取り込み得る
-    /// ものがあるか (経路の解き方は条件を問わない)。
+    /// ものがあるか (経路の解き方は条件を問わない)。一要素の取り込みは、crate root の `extern crate` が extern
+    /// prelude に入れた名前 (crate root の名前) も取り込み得る。
     pub(super) fn imports_from(&self, importer: &Key, item: &str, module: &[String]) -> bool {
         self.entries(importer).iter().any(|&entry| {
             let (_, provider) = self.provider(&importer.0, entry);
@@ -1367,14 +1500,31 @@ impl<'p> Index<'p> {
                     module: path,
                     item: target,
                     origin,
-                } if target == item => self
-                    .modules_of(&importer.0, path, *origin)
-                    .0
-                    .iter()
-                    .any(|found| found.as_slice() == module),
+                } if target == item => {
+                    (module.is_empty() && self.reads_extern_crate(path, item, *origin))
+                        || self
+                            .modules_of(&importer.0, path, *origin)
+                            .0
+                            .iter()
+                            .any(|found| found.as_slice() == module)
+                }
                 _ => false,
             }
         })
+    }
+
+    /// 名前の取り込み `path::item` (起点 `origin`) が、先の名前 `item` を、crate root の `extern crate` が
+    /// extern prelude に入れた名前として引き得るか (2018 以降の一要素の取り込み `use item;` と `use ::item;`)。
+    pub(super) fn reads_extern_crate(
+        &self,
+        path: &[String],
+        item: &str,
+        origin: UsePathOrigin,
+    ) -> bool {
+        path.is_empty()
+            && origin != UsePathOrigin::Anchored
+            && !item.is_empty()
+            && !self.extern_crate_aliases(item).is_empty()
     }
 
     /// (module, 名前) が型の名前空間で指し得る crate の module を、子の module の宣言・named の取り込み・
@@ -1722,10 +1872,15 @@ impl<'p> Index<'p> {
         read_limit: usize,
     ) -> (BTreeSet<Vec<String>>, bool) {
         let mut open = false;
+        // 2018 以降の `::name` は extern prelude の crate だけを指す。crate root の `extern crate` が入れた名前は
+        // 下で先頭の名前としてたどり、ほかは外部 crate。
+        let prelude_only =
+            origin == UsePathOrigin::Global && self.edition == Some(RustEdition::E2018OrLater);
         let starts: Vec<Vec<String>> = match origin {
             UsePathOrigin::Anchored => vec![Vec::new()],
             UsePathOrigin::Global => match self.edition {
                 Some(RustEdition::E2015) => vec![Vec::new()],
+                Some(RustEdition::E2018OrLater) if !path.is_empty() => Vec::new(),
                 Some(RustEdition::E2018OrLater) => return (BTreeSet::new(), true),
                 None => {
                     open = true;
@@ -1741,7 +1896,7 @@ impl<'p> Index<'p> {
             }
         };
         let mut current: BTreeSet<Vec<String>> = starts.into_iter().collect();
-        for segment in path {
+        for (position, segment) in path.iter().enumerate() {
             let mut next = BTreeSet::new();
             for scope in &current {
                 if let Some(reads) = reads.as_deref_mut() {
@@ -1759,9 +1914,47 @@ impl<'p> Index<'p> {
                     None => open = true,
                 }
             }
+            // 先頭の名前は、crate root の `extern crate` が extern prelude に入れた名前も指し得る (2018 以降の
+            // `::name` は extern prelude の名前だけを指し、crate root の `extern crate` が入れていなければ外部 crate)。
+            if position == 0 && origin != UsePathOrigin::Anchored {
+                let aliases = self.extern_crate_aliases(segment);
+                if prelude_only && aliases.is_empty() {
+                    open = true;
+                }
+                if !aliases.is_empty() {
+                    if let Some(reads) = reads.as_deref_mut() {
+                        if reads.len() >= read_limit {
+                            return (BTreeSet::new(), true);
+                        }
+                        reads.push((Vec::new(), segment.clone()));
+                    }
+                    for is_self in aliases {
+                        if is_self {
+                            next.insert(Vec::new());
+                        } else {
+                            open = true;
+                        }
+                    }
+                }
+            }
             current = next;
         }
         (current, open)
+    }
+
+    /// 2018 以降に、crate root の `extern crate` が extern prelude に入れる名前 `name` の先 (`extern crate self
+    /// as name;` は crate root を指すので真、ほかの crate は偽)。無ければ (2015 も) 空。
+    pub(super) fn extern_crate_aliases(&self, name: &str) -> Vec<bool> {
+        if self.edition == Some(RustEdition::E2015) {
+            return Vec::new();
+        }
+        self.entries(&(Vec::new(), name.to_owned()))
+            .iter()
+            .filter_map(|&entry| match &self.provider(&[], entry).1.kind {
+                ProviderKind::ExternCrate(crate_name) => Some(crate_name == "self"),
+                _ => None,
+            })
+            .collect()
     }
 
     /// (module, 名前) を作るもの。
@@ -1919,7 +2112,9 @@ impl<'p> Index<'p> {
         let starts: Vec<Vec<String>> = match origin {
             UsePathOrigin::Anchored => vec![Vec::new()],
             UsePathOrigin::Global => match self.edition {
-                Some(RustEdition::E2018OrLater) => return Vec::new(),
+                // 2018 以降の `::name` は extern prelude の crate だけを指す (crate root の `extern crate` が入れた
+                // 名前は下でたどる)。
+                Some(RustEdition::E2018OrLater) => Vec::new(),
                 _ => vec![Vec::new()],
             },
             UsePathOrigin::Bare => {
@@ -1931,11 +2126,21 @@ impl<'p> Index<'p> {
         };
         let mut keys = Vec::new();
         let mut current: BTreeSet<Vec<String>> = starts.into_iter().collect();
-        for segment in path {
+        for (position, segment) in path.iter().enumerate() {
             let mut next = BTreeSet::new();
             for scope in &current {
                 keys.push((scope.clone(), segment.clone()));
                 next.extend(self.segment_modules(scope, segment));
+            }
+            // 先頭の名前は、crate root の `extern crate` が extern prelude に入れた名前も指し得る。
+            if position == 0 && origin != UsePathOrigin::Anchored {
+                let aliases = self.extern_crate_aliases(segment);
+                if !aliases.is_empty() {
+                    keys.push((Vec::new(), segment.clone()));
+                    if aliases.contains(&true) {
+                        next.insert(Vec::new());
+                    }
+                }
             }
             current = next;
         }
@@ -2067,6 +2272,7 @@ mod tests {
         let mut index = Index::new(
             &placements,
             Some(RustEdition::E2018OrLater),
+            None,
             &mut ExportsCache::new(),
         );
         index.module_names.insert(

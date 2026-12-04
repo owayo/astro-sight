@@ -127,6 +127,12 @@ impl<'a> CrateVersion<'a> {
         })
     }
 
+    /// この版の package `package` の lib target の extern prelude に入る crate の名前
+    /// ([`lib_extern_prelude`])。manifest を読めなければ None。
+    pub(crate) fn extern_prelude(&self, package: &str) -> Option<HashSet<String>> {
+        lib_extern_prelude(self.read(&manifest_path(package)))
+    }
+
     /// パス `path` がこの版にあるか。
     fn exists(&self, path: &str) -> bool {
         if let Some(&known) = self.exists.borrow().get(path) {
@@ -910,15 +916,28 @@ fn build_pair<'a>(
             != edition(&|path: &str| {
                 super::super::source_pair::load_new_source(dir, path).map(|text| text.to_vec())
             });
+    // extern prelude の crate の名前が変われば、一要素の取り込みと、名前で始まる経路の先頭の読み方が変わる。
+    let prelude_changed = manifest_changed
+        && lib_extern_prelude(base_blobs.read(&manifest))
+            != lib_extern_prelude(
+                super::super::source_pair::load_new_source(dir, &manifest)
+                    .map(|text| text.to_vec()),
+            );
     // 宣言と非公開の取り込みだけが変わったなら、宣言が extern prelude の crate の名前を隠し得るか、非公開の
     // 取り込みの名前を経路に使う `use` か字面に持つ module の位置のマクロが package にあるときだけ開く (crate
     // 全体を旧新で読むのは重い)。glob のあるスコープの宣言は、門の前の確認で開いている。
     let shadows = !declarations.is_empty()
         && extern_prelude_names(dir, package, base_blobs)
-            .is_none_or(|names| declarations.iter().any(|name| names.contains(name)));
+            .zip(root_extern_crate_names(dir, package, base_blobs))
+            .is_none_or(|(names, roots)| {
+                declarations
+                    .iter()
+                    .any(|name| names.contains(name) || roots.contains(name))
+            });
     let reexports = reexports
         || module_conditions
         || edition_changed
+        || prelude_changed
         || shadows
         || (!imports.is_empty() && {
             // 旧版にだけある `use` も数える (1 つずつ読み、合計の上限を超えたら残りを読まない)。
@@ -1116,6 +1135,37 @@ pub(crate) fn extern_prelude_names(
     Some(names)
 }
 
+/// package `package` の旧新の crate root (`src/lib.rs`) の `extern crate` が extern prelude に入れる名前
+/// (`extern crate self as my;` の `my` など。条件を問わない)。無い版は名前を持たず、読めない・構文エラーの
+/// 版があれば None。
+fn root_extern_crate_names(
+    dir: &str,
+    package: &str,
+    base_blobs: &crate::commands::git_input::GitBlobBatch,
+) -> Option<HashSet<String>> {
+    let root = library_root(package);
+    let versions = [
+        base_blobs.read(&root),
+        super::super::source_pair::load_new_source(dir, &root).map(|text| text.to_vec()),
+    ];
+    let mut names = HashSet::new();
+    for source in versions.into_iter().flatten() {
+        let index = DependencyIndex::new(&source, &root)?;
+        let scopes = super::exports::exports(&index, &[]);
+        names.extend(
+            scopes
+                .get(&Vec::new())
+                .into_iter()
+                .flat_map(|scope| &scope.providers)
+                .filter(|provider| {
+                    matches!(provider.kind, super::exports::ProviderKind::ExternCrate(_))
+                })
+                .map(|provider| provider.name.clone()),
+        );
+    }
+    Some(names)
+}
+
 /// manifest の依存の表 (dev・build も。`target.<条件>` の下にも同じ表がある)。
 const DEPENDENCY_TABLES: [&str; 5] = [
     "dependencies",
@@ -1127,22 +1177,45 @@ const DEPENDENCY_TABLES: [&str; 5] = [
 
 /// manifest `manifest` の依存の表 (target ごとのものも)。
 fn dependency_tables(manifest: &toml::Table) -> Vec<&toml::Table> {
-    let mut tables: Vec<&toml::Value> = DEPENDENCY_TABLES
-        .iter()
-        .filter_map(|key| manifest.get(*key))
-        .collect();
+    named_dependency_tables(manifest, &DEPENDENCY_TABLES)
+}
+
+/// manifest `manifest` の、名前 `keys` の依存の表 (`target.<条件>` の下の同じ表も)。
+fn named_dependency_tables<'m>(manifest: &'m toml::Table, keys: &[&str]) -> Vec<&'m toml::Table> {
+    let mut tables: Vec<&toml::Value> = keys.iter().filter_map(|key| manifest.get(*key)).collect();
     for target in manifest
         .get("target")
         .and_then(toml::Value::as_table)
         .into_iter()
         .flat_map(|targets| targets.values())
     {
-        tables.extend(DEPENDENCY_TABLES.iter().filter_map(|key| target.get(*key)));
+        tables.extend(keys.iter().filter_map(|key| target.get(*key)));
     }
     tables
         .into_iter()
         .filter_map(toml::Value::as_table)
         .collect()
+}
+
+/// manifest の本文 `text` の、lib target の extern prelude に入る crate の名前: sysroot の `std`・`core`
+/// (proc-macro の lib なら `proc_macro` も) と、通常の依存 (target ごとのもの、optional のものも。依存の表の
+/// 名前で、`-` は `_`)。dev・build の依存は lib の extern prelude に入らない。crate root の `extern crate` が
+/// 入れる名前と `#![no_std]` は、ここでは読まない。読めなければ None。
+fn lib_extern_prelude(text: Option<Vec<u8>>) -> Option<HashSet<String>> {
+    let manifest = String::from_utf8(text?).ok()?.parse::<toml::Table>().ok()?;
+    let mut names: HashSet<String> = ["std", "core"].into_iter().map(str::to_owned).collect();
+    let proc_macro = manifest.get("lib").is_some_and(|lib| {
+        ["proc-macro", "proc_macro"]
+            .iter()
+            .any(|key| lib.get(*key).and_then(toml::Value::as_bool) == Some(true))
+    });
+    if proc_macro {
+        names.insert("proc_macro".to_owned());
+    }
+    for table in named_dependency_tables(&manifest, &["dependencies"]) {
+        names.extend(table.keys().map(|key| key.replace('-', "_")));
+    }
+    Some(names)
 }
 
 /// workspace の manifest `path` の member の package と、列挙し切れなかったか。`members` の glob (`*`・`?`・

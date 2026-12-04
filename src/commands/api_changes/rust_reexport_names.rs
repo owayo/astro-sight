@@ -262,6 +262,11 @@ impl<'a, 'p> Cone<'a, 'p> {
                             .map(|scope| (scope, item.clone())),
                     );
                 }
+                // 一要素の取り込み (`use item;`・`use ::item;`) は、crate root の `extern crate` が extern prelude
+                // に入れる名前も引く。
+                if self.index.reads_extern_crate(path, item, *origin) {
+                    deps.push((Vec::new(), item.clone()));
+                }
             }
         }
         for (_, _, glob) in self.index.globs(module) {
@@ -448,12 +453,17 @@ fn digest<'s>(parts: impl IntoIterator<Item = &'s str>) -> u64 {
     hasher.finish()
 }
 
-/// 版 `index` の module `module` の、名前を解くのに使う入力 (glob・名前を列挙できない項目・置き場) の
-/// ハッシュ。
+/// 版 `index` の module `module` の、名前を解くのに使う入力 (glob・名前を列挙できない項目・置き場、名前で
+/// 始まる glob の経路の先頭の extern prelude の crate) のハッシュ。
 fn module_digest(index: &Index<'_>, module: &[String]) -> u64 {
     let mut parts: Vec<String> = Vec::new();
     for (_, _, glob) in index.globs(module) {
         parts.push(glob_entry(glob));
+        if glob.origin == UsePathOrigin::Bare
+            && let Some(head) = glob.module.first()
+        {
+            parts.push(prelude_input(index, head));
+        }
     }
     for (scope_index, position, opaque) in index.opaque(module) {
         parts.push(format!(
@@ -472,23 +482,58 @@ fn module_digest(index: &Index<'_>, module: &[String]) -> u64 {
 }
 
 /// 版 `index` の (module, 名前) `key` の、名前を作るものの入力のハッシュ。`#[macro_export]` のマクロは、
-/// 置いた module の置き場 (着く条件) でも有るかが変わる。
+/// 置いた module の置き場 (着く条件) でも有るかが変わる。名前で始まる取り込みは、経路の先頭 (一要素なら
+/// その名前) の extern prelude の crate も入力にし、一要素の取り込みは、写していない textual scope のマクロを
+/// 指し得るか (crate の `macro_rules!` の名前と `#[macro_use]` の `extern crate`) も入力にする。
 fn key_digest(index: &Index<'_>, key: &Key) -> u64 {
     let parts: Vec<String> = index
         .entries(key)
         .iter()
         .map(|&entry| {
-            let text = provider_entry(index.provider(&key.0, entry).1);
-            match entry {
-                Entry::Exported(module_index, _, _) => format!(
+            let provider = index.provider(&key.0, entry).1;
+            let text = provider_entry(provider);
+            match (entry, &provider.kind) {
+                (Entry::Exported(module_index, _, _), _) => format!(
                     "{text} @ {}",
                     placement_identity(index, index.exported_scope(module_index))
                 ),
-                Entry::Provider(..) => text,
+                (
+                    Entry::Provider(..),
+                    ProviderKind::Use {
+                        module: path,
+                        item,
+                        origin: UsePathOrigin::Bare,
+                    },
+                ) => format!(
+                    "{text} @ {} {}",
+                    prelude_input(index, path.first().unwrap_or(item)),
+                    path.is_empty() && index.may_be_textual_macro(&key.0, item)
+                ),
+                (Entry::Provider(..), _) => text,
             }
         })
         .collect();
     digest(parts.iter().map(String::as_str))
+}
+
+/// 版 `index` で、経路の先頭か一要素の取り込みの名前 `name` を extern prelude の crate として読む入力
+/// (manifest の依存に有るかと、crate root の `extern crate`)。
+fn prelude_input(index: &Index<'_>, name: &str) -> String {
+    let root = (Vec::new(), name.to_owned());
+    let externs: Vec<String> = index
+        .entries(&root)
+        .iter()
+        .map(|&entry| index.provider(&root.0, entry).1)
+        .filter(|provider| matches!(provider.kind, ProviderKind::ExternCrate(_)))
+        .map(provider_entry)
+        .collect();
+    format!(
+        "{:?} {externs:?}",
+        index
+            .extern_prelude
+            .as_ref()
+            .map(|names| names.contains(name))
+    )
 }
 
 /// 旧新で解いた結果が変わり得る (module, 名前) と、公開の経路が変わり得る module と、glob・名前を
@@ -1041,8 +1086,18 @@ impl ReexportNames {
         let mut cache = ExportsCache::new();
         let (old, new) = timed("reexport_names.index", || {
             (
-                Index::new(old_placements, pair.old.edition(&pair.package), &mut cache),
-                Index::new(new_placements, pair.new.edition(&pair.package), &mut cache),
+                Index::new(
+                    old_placements,
+                    pair.old.edition(&pair.package),
+                    pair.old.extern_prelude(&pair.package),
+                    &mut cache,
+                ),
+                Index::new(
+                    new_placements,
+                    pair.new.edition(&pair.package),
+                    pair.new.extern_prelude(&pair.package),
+                    &mut cache,
+                ),
             )
         });
         let versions = [&old, &new];
@@ -1671,6 +1726,58 @@ fn seeds(
                     }
                     for (position, glob) in scope.exports.globs.iter().enumerate() {
                         if glob.origin != UsePathOrigin::Anchored {
+                            glob_seeds(
+                                version,
+                                side,
+                                module,
+                                scope_index,
+                                position,
+                                &mut seeds,
+                                &mut gaps,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // extern prelude の crate の名前が変われば、その名前の一要素の取り込みと、その名前で始まる経路の読み方が
+    // 変わる (manifest を読めない版との間では、どの名前も変わり得る)。一要素の取り込みは、写していない
+    // textual scope のマクロを指し得るかが変わっても読み方が変わる。
+    let prelude_differs = versions[0].extern_prelude != versions[1].extern_prelude;
+    let textual_differs = !versions[0].same_textual_macros(versions[1]);
+    if prelude_differs || textual_differs {
+        let crate_changed = |name: &str| {
+            prelude_differs
+                && match (&versions[0].extern_prelude, &versions[1].extern_prelude) {
+                    (Some(old), Some(new)) => old.contains(name) != new.contains(name),
+                    _ => true,
+                }
+        };
+        let textual_changed = |module: &[String], name: &str| {
+            textual_differs
+                && versions[0].may_be_textual_macro(module, name)
+                    != versions[1].may_be_textual_macro(module, name)
+        };
+        for (side, version) in versions.iter().enumerate() {
+            for (module, scopes) in &version.modules {
+                for (scope_index, scope) in scopes.iter().enumerate() {
+                    for provider in &scope.exports.providers {
+                        if let ProviderKind::Use {
+                            module: path,
+                            item,
+                            origin: UsePathOrigin::Bare,
+                        } = &provider.kind
+                            && (crate_changed(path.first().unwrap_or(item))
+                                || (path.is_empty() && textual_changed(module, item)))
+                        {
+                            seeds.insert((module.clone(), provider.name.clone()));
+                        }
+                    }
+                    for (position, glob) in scope.exports.globs.iter().enumerate() {
+                        if glob.origin == UsePathOrigin::Bare
+                            && glob.module.first().is_some_and(|head| crate_changed(head))
+                        {
                             glob_seeds(
                                 version,
                                 side,
