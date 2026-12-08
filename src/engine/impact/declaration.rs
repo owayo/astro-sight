@@ -621,23 +621,40 @@ fn same_identity(a: &Symbol, b: &Symbol) -> bool {
 }
 
 /// ファイル直下の旧側 use が束縛する名前を一度だけ索引化する。
-/// glob や未知の use tree があれば追加判定を保留する。
+/// 非公開の glob は、そのモジュールの中で以前の束縛が使われ得る場合だけ追加判定を妨げる。
 fn collect_old_rust_use_bindings(
     root: Node<'_>,
     source: &[u8],
     names: &mut HashSet<String>,
     uncertain: &mut bool,
-) {
+) -> bool {
+    let mut private_glob = false;
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
         if child.kind() == "use_declaration" {
             if let Some(argument) = child.child_by_field_name("argument") {
-                collect_rust_use_tree_bindings(argument, source, names, uncertain);
+                if collect_rust_use_tree_bindings(argument, source, names, uncertain) {
+                    // 親や crate 内を起点とする glob は、ほかの変更ファイルからも束縛が届き得る。
+                    if child
+                        .named_children(&mut child.walk())
+                        .any(|n| n.kind() == "visibility_modifier")
+                        || crate::engine::tree_walk::any_node(
+                            argument,
+                            crate::engine::tree_walk::Children::Named,
+                            |node| matches!(node.kind(), "super" | "self" | "crate"),
+                        )
+                    {
+                        *uncertain = true;
+                    } else {
+                        private_glob = true;
+                    }
+                }
             } else {
                 *uncertain = true;
             }
         }
     }
+    private_glob
 }
 
 /// 入れ子の module / impl 内の宣言は旧側の束縛スコープを確定できないため保留する。
@@ -927,9 +944,10 @@ fn collect_rust_use_tree_bindings(
     source: &[u8],
     names: &mut HashSet<String>,
     uncertain: &mut bool,
-) {
+) -> bool {
     // `{a::{b::{…}}}` の入れ子の深さだけ再帰しないよう、明示スタックで辿る
     // (名前の集合と不確実の印を集めるだけなので、辿る順序は結果に影響しない)。
+    let mut glob = false;
     let mut pending = vec![node];
     while let Some(node) = pending.pop() {
         match node.kind() {
@@ -965,14 +983,47 @@ fn collect_rust_use_tree_bindings(
                 let mut cursor = node.walk();
                 pending.extend(node.named_children(&mut cursor));
             }
-            "use_wildcard" => *uncertain = true,
+            "use_wildcard" => glob = true,
             // `self` は親モジュール名を束縛するが、ここでは名前を解決しない。
             _ => *uncertain = true,
         }
     }
+    glob
 }
 
 impl OldSide {
+    /// 非公開 glob の束縛を使える範囲がこのファイル内に閉じているとき、その範囲の名前を集める。
+    fn private_glob_scope_words(&self) -> Option<HashSet<&str>> {
+        use crate::engine::tree_walk::{Children, any_node};
+        let source = std::str::from_utf8(&self.source).ok()?;
+        let root = self.tree.root_node();
+        if !unicode_normalization::is_nfc(source)
+            || super::rust_path_owner::tree_has_external_child_module(root, &self.source)
+        {
+            return None;
+        }
+        // glob が同名の derive などを持ち込むと、展開で新しい項目が生まれ得る。
+        if source.contains('#')
+            && any_node(root, Children::Named, |node| match node.kind() {
+                "shebang" => true,
+                "attribute_item" | "inner_attribute_item" => {
+                    !super::rust_std_origin::safe_attribute(node, &self.source)
+                        .is_some_and(|names| names.is_empty())
+                }
+                _ => false,
+            })
+        {
+            return None;
+        }
+        // コメントや文字列にしかない名前も保留する。
+        Some(
+            source
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|word| !word.is_empty())
+                .collect(),
+        )
+    }
+
     /// `symbol` と同じ識別を持つ変更前の宣言ヘッダ。
     fn counterpart_headers(&self, symbol: &Symbol, lang_id: LangId) -> Vec<DeclarationHeader> {
         self.symbols
@@ -1011,6 +1062,8 @@ impl OldSide {
 /// 旧解析を再利用して確定した宣言の種別情報。
 #[derive(Default)]
 pub(super) struct DeclarationProof {
+    /// 旧側の非公開 glob だけが残る新規 struct の添字。ソースの取り込みを検査して確定する。
+    pub(super) rust_private_glob_additions: Vec<usize>,
     pub(super) js_modified_direct_function_names: HashSet<String>,
     pub(super) python_modified_direct_function_names: HashSet<String>,
     pub(super) rust_function_names: HashSet<String>,
@@ -1258,6 +1311,7 @@ pub(super) fn reconcile_declaration_changes(
     sig_changes: &mut Vec<SignatureChange>,
 ) -> DeclarationProof {
     let file_has_removed_lines = !input.facts.deletion_gaps.is_empty();
+    let mut rust_private_glob_additions = Vec::new();
     // 混在 hunk 内の新規宣言は行だけでは modified になる。旧側の同名宣言と
     // diff 全体の削除名が無いと証明できる場合に限り added へ戻す。
     // 同名複数・復元失敗では AffectedSymbol を位置へ一意に対応付けられない。
@@ -1326,12 +1380,13 @@ pub(super) fn reconcile_declaration_changes(
             let mut generated: Option<bool> = None;
             let mut old_use_names = HashSet::new();
             let mut old_use_uncertain = false;
-            collect_old_rust_use_bindings(
+            let private_glob = collect_old_rust_use_bindings(
                 old.tree.root_node(),
                 &old.source,
                 &mut old_use_names,
                 &mut old_use_uncertain,
             );
+            let private_glob_words = std::cell::LazyCell::new(|| old.private_glob_scope_words());
             let old_method_bindings = candidates
                 .iter()
                 .any(|(_, _, method, _)| *method)
@@ -1374,7 +1429,16 @@ pub(super) fn reconcile_declaration_changes(
                                 })
                         }))
                 {
-                    affected[index].change_type = "added".to_string();
+                    if !private_glob {
+                        affected[index].change_type = "added".to_string();
+                    } else if symbol.kind == SymbolKind::Struct
+                        && normalized.is_ascii()
+                        && private_glob_words
+                            .as_ref()
+                            .is_some_and(|words| !words.contains(normalized.as_ref()))
+                    {
+                        rust_private_glob_additions.push(index);
+                    }
                 }
             }
         }
@@ -1586,6 +1650,7 @@ pub(super) fn reconcile_declaration_changes(
         }
     }
     let mut proof = DeclarationProof {
+        rust_private_glob_additions,
         python_modified_direct_function_names: python_modified_direct_function_names(
             input, affected, old_side,
         ),
@@ -3855,7 +3920,7 @@ mod tests {
         for item in tree.root_node().named_children(&mut cursor) {
             let argument = item.child_by_field_name("argument").unwrap();
             let (mut names, mut uncertain) = (HashSet::new(), false);
-            collect_rust_use_tree_bindings(argument, source, &mut names, &mut uncertain);
+            let glob = collect_rust_use_tree_bindings(argument, source, &mut names, &mut uncertain);
             let (mut expected, mut expected_uncertain) = (HashSet::new(), false);
             collect_rust_use_tree_bindings_recursive(
                 argument,
@@ -3864,7 +3929,7 @@ mod tests {
                 &mut expected_uncertain,
             );
             assert_eq!(
-                (names, uncertain),
+                (names, uncertain || glob),
                 (expected, expected_uncertain),
                 "{}",
                 item.utf8_text(source).unwrap()

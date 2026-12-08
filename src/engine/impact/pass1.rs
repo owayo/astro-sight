@@ -664,6 +664,16 @@ fn analyze_changed_file(
         &mut affected,
         &mut sig_changes,
     );
+    if !declaration_proof.rust_private_glob_additions.is_empty()
+        && !super::rust_path_owner::tree_has_external_child_module(root, &source)
+        && let Some(project) = (inputs.receiver_layout)()
+        && project.unrelocated(Path::new(&df.new_path))
+        && project.previous_receiver_layout_known()
+    {
+        for &index in &declaration_proof.rust_private_glob_additions {
+            affected[index].change_type = "added".to_owned();
+        }
+    }
     for change in &mut sig_changes {
         if let Some((old, new)) = neighbors
             .signatures
