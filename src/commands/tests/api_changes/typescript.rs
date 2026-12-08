@@ -448,6 +448,68 @@ fn optional_member_addition_checks_all_nullable_return_values() {
 }
 
 #[test]
+fn optional_member_addition_on_one_discriminated_union_arm() {
+    let before = "export type Firing =\n  | { readonly glazed: true; readonly coats: number }\n  | { readonly glazed: false; readonly cone: number };\n";
+    let after = before.replace(
+        "coats: number",
+        "coats: number; readonly speckled?: boolean",
+    );
+    let ok = "export const tile: Firing = { glazed: true, coats: 2 };";
+    for (model, usage, compatible) in [
+        (after.clone(), ok, true),
+        (
+            after.clone(),
+            "export const tile: Firing = { glazed: false, cone: 3 };",
+            true,
+        ),
+        (
+            after.clone(),
+            "const raw = { glazed: true as const, coats: 2, speckled: 9 }; export const tile: Firing = raw;",
+            false,
+        ),
+        (after.clone(), "export type Keys = keyof Firing;", false),
+        (after.replace("speckled?", "speckled"), ok, false),
+        (after.replace("glazed: false", "glazed: true"), ok, false),
+        (
+            format!(
+                "{} | {{ glazed: number }};\n",
+                after.trim_end().trim_end_matches(';')
+            ),
+            ok,
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        let reader = format!("import type {{ Firing }} from './model';\n{usage}\n");
+        git_commit_files(
+            repo,
+            &[("src/model.ts", before), ("src/reader.ts", &reader)],
+            "base",
+        );
+        fs::write(repo.join("src/model.ts"), &model).unwrap();
+        let api = detect_api_changes(
+            repo.to_str().unwrap(),
+            "HEAD",
+            &type_member_diff_files(repo),
+        );
+        assert_eq!(
+            api.compatible_modified
+                .iter()
+                .any(|change| change.name == "Firing" && change.reason == "optional_type_members"),
+            compatible,
+            "{model}{usage}: {api:?}"
+        );
+        assert_eq!(
+            api.modified.iter().any(|change| change.name == "Firing"),
+            !compatible,
+            "{model}{usage}: {api:?}"
+        );
+    }
+}
+
+#[test]
 fn detect_api_changes_ts_type_members_layout_only_change_is_unchanged() {
     let cases = [
         (

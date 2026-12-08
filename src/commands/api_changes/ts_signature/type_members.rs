@@ -8,6 +8,7 @@ use tree_sitter::Node;
 
 mod accessors;
 mod addition;
+mod discriminated;
 mod index_signatures;
 mod narrowing;
 mod pick_intersection;
@@ -90,14 +91,17 @@ pub(crate) fn detect_type_members_compatible_mod(
     ) {
         Some(Ok(change)) => change,
         Some(Err(())) => return Some(Err(())),
-        None => pick_intersection::classify(
-            site,
-            src,
-            old_tree.root_node(),
-            new_tree.root_node(),
-            cache,
-            diff_files,
-        )?,
+        None => discriminated::classify(site, src, old_tree.root_node(), new_tree.root_node())
+            .or_else(|| {
+                pick_intersection::classify(
+                    site,
+                    src,
+                    old_tree.root_node(),
+                    new_tree.root_node(),
+                    cache,
+                    diff_files,
+                )
+            })?,
     };
     // 宣言ファイル用に隠す前の型も、同じ optional キーだけを追加した場合に限る。
     let same_source_change = || -> Option<bool> {
@@ -127,7 +131,7 @@ pub(crate) fn detect_type_members_compatible_mod(
                 src.original_new(),
                 retained,
                 change.added,
-                change.pick_intersection,
+                change.literal_producers_only,
             )
             .is_some()
         });
@@ -139,7 +143,7 @@ pub(crate) fn detect_type_members_compatible_mod(
 }
 
 struct OptionalMemberChange {
-    pick_intersection: bool,
+    literal_producers_only: bool,
     retained: Option<HashSet<String>>,
     added: HashSet<String>,
 }
@@ -203,7 +207,7 @@ fn optional_member_change(
             .named_children(&mut new_decl.walk())
             .any(|child| child.kind() == "extends_type_clause");
     Some(Ok(OptionalMemberChange {
-        pick_intersection: false,
+        literal_producers_only: false,
         retained: retained.filter(|_| plain),
         added,
     }))
