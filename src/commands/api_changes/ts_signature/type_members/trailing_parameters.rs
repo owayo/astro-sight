@@ -9,7 +9,7 @@ use super::super::repository_audit::PackageBoundary;
 use super::*;
 use crate::commands::api_changes::ts_const_arg::collect_bindings_named;
 use crate::commands::api_changes::ts_required_members::{
-    TypeAtom, body_rebinds_or_queries, simple_type,
+    TypeAtom, body_rebinds_or_queries, complete_return_values, only_named_child, simple_type,
 };
 use crate::commands::dead_code_default_liveness::static_specifier;
 use crate::engine::js_scope::{Namespace, resolve_binding_scope};
@@ -623,28 +623,61 @@ fn prove_file(
         if arity < delta.required || arity > delta.old_arity {
             return None;
         }
-        let annotation = ty.parent()?;
+        let parent = ty.parent()?;
+        let nullable = parent.kind() == "union_type";
+        let annotation = if nullable {
+            let arms = children(parent);
+            let [a, b] = arms.as_slice() else { return None };
+            let other = if *a == ty {
+                *b
+            } else if *b == ty {
+                *a
+            } else {
+                return None;
+            };
+            if other.kind() != "literal_type" || only_named_child(other)?.kind() != "null" {
+                return None;
+            }
+            parent.parent()?
+        } else {
+            parent
+        };
         if annotation.kind() != "type_annotation" || children(annotation).len() != 1 {
             return None;
         }
         let owner = annotation.parent()?;
+        if nullable && owner.kind() != "function_declaration" {
+            return None;
+        }
         let mut role = ValueRole::Binding;
         let (name, point) = match owner.kind() {
             "function_declaration" if owner.child_by_field_name("return_type")? == annotation => {
                 let added = delta.added_members.as_ref()?;
                 let binding = owner.child_by_field_name("name")?;
                 let name = text(binding, source)?;
-                if unique_function_declaration(root, source, name)?.0 != owner
-                    || !compatible_object(
+                if unique_function_declaration(root, source, name)?.0 != owner {
+                    return None;
+                }
+                if nullable {
+                    let body = owner.child_by_field_name("body")?;
+                    if owner
+                        .children(&mut owner.walk())
+                        .any(|n| n.kind() == "async")
+                    {
+                        return None;
+                    }
+                    prove_nullable_returns(body, source, added, delta.literal_producers_only)?;
+                } else {
+                    if !compatible_object(
                         single_return(owner)?,
                         source,
                         added,
                         delta.literal_producers_only,
-                    )
-                {
-                    return None;
+                    ) {
+                        return None;
+                    }
+                    role = ValueRole::Factory;
                 }
-                role = ValueRole::Factory;
                 (name.to_owned(), binding.start_position())
             }
             "required_parameter"
@@ -834,6 +867,28 @@ fn single_return(function: Node<'_>) -> Option<Node<'_>> {
         return None;
     };
     (statement.kind() == "return_statement").then_some(*expression)
+}
+
+fn prove_nullable_returns(
+    body: Node<'_>,
+    source: &[u8],
+    added: &HashSet<String>,
+    literals_only: bool,
+) -> Option<()> {
+    let mut pending = complete_return_values(body)?;
+    while let Some(value) = pending.pop() {
+        let value = super::super::callable::unwrap_parentheses(value)?;
+        match value.kind() {
+            "null" => {}
+            "ternary_expression" => pending.extend([
+                value.child_by_field_name("consequence")?,
+                value.child_by_field_name("alternative")?,
+            ]),
+            _ if compatible_object(value, source, added, literals_only) => {}
+            _ => return None,
+        }
+    }
+    Some(())
 }
 
 /// 新しいキーを持たないリテラルを返す関数と、既存キーだけを読む関数の直接の受け渡し。
