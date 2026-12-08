@@ -200,9 +200,14 @@ impl CargoIndex {
         // 上書きされうるので、全ソースを見てから決める。
         let mut expansions = ExpansionFacts::default();
         let mut doctest_sources = HashSet::new();
+        let mut rustfmt_sources = Vec::new();
         for path in &files.rust_files {
             let source = tree.read(path)?;
-            for literal in expansions.add(&source)? {
+            let facts = expansions.add(&source)?;
+            if facts.uses_rustfmt {
+                rustfmt_sources.push(path);
+            }
+            for literal in facts.doctests {
                 // 作業ツリーと Git の tree はそれぞれ自身の規則で解決する。
                 let target = tree.resolve(path.parent()?, literal)?;
                 if !sources.contains(target.as_path()) {
@@ -211,7 +216,11 @@ impl CargoIndex {
                 doctest_sources.insert(target);
             }
         }
-        if !expansions.allows() {
+        if !expansions.allows()
+            || rustfmt_sources
+                .into_iter()
+                .any(|path| doctest_sources.contains(path) || !rustfmt_is_tool(&packages, path))
+        {
             return None;
         }
         Some(Self {
@@ -760,6 +769,35 @@ fn unraw(name: &str) -> &str {
     name.strip_prefix("r#").unwrap_or(name)
 }
 
+/// extern prelude に rustfmt という library が無いか。外部依存の lib 名は package 名と
+/// 異なることがあり、manifest を読めない場合は決めない。
+fn rustfmt_is_tool(packages: &[Package], path: &Path) -> bool {
+    let Some(owner) = packages
+        .iter()
+        .find(|p| path.starts_with(p.directory.join("src")))
+    else {
+        return false;
+    };
+    let named_rustfmt = |p: &Package| {
+        p.manifest
+            .get("lib")
+            .and_then(|lib| lib.get("name"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or(&p.name)
+            == "rustfmt"
+    };
+    !named_rustfmt(owner)
+        && owner.direct_crates.iter().all(|(name, target)| {
+            name != "rustfmt" && target.is_some_and(|index| !named_rustfmt(&packages[index]))
+        })
+}
+
+#[derive(Default)]
+struct SourceFacts<'a> {
+    doctests: Vec<&'a str>,
+    uses_rustfmt: bool,
+}
+
 /// ワークスペースの Rust ソースの、展開と標準の名前の上書きに関わる要約。標準の式マクロと組み込みの
 /// derive・属性はソースを取り込まないが、別のファイルの定義や import で上書きされうるので、全ソースを
 /// 集めてから `allows` で決める (Issue #117)。
@@ -784,7 +822,7 @@ struct ExpansionFacts {
 impl ExpansionFacts {
     /// ソース 1 つを足す。ソースの取り込み・標準でないマクロや属性・依存の外の crate・解析失敗が
     /// あれば None。
-    fn add<'a>(&mut self, source: &'a [u8]) -> Option<Vec<&'a str>> {
+    fn add<'a>(&mut self, source: &'a [u8]) -> Option<SourceFacts<'a>> {
         // LFS のポインタからは実際のソースの取り込みやマクロを確かめられない。
         if source.starts_with(b"version https://git-lfs.github.com/spec/v1") {
             return None;
@@ -794,10 +832,10 @@ impl ExpansionFacts {
         if root.has_error() {
             return None;
         }
-        let mut doctest_sources = Vec::new();
+        let mut facts = SourceFacts::default();
         if crate::engine::rust_dynamic_source::any_rust_text_include(root, source, |literal| {
             if let Some(path) = literal {
-                doctest_sources.push(path);
+                facts.doctests.push(path);
                 false
             } else {
                 true
@@ -807,8 +845,8 @@ impl ExpansionFacts {
         }
         // macro_rules! の本体は呼び出されない限り展開されず、標準でないマクロの呼び出しは許さない
         // ので、本体では取り込みの構文だけを見る。
-        let mut pending = vec![(root, false)];
-        while let Some((node, in_definition)) = pending.pop() {
+        let mut pending = vec![(root, false, "")];
+        while let Some((node, in_definition, parent_kind)) = pending.pop() {
             if crate::engine::rust_dynamic_source::node_includes_external_source(node, source) {
                 return None;
             }
@@ -824,7 +862,9 @@ impl ExpansionFacts {
                     }
                 }
                 "attribute_item" | "inner_attribute_item" => {
-                    self.standard_names.extend(builtin_attribute(node, source)?);
+                    let names = builtin_attribute(node, source, parent_kind)?;
+                    facts.uses_rustfmt |= names.iter().any(|name| name == "rustfmt");
+                    self.standard_names.extend(names);
                 }
                 "macro_definition" => {
                     let name = node.child_by_field_name("name")?.utf8_text(source).ok()?;
@@ -837,16 +877,19 @@ impl ExpansionFacts {
                     self.has_external_module |= node.child_by_field_name("body").is_none();
                     let name = node.child_by_field_name("name")?.utf8_text(source).ok()?;
                     self.rebinds_sysroot |= is_sysroot(unraw(name));
+                    if unraw(name) == "rustfmt" {
+                        self.shadowing_names.insert("rustfmt".to_owned());
+                    }
                 }
                 _ => {}
             }
             let mut cursor = node.walk();
             pending.extend(
                 node.named_children(&mut cursor)
-                    .map(|child| (child, children_in_definition)),
+                    .map(|child| (child, children_in_definition, node.kind())),
             );
         }
-        Some(doctest_sources)
+        Some(facts)
     }
 
     fn add_use(&mut self, node: Node<'_>, source: &[u8]) -> Option<()> {
@@ -931,6 +974,9 @@ impl ExpansionFacts {
         if let Some(alias) = node.child_by_field_name("alias") {
             let alias = unraw(alias.utf8_text(source).ok()?);
             self.rebinds_sysroot |= is_sysroot(alias) && alias != name;
+            if alias == "rustfmt" {
+                self.shadowing_names.insert(alias.to_owned());
+            }
         }
         Some(())
     }
@@ -954,7 +1000,9 @@ impl ExpansionFacts {
 /// ビルド時に実行するターゲットが、他のモジュールや未確認のマクロからコードを取り込まないか。
 pub(super) fn standalone_host_source(source: &[u8]) -> bool {
     let mut facts = ExpansionFacts::default();
-    facts.add(source).is_some_and(|reads| reads.is_empty())
+    facts
+        .add(source)
+        .is_some_and(|input| input.doctests.is_empty() && !input.uses_rustfmt)
         && !facts.has_external_module
         && facts.allows()
 }
@@ -1038,17 +1086,28 @@ fn nested_macro_names<'a>(tokens: Node<'_>, source: &'a [u8]) -> Option<Vec<&'a 
 
 /// 組み込みの属性と標準の derive なら、上書きされうる名前を返す。属性マクロ・独自の derive・
 /// `macro_export`・`macro_use` などは None。
-fn builtin_attribute(node: Node<'_>, source: &[u8]) -> Option<Vec<String>> {
+fn builtin_attribute(node: Node<'_>, source: &[u8], parent_kind: &str) -> Option<Vec<String>> {
     if let Some(names) = super::rust_std_origin::safe_attribute(node, source) {
         return Some(names);
     }
-    // テストの組み込みの属性。`#[test]` と同じく上書きの検査にかける。
-    let name = node.named_child(0)?.named_child(0)?;
+    let attribute = node.named_child(0)?;
+    let name = attribute.named_child(0)?;
+    if name.kind() == "scoped_identifier"
+        && attribute.named_child_count() == 1
+        && name.child_by_field_name("path")?.utf8_text(source).ok()? == "rustfmt"
+        && name.child_by_field_name("name")?.utf8_text(source).ok()? == "skip"
+    {
+        return Some(vec!["rustfmt".to_owned()]);
+    }
     if name.kind() != "identifier" {
         return None;
     }
     let name = name.utf8_text(source).ok()?;
-    matches!(name, "ignore" | "should_panic").then(|| vec![name.to_owned()])
+    let variant_default = name == "default"
+        && attribute.named_child_count() == 1
+        && parent_kind == "enum_variant_list";
+    (variant_default || matches!(name, "ignore" | "should_panic" | "target_feature"))
+        .then(|| vec![name.to_owned()])
 }
 
 /// ファイルのマクロ呼び出しが、修飾なしの標準の式マクロ (引数の中の入れ子を含む) だけか。
@@ -1186,6 +1245,58 @@ mod tests {
                 RustCargoReachability::new(root, false)
                     .direct_dependency_roots("b/src/lib.rs", "shared_name")
                     .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_reachability_distinguishes_inert_attributes_from_macro_bindings() {
+        let tool = "#[rustfmt::skip]\nconst TABLE: &[u8] = &[0, 1];\n";
+        for source in [
+            "#[derive(Default)]\nenum Weight { #[default] First, Second }\n",
+            "#[cfg(target_arch = \"x86_64\")]\n#[target_feature(enable = \"avx2\")]\nunsafe fn run() {}\n",
+            tool,
+        ] {
+            assert!(
+                proves_unreachable("", "", "[dependencies]\nother = '1'\n", source, true),
+                "{source}"
+            );
+            assert!(
+                !proves_unreachable(
+                    "",
+                    "[dependencies]\nsample-a = { path = '../a' }\n",
+                    "",
+                    source,
+                    true
+                ),
+                "{source}"
+            );
+        }
+        for (manifest, source) in [
+            ("", "#[default]\nfn run() {}\n"),
+            ("", "#[custom::skip]\nconst TABLE: u8 = 1;\n"),
+            (
+                "",
+                "mod rustfmt { pub use macros::skip; }\n#[rustfmt::skip]\nconst TABLE: u8 = 1;\n",
+            ),
+            (
+                "",
+                "extern crate self as rustfmt;\n#[rustfmt::skip]\nconst TABLE: u8 = 1;\n",
+            ),
+            ("[lib]\nname = 'rustfmt'\n", tool),
+            (
+                "[dependencies]\nrustfmt = { package = 'custom', version = '1' }\n",
+                tool,
+            ),
+            ("[dependencies]\ncustom = '1'\n", tool),
+            (
+                "[dependencies]\ncustom = '1'\n",
+                "use custom as rustfmt;\n#[rustfmt::skip]\nconst TABLE: u8 = 1;\n",
+            ),
+        ] {
+            assert!(
+                !proves_unreachable("", manifest, "", source, true),
+                "{manifest} {source}"
             );
         }
     }
