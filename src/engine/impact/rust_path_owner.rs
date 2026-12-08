@@ -4476,12 +4476,15 @@ fn source_has_external_child_module(source: &[u8]) -> bool {
     let Ok(tree) = parser::parse_source(source, LangId::Rust) else {
         return true;
     };
-    let root = tree.root_node();
+    tree_has_external_child_module(tree.root_node(), source)
+}
+
+pub(super) fn tree_has_external_child_module(root: Node<'_>, source: &[u8]) -> bool {
     if root.has_error() {
         return true;
     }
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
+    let mut pending = vec![(root, false)];
+    while let Some((node, in_function)) = pending.pop() {
         if node.kind() == "mod_item" && node.child_by_field_name("body").is_none() {
             return true;
         }
@@ -4491,7 +4494,7 @@ fn source_has_external_child_module(source: &[u8]) -> bool {
             return true;
         }
         if node.kind() == "macro_invocation"
-            && (!has_function_ancestor(node)
+            && (!in_function
                 || !node
                     .child_by_field_name("macro")
                     .and_then(|name| name.utf8_text(source).ok())
@@ -4500,7 +4503,12 @@ fn source_has_external_child_module(source: &[u8]) -> bool {
             return true;
         }
         let mut cursor = node.walk();
-        pending.extend(node.named_children(&mut cursor));
+        let in_function =
+            in_function || matches!(node.kind(), "function_item" | "closure_expression");
+        pending.extend(
+            node.named_children(&mut cursor)
+                .map(|child| (child, in_function)),
+        );
     }
     false
 }

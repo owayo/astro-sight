@@ -50,6 +50,113 @@ const KINDS: &str = "pub enum RefKind {\n    Definition,\n    Use,\n}\n";
 const USER: &str = "use crate::kinds::RefKind;\n\npub fn is_definition(kind: &RefKind) -> bool {\n    matches!(kind, RefKind::Definition)\n}\n";
 const PATHS: &str = "enum ModulePath {\n    Crate,\n}\n\npub fn root() -> bool {\n    matches!(module(), ModulePath::Crate)\n}\n\nfn module() -> ModulePath {\n    ModulePath::Crate\n}\n";
 
+#[test]
+fn private_glob_in_replaced_type_does_not_reach_another_crates_variant() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("a/src");
+    repo.create_dir_all("b/src/generated");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+    );
+    for name in ["a", "b"] {
+        repo.write(format!("{name}/Cargo.toml"), CARGO.replace("demo", name));
+    }
+    repo.write(
+        "a/src/lib.rs",
+        "use std::collections::*;\n\nfn int() -> i64 { 0 }\n",
+    );
+    repo.write(
+        "b/src/lib.rs",
+        "mod syntax;\n#[path = \"generated/options.rs\"]\nmod options;\n",
+    );
+    repo.write("b/src/syntax.rs", "pub enum Ty { Int(i64) }\n");
+    repo.write(
+        "b/src/generated/options.rs",
+        "use crate::syntax::Ty;\npub fn zero() -> Ty { Ty::Int(0) }\n",
+    );
+    repo.init_git();
+    repo.commit_all("initial");
+    for visibility in ["pub(crate) ", ""] {
+        repo.write(
+            "a/src/lib.rs",
+            format!("use std::collections::*;\n\n{visibility}struct Int(i64);\n"),
+        );
+        let result = repo.run_json("context", &["--git"]);
+        assert_eq!(
+            change_type(&result, "a/src/lib.rs", "Int"),
+            Some("added"),
+            "{result}"
+        );
+        assert!(
+            !has_caller(&result, "b/src/generated/options.rs"),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn glob_replaced_type_keeps_reachable_old_bindings() {
+    let base = "use std::collections::*;\n";
+    for (imports, uses) in [
+        ("pub use std::collections::*;\n", ""),
+        ("pub(crate) use std::collections::*;\n", ""),
+        ("use {super::*, std::collections::*};\n", ""),
+        (base, "mod child;\n"),
+        (base, "type Map = HashMap<u8, u8>;\n"),
+        (base, "pub use self::HashMap as Map;\n"),
+    ] {
+        let old = format!("{imports}{uses}\nfn previous() {{}}\n");
+        let new = format!("{imports}{uses}\npub(crate) struct HashMap<K, V>(K, V);\n");
+        let result = context(
+            &[
+                ("src/lib.rs", "mod internal;\n"),
+                ("src/internal.rs", &old),
+                (
+                    "src/internal/child.rs",
+                    "use super::HashMap;\nfn map() -> HashMap<u8, u8> { HashMap::new() }\n",
+                ),
+            ],
+            &[("src/internal.rs", &new)],
+        );
+        assert_eq!(
+            change_type(&result, "src/internal.rs", "HashMap"),
+            Some("modified"),
+            "{old}: {result}"
+        );
+        if uses.starts_with("mod child") {
+            assert!(has_caller(&result, "src/internal/child.rs"), "{result}");
+        }
+    }
+}
+
+#[test]
+fn included_private_glob_keeps_the_including_modules_caller() {
+    let result = context(
+        &[
+            ("src/lib.rs", "include!(\"imports.rs\");\nmod user;\n"),
+            (
+                "src/imports.rs",
+                "use std::collections::*;\nfn previous() {}\n",
+            ),
+            (
+                "src/user.rs",
+                "use super::HashMap;\npub fn size(m: &HashMap<u8, u8>) -> usize { m.len() }\n",
+            ),
+        ],
+        &[(
+            "src/imports.rs",
+            "use std::collections::*;\nstruct HashMap<K, V>(K, V);\n",
+        )],
+    );
+    assert_eq!(
+        change_type(&result, "src/imports.rs", "HashMap"),
+        Some("modified"),
+        "{result}"
+    );
+    assert!(has_caller(&result, "src/user.rs"), "{result}");
+}
+
 /// Issue の再現: 非公開の型の行を別の名前の非公開の型に置き換えると、新しい型は旧い版に同じ名前の
 /// 宣言が無いので added で、ほかのファイルの同じ名前の別のもの (別の enum の variant、別の module が
 /// 自分で宣言した型) を影響にしない。
