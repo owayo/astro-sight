@@ -80,6 +80,8 @@ const ANY_METHODS_SCOPE: &str = "@methods-any";
 const EXPORTS_SCOPE: &str = "@exports:";
 /// 先の分からない glob が参照する束縛の印。どの module の束縛の変化でも起点に入る (Issue #697)。
 const ANY_EXPORTS_SCOPE: &str = "@exports-any";
+/// 項目位置のマクロの呼び出しを同じスコープごとに比べる内部名。
+const ITEM_MACROS: &str = "@item-macros";
 /// 展開が束縛を名前で書かずに使わない std の derive (Issue #697)。展開は `::core` の経路と付いた項目のトークン
 /// だけを使う。
 const KNOWN_DERIVES: [&str; 9] = super::rust_declarations::STD_DERIVES;
@@ -132,9 +134,10 @@ struct Branch {
     conditions: Vec<AvailabilityAttr>,
     /// 変化が局所の値の束縛 ([`Declaration::local_names`]) を経ずに済むと言える範囲 (Issue #682)。
     functions: Functions,
-    /// 変化が届き得る module の範囲 (crate root からの経路。範囲と子孫の外の宣言には届かない)。範囲の限られた use
-    /// の束縛 ([`Imports::within`]) の変化だけが持つ。None なら crate 全体 (Issue #697)。
+    /// use の束縛や非公開関数の名前が届く module とその子孫。None なら crate 全体。
     within: Option<BTreeSet<Vec<String>>>,
+    /// 項目マクロの見えない生成項目にまで広げる分岐か。
+    item_macros: bool,
 }
 
 impl Branch {
@@ -2480,24 +2483,30 @@ impl Snapshot {
             if shape == Construct::Inert {
                 return ControlFlow::Continue(Walk::Skip);
             }
+            let item_macro = matches!(shape, Construct::Transmitter { opaque: true, .. })
+                && scopes
+                    .last()
+                    .is_none_or(|scope| scope.name.starts_with("mod_item:"))
+                && macro_call(node).is_some();
             // trait の本体の必須の関数と関連型 (`fn get(&self) -> u8;`・`type Out;`) と、extern ブロックの関数も
             // 宣言にする (Issue #696)。trait の宣言は本体を含まないので、そのままでは変化が届かない。
-            let declaration = matches!(
-                kind,
-                "function_item"
-                    | "function_signature_item"
-                    | "type_item"
-                    | "associated_type"
-                    | "struct_item"
-                    | "enum_item"
-                    | "union_item"
-                    | "const_item"
-                    | "static_item"
-                    | "use_declaration"
-                    | "macro_definition"
-                    | "trait_item"
-                    | "mod_item"
-            );
+            let declaration = item_macro
+                || matches!(
+                    kind,
+                    "function_item"
+                        | "function_signature_item"
+                        | "type_item"
+                        | "associated_type"
+                        | "struct_item"
+                        | "enum_item"
+                        | "union_item"
+                        | "const_item"
+                        | "static_item"
+                        | "use_declaration"
+                        | "macro_definition"
+                        | "trait_item"
+                        | "mod_item"
+                );
             let nested_body = node
                 .child_by_field_name("body")
                 .filter(|body| body.kind() == "declaration_list");
@@ -2589,7 +2598,7 @@ impl Snapshot {
                         }
                     }
                 }
-                if !matches!(kind, "impl_item" | "foreign_mod_item") {
+                if !item_macro && !matches!(kind, "impl_item" | "foreign_mod_item") {
                     return ControlFlow::Continue(Walk::Skip);
                 }
             }
@@ -2652,10 +2661,12 @@ impl Snapshot {
             }
             // 中身を飛ばす宣言は、中 (関数の本体など) の外へ効き得る構成をここで覚える (`macro_rules!` の定義と
             // use 宣言の中は構成を持たない。取り込みは上で確かめた)。
-            if !matches!(
-                kind,
-                "mod_item" | "trait_item" | "macro_definition" | "use_declaration"
-            ) {
+            if !item_macro
+                && !matches!(
+                    kind,
+                    "mod_item" | "trait_item" | "macro_definition" | "use_declaration"
+                )
+            {
                 let nested = nested_constructs(node, source, path);
                 if file.in_library() {
                     for (mut references, opaque) in nested.transmitters {
@@ -2691,7 +2702,9 @@ impl Snapshot {
             }
             // use 宣言は置いたスコープごとにまとめて比べる (束縛ごとの比較で、宣言の間を移った束縛を変化にしない。
             // Issue #697)。この名前を参照する宣言は無い。
-            let name = if kind == "use_declaration" {
+            let name = if item_macro {
+                ITEM_MACROS.to_owned()
+            } else if kind == "use_declaration" {
                 format!("@uses:{path}:{}", scope.to_hex())
             } else {
                 let Some(name) = node
@@ -2878,6 +2891,11 @@ impl Snapshot {
                     })
             });
             bound_names.extend(private_key);
+            // 項目マクロの展開が作る束縛は木に現れない。同じ module の宣言と mod 宣言が
+            // 参照する印を使い、呼び出しの引数や macro_rules! の定義の変化を呼び出し元に伝える。
+            if item_macro {
+                bound_names.extend(import_marks.iter().cloned());
+            }
             let start = node.start_position();
             let public = if opaque_function(node) {
                 exported.remove(&(start.row, start.column)).and_then(
@@ -3189,7 +3207,7 @@ fn remember(
     conditions: &[AvailabilityAttr],
     functions: &Functions,
 ) -> Option<Branch> {
-    remember_within(changes, name, conditions, functions, None)
+    remember_within(changes, name, conditions, functions, None, true)
 }
 
 /// [`remember`] の、変化が届き得る module の範囲 `within` (範囲と子孫。None なら crate 全体) を限るもの (Issue #697)。
@@ -3200,6 +3218,7 @@ fn remember_within(
     conditions: &[AvailabilityAttr],
     functions: &Functions,
     within: Option<&[String]>,
+    item_macros: bool,
 ) -> Option<Branch> {
     // `_` (名前のない定数・`as _` の束縛) は名前で項目を指さないので、変化の名前にしない (Issue #685)。関連項目の
     // 名前の形 ([`member_name`]) も同じ。
@@ -3209,7 +3228,7 @@ fn remember_within(
     let branches = changes.entry(name.to_owned()).or_default();
     match branches
         .iter_mut()
-        .find(|known| known.conditions == conditions)
+        .find(|known| known.conditions == conditions && known.item_macros == item_macros)
     {
         Some(known) => {
             let merged = known.functions.merge(functions);
@@ -3229,6 +3248,7 @@ fn remember_within(
                 conditions: conditions.to_vec(),
                 functions: functions.clone(),
                 within: within.map(|scope| BTreeSet::from([scope.to_vec()])),
+                item_macros,
             };
             branches.push(branch.clone());
             Some(branch)
@@ -3255,22 +3275,6 @@ fn conjunction(a: &[AvailabilityAttr], b: &[AvailabilityAttr]) -> Vec<Availabili
     all
 }
 
-/// 宣言 `declaration` の名前 ([`Declaration::names`]) を、元の種類 `functions` の変化として覚えて伝える。
-fn remember_declaration(
-    changes: &mut ChangedNames,
-    pending: &mut VecDeque<(String, Branch)>,
-    declaration: &Declaration,
-    functions: &Functions,
-) {
-    remember_names(
-        changes,
-        pending,
-        declaration.names(),
-        &declaration.conditions,
-        functions,
-    );
-}
-
 /// 名前 `names` を、有る条件 `conditions` と元の種類 `functions` の変化として覚えて伝える。
 fn remember_names<'d>(
     changes: &mut ChangedNames,
@@ -3278,11 +3282,45 @@ fn remember_names<'d>(
     names: impl IntoIterator<Item = &'d String>,
     conditions: &[AvailabilityAttr],
     functions: &Functions,
+    macros: MacroReach<'_>,
 ) {
     for name in names {
-        if let Some(branch) = remember(changes, name, conditions, functions) {
-            pending.push_back((name.clone(), branch));
+        enqueue_name(changes, pending, name, conditions, functions, None, macros);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MacroReach<'a> {
+    Any,
+    Within(&'a [String]),
+    None,
+}
+
+/// 通常の名前は解決できない修飾パスや属性マクロにも伝える。生成項目に広げる経路では、
+/// 非公開関数の名前をその可視範囲に限り、同名のトークンだけから module 全体を変化にしない。
+fn enqueue_name(
+    changes: &mut ChangedNames,
+    pending: &mut VecDeque<(String, Branch)>,
+    name: &str,
+    conditions: &[AvailabilityAttr],
+    functions: &Functions,
+    within: Option<&[String]>,
+    macros: MacroReach<'_>,
+) {
+    let mut enqueue = |scope: Option<&[String]>, item_macros| {
+        if let Some(branch) =
+            remember_within(changes, name, conditions, functions, scope, item_macros)
+        {
+            pending.push_back((name.to_owned(), branch));
         }
+    };
+    match macros {
+        MacroReach::Within(scope) => {
+            enqueue(within, false);
+            enqueue(Some(scope), true);
+        }
+        MacroReach::Any => enqueue(within, true),
+        MacroReach::None => enqueue(within, false),
     }
 }
 
@@ -3372,6 +3410,7 @@ fn affected(
 
 /// 変化を伝える先 (旧新の両方)。
 struct Dependents<'s> {
+    has_item_macros: bool,
     /// 名前 → それを参照する宣言。
     declarations: BTreeMap<&'s str, Vec<&'s Declaration>>,
     /// module の範囲の印 → 子の module の範囲の印 (Issue #381)。宣言は自分の module の範囲の印だけを参照するので、
@@ -3382,6 +3421,22 @@ struct Dependents<'s> {
 }
 
 impl Dependents<'_> {
+    /// 非公開関数の束縛を一意に確かめた場合だけ、その可視範囲で生成項目に伝える。
+    /// confine が置き場を確定できなかった関数には、名前から局所の鍵への辺がある。
+    fn macro_reach<'d>(&self, declaration: &'d Declaration) -> MacroReach<'d> {
+        if !self.has_item_macros
+            || declaration.local_implementation.is_none()
+            || self.scope_children.contains_key(declaration.name.as_str())
+        {
+            return MacroReach::Any;
+        }
+        declaration
+            .function
+            .as_ref()
+            .filter(|function| function.visibility.is_none() && !function.opaque)
+            .and_then(|function| function.module.as_deref())
+            .map_or(MacroReach::Any, MacroReach::Within)
+    }
     /// ファイル `path` の宣言 `declaration` を型が本体に依存しない関数として扱えるなら、その候補 (Issue #682)。
     /// 旧新のどちらの版の lib crate にも `impl Trait` の型別名・関連型を書いておらず、置いた module と祖先に
     /// 属性マクロが付かず、ファイルを文字列のパスで読み得ない ([`Snapshot::confines`]) ときだけ扱う。
@@ -3441,12 +3496,14 @@ impl Dependents<'_> {
 
 fn dependents<'s>(old: &'s Snapshot, new: &'s Snapshot) -> Dependents<'s> {
     let mut dependents = Dependents {
+        has_item_macros: false,
         declarations: BTreeMap::new(),
         scope_children: BTreeMap::new(),
         snapshots: [old, new],
     };
     for ((path, ..), declarations) in old.declarations.iter().chain(&new.declarations) {
         for declaration in declarations {
+            dependents.has_item_macros |= declaration.name == ITEM_MACROS;
             // 型が本体に依存しない関数は、宣言の分の参照だけで変化を受ける (Issue #682)。
             let body = dependents
                 .stable(path, declaration)
@@ -3495,12 +3552,22 @@ fn propagate(
             .into_iter()
             .flatten()
         {
-            if let Some(branch) = remember(changes, child, &branch.conditions, &branch.functions) {
+            if let Some(branch) = remember_within(
+                changes,
+                child,
+                &branch.conditions,
+                &branch.functions,
+                None,
+                branch.item_macros,
+            ) {
                 pending.push_back(((*child).to_owned(), branch));
             }
         }
         if let Some(declarations) = dependents.declarations.get(name.as_str()) {
             for declaration in declarations {
+                if !branch.item_macros && declaration.name == ITEM_MACROS {
+                    continue;
+                }
                 // 範囲の限られた use の束縛の変化は、範囲と子孫の外の宣言に届かない (Issue #697)。
                 if !branch.reaches(declaration.place.as_deref()) {
                     continue;
@@ -3526,19 +3593,24 @@ fn propagate(
                     let names = reached_names(declaration, &name);
                     let conditions = conjunction(&declaration.conditions, &branch.conditions);
                     visit(declaration, &names, &conditions);
-                    // use 宣言の束縛名は、束縛を名指せる module の範囲にだけ届ける (Issue #697)。
+                    // 束縛の可視範囲を、参照する側への伝播にも引き継ぐ。
                     let within = declaration.imports.as_ref().and_then(Imports::within);
+                    let macros = if branch.item_macros {
+                        dependents.macro_reach(declaration)
+                    } else {
+                        MacroReach::None
+                    };
                     for name in names {
                         let within = within.filter(|_| !name.starts_with('@'));
-                        if let Some(branch) = remember_within(
+                        enqueue_name(
                             changes,
+                            pending,
                             name,
                             &conditions,
                             &Functions::reached(declaration),
                             within,
-                        ) {
-                            pending.push_back((name.clone(), branch));
-                        }
+                            macros,
+                        );
                     }
                 }
             }
@@ -3561,7 +3633,14 @@ fn glob_changes(
         .filter(|(name, _)| name.starts_with(GLOB_SCOPE) || name.as_str() == ANY_GLOB_SCOPE)
     {
         for branch in branches {
-            if let Some(branch) = remember(&mut glob, name, &branch.conditions, &branch.functions) {
+            if let Some(branch) = remember_within(
+                &mut glob,
+                name,
+                &branch.conditions,
+                &branch.functions,
+                None,
+                branch.item_macros,
+            ) {
                 pending.push_back((name.clone(), branch));
             }
         }
@@ -3669,7 +3748,14 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
                 {
                     let functions =
                         dependents.functions(&key.0, declaration, counterpart(declaration));
-                    remember_declaration(&mut changes, &mut pending, declaration, &functions);
+                    remember_names(
+                        &mut changes,
+                        &mut pending,
+                        declaration.names(),
+                        &declaration.conditions,
+                        &functions,
+                        dependents.macro_reach(declaration),
+                    );
                 }
             }
         }
@@ -3751,6 +3837,7 @@ fn import_changes(
                 names,
                 &declaration.conditions,
                 &Functions::No,
+                MacroReach::Any,
             );
         }
         return;
@@ -3791,6 +3878,7 @@ fn import_changes(
                         &declaration.conditions,
                         &Functions::No,
                         imports.within(),
+                        true,
                     ) {
                         pending.push_back((name.clone(), branch));
                     }
@@ -3816,6 +3904,7 @@ fn import_changes(
                     .chain(methods.then_some(&imports.methods).into_iter().flatten()),
                 &declaration.conditions,
                 &Functions::No,
+                MacroReach::Any,
             );
         }
     }
@@ -7578,6 +7667,70 @@ pub fn wide() -> impl Copy {
             .copied()
             .filter(|name| modified(&api, name))
             .collect()
+    }
+
+    #[test]
+    fn opaque_returns_follow_item_macro_outputs_in_the_calling_module() {
+        let root = "macro_rules! install { () => { pub fn made() -> impl Copy { Hidden::default() } }; }\n";
+        let callers = "pub fn outside() -> impl Copy { m::made() }\npub fn unaffected() -> impl Copy { 4u8 }\n";
+        let inside = "install!();\npub fn inside() -> impl Copy { made() }\n";
+        let hidden = "pub type Hidden = ();";
+        let changed = "pub type Hidden = core::marker::PhantomData<std::rc::Rc<()>>;";
+        let names = ["outside", "inside", "unaffected"];
+        let local = format!("{root}pub mod m {{\n{hidden}\n{inside}}}\n{callers}");
+        let imported = format!(
+            "{root}pub mod a {{ {hidden} }}\npub mod m {{\nuse crate::a::Hidden;\n{inside}}}\n{callers}"
+        );
+        for source in [&local, &imported] {
+            assert_eq!(
+                import_reported(
+                    &[("src/lib.rs", source)],
+                    &[],
+                    &[("src/lib.rs", &source.replace(hidden, changed))],
+                    &names
+                ),
+                ["outside", "inside"]
+            );
+        }
+        let external = format!(
+            "{root}pub mod a {{ {hidden} }}\npub mod b {{ {changed} }}\npub mod m;\n{callers}"
+        );
+        let module = format!("use crate::a::Hidden;\n{inside}");
+        let files = [
+            ("src/lib.rs", external.as_str()),
+            ("src/m.rs", module.as_str()),
+        ];
+        for (path, edit) in [
+            ("src/m.rs", module.replace("crate::a", "crate::b")),
+            ("src/lib.rs", external.replace(hidden, changed)),
+        ] {
+            assert_eq!(
+                import_reported(&files, &[], &[(path, &edit)], &names),
+                ["outside", "inside"]
+            );
+        }
+    }
+
+    #[test]
+    fn item_macro_arguments_follow_private_functions_visible_at_the_call() {
+        let root = "macro_rules! install { ($f:ident) => { pub fn made() -> impl Clone { $f() } }; }\npub mod m;\nmod other;\npub fn outside() -> impl Clone { m::made() }\n";
+        let helper = "fn value() -> impl Clone { 1u8 }\n";
+        let module = format!("{helper}install!(value);\n");
+        let files = [
+            ("src/lib.rs", root),
+            ("src/m.rs", &module),
+            ("src/other.rs", helper),
+        ];
+        for (path, source, expected) in [
+            ("src/m.rs", module.as_str(), vec!["outside"]),
+            ("src/other.rs", helper, vec![]),
+        ] {
+            let edit = source.replace("1u8", "std::rc::Rc::new(1u8)");
+            assert_eq!(
+                import_reported(&files, &[], &[(path, &edit)], &["outside"]),
+                expected
+            );
+        }
     }
 
     /// Issue #697: 文面の変わった use 宣言は束縛ごとに比べる。同じものを取り込む束縛 (`LIMIT`) は変化にせず、足した
