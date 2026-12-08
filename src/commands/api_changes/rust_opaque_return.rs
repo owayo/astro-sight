@@ -38,6 +38,7 @@
 
 mod clap_help;
 mod outside_files;
+mod receivers;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
@@ -214,6 +215,8 @@ struct FunctionPlace {
 }
 
 struct Scope {
+    /// 同じファイル直下の構造体に対する無条件の inherent impl。
+    inherent_struct: Option<String>,
     depth: usize,
     name: String,
     key: blake3::Hash,
@@ -420,6 +423,8 @@ const AUTO_TRAITS: [&str; 5] = ["Send", "Sync", "Unpin", "UnwindSafe", "RefUnwin
 #[derive(Default)]
 struct Snapshot {
     declarations: BTreeMap<Key, Vec<Declaration>>,
+    /// 同名の関連項目のうち、ローカルな構造体の inherent 項目に限れないもの。
+    other_members: BTreeSet<String>,
     /// lib crate に置いたファイル (か置き場の分からないファイル) の、宣言を経ずに外へ効き得る構成 (Issue #381)。
     /// どの module にも使われていないファイルの構成は、`include!` で取り込まれてもその呼び出しが展開の見えない
     /// 構成として数えるので持たない。
@@ -1170,15 +1175,18 @@ fn member_name(name: &str) -> String {
     format!(".{name}")
 }
 
-/// 前の部分 (`P`) を版の crate で後から解く修飾パス `P::X` の出現 (Issue #696)。`P` が型なら `X` は関連項目か
-/// enum の variant で関連項目の名前 ([`member_name`]) に、module などなら名前 (`X`) になる。ファイルを全て読んだ
-/// 後に解く ([`resolve_qualified`])。
+/// 全ファイルを読んでから束縛を確かめる修飾パスの先頭、またはタプルフィールドの型。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum MemberReceiver {
+    Path(Vec<String>),
+    TupleVecField,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Qualified {
     /// 出現を囲む inline module の経路 (ファイルの中。`P` を引くスコープ)。
     scope: Vec<String>,
-    /// `P` の区切り (`crate`・`self`・`super` も。`r#` を外す)。
-    prefix: Vec<String>,
+    prefix: MemberReceiver,
     /// `X` (`r#` を外す)。
     name: String,
 }
@@ -1277,6 +1285,7 @@ fn block_shadows(block: tree_sitter::Node<'_>, source: &[u8]) -> bool {
 
 /// 識別子の出現の位置を見分ける文脈 (Issue #696)。
 struct Positions<'a> {
+    vec_fields: &'a [usize],
     source: &'a [u8],
     /// 出現を囲む inline module の経路 (ファイルの中。修飾パスの前の部分を引くスコープ)。
     scope: &'a [String],
@@ -1394,10 +1403,21 @@ impl Positions<'_> {
                             .filter(|inner| inner.kind() == "field_expression"),
                         _ => None,
                     });
-                    if let Some(field) =
-                        method.and_then(|method| method.child_by_field_name("field"))
+                    if let Some(method) = method
+                        && let Some(field) = method.child_by_field_name("field")
                     {
-                        marks.insert(field.id(), Mark::Member);
+                        if receivers::on_vec_field(method, source, self.vec_fields)
+                            && let Some(name) = reference_name(field, source)
+                        {
+                            found.qualified.insert(Qualified {
+                                scope: self.scope.to_vec(),
+                                prefix: MemberReceiver::TupleVecField,
+                                name,
+                            });
+                            marks.insert(field.id(), Mark::Done);
+                        } else {
+                            marks.insert(field.id(), Mark::Member);
+                        }
                         // メソッドはスコープの trait からも解決する (Issue #697)。
                         found.methods = true;
                     }
@@ -1536,7 +1556,7 @@ impl Positions<'_> {
                 Prefix::Path(segments) if !proved => {
                     found.qualified.insert(Qualified {
                         scope: self.scope.to_vec(),
-                        prefix: segments.clone(),
+                        prefix: MemberReceiver::Path(segments.clone()),
                         name: name.clone(),
                     });
                 }
@@ -2362,6 +2382,7 @@ impl Snapshot {
         let mut attributes = AttributeRun::default();
         // 局所の値の束縛の索引 (関数の宣言があるときに、ファイルにつき 1 度だけ作る。Issue #682)。
         let mut bindings: Option<Option<FileBindings>> = None;
+        let structs = std::cell::LazyCell::new(|| receivers::local_structs(root, source));
         let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, depth| {
             while scopes.last().is_some_and(|scope| scope.depth >= depth) {
                 scopes.pop();
@@ -2406,6 +2427,14 @@ impl Snapshot {
                     } else {
                         keys.clone()
                     };
+                    let inherent_struct = (scopes.is_empty()
+                        && kind == "impl_item"
+                        && preceding.is_empty()
+                        && node.child_by_field_name("trait").is_none()
+                        && node.child_by_field_name("type_parameters").is_none()
+                        && name_node.kind() == "type_identifier"
+                        && structs.contains_key(name))
+                    .then(|| name.to_owned());
                     let name = if kind == "impl_item" {
                         fingerprint(name_node, source).to_hex().to_string()
                     } else {
@@ -2430,6 +2459,7 @@ impl Snapshot {
                     } else {
                         let module = file.scope_module(&position_inline);
                         let positions = Positions {
+                            vec_fields: &[],
                             source,
                             scope: &position_inline,
                             module: module.as_deref(),
@@ -2454,6 +2484,7 @@ impl Snapshot {
                         header.methods = true;
                     }
                     scopes.push(Scope {
+                        inherent_struct,
                         depth,
                         name,
                         key: hash.finalize(),
@@ -2732,6 +2763,16 @@ impl Snapshot {
                 node, source,
             ));
             let positions = Positions {
+                vec_fields: scopes
+                    .last()
+                    .and_then(|s| s.inherent_struct.as_ref())
+                    .and_then(|name| structs.get(name))
+                    .filter(|fields| {
+                        !fields.is_empty()
+                            && preceding.is_empty()
+                            && receivers::plain_method(node, source)
+                    })
+                    .map_or(&[], Vec::as_slice),
                 source,
                 scope: &inline,
                 module: path_in_crate.as_deref(),
@@ -2969,6 +3010,12 @@ impl Snapshot {
                     );
                 }
             }
+            if associated
+                && (scopes.last().is_none_or(|s| s.inherent_struct.is_none())
+                    || !macro_attributes.is_empty())
+            {
+                self.other_members.insert(name.clone());
+            }
             self.declarations.entry(key).or_default().push(Declaration {
                 fingerprint: full_fingerprint,
                 local_implementation,
@@ -3102,6 +3149,7 @@ impl Snapshot {
         }
         self.transmitters.extend(other.transmitters);
         self.auto_impls.extend(other.auto_impls);
+        self.other_members.extend(other.other_members);
         self.attributed.extend(other.attributed);
         self.added.extend(other.added);
         self.included.extend(other.included);
@@ -4322,7 +4370,7 @@ fn resolve_qualified(
     dependencies: Option<&HashSet<String>>,
 ) {
     // (ファイル, inline module の経路, 前の部分) ごとの、型に解けるかと module に解けるか (Issue #697)。
-    type PrefixPlace = (String, Vec<String>, Vec<String>);
+    type PrefixPlace = (String, Vec<String>, MemberReceiver);
     let mut types: HashMap<PrefixPlace, (bool, bool)> = HashMap::new();
     for snapshot in [&*old, &*new] {
         for ((path, ..), declarations) in &snapshot.declarations {
@@ -4349,6 +4397,16 @@ fn resolve_qualified(
         }
     }
     if let Some(library) = library {
+        let closed_receivers = types
+            .keys()
+            .any(|(_, _, prefix)| *prefix == MemberReceiver::TupleVecField)
+            && [(&*old, &library.old), (&*new, &library.new)]
+                .into_iter()
+                .all(|(snapshot, version)| {
+                    snapshot.confinable(Some(version.placements()))
+                        && snapshot.included.is_empty()
+                        && !snapshot.transmitters.iter().any(|t| t.opaque)
+                });
         let mut versions = [
             (
                 PrefixTypes::new(&library.old, externs, dependencies),
@@ -4366,8 +4424,16 @@ fn resolve_qualified(
             for (version, added) in &mut versions {
                 if added.contains(path) {
                     read = true;
-                    all = all && version.is_type(path, scope, prefix);
-                    modules = modules && version.is_module(path, scope, prefix);
+                    match prefix {
+                        MemberReceiver::Path(segments) => {
+                            all = all && version.is_type(path, scope, segments);
+                            modules = modules && version.is_module(path, scope, segments);
+                        }
+                        MemberReceiver::TupleVecField => {
+                            all = all && closed_receivers && version.is_prelude_vec(path, scope);
+                            modules = false;
+                        }
+                    }
                 }
             }
             *typed = read && all;
@@ -4390,15 +4456,23 @@ fn resolve_qualified(
             if !module {
                 references.extend(markers.iter().cloned());
             }
-            if typed {
+            if qualified.prefix == MemberReceiver::TupleVecField {
+                // 標準 Vec とその deref 先のスライスには、別の構造体の inherent メソッドは届かない。
+                if !typed
+                    || old.other_members.contains(&qualified.name)
+                    || new.other_members.contains(&qualified.name)
+                {
+                    references.insert(member_name(&qualified.name));
+                }
+            } else if typed {
                 references.insert(member_name(&qualified.name));
             } else {
                 references.insert(qualified.name);
             }
         }
     };
-    for snapshot in [old, new] {
-        for ((path, ..), declarations) in &mut snapshot.declarations {
+    for snapshot in [&mut old.declarations, &mut new.declarations] {
+        for ((path, ..), declarations) in snapshot {
             for declaration in declarations {
                 let markers = &declaration.method_markers;
                 resolve(
@@ -5027,6 +5101,52 @@ mod tests {
 
     fn modified(api: &ApiChanges, name: &str) -> bool {
         api.modified.iter().any(|change| change.name == name)
+    }
+
+    #[test]
+    fn tuple_vec_receiver_skips_unrelated_inherent_methods() {
+        let source = "pub struct Source {\n    pub value: usize,\n}\npub struct Table(pub Vec<Source>);\nimpl Table {\n    pub fn get(&self, i: usize) -> Option<&Source> { self.0.get(i) }\n}\n";
+        let agenda = "pub struct Agenda(Vec<i32>);\nimpl Agenda {\n    pub fn of_entry(&self, i: usize) -> impl Iterator<Item = &i32> + '_ {\n        self.0.get(i).into_iter()\n    }\n}\n";
+        let with_trait = format!(
+            "trait Lookup {{ fn get(&self, i: usize) -> Option<&crate::source::Source>; }}\nimpl Lookup for Vec<i32> {{ fn get(&self, _: usize) -> Option<&crate::source::Source> {{ None }} }}\n{}",
+            agenda.replace("impl Iterator<Item = &i32>", "impl Sized")
+        );
+        let hidden = agenda
+            .replace("Vec<i32>", "crate::source::Table")
+            .replace("impl Iterator<Item = &i32>", "impl Sized");
+        let shadowed = format!(
+            "struct Vec<T>(T);\nimpl<T> std::ops::Deref for Vec<T> {{ type Target = crate::source::Table; fn deref(&self) -> &Self::Target {{ &crate::source::Table }} }}\n{}",
+            agenda.replace("impl Iterator<Item = &i32>", "impl Sized")
+        );
+        // 対照例では get の戻り値だけが Source を含む。Table 自身のフィールド経由では伝わらない。
+        let empty_table = source
+            .replace("Table(pub Vec<Source>)", "Table")
+            .replace("self.0.get(i)", "None");
+        for (reader, source, reported) in [
+            (agenda, source, false),
+            (&with_trait, empty_table.as_str(), true),
+            (&hidden, empty_table.as_str(), true),
+            (&shadowed, empty_table.as_str(), true),
+        ] {
+            for after in [
+                source.replace("    pub value", "    #[allow(dead_code)]\n    pub value"),
+                source.replace("value: usize", "value: std::rc::Rc<usize>"),
+            ] {
+                let api = changes(
+                    &[
+                        ("src/lib.rs", "pub mod agenda;\npub mod source;\n"),
+                        ("src/agenda.rs", reader),
+                        ("src/source.rs", source),
+                    ],
+                    &[("src/source.rs", &after)],
+                );
+                assert_eq!(
+                    modified(&api, "Agenda.of_entry"),
+                    reported,
+                    "{reader}: {api:?}"
+                );
+            }
+        }
     }
 
     #[test]
