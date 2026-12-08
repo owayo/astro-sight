@@ -76,7 +76,14 @@ impl Consumer {
             })
     }
 }
+pub(super) struct Projection {
+    pub(super) object: Site,
+    pub(super) field: String,
+    pub(super) other_fields_optional: bool,
+}
+
 pub(super) struct Plan {
+    pub(super) projection: Option<Projection>,
     pub(super) target: Site,
     pub(super) records: Vec<Record>,
     pub(super) arrays: Vec<Site>,
@@ -110,6 +117,7 @@ fn collect_slots(
     let source = inventory.source(site.new_path)?;
     let declaration = shape::declaration(inventory.root(site.new_path)?, source, site.name)?;
     let mut plan = Plan {
+        projection: None,
         target: Site {
             path: site.new_path.to_owned(),
             name: site.name.to_owned(),
@@ -121,7 +129,86 @@ fn collect_slots(
         consumers: Vec::new(),
         bindings: Vec::new(),
     };
-    let names = BTreeSet::from([site.name.to_owned()]);
+    let target = plan.target.clone();
+    visit_type_uses(inventory, &target, |path, node| {
+        if addition
+            && let Some(property) = node
+                .parent()?
+                .parent()
+                .filter(|p| p.kind() == "property_signature")
+        {
+            if plan.projection.is_some() {
+                return None;
+            }
+            plan.projection = Some(optional_field(inventory, path, node, property)?);
+            return Some(());
+        }
+        let record = if let Some(declarator) = carrier_declaration(node) {
+            Some(record_slot(inventory, path, declarator, node, values)?)
+        } else if addition && let Some(parent) = record_satisfies_expression(node) {
+            Some(satisfies_record_slot(
+                inventory, path, parent, node, values,
+            )?)
+        } else {
+            None
+        };
+        if let Some(record) = record {
+            if addition && values.contains("__proto__") {
+                return None;
+            }
+            if !plan
+                .records
+                .iter()
+                .any(|previous| previous.site == record.site)
+            {
+                plan.records.push(record);
+            }
+        } else if addition && node.parent()?.kind() == "array_type" {
+            let producer =
+                super::addition::array_producer(inventory, path, node, &plan.target, values)?;
+            if !plan.producers.contains(&producer) {
+                plan.producers.push(producer);
+            }
+        } else if !addition && let Some(declarator) = array_declaration(node) {
+            let array = array_slot(inventory, path, declarator, values)?;
+            if !plan.arrays.contains(&array) {
+                plan.arrays.push(array);
+            }
+        } else {
+            consumer_slot(
+                inventory,
+                path,
+                parameter_type_use(node)?,
+                &target,
+                &mut plan,
+            )?;
+        }
+        Some(())
+    })?;
+    if let Some(projection) = &plan.projection {
+        // オブジェクトの引数を union の値そのものと同じ受け口に混ぜない。
+        if !plan.records.is_empty() || !plan.consumers.is_empty() || !plan.producers.is_empty() {
+            return None;
+        }
+        let object = projection.object.clone();
+        visit_type_uses(inventory, &object, |path, node| {
+            let parameter = parameter_type_use(node)?;
+            if only(parameter.parent()?) != Some(parameter) {
+                return None;
+            }
+            consumer_slot(inventory, path, parameter, &object, &mut plan)
+        })?;
+    }
+    (!plan.records.is_empty() || !plan.arrays.is_empty() || !plan.consumers.is_empty())
+        .then_some(plan)
+}
+
+fn visit_type_uses(
+    inventory: &inventory::Inventory,
+    target: &Site,
+    mut visit: impl FnMut(&str, Node<'_>) -> Option<()>,
+) -> Option<()> {
+    let names = BTreeSet::from([target.name.clone()]);
     for (path, file) in inventory.relevant(&names) {
         let root = inventory.root(path)?;
         for node in nodes(root) {
@@ -130,20 +217,22 @@ fn collect_slots(
             }
             let name = text(node, &file.source)?;
             if name.contains('\\') {
-                if decode::identifier(name).as_deref() == Some(site.name) {
+                if decode::identifier(name).as_deref() == Some(target.name.as_str()) {
                     return None;
                 }
                 continue;
             }
-            if name != site.name {
+            if name != target.name {
                 continue;
             }
-            let owner = type_owner(inventory, path, node, site.name)?;
-            if owner != plan.target {
+            let owner = type_owner(inventory, path, node, &target.name)?;
+            if owner != *target {
                 continue;
             }
-            if span(node) == declaration.child_by_field_name("name").map(span)?
-                && path == site.new_path
+            if path == target.path
+                && node.parent().is_some_and(|owner| {
+                    span(owner) == target.span && owner.child_by_field_name("name") == Some(node)
+                })
             {
                 continue;
             }
@@ -156,49 +245,71 @@ fn collect_slots(
             if node.kind() != "type_identifier" {
                 return None;
             }
-            let record = if let Some(declarator) = carrier_declaration(node) {
-                Some(record_slot(inventory, path, declarator, node, values)?)
-            } else if addition && let Some(parent) = record_satisfies_expression(node) {
-                Some(satisfies_record_slot(
-                    inventory, path, parent, node, values,
-                )?)
-            } else {
-                None
-            };
-            if let Some(record) = record {
-                if addition && values.contains("__proto__") {
-                    return None;
-                }
-                if !plan
-                    .records
-                    .iter()
-                    .any(|previous| previous.site == record.site)
-                {
-                    plan.records.push(record);
-                }
-            } else if addition && node.parent()?.kind() == "array_type" {
-                let producer =
-                    super::addition::array_producer(inventory, path, node, &plan.target, values)?;
-                if !plan.producers.contains(&producer) {
-                    plan.producers.push(producer);
-                }
-            } else if !addition && let Some(declarator) = array_declaration(node) {
-                let array = array_slot(inventory, path, declarator, values)?;
-                if !plan.arrays.contains(&array) {
-                    plan.arrays.push(array);
-                }
-            } else {
-                let parameter = node
-                    .parent()
-                    .filter(|parent| parent.kind() == "type_annotation")
-                    .and_then(|annotation| annotation.parent())
-                    .filter(|node| node.kind() == "required_parameter")?;
-                consumer_slot(inventory, path, parameter, &mut plan)?;
-            }
+            visit(path, node)?;
         }
     }
-    (!plan.records.is_empty() || !plan.arrays.is_empty() || !plan.consumers.is_empty())
-        .then_some(plan)
+    Some(())
+}
+
+fn parameter_type_use(node: Node<'_>) -> Option<Node<'_>> {
+    let annotation = node
+        .parent()
+        .filter(|p| p.kind() == "type_annotation" && only(*p) == Some(node))?;
+    annotation.parent().filter(|p| {
+        p.kind() == "required_parameter" && p.child_by_field_name("type") == Some(annotation)
+    })
+}
+
+fn optional_field(
+    inventory: &inventory::Inventory,
+    path: &str,
+    alias: Node<'_>,
+    property: Node<'_>,
+) -> Option<Projection> {
+    let source = inventory.source(path)?;
+    let body = property.parent()?;
+    let object = body.parent()?;
+    let key = property.child_by_field_name("name")?;
+    let field = text(key, source)?;
+    if object.kind() != "interface_declaration"
+        || object.child_by_field_name("body") != Some(body)
+        || object.child_by_field_name("type_parameters").is_some()
+        || children(object)
+            .iter()
+            .any(|n| n.kind() == "extends_type_clause")
+        || !token(property, "?")
+        || only(property.child_by_field_name("type")?) != Some(alias)
+        || key.kind() != "property_identifier"
+        || !plain_name(field)
+        || super::super::ts_required_members::INHERITED_NAMES.contains(&field)
+    {
+        return None;
+    }
+    let mut keys = BTreeSet::new();
+    let mut other_fields_optional = true;
+    for member in children(body) {
+        let name = member.child_by_field_name("name")?;
+        if member.kind() != "property_signature"
+            || name.kind() != "property_identifier"
+            || !plain_name(text(name, source)?)
+            || !keys.insert(text(name, source)?)
+        {
+            return None;
+        }
+        other_fields_optional &= member == property || token(member, "?");
+    }
+    let site = root_site(
+        inventory,
+        path,
+        text(object.child_by_field_name("name")?, source)?,
+        true,
+        false,
+    )?;
+    (span(object) == site.span).then(|| Projection {
+        object: site,
+        field: field.to_owned(),
+        other_fields_optional,
+    })
 }
 
 pub(super) fn nodes(root: Node<'_>) -> Vec<Node<'_>> {
@@ -654,6 +765,7 @@ fn consumer_slot(
     inventory: &inventory::Inventory,
     path: &str,
     parameter: Node<'_>,
+    target: &Site,
     plan: &mut Plan,
 ) -> Option<()> {
     let function = parameter
@@ -701,8 +813,8 @@ fn consumer_slot(
             return None;
         }
         let ty = only(param.child_by_field_name("type")?)?;
-        if ty.kind() == "type_identifier" && text(ty, source)? == plan.target.name {
-            if type_owner(inventory, path, ty, &plan.target.name)? != plan.target {
+        if ty.kind() == "type_identifier" && text(ty, source)? == target.name {
+            if type_owner(inventory, path, ty, &target.name)? != *target {
                 return None;
             }
             positions.insert(index);

@@ -142,8 +142,23 @@ pub(super) fn exhaustive_switch(
     switch: Node<'_>,
     source: &str,
     values: &BTreeSet<String>,
+    field: Option<&str>,
 ) -> Option<()> {
-    let name = unparen(switch.child_by_field_name("value")?)?;
+    let value = unparen(switch.child_by_field_name("value")?)?;
+    let name = if let Some(field) = field {
+        let key = value.child_by_field_name("property")?;
+        if value.kind() != "member_expression"
+            || token(value, "?.")
+            || value.child_by_field_name("optional_chain").is_some()
+            || key.kind() != "property_identifier"
+            || text(key, source)? != field
+        {
+            return None;
+        }
+        unparen(value.child_by_field_name("object")?)?
+    } else {
+        value
+    };
     let block = switch
         .parent()
         .filter(|node| node.kind() == "statement_block")?;
@@ -166,8 +181,12 @@ pub(super) fn exhaustive_switch(
     let result = Primitive::read(only(function.child_by_field_name("return_type")?)?, source)?;
     let mut covered = BTreeSet::new();
     let mut default_seen = false;
+    let mut undefined_seen = false;
     for arm in children(switch.child_by_field_name("body")?) {
         if arm.kind() == "switch_default" {
+            if field.is_some() {
+                return None;
+            }
             let witness = never_value(arm, source)?;
             if default_seen || text(witness, source) != text(name, source) {
                 return None;
@@ -186,15 +205,30 @@ pub(super) fn exhaustive_switch(
         };
         if arm.kind() != "switch_case"
             || arm.child_by_field_name("value") != Some(*literal)
-            || literal.kind() != "string"
             || returned.kind() != "return_statement"
-            || !covered.insert(decode::string(*literal, source)?)
             || !returns
         {
             return None;
         }
+        match literal.kind() {
+            "string" if covered.insert(decode::string(*literal, source)?) => {}
+            "undefined"
+                if field.is_some()
+                    && !undefined_seen
+                    && resolve_binding_scope(
+                        *literal,
+                        source.as_bytes(),
+                        "undefined",
+                        Namespace::Value,
+                    )
+                    .is_none() =>
+            {
+                undefined_seen = true;
+            }
+            _ => return None,
+        }
     }
-    (covered == *values).then_some(())
+    (covered == *values && undefined_seen == field.is_some()).then_some(())
 }
 
 fn never_value<'t>(default: Node<'t>, source: &str) -> Option<Node<'t>> {
@@ -237,5 +271,5 @@ pub(super) fn proves_never_use(
         return None;
     }
     let switch = default.parent()?.parent()?;
-    exhaustive_switch(switch, source, values)
+    exhaustive_switch(switch, source, values, None)
 }
