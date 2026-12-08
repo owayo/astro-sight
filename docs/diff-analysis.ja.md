@@ -404,6 +404,8 @@ inline object 型の引数からキーを消した通常関数では、変更さ
 
 戻り型が `Alias[]` の関数は、literal 配列を返す形か、既知の要素を `.push()` で加えたローカルの `const` 配列を返す形を扱う。push は型付きの primitive 引数と literal の比較で条件付きにできる。呼び出し側にも推論で広がった型が伝わるため、観測した生成関数の参照は、宣言・別名なしの import とローカルの export、直接の呼び出しに限る。呼び出しの結果は、直接の `.length` の読み出しか、引数 1 つのコールバックによる `.filter(...)` の連鎖と最後の `.map(...)` にだけ使える。最後の `.map(...)` には、引数で証明済みの読む関数を呼ぶ・証明済みの Record を引く・literal と比べる矢印関数か、引数が 1 つの証明済みの読む関数をそのまま渡す (`filter` と `map` に thisArg は渡さない)。`filter` のコールバックは引数と literal を比較してよいが、読む関数には全要素の case を求める。読む関数をほかの場所で値として渡せば保留する。標準の配列の動作を前提にする。
 
+引数が1つで、その任意プロパティの型が対象の union なら、`switch (shuttle.pattern)` も検査する。プロパティを宣言した interface が一意に特定でき、すべての文字列リテラルと組み込みの `undefined` にそれぞれ primitive 値を返す case が必要になる。case の欠落、`default` での代替、追跡できない interface の利用は blocking に残す。
+
 ### TypeScript の判別 union の要素削除
 
 object 型リテラルの union も、全要素で一意な文字列リテラルを持つ共通の判別プロパティが1つなら、純粋な要素削除を証明する。残る要素の順序・型のトークン列・宣言ヘッダを保持し、必須プロパティだけを扱う。payload の型は primitive keyword または string/number/boolean/bigint のリテラルに限る。型の escape・重複・曖昧な判別名・optional・名前付き型やネストした型、256要素を超える入力は証明しない。

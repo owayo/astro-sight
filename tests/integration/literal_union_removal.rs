@@ -232,6 +232,77 @@ fn complete_switch() -> String {
 }
 
 #[test]
+fn literal_union_addition_checks_optional_property_switches() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    let model = "export type Mode = 'plain' | 'twill';\nexport interface Shuttle { readonly pattern?: Mode }\n";
+    let reader = "import type { Shuttle } from './model';\nexport function picks(shuttle: Shuttle): number {\n switch (shuttle.pattern) {\n case 'plain': return 2;\n case 'twill': return 3;\n case undefined: return 1;\n }\n}\n";
+    repo.write("model.ts", model);
+    repo.write("reader.ts", reader);
+    repo.commit_all("base");
+    repo.write("model.ts", model.replace("'twill';", "'twill' | 'satin';"));
+    let complete = reader.replace(
+        " case undefined",
+        " case 'satin': return 5;\n case undefined",
+    );
+    for (name, source, expected) in [
+        ("all cases", complete.clone(), 0),
+        (
+            "literal arguments",
+            format!(
+                "{complete}export const totals = [picks({{}}), picks({{ pattern: 'satin' }})];\n"
+            ),
+            0,
+        ),
+        (
+            "unknown property value",
+            format!(
+                "{complete}declare const value: string;\nexport const result = picks({{ pattern: value }});\n"
+            ),
+            1,
+        ),
+        ("no new case", reader.to_string(), 1),
+        (
+            "no undefined",
+            complete.replace(" case undefined: return 1;\n", ""),
+            1,
+        ),
+        ("fallback", complete.replace("case 'satin':", "default:"), 1),
+        (
+            "shadowed undefined",
+            format!("const undefined = 'plain' as const;\n{complete}"),
+            1,
+        ),
+        (
+            "second use",
+            format!("{complete}export type Pattern = Shuttle['pattern'];\n"),
+            1,
+        ),
+    ] {
+        repo.write("reader.ts", &source);
+        let (code, json) = union_hook(&repo, false, false);
+        union_category(code, &json, expected, expected == 0, name);
+    }
+    repo.write("reader.ts", &complete);
+    repo.stage_all();
+    repo.write("reader.ts", reader);
+    let (code, json) = union_hook(&repo, true, false);
+    union_category(code, &json, 0, true, "index has all cases");
+    repo.write(
+        "model.ts",
+        model
+            .replace("'twill';", "'twill' | 'satin';")
+            .replace("readonly pattern", "count: number; readonly pattern"),
+    );
+    repo.write(
+        "reader.ts",
+        format!("{complete}export const absent = picks({{}});\n"),
+    );
+    let (code, json) = union_hook(&repo, false, false);
+    union_category(code, &json, 1, false, "argument omits a required sibling");
+}
+
+#[test]
 fn literal_union_addition_checks_updated_switches_in_worktree_and_index() {
     let repo = TestRepo::new();
     repo.init_git();

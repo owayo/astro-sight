@@ -234,6 +234,7 @@ fn audit_inner(
         }
     }
     for binding in plan.bindings.iter().chain(proof.callbacks.iter()) {
+        let mut read = false;
         let file = inventory.files.get(&binding.path)?;
         let scope = inventory
             .root(&binding.path)?
@@ -309,8 +310,12 @@ fn audit_inner(
             }
             if span(node) != binding.declaration {
                 proof.binding_use(&binding.path, node, binding.scope)?;
+                read = true;
                 used = true;
             }
+        }
+        if plan.projection.is_some() && !read {
+            return None;
         }
     }
     used.then_some(())?;
@@ -397,7 +402,26 @@ impl Proof<'_> {
         let Some(source) = self.source(path) else {
             return false;
         };
-        if let Some(objects) = self.objects {
+        if let Some(projection) = &self.plan.projection {
+            if node.kind() == "object" {
+                if !projection.other_fields_optional {
+                    return false;
+                }
+                return match children(node).as_slice() {
+                    [] => true,
+                    [pair] if pair.kind() == "pair" => {
+                        pair.child_by_field_name("key").is_some_and(|key| {
+                            key.kind() == "property_identifier"
+                                && text(key, source) == Some(&projection.field)
+                        }) && pair
+                            .child_by_field_name("value")
+                            .and_then(|n| decode::string(n, source))
+                            .is_some_and(|v| self.values.contains(&v))
+                    }
+                    _ => false,
+                };
+            }
+        } else if let Some(objects) = self.objects {
             if node.kind() == "object" {
                 return objects.accepts(node, source);
             }
@@ -538,6 +562,28 @@ impl Proof<'_> {
                 current = parent;
                 continue;
             }
+            if let Some(projection) = &self.plan.projection {
+                if !projected
+                    && parent.kind() == "member_expression"
+                    && parent.child_by_field_name("object") == Some(current)
+                {
+                    current = parent;
+                    projected = true;
+                    continue;
+                }
+                if projected
+                    && parent.kind() == "switch_statement"
+                    && parent.child_by_field_name("value") == Some(current)
+                {
+                    return addition::exhaustive_switch(
+                        parent,
+                        self.source(path)?,
+                        self.values,
+                        Some(&projection.field),
+                    );
+                }
+                return None;
+            }
             if self.objects.is_some() && parent.kind() == "member_expression" && !projected {
                 if !self.known_discriminant(path, parent) {
                     return None;
@@ -579,7 +625,7 @@ impl Proof<'_> {
                 {
                     let source = self.source(path)?;
                     if self.require_exhaustive {
-                        return addition::exhaustive_switch(parent, source, self.values);
+                        return addition::exhaustive_switch(parent, source, self.values, None);
                     }
                     let body = parent.child_by_field_name("body")?;
                     children(body)
@@ -793,6 +839,7 @@ fn builtin_and_transport_audit(
     observed: &BTreeSet<String>,
 ) -> Option<()> {
     let mut names = BTreeSet::from([plan.target.name.clone()]);
+    names.extend(plan.projection.iter().map(|p| p.object.name.clone()));
     names.extend(plan.records.iter().map(|record| record.site.name.clone()));
     names.extend(plan.arrays.iter().map(|site| site.name.clone()));
     names.extend(plan.producers.iter().map(|site| site.name.clone()));
@@ -810,6 +857,9 @@ fn builtin_and_transport_audit(
             .map(|binding| binding.name.clone()),
     );
     let mut builtins = BTreeSet::new();
+    if plan.projection.is_some() {
+        builtins.insert("Object");
+    }
     if !plan.records.is_empty() {
         builtins.insert("Record");
     }
@@ -819,6 +869,7 @@ fn builtin_and_transport_audit(
     // 宣言のファイルに加え、使い方を受理した呼び出し側のファイルでも型検査の抑制を見る。
     // 要素を足すと、抑制していた診断が消えて、未使用の @ts-expect-error が型エラーになりうる。
     let owned = std::iter::once(plan.target.path.as_str())
+        .chain(plan.projection.iter().map(|p| p.object.path.as_str()))
         .chain(observed.iter().map(String::as_str))
         .chain(plan.records.iter().map(|record| record.site.path.as_str()))
         .chain(plan.arrays.iter().map(|site| site.path.as_str()))
