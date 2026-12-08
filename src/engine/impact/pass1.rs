@@ -869,7 +869,7 @@ fn analyze_changed_file(
     let rust_private_root_functions = old
         .as_ref()
         .filter(|_| in_place)
-        .map(|old| private_root_functions(old, &rust_private_root_names, root, &source, &syms))
+        .map(|old| private_root_functions(old, &affected, root, &source, &syms))
         .unwrap_or_default();
     let free: HashSet<_> = sig_changes
         .iter()
@@ -1265,14 +1265,15 @@ fn collect_old_rust_private_symbols(
         if !rust_impl_owner::is_impl_owner(old_root, symbol)
             && counts.get(&ci_key(LangId::Rust, &symbol.name)) == Some(&1)
             && declaration::is_rust_file_root_symbol(old_root, symbol)
-            && !symbols::is_symbol_exported(
+        {
+            if !symbols::is_symbol_exported(
                 old_root,
                 &old.source,
                 LangId::Rust,
                 symbol.identity_range(),
-            )
-        {
-            root_names.insert(symbol.name.clone());
+            ) {
+                root_names.insert(symbol.name.clone());
+            }
             if let Some(attributes) = super::descendant_for_range(old_root, &symbol.range)
                 .and_then(|node| plain_root_function_attributes(old_root, &old.source, node))
                 && old_declarations
@@ -1431,18 +1432,18 @@ fn private_nominal_changes(
     private
 }
 
-/// `private_root_names` (旧新とも非公開のファイル直下の宣言) のうち、旧新とも関数で、名前を束縛し
-/// 直さない組み込みの属性だけのもの (Issue #472)。別のクレートの参照はこの関数を名指せない。
+/// 変更名のうち、旧新ともクレート外から名指せず、名前を束縛し直さない属性だけを持つ自由関数。
 fn private_root_functions(
     old: &OldRustPrivateSymbols,
-    private_root_names: &HashSet<String>,
+    affected: &[AffectedSymbol],
     root: tree_sitter::Node<'_>,
     source: &[u8],
     syms: &[Symbol],
 ) -> HashSet<String> {
     let declarations = std::cell::OnceCell::<NamedDeclarations>::new();
-    private_root_names
+    affected
         .iter()
+        .map(|change| change.name.as_str())
         .filter(|name| {
             let Some(old_attributes) = old.plain_functions.get(*name) else {
                 return false;
@@ -1624,6 +1625,13 @@ fn plain_root_function_attributes(
         Some(tokens.join("\u{1f}"))
     };
     if node.kind() != "function_item" || node.parent() != Some(root) {
+        return None;
+    }
+    // 無修飾の pub だけがクレート外から名指せる。pub(crate) や pub(in ...) は範囲内に限る。
+    if node.named_child(0).is_some_and(|child| {
+        child.kind() == "visibility_modifier"
+            && !child.child(1).is_some_and(|part| part.kind() == "(")
+    }) {
         return None;
     }
     let mut attributes = Vec::new();
