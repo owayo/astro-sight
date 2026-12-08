@@ -2225,6 +2225,18 @@ fn producer_binding(node: Node<'_>, source: &[u8]) -> ProducerName {
     }
 }
 
+/// 最後まで値を返さずに抜ける経路がなく、すべての return が式を持つ関数本体。
+pub(super) fn complete_return_values(body: Node<'_>) -> Option<Vec<Node<'_>>> {
+    if !return_producers::definitely_exits(body, 0) {
+        return None;
+    }
+    let returns = function_returns(body);
+    if returns.is_empty() {
+        return None;
+    }
+    returns.into_iter().map(only_named_child).collect()
+}
+
 /// 関数本体の return 文 (入れ子の関数・クラスの中は除く)。
 fn function_returns(body: Node<'_>) -> Vec<Node<'_>> {
     let mut returns = Vec::new();

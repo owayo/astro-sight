@@ -393,6 +393,61 @@ fn detect_api_changes_ts_type_members_ignore_layout_and_classify_optional_additi
 }
 
 #[test]
+fn optional_member_addition_checks_all_nullable_return_values() {
+    let before = "export interface Chip { weight: number }\n";
+    let after = "export interface Chip { weight: number; amber?: boolean }\n";
+    for (ty, body, compatible) in [
+        ("Chip | null", "return { weight: 2 };", true),
+        (
+            "null | Chip",
+            "return ready ? null : ({ weight: 2 });",
+            true,
+        ),
+        (
+            "Chip | null",
+            "if (ready) return null; return { weight: 2 };",
+            true,
+        ),
+        (
+            "Chip | null",
+            "const raw = { weight: 2, amber: 17 }; return ready ? raw : null;",
+            false,
+        ),
+        ("Chip | { extra: string }", "return { weight: 2 };", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        let reader = format!(
+            "import type {{ Chip }} from './model';\nexport function weigh(ready: boolean): {ty} {{ {body} }}\n"
+        );
+        git_commit_files(
+            repo,
+            &[("src/model.ts", before), ("src/reader.ts", &reader)],
+            "base",
+        );
+        fs::write(repo.join("src/model.ts"), after).unwrap();
+        let api = detect_api_changes(
+            repo.to_str().unwrap(),
+            "HEAD",
+            &type_member_diff_files(repo),
+        );
+        assert_eq!(
+            api.compatible_modified
+                .iter()
+                .any(|change| change.name == "Chip" && change.reason == "optional_type_members"),
+            compatible,
+            "{ty} {body}: {api:?}"
+        );
+        assert_eq!(
+            api.modified.iter().any(|change| change.name == "Chip"),
+            !compatible,
+            "{ty} {body}: {api:?}"
+        );
+    }
+}
+
+#[test]
 fn detect_api_changes_ts_type_members_layout_only_change_is_unchanged() {
     let cases = [
         (
