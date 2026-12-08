@@ -4708,8 +4708,22 @@ fn scope_can_rebind_import_name_beside(
         if node.kind() == "match_arm" && node != scope {
             continue;
         }
+        // 属性マクロは付いた項目のほかに、同じブロックへ use や関数を生成できる。
+        if matches!(node.kind(), "attribute_item" | "inner_attribute_item") {
+            if !super::rust_std_origin::safe_attribute(node, source)
+                .is_some_and(|names| names.is_empty())
+            {
+                return true;
+            }
+            continue;
+        }
         if node.kind() == "use_declaration" {
-            return true;
+            if use_names(node, source, false)
+                .is_none_or(|names| names.iter().any(|bound| bound == name))
+            {
+                return true;
+            }
+            continue;
         }
         if node.kind() == "macro_invocation" {
             // 式位置の展開は外側へ束縛を追加できない。文・item 位置は保留する。
@@ -6069,6 +6083,24 @@ mod tests {
             ("", "let Binding { normalize } = value; normalize(1)", false),
             ("", "let pattern!() = value; normalize(1)", false),
             ("", "unknown!(); normalize(1)", false),
+            ("", "use std::cmp::{min, max as upper}; normalize(1)", true),
+            (
+                "",
+                "use crate::other::normalize as r#alias; normalize(1)",
+                true,
+            ),
+            (
+                "",
+                "use crate::other::normalize::{self}; normalize(1)",
+                false,
+            ),
+            ("", "use crate::other::{min, *}; normalize(1)", false),
+            ("", "#[rewrite] use std::cmp::min; normalize(1)", false),
+            (
+                "",
+                "use macros::rewrite; { #[rewrite] fn item() {} normalize(1) }",
+                false,
+            ),
             ("", "{ unknown!(); } normalize(1)", true),
             ("", "let value = unknown!(); normalize(1)", true),
             ("", "{ let normalize = other; } normalize(1)", true),

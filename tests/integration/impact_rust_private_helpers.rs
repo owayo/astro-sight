@@ -3,6 +3,53 @@
 use super::support::*;
 
 #[test]
+fn impact_rust_block_imports_preserve_the_owner_of_a_bare_call() {
+    for (visibility, import, reported) in [
+        ("", "std::cmp::min", false),
+        ("", "std::cmp::{max, min as smaller}", false),
+        ("pub(crate) ", "crate::alpha::tally", true),
+        ("pub(crate) ", "crate::alpha::tally as r#tally", true),
+        ("pub(crate) ", "crate::alpha::*", true),
+    ] {
+        let repo = TestRepo::new();
+        repo.create_dir_all("src");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname='sample'\nversion='0.1.0'\nedition='2024'\n",
+        );
+        repo.write("src/lib.rs", "pub mod alpha;\npub mod beta;\n");
+        repo.write(
+            "src/alpha.rs",
+            format!("{visibility}fn tally(a: u32, b: u32) -> bool {{ a > b }}\n"),
+        );
+        repo.write("src/beta.rs", format!(
+            "fn tally(a: u32, b: u32) -> bool {{ a < b }}\npub fn other() -> bool {{\n    use {import};\n    tally(2, 4)\n}}\n#[cfg(test)] mod tests {{ use super::*; #[test] fn works() {{ assert!(other()); }} }}\n"
+        ));
+        repo.init_git();
+        repo.commit_all("initial");
+        repo.write("src/alpha.rs", format!(
+            "{visibility}fn tally(a: u32, b: u32, c: u32) -> bool {{ a > b + c }}\n#[cfg(test)] mod tests {{ #[test] fn positive() {{ assert!(super::tally(3, 1, 1)); }} }}\n"
+        ));
+        let output = cargo_bin()
+            .current_dir(repo.root())
+            .args(["impact", "--dir", ".", "--git"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr.contains("→ src/beta.rs:4 [tally]"),
+            reported,
+            "{import}: {stderr}"
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(reported)),
+            "{import}: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn rust_enum_type_changes_keep_only_references_to_the_selected_owner() {
     let repo = TestRepo::new();
     repo.create_dir_all("src");
