@@ -65,7 +65,7 @@ pub(super) fn classify(
     let mut added = HashSet::new();
     let mut cursor = object.walk();
     for property in object.named_children(&mut cursor).filter(|n| !n.is_extra()) {
-        let key = optional_property(property, &src.new)?;
+        let key = properties::optional_scalar_property(property, &src.new)?;
         if retained.contains(&key) || !added.insert(key) {
             return None;
         }
@@ -93,39 +93,8 @@ pub(super) fn classify(
     // 大域の Pick の差し替えと、旧新で綴りの同じ T の型依存の変更も検査する。
     property_dependencies_unchanged(site, src, old_root, new_root, evidence, diff_files, &[pick])
         .then_some(OptionalMemberChange {
-            pick_intersection: true,
+            literal_producers_only: true,
             retained: Some(retained),
             added,
         })
-}
-
-fn optional_property(property: Node<'_>, source: &[u8]) -> Option<String> {
-    if property.kind() != "property_signature" {
-        return None;
-    }
-    // 文法は型メンバーで無効な private や static も受理する。
-    let mut cursor = property.walk();
-    let mut fields = property
-        .children(&mut cursor)
-        .filter(|node| !node.is_extra())
-        .peekable();
-    fields.next_if(|node| node.kind() == "readonly");
-    let key = fields.next()?;
-    if key.kind() != "property_identifier" || fields.next()?.kind() != "?" {
-        return None;
-    }
-    let annotation = fields.next()?;
-    let ty = crate::commands::api_changes::ts_required_members::only_named_child(annotation)?;
-    if annotation.kind() != "type_annotation"
-        || ty.kind() != "predefined_type"
-        || !matches!(
-            ty.utf8_text(source).ok()?,
-            "boolean" | "number" | "string" | "bigint" | "symbol"
-        )
-    {
-        return None;
-    }
-    fields.next_if(|node| matches!(node.kind(), ";" | ","));
-    let name = key.utf8_text(source).ok()?;
-    (fields.next().is_none() && !name.contains('\\')).then(|| name.to_owned())
 }
