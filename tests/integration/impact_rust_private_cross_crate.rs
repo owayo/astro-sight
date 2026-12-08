@@ -142,6 +142,35 @@ impl<'a> Case<'a> {
 }
 
 #[test]
+fn restricted_functions_exclude_unrelated_packages_with_an_external_macro() {
+    let reader = "use helper::*;\n\npub fn read(n: u32) -> u32 {\n    translate(n)\n}\npub fn check(n: u32) -> anyhow::Result<()> {\n    anyhow::ensure!(n > 0, \"zero\");\n    Ok(())\n}\n";
+    for (before, after, reported) in [
+        ("pub(crate)", "pub(crate)", false),
+        ("pub(in crate)", "pub(in crate)", false),
+        ("pub(self)", "pub(self)", false),
+        ("pub", "pub", true),
+        ("pub", "pub(crate)", true),
+        ("pub(crate)", "pub", true),
+    ] {
+        let case = Case {
+            a_old: format!("{before} fn translate(n: u32) -> u32 {{ n }}\n"),
+            a_new: format!("{after} fn translate(n: u32, more: u32) -> u32 {{ n + more }}\n"),
+            b_lib: reader,
+            files: Vec::new(),
+            ..Case::new(A_OLD)
+        }
+        .depends("b", "helper = \"1\"\nanyhow = \"1\"\n");
+        let (code, lines) = case.run();
+        assert_eq!(
+            lines.iter().any(|line| line == B_LINE),
+            reported,
+            "{before} -> {after}: {lines:?}"
+        );
+        assert_eq!(code, i32::from(reported));
+    }
+}
+
+#[test]
 fn rust_doctest_source_may_call_another_packages_private_function() {
     let original = "mod guide;\nfn translate(_: u8) {}\npub mod api {\n    pub const CALL: fn(u8) = super::translate;\n    pub use CALL as translate;\n}\n";
     let calls = "use super::*;\npub fn run() {\n    translate(1);\n}\n";

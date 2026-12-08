@@ -226,8 +226,7 @@ struct FileContext {
     /// Direct file-root Rust declarations whose current visibility is private.
     /// Ambiguous same-name declarations are excluded from this proof.
     rust_private_root_names: HashSet<String>,
-    /// `rust_private_root_names` のうち、旧新とも名前を束縛し直さない組み込みの属性だけの
-    /// ファイル直下の関数 (別のクレートからは名指せない。Issue #472)。
+    /// 旧新ともクレート内に可視性が限られ、名前を束縛し直さない属性だけを持つファイル直下の関数。
     rust_private_root_functions: HashSet<String>,
     /// Private inherent method candidates; a value proves the same owner on both sides.
     rust_private_method_owners: HashMap<String, declaration::PrivateMethodOwner>,
