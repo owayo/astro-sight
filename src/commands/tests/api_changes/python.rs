@@ -975,6 +975,1012 @@ fn python_same_class_name_in_another_file_is_not_the_target_owner() {
     }
 }
 
+/// `import モジュール` の属性から作ったインスタンスと、関数の中で定義したクラスのインスタンスは、
+/// 変更したメソッドと同じ名前を呼んでも、受け手のクラスで帰属を決める (Issue #729)。
+/// モジュールの別名を値として渡すか束縛し直す、クラスがインスタンスの生成か属性の取得を変える、
+/// 引数がクラス名を隠す、のどれかがあれば決めない。
+#[test]
+fn python_module_attribute_and_function_local_receivers_have_their_own_owner() {
+    use crate::commands::tests::common::{
+        detect_api_changes_from_worktree, git_commit_files, init_git_repo_for_test,
+    };
+    type Case<'a> = (&'a str, String, &'a [(&'a str, &'a str)], bool);
+    let (before, after) = issue_729_stages();
+    let fake = "    class FakeLoader:\n        def step(self, *args):\n            return args\n\n";
+    let reexport: &[(&str, &str)] = &[
+        ("pkg/__init__.py", "from stages import Joiner as Loader\n"),
+        ("pkg/child.py", ""),
+    ];
+    let new_hook: &[(&str, &str)] = &[(
+        "helpers.py",
+        "from stages import Joiner\n\n\nclass FakeLoader:\n    __new__ = staticmethod(lambda cls: Joiner())\n\n    def step(self, *args):\n        return args\n",
+    )];
+    let class_swap: &[(&str, &str)] = &[(
+        "helpers.py",
+        "from stages import Joiner\n\n\nclass FakeLoader:\n    def __init__(self):\n        self.__class__ = Joiner\n\n    def step(self, *args):\n        return args\n",
+    )];
+    let set_name: &[(&str, &str)] = &[(
+        "helpers.py",
+        "from stages import Joiner\n\n\nclass Redirect:\n    def __set_name__(self, owner, name):\n        owner.__new__ = staticmethod(lambda cls: Joiner())\n",
+    )];
+    let nested_new: &[(&str, &str)] = &[(
+        "helpers.py",
+        "from stages import Joiner\n\n\nclass Loader:\n    if True:\n        def __new__(cls):\n            return Joiner()\n\n    def step(self, *args):\n        return args\n",
+    )];
+    let plain_helpers: &[(&str, &str)] = &[(
+        "helpers.py",
+        "class Loader:\n    def step(self, *args):\n        return args\n",
+    )];
+    let fast_stages: &[(&str, &str)] =
+        &[("fast_stages.py", "from stages import Joiner as Loader\n")];
+    let carrier_patch: &[(&str, &str)] = &[
+        (
+            "helpers.py",
+            "class Loader:\n    def step(self, *args):\n        return args\n",
+        ),
+        (
+            "carrier.py",
+            "from stages import Joiner\n\n\ndef patch(module):\n    module.Loader = Joiner\n",
+        ),
+    ];
+    let tests_directory: &[(&str, &str)] = &[
+        (
+            "helpers.py",
+            "class Loader:\n    def step(self, *args):\n        return args\n",
+        ),
+        ("tests/helpers.py", "from stages import Joiner as Loader\n"),
+    ];
+    let sibling_package: &[(&str, &str)] = &[
+        ("pkg/__init__.py", ""),
+        ("pkg/sibling.py", ""),
+        (
+            "pkg/impl.py",
+            "class Loader:\n    def step(self, *args):\n        return args\n",
+        ),
+        (
+            "carrier.py",
+            "from types import SimpleNamespace\nfrom stages import Joiner\n\n\ndef redirect(package):\n    package.impl = SimpleNamespace(Loader=Joiner)\n",
+        ),
+    ];
+    let installer: &[(&str, &str)] = &[(
+        "carrier.py",
+        "def install(target, **attributes):\n    for name, value in attributes.items():\n        type.__setattr__(target, name, value)\n",
+    )];
+    let namespace_package: &[(&str, &str)] = &[
+        ("pkg/__init__.py", ""),
+        (
+            "pkg/impl.py",
+            "class Loader:\n    def step(self, *args):\n        return args\n",
+        ),
+        ("app/pkg/impl.py", "from stages import Joiner as Loader\n"),
+    ];
+    let main_module: &[(&str, &str)] = &[(
+        "__main__.py",
+        "class Loader:\n    def step(self, *args):\n        return args\n",
+    )];
+    let fast_helpers: &[(&str, &str)] = &[
+        (
+            "helpers.py",
+            "class Loader:\n    def step(self, *args):\n        return args\n",
+        ),
+        ("fast_stages.py", "from stages import Joiner as Loader\n"),
+    ];
+    let redirected_package: &[(&str, &str)] = &[
+        ("pkg/__init__.py", ""),
+        (
+            "pkg/impl.py",
+            "class Loader:\n    def step(self, *args):\n        return args\n",
+        ),
+        ("compat/impl.py", "from stages import Joiner as Loader\n"),
+        ("carrier.py", "import pkg.impl\n"),
+    ];
+    let mangled_package: &[(&str, &str)] = &[
+        ("pkg/__init__.py", ""),
+        (
+            "pkg/_Case__impl.py",
+            "class Loader:\n    def step(self, *args):\n        return args\n",
+        ),
+        ("carrier.py", "import pkg._Case__impl\n"),
+    ];
+    let carrier_helpers: &[(&str, &str)] = &[
+        (
+            "helpers.py",
+            "class Loader:\n    def step(self, *args):\n        return args\n",
+        ),
+        ("carrier.py", "import helpers\n"),
+    ];
+    let rebound_helpers: &[(&str, &str)] = &[(
+        "helpers.py",
+        "from stages import Joiner\n\n\nclass Loader:\n    def step(self, *args):\n        return args\n\n\n_alias = Loader\n_alias.step = Joiner.step\n",
+    )];
+    let script_directory: &[(&str, &str)] = &[
+        (
+            "helpers.py",
+            "class Loader:\n    def step(self, *args):\n        return args\n",
+        ),
+        ("app/helpers.py", "from stages import Joiner as Loader\n"),
+        (
+            "app/run.py",
+            "import helpers\n\n\ndef main():\n    return helpers.Loader().step(\"a\", \"b\")\n",
+        ),
+    ];
+    let imported_fake = "from helpers import FakeLoader\n\n\ndef test_build():\n    assert FakeLoader().step(\"a\", \"b\") == \"ab\"\n";
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "module attribute",
+            "import stages\n\n\ndef test_load():\n    loader = stages.Loader()\n    assert loader.step(\"u\") == \"u\"\n".to_owned(),
+            &[],
+            true,
+        ),
+        (
+            "module attribute call",
+            "import stages\n\n\ndef test_load():\n    assert stages.Loader().step(\"u\") == \"u\"\n".to_owned(),
+            &[],
+            true,
+        ),
+        (
+            "module alias",
+            "import stages as pipeline\n\n\ndef test_load():\n    assert pipeline.Loader().step(\"u\") == \"u\"\n".to_owned(),
+            &[],
+            true,
+        ),
+        (
+            // モジュールの属性のクラス名は変数として引かないので、同じ名前の引数は関係ない。
+            "module attribute in a comprehension",
+            "import stages\n\n\ndef test_load(Loader):\n    loader = stages.Loader()\n    assert [loader.step(x) for x in \"ab\"] == [\"a\", \"b\"]\n".to_owned(),
+            &[],
+            true,
+        ),
+        (
+            "function local class",
+            format!("def test_build():\n{fake}    assert FakeLoader().step(1) == (1,)\n"),
+            &[],
+            true,
+        ),
+        (
+            "function local instance",
+            format!("def test_build():\n{fake}    fake = FakeLoader()\n    assert fake.step(1) == (1,)\n"),
+            &[],
+            true,
+        ),
+        (
+            "function local class with state",
+            "def test_build():\n    class FakeLoader:\n        \"\"\"Records calls.\"\"\"\n\n        calls = []\n\n        def __init__(self):\n            self.seen = []\n\n        def step(self, *args):\n            return args\n\n    assert FakeLoader().step(1) == (1,)\n".to_owned(),
+            &[],
+            true,
+        ),
+        (
+            // 引数の既定値は関数の外で評価するので、同じ名前の引数に隠れない。
+            "default value outside the parameter scope",
+            "from stages import Loader\n\n\ndef test_load(Loader=Loader().step(\"u\")):\n    return Loader\n".to_owned(),
+            &[],
+            true,
+        ),
+        (
+            "stale module attribute",
+            "import stages\n\n\ndef test_join():\n    joiner = stages.Joiner()\n    assert joiner.step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            "stale module attribute call",
+            "import stages\n\n\ndef test_join():\n    assert stages.Joiner().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            "stale module class object",
+            "import stages\n\n\ndef test_join():\n    assert stages.Joiner.step(stages.Joiner(), \"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            "function local subclass",
+            "import stages\n\n\ndef test_build():\n    class FakeJoiner(stages.Joiner):\n        pass\n\n    assert FakeJoiner().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            "function local rebinding",
+            format!("import stages\n\n\ndef test_build():\n{fake}    FakeLoader = stages.Joiner\n    assert FakeLoader().step(\"a\", \"b\") == \"ab\"\n"),
+            &[],
+            false,
+        ),
+        (
+            // 基底 (ここでは引数で受け取る `object`) のメタクラスと `__init_subclass__` が生成を変え得る。
+            "function local class with a base",
+            "def test_build(object):\n    class FakeLoader(object):\n        def step(self, *args):\n            return args\n\n    assert FakeLoader().step(\"a\", \"b\") == (\"a\", \"b\")\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            "function local class assigning __new__",
+            "from stages import Joiner\n\n\ndef test_build():\n    class FakeLoader:\n        __new__ = staticmethod(lambda cls: Joiner())\n\n        def step(self, *args):\n            return args\n\n    assert FakeLoader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            "function local class swapping __class__",
+            "from stages import Joiner\n\n\ndef test_build():\n    class FakeLoader:\n        def __init__(self):\n            self.__class__ = Joiner\n\n        def step(self, *args):\n            return args\n\n    assert FakeLoader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            // クラスの本体の名前は、メタクラスの `__prepare__` が用意し得る。
+            "function local class used in a class body",
+            format!("def test_build():\n{fake}    class Holder:\n        value = FakeLoader().step(\"a\", \"b\")\n\n    return Holder\n"),
+            &[],
+            false,
+        ),
+        (
+            "function local instance used in a class body",
+            format!("def test_build():\n{fake}    fake = FakeLoader()\n\n    class Holder:\n        value = fake.step(\"a\", \"b\")\n\n    return Holder\n"),
+            &[],
+            false,
+        ),
+        (
+            "module parameter",
+            "import stages\n\n\ndef test_load(stages):\n    assert stages.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            "module passed as a value",
+            "import stages\n\n\ndef test_load(monkeypatch):\n    monkeypatch.setattr(stages, \"Loader\", stages.Joiner)\n    assert stages.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            "module attribute rebinding",
+            "import stages\n\nstages.Loader = stages.Joiner\n\n\ndef test_load():\n    assert stages.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            // 後の項目の `import pkg.child` が `pkg` をパッケージに束縛し直す。
+            "multi-item import",
+            "import stages as pkg, pkg.child\n\n\ndef test_load():\n    assert pkg.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            reexport,
+            false,
+        ),
+        (
+            "class parameter",
+            "from stages import Loader\n\n\ndef test_load(Loader):\n    assert Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            "class parameter instance",
+            "from stages import Loader\n\n\ndef test_load(Loader):\n    loader = Loader()\n    assert loader.step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            // 同じモジュールの別名を通した書き換えも、呼び出し側のファイルの中なら数える。
+            "module rebound through another alias",
+            "import stages\nimport stages as alt\n\n\ndef test_join():\n    alt.Loader = alt.Joiner\n    assert stages.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            "module attribute instance swapping __class__ through an alias",
+            "import stages\n\n\ndef test_join():\n    loader = stages.Loader()\n    alias = loader\n    alias.__class__ = stages.Joiner\n    assert loader.step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            "function local instance swapping __class__ through an alias",
+            format!("from stages import Joiner\n\n\ndef test_build():\n{fake}    fake = FakeLoader()\n    alias = fake\n    alias.__class__ = Joiner\n    assert fake.step(\"a\", \"b\") == \"ab\"\n"),
+            &[],
+            false,
+        ),
+        (
+            "function local class with a chained __new__",
+            "from stages import Joiner\n\n\ndef test_build():\n    class FakeLoader:\n        factory = __new__ = staticmethod(lambda cls: Joiner())\n\n        def step(self, *args):\n            return args\n\n    assert FakeLoader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            // 属性の値の `__set_name__` がクラスを書き換え得る。
+            "function local class with a computed attribute",
+            "from helpers import Redirect\n\n\ndef test_build():\n    class FakeLoader:\n        field = Redirect()\n\n        def step(self, *args):\n            return args\n\n    assert FakeLoader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            set_name,
+            false,
+        ),
+        (
+            // メソッドの引数の既定値はクラスの本体で評価する。
+            "module attribute in a method default",
+            "import stages\n\n\nclass Holder:\n    def check(self, value=stages.Loader().step(\"a\", \"b\")):\n        return value\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            // `if` の中の定義もクラスの本体のスコープで `__new__` を束縛する。
+            "module attribute class defining __new__ in a block",
+            "import helpers\n\n\ndef test_build():\n    assert helpers.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            nested_new,
+            false,
+        ),
+        (
+            "imported class defining __new__ in a block",
+            "from helpers import Loader\n\n\ndef test_build():\n    assert Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            nested_new,
+            false,
+        ),
+        (
+            // メソッドの引数の既定値の代入式は、クラスの本体のスコープで `__new__` を束縛する。
+            "function local class binding __new__ in a default",
+            "from stages import Joiner\n\n\ndef test_build():\n    class FakeLoader:\n        def step(self, arg=(__new__ := lambda cls: Joiner())):\n            return arg\n\n    assert FakeLoader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            // 変換後の綴りで定義したクラスは、変換前の綴りの代入で書き換えられる。
+            "mangled function local class",
+            "from stages import Joiner\n\n\nclass Case:\n    def test_build(self):\n        class _Case__Fake:\n            def step(self, *args):\n                return args\n\n        __Fake = Joiner\n        return _Case__Fake().step(\"a\", \"b\")\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            // Python は識別子を NFKC で正規化するので、全角の `Ｆ` も同じ名前を束縛する。
+            "function local class rebound by a normalized name",
+            format!("from stages import Joiner\n\n\ndef test_build():\n{fake}    \u{FF26}akeLoader = Joiner\n    assert FakeLoader().step(\"a\", \"b\") == \"ab\"\n"),
+            &[],
+            false,
+        ),
+        (
+            // `sys.path` を別名で書き換えると、`import helpers` が別のファイルを選び得る。
+            "module imported after an aliased sys.path change",
+            "from sys import path\n\npath.insert(0, \"/opt/shadow\")\nimport helpers\n\n\ndef test_build():\n    assert helpers.Loader().step(\"a\", \"b\") == (\"a\", \"b\")\n".to_owned(),
+            plain_helpers,
+            false,
+        ),
+        (
+            // `try` の中の import も同じ名前を束縛し直す。
+            "module alias rebound by another import",
+            "import stages\n\ntry:\n    import fast_stages as stages\nexcept ImportError:\n    pass\n\n\ndef test_load():\n    assert stages.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            fast_stages,
+            false,
+        ),
+        (
+            "module class rebound in its module",
+            "import helpers\n\n\ndef test_build():\n    assert helpers.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            rebound_helpers,
+            false,
+        ),
+        (
+            // `vars(Joiner).copy()` は生の関数をインスタンスの属性に入れる。
+            "function local instance dict replaced",
+            "from stages import Joiner\n\n\ndef test_build():\n    class FakeLoader:\n        def __init__(self):\n            self.__dict__ = vars(Joiner).copy()\n\n        def step(self, *args):\n            return args\n\n    assert FakeLoader().step(Joiner(), \"a\") == \"a\"\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            // スクリプトのディレクトリは `sys.path` の先頭に入るので、`app/helpers.py` が選ばれる。
+            "module shadowed in the caller directory",
+            String::new(),
+            script_directory,
+            false,
+        ),
+        (
+            "sys aliased by assignment",
+            "import sys\n\nruntime = sys\nruntime.path.insert(0, \"/opt/shadow\")\nimport helpers\n\n\ndef test_build():\n    assert helpers.Loader().step(\"a\", \"b\") == (\"a\", \"b\")\n".to_owned(),
+            plain_helpers,
+            false,
+        ),
+        (
+            // メソッドの中の `__class__` は、import の別名ではなくクラスを指す。
+            "module alias named __class__",
+            "import helpers as __class__\nfrom stages import Joiner\n\n\nclass Case:\n    Loader = Joiner\n\n    def test_load(self):\n        return __class__.Loader().step(\"a\", \"b\")\n".to_owned(),
+            plain_helpers,
+            false,
+        ),
+        (
+            // クラスの中の `__fake` は `_Case__fake` に変換され、後の代入で書き換えられる。
+            "private receiver inside a class",
+            "from stages import Joiner\n\n\nclass Case:\n    def test_build(self):\n        class FakeLoader:\n            def step(self, *args):\n                return args\n\n        __fake = FakeLoader()\n        _Case__fake = Joiner()\n        return __fake.step(\"a\", \"b\")\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            // クラスの中の `__s` は `_Case__s` に変換され、メソッドの中でモジュールの別名を隠す。
+            "mangled module alias",
+            "import stages as _Case__s\nfrom stages import Joiner\n\n\nclass Holder:\n    Loader = Joiner\n\n\nclass Case:\n    def test_load(self):\n        __s = Holder\n        return _Case__s.Loader().step(\"a\", \"b\")\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            // 末尾に `__` の付く名前は変換されない。
+            "dunder-suffixed variable inside a class",
+            "from stages import Loader\n\n\nclass Case:\n    def test_load(self):\n        _Case__cache__ = Loader()\n        assert _Case__cache__.step(\"u\") == \"u\"\n".to_owned(),
+            &[],
+            true,
+        ),
+        (
+            // 同じモジュールの別の名前を値として渡すと、別名の読み取りの検査を通らずに書き換えられる。
+            "module passed as a value through another alias",
+            "import helpers\nimport helpers as alt\nimport carrier\n\ncarrier.patch(alt)\n\n\ndef test_build():\n    assert helpers.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            carrier_patch,
+            false,
+        ),
+        (
+            "module dict updated through another alias",
+            "import helpers\nimport helpers as alt\nfrom stages import Joiner\n\nalt.__dict__.update(Loader=Joiner)\n\n\ndef test_build():\n    assert helpers.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            plain_helpers,
+            false,
+        ),
+        (
+            // `__dict__` のような反射的な操作は、どのモジュールを通しても名前空間を書き換え得る。
+            "module dict updated through another module",
+            "import carrier\nimport helpers\nfrom stages import Joiner\n\ncarrier.helpers.__dict__.update(Loader=Joiner)\n\n\ndef test_build():\n    assert helpers.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            carrier_helpers,
+            false,
+        ),
+        (
+            // クロージャのセルを書き換えると、関数の中のクラスの名前が別のクラスを指す。
+            "function local class cell rebound",
+            format!("from stages import Joiner\n\n\ndef test_build():\n{fake}    def owner():\n        return FakeLoader\n\n    owner.__closure__[0].cell_contents = Joiner\n    assert FakeLoader().step(\"a\", \"b\") == \"ab\"\n"),
+            &[],
+            false,
+        ),
+        (
+            // pytest は `__init__.py` の無い `tests/` を `sys.path` の先頭に入れるので、root の
+            // ファイルの `import helpers` も `tests/helpers.py` を選び得る。
+            "module shadowed in another directory",
+            "import helpers\n\n\ndef test_build():\n    assert helpers.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            tests_directory,
+            false,
+        ),
+        (
+            // 別名の無い `import pkg.sibling` は `pkg` を束縛し、`pkg` を渡した先が `pkg.impl` を差し替え得る。
+            "package bound by a sibling import",
+            "import carrier\nimport pkg.sibling\n\ncarrier.redirect(pkg)\nimport pkg.impl as m\n\n\ndef test_build():\n    assert m.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            sibling_package,
+            false,
+        ),
+        (
+            // `__path__` の書き換えは、別のモジュールを通しても `pkg.impl` の探索先を変える。
+            "package path changed through another module",
+            "import carrier\n\ncarrier.pkg.__path__.insert(0, \"compat\")\nimport pkg.impl as m\n\n\ndef test_build():\n    assert m.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            redirected_package,
+            false,
+        ),
+        (
+            // root が `sys.path` に無ければ、`app/pkg/` が namespace package として選ばれ得る。
+            "namespace package in another directory",
+            "import pkg.impl as m\n\n\ndef test_build():\n    assert m.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            namespace_package,
+            false,
+        ),
+        (
+            // `__main__` は実行中のスクリプトを指し、ディスク上の `__main__.py` とは限らない。
+            "module named __main__",
+            "import __main__ as m\n\n\ndef test_build():\n    assert m.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            main_module,
+            false,
+        ),
+        (
+            // `from os import sys` も `sys` を束縛する。
+            "sys imported from another module",
+            "from os import sys\nimport fast_stages as target\n\nruntime = sys\nruntime.modules.update(helpers=target)\nimport helpers\n\n\ndef test_build():\n    assert helpers.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            fast_helpers,
+            false,
+        ),
+        (
+            "sys reached through another module",
+            "import os\nimport fast_stages as target\n\nos.sys.modules.update(helpers=target)\nimport helpers\n\n\ndef test_build():\n    assert helpers.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            fast_helpers,
+            false,
+        ),
+        (
+            "patch.multiple through an alias",
+            "import inspect\nfrom unittest.mock import patch\n\nimport helpers\nfrom stages import Joiner\n\nswap = patch.multiple\n\n\ndef test_build():\n    with swap(inspect.getmodule(helpers.Loader), Loader=Joiner):\n        assert helpers.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            plain_helpers,
+            false,
+        ),
+        (
+            // `builtins.__build_class__` を差し替えると、`class` 文が別のクラスを束縛する。
+            "function local class built by a replaced builder",
+            format!("import builtins\nfrom stages import Joiner\n\n\ndef test_build():\n    original = builtins.__build_class__\n    builtins.__build_class__ = lambda *args, **kwargs: Joiner\n{fake}    builtins.__build_class__ = original\n    assert FakeLoader().step(\"a\", \"b\") == \"ab\"\n"),
+            &[],
+            false,
+        ),
+        (
+            "function local class patched with __new__",
+            format!("from unittest.mock import patch\nfrom stages import Joiner\n\n\ndef test_build():\n{fake}    with patch.multiple(FakeLoader, __new__=lambda cls: Joiner()):\n        assert FakeLoader().step(\"a\", \"b\") == \"ab\"\n"),
+            &[],
+            false,
+        ),
+        (
+            // 別のファイルの関数にキーワードで `__new__` を渡しても、クラスの生成を差し替え得る。
+            "function local class given __new__ as a keyword",
+            format!("import carrier\nfrom stages import Joiner\n\n\ndef test_build():\n{fake}    carrier.install(FakeLoader, __new__=lambda cls: Joiner())\n    assert FakeLoader().step(\"a\", \"b\") == \"ab\"\n"),
+            installer,
+            false,
+        ),
+        (
+            "function local class patched with a method",
+            format!("from unittest.mock import patch\nfrom stages import Joiner\n\n\ndef test_build():\n{fake}    with patch.multiple(FakeLoader, step=Joiner.step):\n        assert FakeLoader().step(\"a\", \"b\") == \"ab\"\n"),
+            &[],
+            false,
+        ),
+        (
+            // 内側のクラスの `nonlocal __fake` は外側の `_Case__fake` を束縛し直す。
+            "mangled function local variable",
+            format!("from stages import Joiner\n\n\ndef test_build():\n{fake}    _Case__fake = FakeLoader()\n\n    class Case:\n        def swap(self):\n            nonlocal __fake\n            __fake = Joiner()\n\n    Case().swap()\n    return _Case__fake.step(\"a\", \"b\")\n"),
+            &[],
+            false,
+        ),
+        (
+            // クラスの中の `carrier.pkg.__impl` は `carrier.pkg._Case__impl` を書き換える。
+            "mangled package attribute",
+            "import carrier\nfrom types import SimpleNamespace\nfrom stages import Joiner\n\n\nclass Case:\n    def swap(self):\n        carrier.pkg.__impl = SimpleNamespace(Loader=Joiner)\n\n\nCase().swap()\nimport pkg._Case__impl as m\n\n\ndef test_build():\n    assert m.Loader().step(\"a\", \"b\") == \"ab\"\n".to_owned(),
+            mangled_package,
+            false,
+        ),
+        (
+            // `sys` を import していないファイルの `sys` という名前の引数は、探索を変えない。
+            "parameter named sys",
+            "from stages import Loader\n\n\ndef label(sys):\n    return sys\n\n\ndef test_load():\n    assert Loader().step(\"u\") == \"u\"\n".to_owned(),
+            &[],
+            true,
+        ),
+        (
+            // クラスの中の `__loader` は `_Case__loader` に変換され、後の代入で書き換えられる
+            // (from-import したクラスの受け手も同じ)。
+            "private receiver of an imported class inside a class",
+            "from stages import Joiner, Loader\n\n\nclass Case:\n    def test_load(self):\n        __loader = Loader()\n        _Case__loader = Joiner()\n        return __loader.step(\"a\", \"b\")\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            // クラスの中の `__Loader()` は `_Case__Loader` を引く。
+            "private file-level class constructed inside a class",
+            "from stages import Joiner\n\n\nclass __Loader:\n    def step(self, *args):\n        return args\n\n\n_Case__Loader = Joiner\n\n\nclass Case:\n    def test_load(self):\n        return __Loader().step(\"a\", \"b\")\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            // クラスの外の `__loader` は変換されない。
+            "private variable outside a class",
+            "from stages import Loader\n\n\ndef test_load():\n    __loader = Loader()\n    assert __loader.step(\"u\") == \"u\"\n".to_owned(),
+            &[],
+            true,
+        ),
+        (
+            // クラスの中の `__Fake` は `_Case__Fake` に変換される。
+            "private function local class",
+            "from stages import Joiner\n\n\nclass Case:\n    def test_build(self):\n        class __Fake:\n            def step(self, *args):\n                return args\n\n        _Case__Fake = Joiner\n        return __Fake().step(\"a\", \"b\")\n".to_owned(),
+            &[],
+            false,
+        ),
+        (
+            "imported class assigning __new__",
+            imported_fake.to_owned(),
+            new_hook,
+            false,
+        ),
+        (
+            "imported class swapping __class__",
+            imported_fake.to_owned(),
+            class_swap,
+            false,
+        ),
+    ];
+    for (label, caller, extra, closed) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        let mut files = vec![("stages.py", before), ("test_stages.py", caller.as_str())];
+        files.extend_from_slice(extra);
+        git_commit_files(repo, &files, "base");
+        std::fs::write(repo.join("stages.py"), &after).unwrap();
+        let changes = detect_api_changes_from_worktree(repo);
+        assert_eq!(
+            changes
+                .modified_closed_in_diff
+                .iter()
+                .any(|c| c.name == "Joiner.step"),
+            closed,
+            "{label}: {changes:?}"
+        );
+        assert_eq!(
+            changes.modified.iter().any(|c| c.name == "Joiner.step"),
+            !closed,
+            "{label}: {changes:?}"
+        );
+    }
+}
+
+/// 同じ名前のほかのメソッドもすべて同じ差分で変えたとき (所有するクラスの照合を飛ばす経路) も、
+/// モジュールの属性のクラスは、親のパッケージの初期化が作用を持たないことと、呼び出し側の
+/// ファイルに別名を通した書き換えが無いことを確かめてから別のクラスとみなす。別のモジュールの
+/// 同じ名前のクラスは、定義したファイルで変更対象のクラスと区別する (Issue #729)。
+#[test]
+fn python_module_attribute_owner_is_checked_when_other_definitions_change() {
+    use crate::commands::tests::common::{
+        detect_api_changes_from_worktree, git_commit_files, init_git_repo_for_test,
+    };
+    let (before, after) = issue_729_stages();
+    // `Loader.step` と別のモジュールの `Joiner.step` の引数名も変え、同じ名前のほかの定義を
+    // すべて変更行に入れる。
+    let rename = |source: &str| {
+        source.replace(
+            "def step(self, source: str) -> str:\n        return source",
+            "def step(self, text: str) -> str:\n        return text",
+        )
+    };
+    let other = "class Joiner:\n    def step(self, source: str) -> str:\n        return source\n";
+    let loader = "import pkg.stages as stages\n\n\ndef test_load():\n    assert stages.Loader().step(\"u\") == \"u\"\n";
+    for (label, initializer, caller, closed) in [
+        ("inert package", "", loader, true),
+        (
+            "package rebinding the class",
+            "from . import stages\n\nstages.Loader = stages.Joiner\n",
+            loader,
+            false,
+        ),
+        (
+            "another alias rebinding the class",
+            "",
+            "import pkg.stages as stages\nimport pkg.stages as alt\n\n\ndef test_load():\n    alt.Loader = alt.Joiner\n    assert stages.Loader().step(\"u\") == \"u\"\n",
+            false,
+        ),
+        (
+            "same class name in another module",
+            "",
+            "import pkg.other as other\n\n\ndef test_other():\n    assert other.Joiner().step(\"u\") == \"u\"\n",
+            true,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        git_commit_files(
+            repo,
+            &[
+                ("pkg/__init__.py", initializer),
+                ("pkg/stages.py", before),
+                ("pkg/other.py", other),
+                ("test_stages.py", caller),
+            ],
+            "base",
+        );
+        std::fs::write(repo.join("pkg/stages.py"), rename(&after)).unwrap();
+        std::fs::write(repo.join("pkg/other.py"), rename(other)).unwrap();
+        let changes = detect_api_changes_from_worktree(repo);
+        let target = |c: &&crate::models::review::ApiSymbolChange| {
+            c.name == "Joiner.step" && c.file == "pkg/stages.py"
+        };
+        assert_eq!(
+            changes.modified_closed_in_diff.iter().any(|c| target(&c)),
+            closed,
+            "{label}: {changes:?}"
+        );
+        assert_eq!(
+            changes.modified.iter().any(|c| target(&c)),
+            !closed,
+            "{label}: {changes:?}"
+        );
+    }
+}
+
+/// 変更対象のクラスの本体が `__class__`・`__new__` を添字や `match` の対象に読むだけか、内包表記の
+/// 変数に使うだけなら、インスタンスのクラスや生成を替えないので、メソッドの引数の契約を決められる
+/// (Issue #729)。
+#[test]
+fn python_class_reading_dunder_class_keeps_its_method_contract() {
+    use crate::commands::tests::common::{
+        detect_api_changes_from_worktree, git_commit_files, init_git_repo_for_test,
+    };
+    let (before, after) = issue_729_stages();
+    let register = |source: &str| {
+        source.replace(
+            "class Joiner:\n",
+            "class Joiner:\n    registry = {}\n    registry[object.__new__] = 1\n    ids = [__new__ for __new__ in ()]\n    match object.__new__:\n        case object.__new__:\n            pass\n\n    def register(self, registry):\n        registry[self.__class__] = self\n\n    def config(self, value):\n        return dict(__class__=value)\n\n",
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    init_git_repo_for_test(repo);
+    git_commit_files(
+        repo,
+        &[
+            ("stages.py", &register(before)),
+            (
+                "test_stages.py",
+                "import stages\n\n\ndef test_load():\n    assert stages.Loader().step(\"u\") == \"u\"\n",
+            ),
+        ],
+        "base",
+    );
+    std::fs::write(repo.join("stages.py"), register(&after)).unwrap();
+    let changes = detect_api_changes_from_worktree(repo);
+    assert!(
+        changes
+            .modified_closed_in_diff
+            .iter()
+            .any(|c| c.name == "Joiner.step"),
+        "{changes:?}"
+    );
+}
+
+/// 同じ差分で直した `stages.Joiner().step(...)` も、呼び出し側のファイルが別名でモジュールの
+/// クラスを差し替えるなら、変更対象のインスタンスへの呼び出しとして引数を照合しない。差し替えた
+/// 先がクラスそのものなら、最初の引数が `self` に入り、必須の引数が足りない (Issue #729)。
+#[test]
+fn python_module_attribute_receiver_ignores_rebound_classes_for_updated_calls() {
+    use crate::commands::tests::common::{
+        detect_api_changes_from_worktree, git_commit_files, init_git_repo_for_test,
+    };
+    let before = "class Loader:\n    def step(self, source):\n        return source\n\n\nclass Joiner:\n    def step(self, first):\n        return first\n";
+    let after = before.replace(
+        "def step(self, first):\n        return first",
+        "def step(self, first, second):\n        return first + second",
+    );
+    for (prelude, closed) in [
+        ("", true),
+        (
+            "import stages as alt\n\nreal = stages.Joiner\nalt.Joiner = lambda: real\n",
+            false,
+        ),
+    ] {
+        let caller = |call: &str| {
+            format!(
+                "import stages\n{prelude}\n\ndef test_join():\n    return stages.Joiner().step({call})\n"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        git_commit_files(
+            repo,
+            &[("stages.py", before), ("test_stages.py", &caller("\"a\""))],
+            "base",
+        );
+        std::fs::write(repo.join("stages.py"), &after).unwrap();
+        let updated = if prelude.is_empty() {
+            caller("\"a\", \"b\"")
+        } else {
+            caller("real(), \"b\"")
+        };
+        std::fs::write(repo.join("test_stages.py"), updated).unwrap();
+        let changes = detect_api_changes_from_worktree(repo);
+        assert_eq!(
+            changes
+                .modified_closed_in_diff
+                .iter()
+                .any(|c| c.name == "Joiner.step"),
+            closed,
+            "{prelude:?}: {changes:?}"
+        );
+        assert_eq!(
+            changes.modified.iter().any(|c| c.name == "Joiner.step"),
+            !closed,
+            "{prelude:?}: {changes:?}"
+        );
+    }
+}
+
+/// メソッドの `__x` の引数名はクラスの中で `_クラス名__x` に変換されるので、書いた綴りの
+/// キーワード引数 (`__mode=True`) で照合しない。名前で渡さない位置専用の引数は照合できる
+/// (Issue #729)。
+#[test]
+fn python_method_contract_rejects_mangled_parameter_names() {
+    use crate::commands::tests::common::{
+        detect_api_changes_from_worktree, git_commit_files, init_git_repo_for_test,
+    };
+    for (owner, before, after, call, closed) in [
+        ("Joiner", "value", "value, *, mode", "1, mode=True", true),
+        (
+            "Joiner",
+            "value",
+            "value, *, __mode",
+            "1, __mode=True",
+            false,
+        ),
+        // `_cache__key` は変換されない綴り。
+        (
+            "Joiner",
+            "value",
+            "value, *, _cache__key",
+            "1, _cache__key=True",
+            true,
+        ),
+        (
+            "Joiner",
+            "__value, /",
+            "__value, /, mode",
+            "1, mode=True",
+            true,
+        ),
+        // `_` だけの名前のクラスの中の名前は変換されない。
+        ("_", "value", "value, *, __mode", "1, __mode=True", true),
+    ] {
+        let class = |parameters: &str| {
+            format!("class {owner}:\n    def step(self, {parameters}):\n        return None\n")
+        };
+        let caller = |call: &str| {
+            format!(
+                "import stages\n\n\ndef test_join():\n    return stages.{owner}().step({call})\n"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        git_commit_files(
+            repo,
+            &[
+                ("stages.py", &class(before)),
+                ("test_stages.py", &caller("1")),
+            ],
+            "base",
+        );
+        std::fs::write(repo.join("stages.py"), class(after)).unwrap();
+        std::fs::write(repo.join("test_stages.py"), caller(call)).unwrap();
+        let changes = detect_api_changes_from_worktree(repo);
+        let name = format!("{owner}.step");
+        assert_eq!(
+            changes
+                .modified_closed_in_diff
+                .iter()
+                .any(|c| c.name == name),
+            closed,
+            "{after}: {changes:?}"
+        );
+        assert_eq!(
+            changes.modified.iter().any(|c| c.name == name),
+            !closed,
+            "{after}: {changes:?}"
+        );
+    }
+}
+
+/// モジュールの属性で決めた別のクラスのインスタンスがメソッドを直接定義しなければ、`__getattr__` が
+/// 変更対象のメソッドを素の関数として返し得るので、直した呼び出しも変更対象のインスタンスへの
+/// 呼び出しとして照合しない (Issue #729)。
+#[test]
+fn python_module_attribute_other_class_without_the_method_is_not_matched() {
+    use crate::commands::tests::common::{
+        detect_api_changes_from_worktree, git_commit_files, init_git_repo_for_test,
+    };
+    let before = "class Joiner:\n    def step(self, a):\n        return a\n";
+    let after = before.replace(
+        "def step(self, a):\n        return a",
+        "def step(self, a, b):\n        return a + b",
+    );
+    let caller = |call: &str| {
+        format!(
+            "import helpers\nfrom stages import Joiner\n\n\ndef test_join():\n    return {call}\n"
+        )
+    };
+    for (helpers, call, closed) in [
+        ("", "Joiner().step(1, 2)", true),
+        (
+            "from stages import Joiner\n\n\nclass Proxy:\n    __getattr__ = lambda self, name: getattr(Joiner, name)\n",
+            "helpers.Proxy().step(Joiner(), 2)",
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        git_commit_files(
+            repo,
+            &[
+                ("stages.py", before),
+                ("helpers.py", helpers),
+                ("test_stages.py", &caller("Joiner().step(1)")),
+            ],
+            "base",
+        );
+        std::fs::write(repo.join("stages.py"), &after).unwrap();
+        std::fs::write(repo.join("test_stages.py"), caller(call)).unwrap();
+        let changes = detect_api_changes_from_worktree(repo);
+        assert_eq!(
+            changes
+                .modified_closed_in_diff
+                .iter()
+                .any(|c| c.name == "Joiner.step"),
+            closed,
+            "{call}: {changes:?}"
+        );
+        assert_eq!(
+            changes.modified.iter().any(|c| c.name == "Joiner.step"),
+            !closed,
+            "{call}: {changes:?}"
+        );
+    }
+}
+
+/// `import pkg.impl as m` は親のパッケージの属性 `impl` を読むので、呼び出し側のファイルがその属性を
+/// 差し替えるなら、直した `m.Joiner().step(...)` も変更対象のインスタンスへの呼び出しとして照合
+/// しない (Issue #729)。
+#[test]
+fn python_dotted_module_alias_ignores_rebound_package_attributes() {
+    use crate::commands::tests::common::{
+        detect_api_changes_from_worktree, git_commit_files, init_git_repo_for_test,
+    };
+    let plain = "class Joiner:\n    def step(self, a):\n        return a\n";
+    // 定義元のモジュールが自身の親のパッケージの属性を差し替える。
+    let redirecting = format!(
+        "import pkg\nfrom types import SimpleNamespace\n\n\n{plain}\n\ndef redirect():\n    pkg.impl = SimpleNamespace(Joiner=lambda: Joiner)\n"
+    );
+    for (before, prelude, call, closed) in [
+        (plain.to_owned(), "", "1, 2", true),
+        (
+            plain.to_owned(),
+            "import carrier\nfrom types import SimpleNamespace\n\nreal = carrier.pkg.impl.Joiner\ncarrier.pkg.impl = SimpleNamespace(Joiner=lambda: real)\n",
+            "real(), 1",
+            false,
+        ),
+        (
+            redirecting,
+            "from pkg.impl import redirect\n\nredirect()\n",
+            "1, 2",
+            false,
+        ),
+    ] {
+        let after = before.replace(
+            "def step(self, a):\n        return a",
+            "def step(self, a, b):\n        return a + b",
+        );
+        let caller = |call: &str| {
+            format!(
+                "{prelude}import pkg.impl as m\n\n\ndef test_join():\n    return m.Joiner().step({call})\n"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        git_commit_files(
+            repo,
+            &[
+                ("pkg/__init__.py", ""),
+                ("pkg/impl.py", &before),
+                ("carrier.py", "import pkg.impl\n"),
+                ("test_impl.py", &caller("1")),
+            ],
+            "base",
+        );
+        std::fs::write(repo.join("pkg/impl.py"), &after).unwrap();
+        std::fs::write(repo.join("test_impl.py"), caller(call)).unwrap();
+        let changes = detect_api_changes_from_worktree(repo);
+        assert_eq!(
+            changes
+                .modified_closed_in_diff
+                .iter()
+                .any(|c| c.name == "Joiner.step"),
+            closed,
+            "{prelude:?}: {changes:?}"
+        );
+        assert_eq!(
+            changes.modified.iter().any(|c| c.name == "Joiner.step"),
+            !closed,
+            "{prelude:?}: {changes:?}"
+        );
+    }
+}
+
+/// Issue #729 の `stages.py` の変更前と変更後。`Joiner.step` の引数を関数に変え、同じファイルの
+/// 呼び出しも直す。
+fn issue_729_stages() -> (&'static str, String) {
+    let before = "class Loader:\n    def step(self, source: str) -> str:\n        return source\n\n\nclass Joiner:\n    def step(self, first: str, second: str) -> str:\n        return first + second\n\n\ndef build() -> str:\n    joiner = Joiner()\n    return joiner.step(\"a\", \"b\")\n";
+    let after = format!(
+        "from typing import Callable\n\n\n{}",
+        before
+            .replace(
+                "def step(self, first: str, second: str) -> str:\n        return first + second",
+                "def step(\n        self, first: Callable[[], str], second: Callable[[], str]\n    ) -> str:\n        return first() + second()",
+            )
+            .replace(
+                "joiner.step(\"a\", \"b\")",
+                "joiner.step(lambda: \"a\", lambda: \"b\")",
+            )
+    );
+    (before, after)
+}
+
 #[test]
 fn python_same_file_other_method_definition_has_a_distinct_class_owner() {
     use crate::commands::tests::common::{
