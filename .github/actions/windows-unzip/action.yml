@@ -1,0 +1,30 @@
+# jdx/mise-action の前に呼ぶ。mise-action は Windows で版を固定すると mise の zip を `unzip <zip> -d <dir>` で
+# 展開し、ほかの展開の手段を持たない。windows-latest のランナーのイメージによっては unzip が PATH に無く、
+# "Unable to locate executable file: unzip" でジョブが落ちる (#737)。
+#
+# unzip が見つからないときだけ、Git for Windows に同梱の unzip.exe を呼ぶ unzip.cmd を置いた専用のディレクトリを
+# PATH に足す。usr\bin ごと足すと、GNU の link.exe などが MSVC のツールより先に見つかる。unzip.exe は同じ
+# ディレクトリの msys の DLL を読むので、exe は動かさずにその場所で呼ぶ。ほかの OS では何もしない
+name: Provide unzip on Windows
+description: Make unzip available to jdx/mise-action on Windows runner images that lack it
+
+runs:
+  using: composite
+  steps:
+    - name: Provide unzip on Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        if (Get-Command unzip -ErrorAction SilentlyContinue) {
+          exit 0
+        }
+        $unzip = Join-Path $env:ProgramFiles 'Git\usr\bin\unzip.exe'
+        if (-not (Test-Path $unzip)) {
+          Write-Error "unzip is not on PATH and Git for Windows has no $unzip"
+          exit 1
+        }
+        $shim = Join-Path $env:RUNNER_TEMP 'unzip-shim'
+        New-Item -ItemType Directory -Force $shim | Out-Null
+        Set-Content -Path (Join-Path $shim 'unzip.cmd') -Value "@`"$unzip`" %*" -Encoding ascii
+        Add-Content -Path $env:GITHUB_PATH -Value $shim
+        Write-Output "unzip: $unzip (via $shim\unzip.cmd)"

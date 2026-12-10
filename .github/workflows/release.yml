@@ -158,6 +158,9 @@ jobs:
           ref: ${{ needs.prepare-release.outputs.tag }}
           persist-credentials: false
 
+      # Windows のイメージによっては mise の zip を展開する unzip が無いので、先に用意する (#737)
+      - uses: ./.github/actions/windows-unzip
+
       # ビルドのキャッシュ (rust-cache) は使わない。配布物を作るジョブがキャッシュを読むと、キャッシュを
       # 書けるほかのジョブの汚染が配布物に入る。Rust の版と mise.toml の [env] は mise-action が渡す。
       # 配布物に要るのは Rust だけなので、テストランナー (cargo-nextest) は入れない
