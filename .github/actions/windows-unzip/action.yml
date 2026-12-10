@@ -1,12 +1,14 @@
 # jdx/mise-action の前に呼ぶ。mise-action は Windows で版を固定すると mise の zip を `unzip <zip> -d <dir>` で
-# 展開し、ほかの展開の手段を持たない。windows-latest のランナーのイメージによっては unzip が PATH に無く、
-# "Unable to locate executable file: unzip" でジョブが落ちる (#737)。
+# 展開し、ほかの展開の手段を持たない。windows-latest のイメージには unzip が無いものがあり (#737)、
+# windows-2025-vs2026 の 20261207 版は Git for Windows も unzip.exe を同梱していない (#739)。
 #
-# unzip が見つからないときだけ、Git for Windows に同梱の unzip.exe を呼ぶ unzip.cmd を置いた専用のディレクトリを
-# PATH に足す。usr\bin ごと足すと、GNU の link.exe などが MSVC のツールより先に見つかる。unzip.exe は同じ
-# ディレクトリの msys の DLL を読むので、exe は動かさずにその場所で呼ぶ。ほかの OS では何もしない
+# イメージの unzip の有無にかかわらず、Windows に同梱の tar.exe (bsdtar。zip を展開できる) で展開する
+# unzip.cmd を置いた専用のディレクトリを PATH の先頭に足し、どのイメージでも同じ手段で展開する。tar は
+# System32 のものを絶対パスで呼ぶ (Git for Windows の GNU tar は zip を展開できない)。unzip.cmd は mise-action の
+# 呼び方だけを受け、ほかの呼び方は終了コード 2 で断る。mise-action はキャッシュから mise を戻すと展開しないので、
+# 小さな zip を毎回展開して確かめる。ほかの OS では何もしない
 name: Provide unzip on Windows
-description: Make unzip available to jdx/mise-action on Windows runner images that lack it
+description: Make unzip available to jdx/mise-action on Windows runners with the tar.exe bundled with Windows
 
 runs:
   using: composite
@@ -15,16 +17,48 @@ runs:
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
-        if (Get-Command unzip -ErrorAction SilentlyContinue) {
-          exit 0
-        }
-        $unzip = Join-Path $env:ProgramFiles 'Git\usr\bin\unzip.exe'
-        if (-not (Test-Path $unzip)) {
-          Write-Error "unzip is not on PATH and Git for Windows has no $unzip"
+        $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+        if (-not (Test-Path -LiteralPath $tar)) {
+          Write-Error "Windows has no $tar"
           exit 1
         }
         $shim = Join-Path $env:RUNNER_TEMP 'unzip-shim'
         New-Item -ItemType Directory -Force $shim | Out-Null
-        Set-Content -Path (Join-Path $shim 'unzip.cmd') -Value "@`"$unzip`" %*" -Encoding ascii
-        Add-Content -Path $env:GITHUB_PATH -Value $shim
-        Write-Output "unzip: $unzip (via $shim\unzip.cmd)"
+        $unzip = Join-Path $shim 'unzip.cmd'
+        Set-Content -LiteralPath $unzip -Encoding ascii -Value @(
+          '@echo off'
+          'rem Accept only the call of jdx/mise-action: unzip ARCHIVE -d DIRECTORY'
+          'if not "%~2"=="-d" goto usage'
+          'if "%~3"=="" goto usage'
+          'if not "%~4"=="" goto usage'
+          'if not exist "%~3\" mkdir "%~3" || exit /b 1'
+          "`"$tar`" -xf `"%~1`" -C `"%~3`""
+          'exit /b %ERRORLEVEL%'
+          ':usage'
+          'echo unzip.cmd: expected "unzip ARCHIVE -d DIRECTORY" 1>&2'
+          'exit /b 2'
+        )
+        $probe = Join-Path $env:RUNNER_TEMP 'unzip-probe'
+        if (Test-Path -LiteralPath $probe) {
+          Remove-Item -LiteralPath $probe -Recurse -Force
+        }
+        $source = Join-Path $probe 'source\mise\bin'
+        New-Item -ItemType Directory -Force $source | Out-Null
+        Set-Content -LiteralPath (Join-Path $source 'probe.txt') -Value 'ok' -Encoding ascii
+        $archive = Join-Path $probe 'probe.zip'
+        Compress-Archive -Path (Join-Path $probe 'source\mise') -DestinationPath $archive
+        $extracted = Join-Path $probe 'extract'
+        # @actions/exec と同じく cmd.exe /d /s /c で呼ぶ
+        & cmd.exe /d /s /c "`"`"$unzip`" `"$archive`" -d `"$extracted`"`""
+        if ($LASTEXITCODE -ne 0) {
+          Write-Error "$unzip exited with $LASTEXITCODE"
+          exit 1
+        }
+        $check = Join-Path $extracted 'mise\bin\probe.txt'
+        if (-not (Test-Path -LiteralPath $check) -or (Get-Content -LiteralPath $check) -ne 'ok') {
+          Write-Error "$unzip did not extract $archive"
+          exit 1
+        }
+        Remove-Item -LiteralPath $probe -Recurse -Force
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value $shim
+        Write-Output "unzip: $unzip (extracts with $tar)"
