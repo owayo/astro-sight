@@ -124,6 +124,9 @@ const PNPMFILE_NAMES: [&str; 4] = [
 const PACKAGE_CONFIG_NAMES: [&str; 2] = ["pnpm-workspace.yaml", ".yarnrc.yml"];
 
 fn file_role(name: &str) -> Option<FileRole> {
+    // 大文字小文字を区別しないファイルシステムでは、`Package.json` も TypeScript と npm に読まれる。
+    let name = name.to_ascii_lowercase();
+    let name = name.as_str();
     if (name.starts_with("tsconfig") || name.starts_with("jsconfig")) && name.ends_with(".json") {
         return Some(FileRole::Config);
     }
@@ -173,6 +176,42 @@ fn symlink_hides_files(path: &Path, name: &str) -> bool {
 
 // tsc は起動位置や設定のあるディレクトリの祖先から、暗黙の @types と標準 lib を探す。
 pub(super) fn installed_types_absent(dir: &Path) -> Option<bool> {
+    node_modules_absent(dir, |modules| {
+        !["@types", "@typescript"]
+            .iter()
+            .all(|scope| exists(&modules.join(scope)) == Some(false))
+    })
+}
+
+/// 配下と祖先に `node_modules` が 1 つも無いか。宣言の無い依存のパッケージも、import すれば大域の
+/// 型を拡張できる。
+pub(super) fn installed_packages_absent(dir: &Path) -> Option<bool> {
+    node_modules_absent(dir, |modules| exists(modules) != Some(false))
+}
+
+/// 祖先 (自分を除く。実体の祖先を含む) に TypeScript の設定 (`tsconfig.json`・`jsconfig.json`)
+/// が無いか。確かめられなければ None。
+pub(super) fn project_configs_absent_above(dir: &Path) -> Option<bool> {
+    let logical = std::path::absolute(dir).ok()?;
+    let root = logical.canonicalize().ok()?;
+    for base in [&logical, &root] {
+        for (depth, ancestor) in base.ancestors().enumerate().skip(1) {
+            if depth > MAX_ANCESTORS {
+                return None;
+            }
+            for name in PROJECT_CONFIG_NAMES {
+                if exists(&ancestor.join(name)) != Some(false) {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
+/// 配下と祖先 (実体の祖先を含む) の `node_modules` のうち、`installed` が true を返すものが無いか。
+/// 確かめられなければ None。
+fn node_modules_absent(dir: &Path, installed: impl Fn(&Path) -> bool) -> Option<bool> {
     let logical = std::path::absolute(dir).ok()?;
     let root = logical.canonicalize().ok()?;
     use crate::git_support::{LinkTarget, OmittedKind, tree_view};
@@ -183,13 +222,8 @@ pub(super) fn installed_types_absent(dir: &Path) -> Option<bool> {
     {
         return None;
     }
-    let scopes_absent = |modules: &Path| {
-        ["@types", "@typescript"]
-            .iter()
-            .all(|scope| exists(&modules.join(scope)) == Some(false))
-    };
     for parent in logical.ancestors().chain(root.ancestors()) {
-        if !scopes_absent(&parent.join("node_modules")) {
+        if installed(&parent.join("node_modules")) {
             return Some(false);
         }
     }
@@ -203,7 +237,7 @@ pub(super) fn installed_types_absent(dir: &Path) -> Option<bool> {
             }
             let path = entry.path();
             if name.eq_ignore_ascii_case("node_modules") {
-                if !scopes_absent(&path) {
+                if installed(&path) {
                     return Some(false);
                 }
                 continue;
@@ -271,7 +305,9 @@ impl RepositoryFiles {
                 continue;
             };
             let kind = entry.file_type()?;
-            files.dependency_state |= DEPENDENCY_STATE_NAMES.contains(&name);
+            files.dependency_state |= DEPENDENCY_STATE_NAMES
+                .iter()
+                .any(|state| name.eq_ignore_ascii_case(state));
             // 役割の判定より先に symlink を調べる。ディレクトリの symlink の中は走査しないので、
             // 黙って外さずに監査を作らない理由にする。
             if entry.path_is_symlink() || kind.is_symlink() {
@@ -315,6 +351,14 @@ impl RepositoryFiles {
             }
         }
         Some(files)
+    }
+
+    /// package.json が解析するディレクトリの直下にしか無いか。入れ子の package.json は、同じ名前と
+    /// 版を持てば TypeScript が別のファイルの宣言を同じパッケージとして転送し得る。
+    pub(super) fn manifests_only_at_root(&self) -> bool {
+        self.manifests
+            .iter()
+            .all(|path| path.parent() == Some(self.root.as_path()))
     }
 }
 
@@ -541,7 +585,10 @@ impl ReactEnvironment {
     /// (tsconfig / jsconfig、package.json、パッケージマネージャの設定、ロックファイル) のものか。
     pub(super) fn names_environment(relative: &str) -> bool {
         let name = relative.rsplit('/').next().unwrap_or(relative);
-        file_role(name).is_some() || DEPENDENCY_STATE_NAMES.contains(&name)
+        file_role(name).is_some()
+            || DEPENDENCY_STATE_NAMES
+                .iter()
+                .any(|state| name.eq_ignore_ascii_case(state))
     }
 
     /// `relative` が [`Self::names_environment`] の名前か、読んだ設定 (`extends`・`references` の先
@@ -737,6 +784,10 @@ impl ConfigScan {
             return None;
         }
         let bytes = crate::commands::api_changes::jsonc::json_bytes(&source)?;
+        // TypeScript は重複したキーの前の値も効かせ得るが、serde_json は最後の値だけを残す。
+        if has_duplicate_keys(&bytes)? {
+            return None;
+        }
         let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         let config = value.as_object()?;
         let directory = canonical.parent()?;
@@ -748,7 +799,7 @@ impl ConfigScan {
         let jsconfig = canonical
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("jsconfig"));
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with("jsconfig"));
         let explicit_allow_js = config
             .get("compilerOptions")
             .and_then(|options| options.get("allowJs"))
@@ -890,6 +941,10 @@ impl ConfigScan {
                     if name.starts_with(['.', '/']) || name.starts_with(CONFIG_DIR) {
                         self.included_or_deferred(&canonical, "types", directory, name)?;
                     } else {
+                        // `typeRoots` の下のパス (`src/.git/guard`) としても解決される。
+                        if in_unscanned_directory(Path::new(name)) {
+                            return None;
+                        }
                         self.types.push(name.to_owned());
                     }
                 }
@@ -940,7 +995,7 @@ impl ConfigScan {
     /// 畳んだパスの位置で決まる。
     fn included(&self, directory: &Path, pattern: &str) -> Option<()> {
         let inner = inner_path(&self.root, directory, pattern)?;
-        (!has_node_modules(&inner)).then_some(())
+        (!in_unscanned_directory(&inner)).then_some(())
     }
 
     /// [`Self::included`] と同じ。`${configDir}` を含むものは、読み終えてから確かめる。
@@ -1016,11 +1071,10 @@ impl ConfigScan {
     /// 任せる。外や node_modules (ほかの場所) を指せば None。
     fn type_root(&self, directory: &Path, entry: &str) -> Option<()> {
         let inner = inner_path(&self.root, directory, entry)?;
-        let modules = inner
-            .components()
-            .filter(|component| component.as_os_str() == "node_modules")
-            .count();
-        (modules == 0 || (modules == 1 && inner.ends_with("node_modules/@types"))).then_some(())
+        let modules = node_modules_components(&inner);
+        (!reaches_git_directory(&inner)
+            && (modules == 0 || (modules == 1 && inner.ends_with("node_modules/@types"))))
+        .then_some(())
     }
 
     /// `${configDir}` で始まる `files`・`include`・`typeRoots`・相対の `types` が、どの設定から
@@ -1033,11 +1087,12 @@ impl ConfigScan {
                     .and_then(|path| normalize_lexically(&path))
                     .and_then(|path| path.strip_prefix(&self.root).ok().map(Path::to_path_buf))
                     .is_some_and(|inner| {
-                        let modules = inner
-                            .components()
-                            .filter(|component| component.as_os_str() == "node_modules")
-                            .count();
-                        modules == 0 || (modules == 1 && inner.ends_with("node_modules/@types"))
+                        let modules = node_modules_components(&inner);
+                        !reaches_git_directory(&inner)
+                            && (modules == 0
+                                || (*key == "typeRoots"
+                                    && modules == 1
+                                    && inner.ends_with("node_modules/@types")))
                     })
             })
         })
@@ -1113,7 +1168,7 @@ impl ConfigScan {
         let inside = |path: &Path| {
             normalize_lexically(path).is_some_and(|path| {
                 path.strip_prefix(&self.root)
-                    .is_ok_and(|inner| !has_node_modules(inner))
+                    .is_ok_and(|inner| !in_unscanned_directory(inner))
             })
         };
         self.base_dirs.iter().all(|base| inside(base))
@@ -1169,9 +1224,101 @@ fn inner_path(root: &Path, directory: &Path, path: &str) -> Option<PathBuf> {
     Some(joined.strip_prefix(root).ok()?.to_path_buf())
 }
 
-fn has_node_modules(path: &Path) -> bool {
+/// JSON の object のどこかに、同じキーが 2 度以上あるか。解析できなければ None。
+fn has_duplicate_keys(bytes: &[u8]) -> Option<bool> {
+    use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+
+    struct Duplicates(bool);
+
+    impl<'de> Deserialize<'de> for Duplicates {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(DuplicatesVisitor)
+        }
+    }
+
+    struct DuplicatesVisitor;
+
+    impl<'de> Visitor<'de> for DuplicatesVisitor {
+        type Value = Duplicates;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON value")
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Duplicates, E> {
+            Ok(Duplicates(false))
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<Duplicates, E> {
+            Ok(Duplicates(false))
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<Duplicates, E> {
+            Ok(Duplicates(false))
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Duplicates, E> {
+            Ok(Duplicates(false))
+        }
+
+        fn visit_str<E>(self, _: &str) -> Result<Duplicates, E> {
+            Ok(Duplicates(false))
+        }
+
+        fn visit_unit<E>(self) -> Result<Duplicates, E> {
+            Ok(Duplicates(false))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Duplicates, A::Error> {
+            let mut duplicate = false;
+            while let Some(Duplicates(inner)) = items.next_element()? {
+                duplicate |= inner;
+            }
+            Ok(Duplicates(duplicate))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Duplicates, A::Error> {
+            let mut keys = std::collections::HashSet::new();
+            let mut duplicate = false;
+            while let Some(key) = entries.next_key::<String>()? {
+                duplicate |= !keys.insert(key);
+                let Duplicates(inner) = entries.next_value()?;
+                duplicate |= inner;
+            }
+            Ok(Duplicates(duplicate))
+        }
+    }
+
+    serde_json::from_slice::<Duplicates>(bytes)
+        .ok()
+        .map(|Duplicates(duplicate)| duplicate)
+}
+
+/// 走査しない `node_modules` か `.git` の中を指し得るか。大文字小文字を区別しないファイルシステム
+/// でも同じディレクトリに当たるよう、名前は ASCII の大文字小文字を区別せずに比べる。
+pub(super) fn in_unscanned_directory(path: &Path) -> bool {
+    node_modules_components(path) > 0 || reaches_git_directory(path)
+}
+
+/// 名前が `node_modules` の部分の数 (ASCII の大文字小文字を区別しない)。
+fn node_modules_components(path: &Path) -> usize {
     path.components()
-        .any(|component| component.as_os_str() == "node_modules")
+        .filter(|component| component.as_os_str().eq_ignore_ascii_case("node_modules"))
+        .count()
+}
+
+/// 走査しない `.git` の中を指し得るか: 名前が `.git` の部分のほか、`.` で始まる glob の部分
+/// (`.g?t`。TypeScript の wildcard が `.` で始まる名前に当たるのは、部分が `.` で始まるときだけ)
+/// と、Windows の 8.3 の別名 (`GIT~1`) になり得る `~` を含む部分も数える。
+fn reaches_git_directory(path: &Path) -> bool {
+    path.components().any(|component| {
+        let Some(name) = component.as_os_str().to_str() else {
+            return true;
+        };
+        name.eq_ignore_ascii_case(".git")
+            || name.contains('~')
+            || (name.starts_with('.') && name.contains(['*', '?', '[']))
+    })
 }
 
 /// `path` があるか。読めない (権限など) ときは None。
@@ -1242,7 +1389,10 @@ fn pattern_stays_inside(pattern: &str, resolve: impl Fn(&str) -> bool) -> bool {
 fn entry_inside(root: &Path, directory: &Path, target: &str) -> bool {
     !target.contains('\\')
         && pattern_stays_inside(target, |target| {
-            normalize_lexically(&directory.join(target)).is_some_and(|path| path.starts_with(root))
+            normalize_lexically(&directory.join(target)).is_some_and(|path| {
+                path.strip_prefix(root)
+                    .is_ok_and(|inner| !in_unscanned_directory(inner))
+            })
         })
 }
 
@@ -1368,7 +1518,8 @@ fn spec_source(spec: &str, manifest_dir: &Path, root: &Path) -> SpecSource {
         .or_else(|| spec.starts_with(['.', '/']).then_some(spec));
     let inside = path.is_some_and(|path| {
         !path.starts_with('~')
-            && inner_path(root, manifest_dir, path).is_some_and(|inner| !has_node_modules(&inner))
+            && inner_path(root, manifest_dir, path)
+                .is_some_and(|inner| !in_unscanned_directory(&inner))
             && std::fs::symlink_metadata(manifest_dir.join(path))
                 .is_ok_and(|metadata| metadata.is_dir())
     });
@@ -1981,7 +2132,10 @@ impl PackageBoundary {
             return true;
         }
         let inside = |path: &Path| {
-            normalize_lexically(path).is_some_and(|path| path.starts_with(&self.root))
+            normalize_lexically(path).is_some_and(|path| {
+                path.strip_prefix(&self.root)
+                    .is_ok_and(|inner| !in_unscanned_directory(inner))
+            })
         };
         for mapping in self
             .path_mappings
@@ -2318,7 +2472,7 @@ fn audit_reference(
     if let Some(types) = value("types") {
         if types.starts_with(['.', '/']) {
             let inner = inner_path(root, directory, types)?;
-            return (!has_node_modules(&inner)).then_some(true);
+            return (!in_unscanned_directory(&inner)).then_some(true);
         }
         return Some(packages.registry_types(types));
     }
@@ -2329,7 +2483,7 @@ fn audit_reference(
         return Some(false);
     };
     let inner = inner_path(root, directory, path)?;
-    if has_node_modules(&inner) {
+    if in_unscanned_directory(&inner) {
         return None;
     }
     let target = root.join(&inner);
@@ -2388,7 +2542,7 @@ pub(super) fn audit_source(
 
 /// module でない TS ファイルのトップレベルと、module の `declare global` の中で `name` を宣言して
 /// いるか。escape を含む識別子があれば、確かめられないので true。
-fn declares_global_in(path: &str, source: &[u8], root: Node<'_>, name: &str) -> bool {
+fn declares_global_in(source: &[u8], root: Node<'_>, name: &str) -> bool {
     let text = String::from_utf8_lossy(source);
     if !contains_js_word(&text, name) && !text.contains('\\') {
         return false;
@@ -2396,20 +2550,33 @@ fn declares_global_in(path: &str, source: &[u8], root: Node<'_>, name: &str) -> 
     if any_node(root, Children::All, |node| escaped_identifier(node, source)) {
         return true;
     }
-    let module_extension = Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("mts") || extension.eq_ignore_ascii_case("cts")
-        });
-    let mut cursor = root.walk();
-    let module = module_extension
-        || root
-            .named_children(&mut cursor)
-            .any(|statement| matches!(statement.kind(), "import_statement" | "export_statement"));
+    let module = has_module_marker(root);
     // module の大域の宣言は `declare global` (`declare module "x" { global { ... } }` を含む)
     // の中にしか書けない。`global` と書いたファイルでは、名前の束縛をすべて大域とみなす。
-    (!module || text.contains("global")) && !collect_bindings_named(root, source, name).is_empty()
+    // `name` field を持つ型の参照 (`Array<T>`・`globalThis.Array`) は宣言ではない。
+    (!module || text.contains("global"))
+        && collect_bindings_named(root, source, name)
+            .iter()
+            .any(|node| !matches!(node.kind(), "generic_type" | "nested_type_identifier"))
+}
+
+/// トップレベルに module の印 (import か、`export as namespace` 以外の export) があるか。
+/// `.mts`・`.cts` も、`moduleDetection: "legacy"` では import / export が無ければ大域の script に
+/// なり、宣言ファイルの `export as namespace` は単独では module の印にならないので、拡張子や
+/// export の有無だけでは決めない。
+pub(super) fn has_module_marker(root: Node<'_>) -> bool {
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor)
+        .any(|statement| match statement.kind() {
+            "import_statement" => true,
+            "export_statement" => {
+                let mut tokens = statement.walk();
+                !statement
+                    .children(&mut tokens)
+                    .any(|child| child.kind() == "namespace")
+            }
+            _ => false,
+        })
 }
 
 /// 基本の集合 (解析済み) と、その外の大域の宣言を持ち得る TS のファイルのうち名前が現れ得るもので、
@@ -2420,8 +2587,8 @@ fn scan_globals(
     budget: &Budget,
     name: &str,
 ) -> bool {
-    if base.parsed().any(|(path, source, root, lang)| {
-        lang != LangId::Javascript && declares_global_in(path, source, root, name)
+    if base.parsed().any(|(_, source, root, lang)| {
+        lang != LangId::Javascript && declares_global_in(source, root, name)
     }) {
         return true;
     }
@@ -2437,7 +2604,7 @@ fn scan_globals(
             return true;
         };
         let root = tree.root_node();
-        if root.has_error() || declares_global_in(&source.relative, text.as_ref(), root, name) {
+        if root.has_error() || declares_global_in(text.as_ref(), root, name) {
             return true;
         }
     }
@@ -2452,6 +2619,21 @@ mod tests {
     use super::*;
 
     const SOURCE: &str = "src/app.tsx";
+
+    /// 大文字小文字を区別しないファイルシステムでは、名前の綴りが違っても同じ役割のファイルになる。
+    #[test]
+    fn environment_names_ignore_ascii_case() {
+        for name in [
+            "yarn.lock",
+            "Yarn.lock",
+            "src/Package.json",
+            "TSConfig.json",
+            "PNPM-LOCK.YAML",
+        ] {
+            assert!(ReactEnvironment::names_environment(name), "{name}");
+        }
+        assert!(!ReactEnvironment::names_environment("src/app.ts"));
+    }
 
     fn write_files(root: &Path, files: &[(&str, &str)]) {
         for (path, source) in files {

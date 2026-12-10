@@ -295,6 +295,10 @@ interface のメソッドを `notify?(private value: string): void` のように
 
 公開した型や interface に `emphasis?: boolean` を足しても、既存の `const item: Options = { label: "a" }` は引き続き型検査を通る。一方、`keyof Options` には `"emphasis"` が加わるため、`label` だけを持つ `Record<keyof Options, number>` は必須キーが足りなくなる。キー集合の利用やモジュール拡張の互換性を確認できなければ、`review` は公開型の変更を `api.mod` に残す。型検査を通るキー集合の利用も、この判定に含まれることがある。
 
+値を作る箇所として数えるのは、その型を注釈した `const` (`const item: Options = { label: "a" }`) と、要素の型がその型の配列 (`Options[]`・`readonly Options[]`・`Array<Options>`・`ReadonlyArray<Options>`) を注釈し、要素を省略しない配列リテラルで初期化した `const` である。どの object リテラルも、変更前の型が宣言したキーだけを持ち、spread を含まないことを求める。メンバーの無い型に最初の任意プロパティを足すと余剰プロパティの検査が始まり、キーを持つリテラルが型検査を通らなくなるので、互換にしない。関数式のプロパティ値が `this` を使う場合も、`keyof typeof this` などで追加したキーを観測できるので互換にしない。配列の型注釈では、そのファイルで `Array` / `ReadonlyArray` を束縛し直しておらず、リポジトリがそれらを大域に宣言し直していないことも確かめる。宣言ファイルの初期化子は、`skipLibCheck` で型検査されず `export as namespace` の大域から読まれ得るので、値を作る箇所に数えない。読み込まれる型定義と、TypeScript のプログラムに入るファイルの全体はまだ確かめられないので、配列の型注釈を使う証明は、解析するディレクトリのソースだけで閉じた TypeScript のプロジェクトに限る。次の `Pick` の証明と同じく依存を持たずコンパイラ同梱の lib だけを使い、`package.json` は直下にだけ置いて入口 (`types`・`exports` など) を持たず、配下と祖先に `node_modules` が無く、祖先に `tsconfig.json`・`jsconfig.json` が無いこと。ソースがすべて走査の対象で TS 系だけ (JS のファイルがあれば、JSDoc の `typeof import("…")` が名前を書かずに要素の型を観測し得る) で、triple-slash の指示、相対でないモジュールの指定子、TS の拡張子を書いた指定子を持たず、大文字小文字やファイルとディレクトリの違いだけのパスの組が無いこと。
+
+これらの証明は、解析するディレクトリとその祖先の `tsconfig*.json`・`jsconfig*.json` で決まるビルドを前提にする。設定の重複したキーや、走査しない `node_modules`・`.git` を指し得るパス (glob・`${configDir}`・`typeRoots`・8.3 の別名を含む) があれば監査を作らない。`tsc -p` で別の名前の設定を選ぶビルドやコマンドラインの指定、Unicode の小文字化と違う規則で名前を同一視するファイルシステム、symlink や junction の先は確かめない。
+
 `Pick<Entry, "name"> & { pending?: boolean }` のような型別名では、元の `Pick` と参照先の型が変わっていないことを確かめる。追加した任意のスカラープロパティが選択済みの文字列キーと重ならず、既存の利用を検証できれば互換と判定する。トップレベルの `const` に代入したアロー関数が `entry.name` を直接返す場合も扱う。パッケージ依存は TypeScript の標準ライブラリを差し替えられるため、コンパイラ同梱の `Pick` やパッケージ外の利用を確認できない場合はブロックを維持する。 自動読込される `@types` と `@typescript` の有無を、元の checkout の配下と祖先でも確認する。オブジェクトの型に依存する初期化式は、`this` を通して追加キーを観測しうるため、値を作るオブジェクトのプロパティはスカラーリテラルに限る。
 
 ### TypeScript の型への必須プロパティ追加

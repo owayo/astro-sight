@@ -448,6 +448,516 @@ fn optional_member_addition_checks_all_nullable_return_values() {
 }
 
 #[test]
+fn optional_member_addition_checks_array_annotation_elements() {
+    let before = "export interface Entry { readonly name: string }\n";
+    let after = "export interface Entry { readonly name: string; readonly label?: string }\n";
+    let array_global =
+        "interface Array<T> { check: T extends { label?: number } ? true : never }\n";
+    // 依存・インストールしたパッケージ・JS の型検査を持つ構成では、読み込まれる型定義や JSDoc が
+    // 配列の型を拡張・観測し得る。
+    let dependencies = r#"{"private":true,"dependencies":{"left-pad":"1.3.0"}}"#;
+    let observer = "/** @typedef {typeof import(\"./reader\")} M */\n/** @type {Record<keyof M[keyof M][number], true>} */\nexport const keys = { name: true };\n";
+    let check_js = r#"{"compilerOptions":{"allowJs":true,"checkJs":true}}"#;
+    let single = "export const ONE: Entry = { name: 'a' };";
+    let array = "export const ENTRIES: readonly Entry[] = [{ name: 'a' }];";
+    // (reader.ts の利用, 足すファイル, 互換か)
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], bool);
+    let cases: [Case; 53] = [
+        (array, &[], true),
+        (
+            "export const ENTRIES: Entry[] = [{ name: 'a' }, /* b */ { name: 'b' }];",
+            &[],
+            true,
+        ),
+        (
+            "export const ENTRIES: ReadonlyArray<Entry> = [{ name: 'a' }];",
+            &[],
+            true,
+        ),
+        ("export const ENTRIES: Array<Entry> = [];", &[], true),
+        (
+            "const entries: readonly Entry[] = [{ name: 'a' }];",
+            &[],
+            true,
+        ),
+        (
+            "export const ENTRIES: readonly Entry[] = [{ name: 'a', label: 'b' }];",
+            &[],
+            false,
+        ),
+        (
+            "const raw = { name: 'a', label: 1 };\nexport const ENTRIES: readonly Entry[] = [raw];",
+            &[],
+            false,
+        ),
+        (
+            "const raw = [{ name: 'a', label: 1 }];\nexport const ENTRIES: readonly Entry[] = [...raw];",
+            &[],
+            false,
+        ),
+        (
+            "const raw = { label: 1 };\nexport const ENTRIES: readonly Entry[] = [{ name: 'a', ...raw }];",
+            &[],
+            false,
+        ),
+        (
+            "const raw = [{ name: 'a', label: 1 }];\nexport const ENTRIES: readonly Entry[] = raw;",
+            &[],
+            false,
+        ),
+        (
+            "export let ENTRIES: readonly Entry[] = [{ name: 'a' }];",
+            &[],
+            false,
+        ),
+        (
+            "type ReadonlyArray<T> = \"label\" extends keyof T ? never : readonly T[];\nexport const ENTRIES: ReadonlyArray<Entry> = [{ name: 'a' }];",
+            &[],
+            false,
+        ),
+        (
+            "export const ENTRIES: readonly Entry[] = [{ name: 'a' }, , { name: 'b' }];",
+            &[],
+            false,
+        ),
+        (
+            "export const ENTRIES: readonly Entry[] = [{ name: 'a' },];",
+            &[],
+            true,
+        ),
+        (
+            "void globalThis.Math;\nexport const ENTRIES: ReadonlyArray<Entry> = [{ name: 'a' }];",
+            &[],
+            true,
+        ),
+        (
+            "type Other = globalThis.Array<string>;\nexport const ENTRIES: Array<Entry> = [{ name: 'a' }];",
+            &[],
+            true,
+        ),
+        (
+            "export const ENTRIES: Entry[] = [{ name: 'a' }];",
+            &[("src/global.d.ts", array_global)],
+            false,
+        ),
+        (
+            "export const ENTRIES: Entry[] = [{ name: 'a' }];",
+            &[(
+                "src/global.d.ts",
+                "interface Lookup<T> { check: T extends { label?: number } ? true : never }\n",
+            )],
+            true,
+        ),
+        // JS のファイルがあれば、設定 (`tsc -p` で選ぶものを含む) によっては JSDoc の
+        // `typeof import("…")` が名前を書かずに要素の型を観測し得る。
+        (array, &[("src/observer.js", observer)], false),
+        (array, &[("package.json", dependencies)], false),
+        (single, &[("package.json", dependencies)], true),
+        (
+            array,
+            &[("node_modules/helper/index.d.ts", "export {};\n")],
+            false,
+        ),
+        (
+            single,
+            &[("node_modules/helper/index.d.ts", "export {};\n")],
+            true,
+        ),
+        (
+            array,
+            &[(
+                "tsconfig.json",
+                r#"{"compilerOptions":{"strict":true,"lib":["es2022"]}}"#,
+            )],
+            true,
+        ),
+        (single, &[("tsconfig.json", check_js)], true),
+        // reference・相対でない指定子 (classic の解決は祖先のファイルに当たる)・package.json の
+        // 入口・走査の外のソースは、解析するソースの外をプログラムに入れ得る。
+        (
+            array,
+            &[(
+                "src/extra.ts",
+                "/// <reference path=\"./model.ts\" />\nexport {};\n",
+            )],
+            false,
+        ),
+        (
+            array,
+            &[(
+                "src/extra.ts",
+                "import type { Tag } from \"helper\";\nexport type Alias = Tag;\n",
+            )],
+            false,
+        ),
+        (
+            array,
+            &[(
+                "package.json",
+                r#"{"private":true,"types":"./src/model.ts"}"#,
+            )],
+            false,
+        ),
+        (
+            array,
+            &[
+                (
+                    "src/proxy/package.json",
+                    r#"{"private":true,"types":"../reader.ts"}"#,
+                ),
+                ("src/proxy/index.ts", "export {};\n"),
+            ],
+            false,
+        ),
+        (array, &[("package.json", r#"{"private":true}"#)], true),
+        (
+            array,
+            &[(".hidden/extra.ts", "export const extra = 1;\n")],
+            false,
+        ),
+        // import / export の無い `.d.mts`・`.mts` (`moduleDetection: "legacy"`) と、
+        // `export as namespace` だけの宣言ファイルも、トップレベルの宣言が大域に入る。
+        (
+            "export const ENTRIES: ReadonlyArray<Entry> = [];",
+            &[(
+                "src/env.d.mts",
+                "interface ReadonlyArray<T extends { name: string; label?: number }> {}\n",
+            )],
+            false,
+        ),
+        (
+            "export const ENTRIES: ReadonlyArray<Entry> = [];",
+            &[(
+                "src/env.mts",
+                "interface ReadonlyArray<T extends { name: string; label?: number }> {}\n",
+            )],
+            false,
+        ),
+        (
+            "export const ENTRIES: ReadonlyArray<Entry> = [];",
+            &[(
+                "src/env.d.ts",
+                "export as namespace Env;\ninterface ReadonlyArray<T extends { name: string; label?: number }> {}\n",
+            )],
+            false,
+        ),
+        (
+            single,
+            &[("src/env.d.mts", "interface Object { label: number }\n")],
+            false,
+        ),
+        // 重複したキーは、TypeScript が前の値も効かせ得るので、設定を監査できない。
+        (
+            array,
+            &[(
+                "tsconfig.json",
+                r#"{"compilerOptions":{"strict":true},"compilerOptions":{"noEmit":true}}"#,
+            )],
+            false,
+        ),
+        // 宣言ファイルの初期化子は型検査されず、`export as namespace` で大域から読まれ得る。
+        (
+            single,
+            &[(
+                "src/catalog.d.ts",
+                "import type { Entry } from './model';\nexport const CATALOG: Entry = { name: 'a' };\n",
+            )],
+            false,
+        ),
+        (
+            array,
+            &[(
+                "src/catalog.d.ts",
+                "import type { Entry } from './model';\nexport const CATALOG: readonly Entry[] = [{ name: 'a' }];\n",
+            )],
+            false,
+        ),
+        // 入れ子の package.json (名前と版が同じなら宣言が転送される) と、大文字の `Package.json`。
+        (
+            array,
+            &[("src/lib/package.json", r#"{"private":true}"#)],
+            false,
+        ),
+        (
+            single,
+            &[("src/lib/package.json", r#"{"private":true}"#)],
+            true,
+        ),
+        (
+            array,
+            &[(
+                "Package.json",
+                r#"{"private":true,"types":"./src/model.ts"}"#,
+            )],
+            false,
+        ),
+        // `.git` は glob・8.3 の別名・`typeRoots`・`${configDir}` を通しても読ませない。
+        (
+            array,
+            &[("tsconfig.json", r#"{"include":["src",".g?t/*.ts"]}"#)],
+            false,
+        ),
+        (
+            single,
+            &[("tsconfig.json", r#"{"include":["src",".g?t/*.ts"]}"#)],
+            false,
+        ),
+        (
+            array,
+            &[(
+                "tsconfig.json",
+                r#"{"files":["src/model.ts","src/reader.ts","GIT~1/check.ts"]}"#,
+            )],
+            false,
+        ),
+        (
+            array,
+            &[(
+                "tsconfig.json",
+                r#"{"compilerOptions":{"typeRoots":[".git/types"]}}"#,
+            )],
+            false,
+        ),
+        (
+            array,
+            &[(
+                "tsconfig.json",
+                r#"{"files":["${configDir}/src/model.ts","${configDir}/src/reader.ts","${configDir}/.git/check.ts"]}"#,
+            )],
+            false,
+        ),
+        // 同じ指定子に当たり得るパスと、TS の拡張子を書いた指定子は、解決が食い違い得る。
+        (
+            array,
+            &[
+                ("src/catalog.ts", "export {};\n"),
+                ("src/catalog/index.ts", "export {};\n"),
+            ],
+            false,
+        ),
+        (
+            array,
+            &[
+                ("src/catalog.ts", "export {};\n"),
+                ("src/catalog.d.ts", "export {};\n"),
+            ],
+            false,
+        ),
+        // `typeRoots` の下の `types` のパスと、U+2028 で終わる `//` のコメントの後の重複したキー。
+        (
+            array,
+            &[(
+                "tsconfig.json",
+                r#"{"compilerOptions":{"typeRoots":["."],"types":["src/.git/guard"]}}"#,
+            )],
+            false,
+        ),
+        (
+            array,
+            &[(
+                "tsconfig.json",
+                "{\"files\":[\"src/model.ts\",\"src/reader.ts\"], // note\u{2028}\"files\":[\"src/model.ts\"]\n}",
+            )],
+            false,
+        ),
+        (
+            single,
+            &[(
+                "src/catalog.d.ts",
+                "import type { Entry } from './model';\nexport function make(): Entry { return { name: 'a' }; }\n",
+            )],
+            false,
+        ),
+        (
+            array,
+            &[
+                ("src/tag.ts", "export type Tag = string;\n"),
+                (
+                    "src/extra.ts",
+                    "import type { Tag } from './tag.ts';\nexport type Alias = Tag;\n",
+                ),
+            ],
+            false,
+        ),
+        (
+            array,
+            &[
+                ("src/tag.ts", "export type Tag = string;\n"),
+                (
+                    "src/extra.ts",
+                    "import type { Tag } from './tag';\nexport type Alias = Tag;\n",
+                ),
+            ],
+            true,
+        ),
+    ];
+    for (usage, extras, compatible) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        let reader = format!("import type {{ Entry }} from './model';\n{usage}\n");
+        let mut files = vec![("src/model.ts", before), ("src/reader.ts", reader.as_str())];
+        files.extend_from_slice(extras);
+        git_commit_files(repo, &files, "base");
+        fs::write(repo.join("src/model.ts"), after).unwrap();
+        let api = detect_api_changes(
+            repo.to_str().unwrap(),
+            "HEAD",
+            &type_member_diff_files(repo),
+        );
+        assert_eq!(
+            api.compatible_modified
+                .iter()
+                .any(|change| change.name == "Entry" && change.reason == "optional_type_members"),
+            compatible,
+            "{usage} {extras:?}: {api:?}"
+        );
+        assert_eq!(
+            api.modified.iter().any(|change| change.name == "Entry"),
+            !compatible,
+            "{usage} {extras:?}: {api:?}"
+        );
+    }
+}
+
+/// 祖先の TypeScript の設定 (`files`・`include` で外のファイルを入れ得る) がある構成では、配列の
+/// 型注釈を値を作る箇所に数えない。単独の値の証明は従来どおり。
+#[test]
+fn optional_member_addition_array_annotations_require_no_ancestor_project_config() {
+    let before = "export interface Entry { readonly name: string }\n";
+    let after = "export interface Entry { readonly name: string; readonly label?: string }\n";
+    for (usage, compatible) in [
+        (
+            "export const ENTRIES: readonly Entry[] = [{ name: 'a' }];",
+            false,
+        ),
+        ("export const ONE: Entry = { name: 'a' };", true),
+    ] {
+        let outer = tempfile::tempdir().unwrap();
+        // 既存の監査が受け入れる (解析するディレクトリの中だけを含める) 祖先の設定。
+        fs::write(
+            outer.path().join("tsconfig.json"),
+            r#"{"include":["repo/src"]}"#,
+        )
+        .unwrap();
+        let repo = outer.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo_for_test(&repo);
+        let reader = format!("import type {{ Entry }} from './model';\n{usage}\n");
+        git_commit_files(
+            &repo,
+            &[("src/model.ts", before), ("src/reader.ts", &reader)],
+            "base",
+        );
+        fs::write(repo.join("src/model.ts"), after).unwrap();
+        let api = detect_api_changes(
+            repo.to_str().unwrap(),
+            "HEAD",
+            &type_member_diff_files(&repo),
+        );
+        assert_eq!(
+            api.compatible_modified
+                .iter()
+                .any(|change| change.name == "Entry" && change.reason == "optional_type_members"),
+            compatible,
+            "{usage}: {api:?}"
+        );
+        assert_eq!(
+            api.modified.iter().any(|change| change.name == "Entry"),
+            !compatible,
+            "{usage}: {api:?}"
+        );
+    }
+}
+
+/// 値を作る object リテラルは旧型が宣言したキーだけを持ち、関数の値で `this` を使わない。メンバーの
+/// 無い型に最初の任意項目を足すと余剰プロパティの検査が始まり、`this` は変更後の型のキーを観測する。
+#[test]
+fn optional_member_addition_rejects_new_weak_types_and_this_observers() {
+    let empty = (
+        "export interface Entry {}\n",
+        "export interface Entry { readonly label?: string }\n",
+    );
+    let method = (
+        "export interface Entry { run(): void }\n",
+        "export interface Entry { run(): void; label?: string }\n",
+    );
+    let observer = "function () { const keys: Record<keyof typeof this, true> = { run: true }; }";
+    let cases = [
+        (
+            empty,
+            "export const ONE: Entry = { name: 'a' };".to_owned(),
+            false,
+        ),
+        (
+            empty,
+            "export const ENTRIES: readonly Entry[] = [{ name: 'a' }];".to_owned(),
+            false,
+        ),
+        (
+            empty,
+            "export function make(): Entry { return { name: 'a' }; }".to_owned(),
+            false,
+        ),
+        (empty, "export const ONE: Entry = {};".to_owned(), true),
+        (
+            empty,
+            "export const ENTRIES: readonly Entry[] = [{}];".to_owned(),
+            true,
+        ),
+        (
+            method,
+            format!("export const ONE: Entry = {{ run: {observer} }};"),
+            false,
+        ),
+        (
+            method,
+            format!("export const ENTRIES: Entry[] = [{{ run: {observer} }}];"),
+            false,
+        ),
+        (
+            method,
+            "export const ONE: Entry = { run: function () {} };".to_owned(),
+            true,
+        ),
+        (
+            method,
+            "export const ENTRIES: Entry[] = [{ run: () => undefined }];".to_owned(),
+            true,
+        ),
+    ];
+    for ((before, after), usage, compatible) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        let reader = format!("import type {{ Entry }} from './model';\n{usage}\n");
+        git_commit_files(
+            repo,
+            &[("src/model.ts", before), ("src/reader.ts", &reader)],
+            "base",
+        );
+        fs::write(repo.join("src/model.ts"), after).unwrap();
+        let api = detect_api_changes(
+            repo.to_str().unwrap(),
+            "HEAD",
+            &type_member_diff_files(repo),
+        );
+        assert_eq!(
+            api.compatible_modified
+                .iter()
+                .any(|change| change.name == "Entry" && change.reason == "optional_type_members"),
+            compatible,
+            "{before}{usage}: {api:?}"
+        );
+        assert_eq!(
+            api.modified.iter().any(|change| change.name == "Entry"),
+            !compatible,
+            "{before}{usage}: {api:?}"
+        );
+    }
+}
+
+#[test]
 fn optional_member_addition_on_one_discriminated_union_arm() {
     let before = "export type Firing =\n  | { readonly glazed: true; readonly coats: number }\n  | { readonly glazed: false; readonly cone: number };\n";
     let after = before.replace(
