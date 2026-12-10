@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use tree_sitter::Node;
 
-use super::outside::{OutsideScan, module_word};
+use super::outside::{OutsideScan, jsdoc_may_import, module_word};
 use super::repository_audit::{
     PackageBoundary, RepositoryAudit, RepositoryFiles, Settings, declares_jsx_name,
     replaces_jsx_environment,
@@ -124,6 +124,8 @@ pub(super) struct RemovalEvidence {
     parsed: RefCell<HashMap<String, Option<ParsedOutside>>>,
     /// [`Self::closed_typescript_sources`] の値。
     closed_typescript: bool,
+    /// [`Self::jsdoc_imports`] の値。
+    jsdoc_imports: bool,
 }
 
 impl RemovalEvidence {
@@ -180,6 +182,11 @@ impl RemovalEvidence {
             &base,
             outside.as_ref().and_then(|outside| outside.jsx_standard),
         );
+        // 在庫の外を読めなければ、外の JSDoc を確かめられない。
+        let jsdoc_imports = outside.as_ref().is_none_or(|outside| outside.jsdoc_imports)
+            || base.parsed().any(|(_, source, root, lang)| {
+                lang == LangId::Javascript && jsdoc_may_import(root, source)
+            });
         Some(Self {
             base,
             local_type_exports: RefCell::default(),
@@ -189,6 +196,7 @@ impl RemovalEvidence {
             budget,
             parsed: RefCell::new(HashMap::new()),
             closed_typescript,
+            jsdoc_imports,
         })
     }
 
@@ -244,6 +252,13 @@ impl RemovalEvidence {
     /// (reference・classic の解決・`paths`・パッケージで、外のファイルがプログラムに入らない)。
     pub(super) fn closed_typescript_sources(&self) -> bool {
         self.closed_typescript
+    }
+
+    /// JS 系のファイル (基本の集合と、ignore・隠しファイルを含む在庫の外) の JSDoc に `import`
+    /// (`import("…")` 型・`@import` のタグ) があり得るか ([`jsdoc_may_import`])。JSDoc は、名前を
+    /// 書かずにモジュールの型を読める。確かめられなければ true。
+    pub(super) fn jsdoc_imports(&self) -> bool {
+        self.jsdoc_imports
     }
 
     /// registry の依存からの named import を受け入れる緩和の材料。監査が成り立つときだけ使う。

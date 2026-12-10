@@ -8,6 +8,8 @@
 //!   triple-slash の reference) を集める
 //! - 監査のために、JSX の宣言・pragma・`declare`・reference の印か、識別子の escape がある
 //!   TS / JS 系のファイルを解析して調べる
+//! - JS 系のファイルは、JSDoc に `import` を書き得る印があれば解析して、JSDoc の import
+//!   ([`jsdoc_may_import`]) の有無を調べる (設定によらない)
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -24,13 +26,18 @@ use super::repository_audit::{
 use super::source_scan::{Budget, Needle, Needles, Scan, scan_file};
 use crate::commands::dead_code_default_liveness::static_specifier;
 use crate::engine::parser::{self, SourceBuf};
-use crate::engine::tree_walk::{Children, Walk, walk_preorder};
+use crate::engine::tree_walk::{Children, Walk, any_node, walk_preorder};
 use crate::language::LangId;
 
 /// 解析する在庫の外のファイル 1 つの上限。
 const MAX_PARSED_FILE_BYTES: u64 = 8 * 1024 * 1024;
-/// 依存の指定子を持ち得る TS 系のファイルの印。
+/// 依存の指定子を持ち得る TS 系のファイルの印。先頭の `import` は、JSDoc の印
+/// ([`Marks::jsdoc`]) にも使う。
 const DEPENDENCY_MARKERS: [&str; 4] = ["import", "require", "from", "declare"];
+const _: () = assert!(matches!(DEPENDENCY_MARKERS[0].as_bytes(), b"import"));
+/// JSDoc の始まりと、escape の始まり。JSDoc に `import` を書くには、`/**` と、`import` か
+/// `\u` が要る。
+const JSDOC_MARKERS: [&str; 2] = ["/**", "\\u"];
 /// 監査で調べる印 (大文字小文字を区別するもの)。
 const AUDIT_MARKERS: [&str; 2] = ["JSX", "declare"];
 /// 監査で調べる印 (大文字小文字を区別しないもの)。`<reference` は依存の印でもある。
@@ -39,7 +46,7 @@ const AUDIT_MARKERS_IGNORE_CASE: [&str; 2] = ["@jsx", "<reference"];
 const DECLARATION_MARKER: &str = "module";
 
 /// 依存と監査の印の needle。順に [`DEPENDENCY_MARKERS`]・[`AUDIT_MARKERS`]・
-/// [`AUDIT_MARKERS_IGNORE_CASE`]・[`DECLARATION_MARKER`]。
+/// [`AUDIT_MARKERS_IGNORE_CASE`]・[`DECLARATION_MARKER`]・[`JSDOC_MARKERS`]。
 fn marker_needles() -> impl Iterator<Item = Needle> {
     DEPENDENCY_MARKERS
         .iter()
@@ -51,6 +58,7 @@ fn marker_needles() -> impl Iterator<Item = Needle> {
                 .map(|marker| Needle::ignore_case(marker)),
         )
         .chain(std::iter::once(Needle::text(DECLARATION_MARKER)))
+        .chain(JSDOC_MARKERS.iter().map(|marker| Needle::text(marker)))
 }
 
 /// [`marker_needles`] を `start` 番から並べた scan の、印の見つかり方。
@@ -59,18 +67,23 @@ struct Marks {
     dependency: bool,
     /// 解析して監査する。
     audit: bool,
+    /// JSDoc に `import` を書き得る (`/**` と、`import` か `\u` がある)。
+    jsdoc: bool,
 }
 
 impl Marks {
     fn read(scan: &Scan, start: usize, relative: &str) -> Self {
         let audit = start + DEPENDENCY_MARKERS.len();
         let declaration = audit + AUDIT_MARKERS.len() + AUDIT_MARKERS_IGNORE_CASE.len();
+        let jsdoc = declaration + 1;
         Self {
             dependency: (start..audit).any(|index| scan.found(index))
                 || scan.found(declaration - 1),
             audit: (audit..declaration).any(|index| scan.found(index))
                 || (is_declaration_file(relative) && scan.found(declaration))
                 || scan.escapes_identifier(),
+            // `start` 番は `import` (依存の印の先頭)。
+            jsdoc: scan.found(jsdoc) && (scan.found(start) || scan.found(jsdoc + 1)),
         }
     }
 }
@@ -419,6 +432,33 @@ fn quoted_prefix(rest: &str) -> Option<Option<&str>> {
     Some(body.find(quote).map(|end| &body[..end]))
 }
 
+/// JS 系のファイルの構文木の JSDoc (`/**` で始まり `/**/` でないコメント。TypeScript が JSDoc として
+/// 読むもの) に、単語の `import` か escape の `\u` があるか。JSDoc の `import("…")` 型と `@import` の
+/// タグは、値を受けた束縛の名前も型の名前も書かずに、モジュールの型からキーの集合を観測できる
+/// (`typeof import("./m")` と `M[keyof M]`)。タグ名・引用符・`import` と `(` の間の空白や改行・行頭の
+/// `*` に左右されないよう、どのモジュールを読むかは見ずに単語だけで決める。escape は解かずに数え、
+/// 構文の誤りのある木はコメントを読み切れないので数える。
+pub(super) fn jsdoc_may_import(root: Node<'_>, source: &[u8]) -> bool {
+    root.has_error()
+        || any_node(root, Children::All, |node| {
+            node.kind() == "comment" && jsdoc_comment_imports(&source[node.byte_range()])
+        })
+}
+
+fn jsdoc_comment_imports(comment: &[u8]) -> bool {
+    if !comment.starts_with(b"/**") || comment.starts_with(b"/**/") {
+        return false;
+    }
+    let identifier = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$');
+    memchr::memmem::find(comment, b"\\u").is_some()
+        || memchr::memmem::find_iter(comment, b"import").any(|index| {
+            !index
+                .checked_sub(1)
+                .is_some_and(|before| identifier(&comment[before]))
+                && !comment.get(index + b"import".len()).is_some_and(identifier)
+        })
+}
+
 /// 宣言のファイルを指す指定子に現れる名前。拡張子より前のファイル名で、`index` ならディレクトリの
 /// 名前 (ディレクトリが無ければ `index`)。
 pub(super) fn module_word(target: &str) -> Option<&str> {
@@ -463,6 +503,9 @@ pub(super) struct OutsideScan {
     later_words: RefCell<HashMap<String, Option<Vec<bool>>>>,
     /// 外のファイルが JSX の型環境を差し替えていないか。監査できなかったら None。
     pub(super) jsx_standard: Option<bool>,
+    /// 外の JS 系のファイルの JSDoc に `import` があり得るか ([`jsdoc_may_import`])。印のある JS を
+    /// 読めない・解析できないときも true。
+    pub(super) jsdoc_imports: bool,
 }
 
 impl OutsideScan {
@@ -485,6 +528,7 @@ impl OutsideScan {
                 .collect(),
         );
         let mut jsx_standard = packages.map(|_| true);
+        let mut jsdoc_imports = false;
         let mut files = Vec::new();
         for source in sources {
             let scan = scan_file(&source.path, &needles, budget)?;
@@ -499,9 +543,13 @@ impl OutsideScan {
                 // JS 系のファイルは、allowJs・checkJs で TypeScript のプログラムに入るときだけ、
                 // 外を取り込む指定子を確かめる。
                 let specifiers = dependency_marked && checks_specifiers(lang, allow_js);
+                // JSDoc の import は、`// @ts-check` や TS が使う typedef でも型検査されるので
+                // 設定によらず調べる。1 つ見つかれば、ほかのファイルは調べない。
+                let jsdoc = lang == LangId::Javascript && marks.jsdoc && !jsdoc_imports;
                 if (ts && dependency_marked) || audit_marked || specifiers {
                     let (text, tree) = parse_outside(&source.path, budget)?;
                     let tree_root = tree.root_node();
+                    jsdoc_imports |= jsdoc && jsdoc_may_import(tree_root, text.as_ref());
                     if tree_root.has_error() {
                         jsx_standard = None;
                         dependencies.push(Dependency::Unknown);
@@ -534,6 +582,12 @@ impl OutsideScan {
                             });
                         }
                     }
+                } else if jsdoc {
+                    // 読めない・解析の予算を超えるファイルも、import が無いとは決めない。
+                    jsdoc_imports =
+                        parse_outside(&source.path, budget).is_none_or(|(text, tree)| {
+                            jsdoc_may_import(tree.root_node(), text.as_ref())
+                        });
                 }
             }
             files.push(OutsideFile {
@@ -549,6 +603,7 @@ impl OutsideScan {
             files,
             later_words: RefCell::new(HashMap::new()),
             jsx_standard,
+            jsdoc_imports,
         })
     }
 
@@ -750,6 +805,108 @@ const i = import(`./${name}`);
         assert_eq!(module_word("src/panel/index.tsx"), Some("panel"));
         assert_eq!(module_word("index.ts"), Some("index"));
         assert_eq!(module_word("src/panel.view.tsx"), Some("panel"));
+    }
+
+    #[test]
+    fn jsdoc_imports_ignore_tags_quotes_and_line_breaks() {
+        for (comment, expected) in [
+            ("/** @typedef {typeof import(\"./reader\")} M */", true),
+            ("/** @import * as NS from './reader' */", true),
+            (
+                "/**\n * @param {Parameters<typeof import\n *   (`./reader`).make>[0]} value\n */",
+                true,
+            ),
+            ("/***@type {{a: import ('./reader').T}}*/", true),
+            ("/** @type {typeof \\u0069mport('./reader')} */", true),
+            ("/** @type {number} */", false),
+            (
+                "/** Imported, reimport and imports are other words. */",
+                false,
+            ),
+            ("// @type {typeof import(\"./reader\")}", false),
+            ("/* @type {typeof import(\"./reader\")} */", false),
+            ("/**/", false),
+        ] {
+            let source = format!("{comment}\nexport const keys = 1;\n");
+            let tree = parse_source(source.as_bytes(), LangId::Javascript).unwrap();
+            assert!(!tree.root_node().has_error(), "{comment}");
+            assert_eq!(
+                jsdoc_may_import(tree.root_node(), source.as_bytes()),
+                expected,
+                "{comment}"
+            );
+        }
+        // 構文の誤りのある木は、コメントを読み切れないので数える。
+        let broken = "/** @type {number} */\nconst = ;\n";
+        let tree = parse_source(broken.as_bytes(), LangId::Javascript).unwrap();
+        assert!(jsdoc_may_import(tree.root_node(), broken.as_bytes()));
+    }
+
+    #[test]
+    fn outside_scan_reads_jsdoc_imports_of_javascript_regardless_of_settings() {
+        use super::super::repository_audit::source_language;
+        use super::super::source_scan::ScanLimits;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let scan = |files: &[(&str, &str)], allow_js: bool, parse_bytes: u64| {
+            let sources = files
+                .iter()
+                .map(|(relative, text)| {
+                    let path = root.join(relative);
+                    std::fs::write(&path, text).unwrap();
+                    OutsideSource {
+                        path,
+                        relative: (*relative).to_owned(),
+                        lang: source_language(relative).flatten(),
+                    }
+                })
+                .collect();
+            let budget = Budget::new(ScanLimits {
+                parse_bytes,
+                ..ScanLimits::DEFAULT
+            });
+            OutsideScan::scan(&root, sources, Vec::new(), None, allow_js, &budget)
+                .map(|scan| scan.jsdoc_imports)
+        };
+        let typedef = "/** @typedef {typeof import('./reader')} M */\nexport const keys = 1;\n";
+        let limit = ScanLimits::DEFAULT.parse_bytes;
+        for allow_js in [false, true] {
+            assert_eq!(
+                scan(&[("observer.mjs", typedef)], allow_js, limit),
+                Some(true)
+            );
+            // TS の JSDoc は型検査されない。JSDoc の外の import、import の無い JSDoc、埋め込みの
+            // ソースは数えない。
+            assert_eq!(
+                scan(
+                    &[
+                        ("types.ts", typedef),
+                        (
+                            "code.js",
+                            "import { a } from './a';\n// import('./reader')\nexport const b = a;\n"
+                        ),
+                        ("plain.jsx", "/** @type {number} */\nexport const n = 1;\n"),
+                        ("view.vue", typedef),
+                    ],
+                    allow_js,
+                    limit
+                ),
+                Some(false),
+                "allow_js={allow_js}"
+            );
+        }
+        // 解析の予算を超えて読めない JS も、import が無いとは決めない (走査は続ける)。
+        assert_eq!(scan(&[("observer.cjs", typedef)], false, 1), Some(true));
+        // 印 (`/**`) の無い JS は解析しない。
+        assert_eq!(
+            scan(
+                &[("code.js", "import { a } from './a';\nexport const b = a;\n")],
+                false,
+                0
+            ),
+            Some(false)
+        );
     }
 
     #[test]

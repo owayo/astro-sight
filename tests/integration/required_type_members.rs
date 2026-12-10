@@ -510,6 +510,199 @@ fn optional_type_members_accept_array_annotation_literals() {
     }
 }
 
+const JSDOC_MODEL_BEFORE: &str = "export interface Entry { name: string }\n";
+const JSDOC_MODEL_AFTER: &str = "export interface Entry { name: string; label?: string }\n";
+const JSDOC_READER: &str =
+    "import type { Entry } from \"./model\";\nexport const one: Entry = { name: \"a\" };\n";
+
+/// JS も読む tsconfig.json (`options` は compilerOptions に足す項目)。ignore したディレクトリと
+/// 隠しディレクトリの JS も、型検査するファイルに含める。
+fn jsdoc_config(options: &str) -> String {
+    format!(
+        "{{ \"compilerOptions\": {{ \"strict\": true, \"noEmit\": true, \"allowJs\": true{options} }}, \"include\": [\"*.ts\", \"*.js\", \"generated/*.js\", \".hidden/*.js\"] }}\n"
+    )
+}
+
+/// `review --git --hook` (`staged` なら `--staged` も) の終了コードと、`Entry` が `api.mod` に
+/// あり `api.mod_compat` に無いか (`compatible` なら `optional_type_members` で `api.mod_compat`
+/// にあるか) を確かめる。
+fn check_jsdoc_hook(repo: &TestRepo, staged: bool, compatible: bool, label: &str) {
+    let mut command = cargo_bin();
+    command
+        .args(["review", "--git", "--hook", "--dir"])
+        .arg(repo.root());
+    if staged {
+        command.arg("--staged");
+    }
+    let output = command.output().unwrap();
+    let hook: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    let entries = |bucket: &str| {
+        hook["api"][bucket]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| item["n"] == "Entry")
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        output.status.code(),
+        Some(if compatible { 0 } else { 1 }),
+        "{label} staged={staged}: {hook}"
+    );
+    if compatible {
+        assert!(
+            entries("mod_compat")
+                .iter()
+                .any(|item| item["reason"] == "optional_type_members"),
+            "{label} staged={staged}: {hook}"
+        );
+    } else {
+        assert!(
+            !entries("mod").is_empty() && entries("mod_compat").is_empty(),
+            "{label} staged={staged}: {hook}"
+        );
+    }
+}
+
+/// JS の JSDoc は、値を受けた `const` の名前も型の名前も書かずに、モジュールの型からキーの集合を
+/// 観測できる (Issue #732)。JSDoc に import があれば、読むモジュールや `checkJs` によらず、単独の
+/// object リテラルでも証明しない。ignore したファイルと隠しファイルも見る。
+#[test]
+fn optional_type_members_keep_jsdoc_module_observers_blocking() {
+    let check_js = jsdoc_config(", \"checkJs\": true");
+    let typedef = |reader: &str| {
+        format!(
+            "/** @typedef {{typeof import(\"{reader}\")}} M */\n/** @type {{Record<keyof M[keyof M], true>}} */\nexport const keys = {{ name: true }};\n"
+        )
+    };
+    let unrelated = "// typeof import(\"./reader\") in a line comment\n/** @type {number} */\nexport const n = 1;\n";
+    let cases = [
+        // Issue の再現 (allowJs・checkJs)。
+        (
+            "typedef",
+            check_js.clone(),
+            vec![("observer.js", typedef("./reader"))],
+            false,
+        ),
+        // `@import` した名前空間からキーの集合を取る。
+        (
+            "@import",
+            check_js.clone(),
+            vec![(
+                "observer.js",
+                "/** @import * as NS from \"./reader\" */\n/** @type {Record<keyof (typeof NS)[keyof typeof NS], true>} */\nexport const keys = { name: true };\n".to_owned(),
+            )],
+            false,
+        ),
+        // checkJs が無くても `// @ts-check` のファイルは型検査される。隠しディレクトリに置き、
+        // `import` と `(` の間に改行と行頭の `*` を挟む。
+        (
+            "@ts-check",
+            jsdoc_config(""),
+            vec![(
+                ".hidden/observer.js",
+                "// @ts-check\n/**\n * @typedef {typeof import\n *   (\"../reader\")} M\n */\n/** @type {Record<keyof M[keyof M], true>} */\nexport const keys = { name: true };\n".to_owned(),
+            )],
+            false,
+        ),
+        // checkJs: false でも、JS の typedef を TS のファイルが使えば型検査される。
+        (
+            "typedef used by TS",
+            jsdoc_config(", \"checkJs\": false"),
+            vec![
+                (
+                    "defs.js",
+                    "/** @typedef {typeof import('./reader')} R */\nexport {};\n".to_owned(),
+                ),
+                (
+                    "user.ts",
+                    "import type { R } from \"./defs\";\nexport const keys: Record<keyof R[keyof R], 0> = { name: 0 };\n".to_owned(),
+                ),
+            ],
+            false,
+        ),
+        // .gitignore で外したファイル。
+        (
+            "ignored",
+            check_js.clone(),
+            vec![("generated/observer.js", typedef("../reader"))],
+            false,
+        ),
+        // import を含まない JSDoc と通常のコメントは、在庫の中でも外でも証明を妨げない。
+        (
+            "unrelated",
+            check_js.clone(),
+            vec![("observer.js", unrelated.to_owned())],
+            true,
+        ),
+        (
+            "unrelated outside",
+            check_js,
+            vec![
+                ("generated/observer.js", unrelated.to_owned()),
+                (
+                    ".hidden/consumer.js",
+                    "import { n } from \"../generated/observer.js\";\n/** @type {number} */\nexport const m = n;\n".to_owned(),
+                ),
+            ],
+            true,
+        ),
+    ];
+    for (label, config, files, compatible) in cases {
+        let repo = TestRepo::new();
+        repo.init_git();
+        repo.create_dir_all("generated");
+        repo.create_dir_all(".hidden");
+        repo.write(".gitignore", "generated/\n");
+        repo.write("tsconfig.json", config);
+        repo.write("model.ts", JSDOC_MODEL_BEFORE);
+        repo.write("reader.ts", JSDOC_READER);
+        for (path, source) in &files {
+            repo.write(path, source);
+        }
+        // ignore したファイルも index に入れ、`--staged` の写しにも置く。
+        repo.git(["add", "-f", "."]);
+        repo.git(["commit", "-q", "-m", "base"]);
+        repo.write("model.ts", JSDOC_MODEL_AFTER);
+        repo.git(["add", "-f", "."]);
+        for staged in [false, true] {
+            if staged {
+                repo.write("model.ts", JSDOC_MODEL_BEFORE);
+            }
+            check_jsdoc_hook(&repo, staged, compatible, label);
+        }
+    }
+}
+
+/// `--staged` は index の写しの JSDoc を読み、作業ツリーの版で補わない (Issue #732)。
+#[test]
+fn optional_type_members_read_jsdoc_observers_from_the_index() {
+    let safe = "/** @type {Record<\"name\", true>} */\nexport const keys = { name: true };\n";
+    let observed = "/** @typedef {typeof import(\"../reader\")} M */\n/** @type {Record<keyof M[keyof M], true>} */\nexport const keys = { name: true };\n";
+    for (indexed, working) in [(observed, safe), (safe, observed)] {
+        let repo = TestRepo::new();
+        repo.init_git();
+        repo.create_dir_all(".hidden");
+        repo.write("tsconfig.json", jsdoc_config(", \"checkJs\": true"));
+        repo.write("model.ts", JSDOC_MODEL_BEFORE);
+        repo.write("reader.ts", JSDOC_READER);
+        repo.write(".hidden/observer.js", safe);
+        repo.commit_all("base");
+        repo.write("model.ts", JSDOC_MODEL_AFTER);
+        repo.write(".hidden/observer.js", indexed);
+        repo.stage_all();
+        repo.write(".hidden/observer.js", working);
+        for staged in [false, true] {
+            let read = if staged { indexed } else { working };
+            check_jsdoc_hook(&repo, staged, read == safe, &format!("observer={read}"));
+        }
+    }
+}
+
 #[test]
 fn property_removal_preserves_unchanged_callable_members() {
     for extension in ["ts", "tsx"] {
