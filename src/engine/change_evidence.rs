@@ -374,10 +374,14 @@ fn declarations(
             .then(|| partition(root, source, &symbol, lang))
             .flatten();
         let name = normalize_identifier(lang, &symbol.name).into_owned();
-        result
-            .entry((name.clone(), kind.to_owned()))
-            .or_default()
-            .push(parts.clone());
+        // Python のメソッドは所有するクラスの名前を付けたキーだけで対応付ける。名前だけのキーに
+        // 入れると、別のクラスへ移したメソッドや、同じ名前のファイル直下の関数と対応付けてしまう。
+        if lang != LangId::Python || symbol.container.is_none() {
+            result
+                .entry((name.clone(), kind.to_owned()))
+                .or_default()
+                .push(parts.clone());
+        }
         if let Some(container) = &symbol.container {
             result
                 .entry((format!("{container}.{name}"), kind.to_owned()))
@@ -470,7 +474,9 @@ fn partition(root: Node<'_>, source: &[u8], symbol: &Symbol, lang: LangId) -> Op
             }
         }
     }
-    if span.parent().is_none_or(|parent| parent.id() != root.id()) {
+    if span.parent().is_none_or(|parent| parent.id() != root.id())
+        && !(lang == LangId::Python && python_class_method(declaration, span, root))
+    {
         return None;
     }
     let is_function = matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method);
@@ -556,7 +562,7 @@ fn partition(root: Node<'_>, source: &[u8], symbol: &Symbol, lang: LangId) -> Op
             .or_default()
             .push(("parameter_slot".to_owned(), slot.to_string()));
     }
-    append_tokens(span, source, &ranges, &mut parts);
+    append_tokens(span, source, &ranges, lang == LangId::Python, &mut parts);
     // Rust の属性は宣言の兄弟。直前の属性も比較し、注釈だけという誤った証明を防ぐ。
     if lang == LangId::Rust {
         let mut previous = declaration.prev_named_sibling();
@@ -567,6 +573,7 @@ fn partition(root: Node<'_>, source: &[u8], symbol: &Symbol, lang: LangId) -> Op
                     node,
                     source,
                     &[(node.start_byte(), node.end_byte(), ChangedPart::Decorator)],
+                    false,
                     &mut tokens,
                 );
                 let mut attributes: Vec<_> = tokens.into_values().flatten().collect();
@@ -581,6 +588,29 @@ fn partition(root: Node<'_>, source: &[u8], symbol: &Symbol, lang: LangId) -> Op
     Some(parts)
 }
 
+/// Python のファイル直下のクラス (decorator 付きを含む) の本体に直接書いたメソッドか。
+/// 別のクラス・関数・条件の中のクラスのメソッドは含めない。
+fn python_class_method(declaration: Node<'_>, span: Node<'_>, root: Node<'_>) -> bool {
+    if declaration.kind() != "function_definition" {
+        return false;
+    }
+    let Some(class) = span
+        .parent()
+        .filter(|body| body.kind() == "block")
+        .and_then(|body| body.parent())
+        .filter(|class| class.kind() == "class_definition")
+    else {
+        return false;
+    };
+    let outer = class
+        .parent()
+        .filter(|parent| parent.kind() == "decorated_definition")
+        .unwrap_or(class);
+    outer
+        .parent()
+        .is_some_and(|parent| parent.id() == root.id())
+}
+
 fn annotation_range(node: Node<'_>, part: ChangedPart) -> (usize, usize, ChangedPart) {
     let mut previous = node.prev_sibling();
     while previous.is_some_and(|node| node.is_extra()) {
@@ -592,22 +622,68 @@ fn annotation_range(node: Node<'_>, part: ChangedPart) -> (usize, usize, Changed
     (start, node.end_byte(), part)
 }
 
+/// 宣言の葉の字句を、それを含む最も狭い範囲の区分へ順に積む。
+///
+/// `blocks` (Python) では、字下げが作るブロックの入れ子と文の区切りも印の字句として積む。
+/// 葉の並びが同じでも、`run()` を `if` の外へ戻す変更や、文の区切りの移動 (`a` と `(b)(c)` を
+/// `a(b)` と `(c)` にする) は実行する内容を変えるため。文字列の中身 (`string_content`) は
+/// エスケープの子を持つと地の文字が葉に現れないので、範囲全体を 1 つの字句にする。
 fn append_tokens(
     root: Node<'_>,
     source: &[u8],
     ranges: &[(usize, usize, ChangedPart)],
+    blocks: bool,
     parts: &mut Parts,
 ) {
     let mut ordered_ranges = ranges.to_vec();
     ordered_ranges
         .sort_unstable_by_key(|&(start, end, part)| (start, std::cmp::Reverse(end), part));
+    let enclosing = |start: usize, end: usize| {
+        ranges
+            .iter()
+            .filter(|(from, to, _)| *from <= start && end <= *to)
+            .min_by_key(|(from, to, _)| to - from)
+            .map_or(ChangedPart::OtherDeclaration, |(_, _, part)| *part)
+    };
     let mut next_range = 0;
     let mut active_ranges = Vec::new();
-    let _: ControlFlow<()> = walk_preorder(root, Children::All, |node, _| {
+    // 開いているブロックの深さと区分。後から訪れたノードの深さで閉じる。
+    let mut open_blocks: Vec<(usize, ChangedPart)> = Vec::new();
+    let _: ControlFlow<()> = walk_preorder(root, Children::All, |node, depth| {
+        while let Some(&(open, part)) = open_blocks.last()
+            && open >= depth
+        {
+            open_blocks.pop();
+            parts
+                .entry(part)
+                .or_default()
+                .push(("block".to_owned(), "}".to_owned()));
+        }
         if node.is_extra() {
             return ControlFlow::Continue(Walk::Skip);
         }
-        if node.child_count() == 0 {
+        if blocks {
+            if node.is_named()
+                && open_blocks
+                    .last()
+                    .is_some_and(|&(open, _)| open + 1 == depth)
+            {
+                parts
+                    .entry(enclosing(node.start_byte(), node.end_byte()))
+                    .or_default()
+                    .push(("statement".to_owned(), String::new()));
+            }
+            if node.kind() == "block" {
+                let part = enclosing(node.start_byte(), node.end_byte());
+                parts
+                    .entry(part)
+                    .or_default()
+                    .push(("block".to_owned(), "{".to_owned()));
+                open_blocks.push((depth, part));
+            }
+        }
+        let atomic = node.kind() == "string_content";
+        if node.child_count() == 0 || atomic {
             while let Some(&(start, end, part)) = ordered_ranges.get(next_range)
                 && start <= node.start_byte()
             {
@@ -637,9 +713,18 @@ fn append_tokens(
                     .or_default()
                     .push((node.kind().to_owned(), text.to_owned()));
             }
+            if atomic {
+                return ControlFlow::Continue(Walk::Skip);
+            }
         }
         ControlFlow::Continue(Walk::Descend)
     });
+    for (_, part) in open_blocks.into_iter().rev() {
+        parts
+            .entry(part)
+            .or_default()
+            .push(("block".to_owned(), "}".to_owned()));
+    }
 }
 
 fn compare(old: &Parts, new: &Parts) -> ChangeEvidence {
@@ -865,6 +950,159 @@ mod tests {
             "def enabled(x: int, y):\n    return x\n",
             "def enabled(x, y: int):\n    return x\n",
             "enabled",
+            "function",
+        );
+        assert_eq!(proof.changed_parts, [ChangedPart::ParamAnnotation]);
+        assert_eq!(proof.annotation_only, Some(true));
+    }
+
+    /// モジュール直下のクラスの本体に直接書いたメソッドは、関数と同じ区切りで比べる (Issue #730)。
+    #[test]
+    fn evidence_python_top_level_class_methods_are_compared() {
+        let old =
+            "class Meter:\n    def scale(self, value: str) -> str:\n        return value * 2\n";
+        for (old, new) in [
+            (old.to_owned(), old.replace("value: str", "value: int")),
+            (
+                old.replace("def scale", "async def scale"),
+                old.replace("def scale", "async def scale")
+                    .replace("value: str", "value: int"),
+            ),
+            (
+                format!("@dataclass\n{old}"),
+                format!("@dataclass\n{}", old.replace("value: str", "value: int")),
+            ),
+        ] {
+            let proof = evidence(LangId::Python, &old, &new, "Meter.scale", "function");
+            assert_eq!(proof.analysis, ChangeAnalysis::Known, "{new}");
+            assert_eq!(proof.changed_parts, [ChangedPart::ParamAnnotation], "{new}");
+            assert_eq!(proof.annotation_only, Some(true), "{new}");
+            assert_eq!(proof.call_shape_unchanged, Some(true), "{new}");
+        }
+        let old = "class Meter:\n    def scale(self, value):\n        return value * 2\n";
+        let proof = evidence(
+            LangId::Python,
+            old,
+            &old.replace("value", "amount"),
+            "Meter.scale",
+            "function",
+        );
+        assert_eq!(
+            proof.changed_parts,
+            [ChangedPart::Params, ChangedPart::Body]
+        );
+        assert_eq!(proof.annotation_only, Some(false));
+        assert_eq!(proof.call_shape_unchanged, Some(false));
+        // decorator 付きのメソッドは呼び出しの形を断定しない。
+        let old = "class Meter:\n    @staticmethod\n    def scale(value: str) -> str:\n        return value * 2\n";
+        let proof = evidence(
+            LangId::Python,
+            old,
+            &old.replace("value: str", "value: int"),
+            "Meter.scale",
+            "function",
+        );
+        assert_eq!(proof.changed_parts, [ChangedPart::ParamAnnotation]);
+        assert_eq!(proof.call_shape_unchanged, None);
+        // ほかの入れ子のメソッドは、従来どおり比べない。
+        for nested in [
+            "class Outer:\n    class Meter:\n        def scale(self, value: str) -> str:\n            return value\n",
+            "def build():\n    class Meter:\n        def scale(self, value: str) -> str:\n            return value\n    return Meter\n",
+            "if flag:\n    class Meter:\n        def scale(self, value: str) -> str:\n            return value\n",
+        ] {
+            let proof = evidence(
+                LangId::Python,
+                nested,
+                &nested.replace("value: str", "value: int"),
+                "Meter.scale",
+                "function",
+            );
+            assert_eq!(
+                proof.unknown_reason,
+                Some(ChangeUnknownReason::UnsupportedSyntax),
+                "{nested}"
+            );
+        }
+    }
+
+    /// Python のメソッドは所有するクラスごとに対応付ける。別のクラスに同じ名前のメソッドが
+    /// あっても曖昧にせず、別のクラスへ移したメソッドを移す前のメソッドと比べない (Issue #730)。
+    #[test]
+    fn evidence_python_methods_pair_with_their_owner() {
+        let method = "    def scale(self, value: str) -> str:\n        return value\n";
+        let old = format!(
+            "class Meter:\n{method}\n\nclass Gauge:\n{method}\n\ndef scale(value):\n    return value\n"
+        );
+        let new = old.replacen("value: str", "value: int", 1);
+        let proof = evidence(LangId::Python, &old, &new, "Meter.scale", "function");
+        assert_eq!(proof.changed_parts, [ChangedPart::ParamAnnotation]);
+        assert_eq!(proof.annotation_only, Some(true));
+        let proof = evidence(LangId::Python, &old, &new, "Gauge.scale", "function");
+        assert_eq!(proof.analysis, ChangeAnalysis::Known);
+        assert!(proof.changed_parts.is_empty());
+        // ファイル直下の同じ名前の関数は、メソッドと対応付けない。
+        let proof = evidence(LangId::Python, &old, &new, "scale", "function");
+        assert_eq!(proof.analysis, ChangeAnalysis::Known);
+        assert!(proof.changed_parts.is_empty());
+        // `Meter.scale` を `Gauge` へ移して注釈も変えても、注釈だけの変更とはみなさない。
+        let old = format!("class Meter:\n{method}\n\nclass Gauge:\n    pass\n");
+        let new = format!(
+            "class Meter:\n    pass\n\n\nclass Gauge:\n{}",
+            method.replace("value: str", "value: int")
+        );
+        let proof = evidence(LangId::Python, &old, &new, "Gauge.scale", "function");
+        assert_eq!(
+            proof.unknown_reason,
+            Some(ChangeUnknownReason::DeclarationPairingUnavailable)
+        );
+        assert_eq!(proof.annotation_only, None);
+    }
+
+    /// Python の文字列の中身と、字下げが作るブロックの入れ子・文の区切りも比べる (Issue #730)。
+    #[test]
+    fn evidence_python_compares_string_contents_and_block_structure() {
+        for (name, old, new, expected) in [
+            (
+                "scale",
+                "def scale(x: str = \"a\\n\"):\n    return x\n",
+                "def scale(x: bytes = \"b\\n\"):\n    return x\n",
+                [ChangedPart::ParamAnnotation, ChangedPart::DefaultValue],
+            ),
+            (
+                "Meter.scale",
+                "class Meter:\n    def scale(self, x: str = \"a\\n\"):\n        return x\n",
+                "class Meter:\n    def scale(self, x: bytes = \"b\\n\"):\n        return x\n",
+                [ChangedPart::ParamAnnotation, ChangedPart::DefaultValue],
+            ),
+            (
+                "run",
+                "def run(ready: bool):\n    if ready:\n        prepare()\n        go()\n",
+                "def run(ready: int):\n    if ready:\n        prepare()\n    go()\n",
+                [ChangedPart::ParamAnnotation, ChangedPart::Body],
+            ),
+            (
+                "Meter.run",
+                "class Meter:\n    def run(self, ready: bool):\n        if ready:\n            prepare()\n            go()\n",
+                "class Meter:\n    def run(self, ready: int):\n        if ready:\n            prepare()\n        go()\n",
+                [ChangedPart::ParamAnnotation, ChangedPart::Body],
+            ),
+            (
+                "run",
+                "def run(x: int):\n    a\n    (b)(c)\n",
+                "def run(x: str):\n    a(b)\n    (c)\n",
+                [ChangedPart::ParamAnnotation, ChangedPart::Body],
+            ),
+        ] {
+            let proof = evidence(LangId::Python, old, new, name, "function");
+            assert_eq!(proof.changed_parts, expected, "{new}");
+            assert_eq!(proof.annotation_only, Some(false), "{new}");
+        }
+        // 字下げの幅とコメントだけの変更は、構文の差にしない。
+        let proof = evidence(
+            LangId::Python,
+            "def run(ready: bool):\n    if ready:\n        go()\n",
+            "def run(ready: int):\n  if ready:\n      # note\n      go()\n",
+            "run",
             "function",
         );
         assert_eq!(proof.changed_parts, [ChangedPart::ParamAnnotation]);

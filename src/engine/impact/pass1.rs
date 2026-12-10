@@ -1029,9 +1029,14 @@ fn analyze_changed_file(
                 }),
         );
     }
-    for symbol in &mut affected {
+    for (symbol, original) in affected.iter_mut().zip(&originals) {
         if symbol.change_type == "modified" {
-            symbol.change_evidence = Some(syntax_evidence.get(&symbol.name, &symbol.kind, lang_id));
+            // Python のメソッドの証拠は、所有するクラスの名前を付けたキーで引く。
+            let name = match (lang_id, &original.container) {
+                (LangId::Python, Some(owner)) => format!("{owner}.{}", original.name),
+                _ => symbol.name.clone(),
+            };
+            symbol.change_evidence = Some(syntax_evidence.get(&name, &symbol.kind, lang_id));
         }
     }
     Some(AnalyzedChangedFile {

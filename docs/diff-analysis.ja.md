@@ -31,7 +31,7 @@ TypeScript の review では、変更した型を引数や戻り値の注釈が�
 
 旧側か新側に同名・同種の宣言が複数あれば `declaration_pairing_ambiguous` とする。TypeScript の interface や型別名など、構文比較の対象外の種類には、同名・同種の候補が複数なければ `unsupported_declaration_kind` を返す。対応する宣言を見つけられない比較対象の種類は `declaration_pairing_unavailable`、旧新で一意に対応しても構文を比較できなければ `unsupported_syntax` を返す。
 
-初期の証明範囲は、既存のシンボル抽出器で取得できる Python・JavaScript・TypeScript/TSX・Rust の、一意なファイル直下の関数と単一束縛の変数・定数。入れ子の owner、未対応の構文・言語、同名の複数宣言、ソース取得失敗、parse error のあるファイルは unknown のまま残す。追加 AST 比較は旧新ソースそれぞれ 1 MiB を上限とし、超えた場合は `unknown_reason: "resource_limit"` と明示して既存の解析を保つ。宣言外のコードや import 先の型の意味は比較しない。本体だけ・初期化式だけの変更は API 変更がなくても証拠を持つ。通常 JSON と TOON に同じフィールドを残す。`review --hook` は情報提供を含む API 変更の各要素に同じ証拠を付け、impact の起点はトップレベルの `change_evidence: [{f,n,k,change_evidence}]` に残す。呼び出し側がゼロでも落とさず、この配列のために停止カテゴリを増やすことはない。
+初期の証明範囲は、既存のシンボル抽出器で取得できる Python・JavaScript・TypeScript/TSX・Rust の、一意なファイル直下の関数と単一束縛の変数・定数。Python では、ファイル直下のクラスの本体に直接書いたメソッドも比べる。クラスとメソッドに decorator が付いていてもよい。このメソッドは所有するクラスごと (`クラス名.メソッド名`) にだけ対応付け、別のクラスの同じ名前のメソッドやファイル直下の同じ名前の関数とは対応付けない。Python では文字列の中身と、字下げが作るブロックの入れ子・文の区切りも比べる。字下げの幅とコメントは比べない。それ以外の入れ子の owner (別のクラス・関数・条件の中のクラスなど)、未対応の構文・言語、同名の複数宣言、ソース取得失敗、parse error のあるファイルは unknown のまま残す。追加 AST 比較は旧新ソースそれぞれ 1 MiB を上限とし、超えた場合は `unknown_reason: "resource_limit"` と明示して既存の解析を保つ。宣言外のコードや import 先の型の意味は比較しない。本体だけ・初期化式だけの変更は API 変更がなくても証拠を持つ。通常 JSON と TOON に同じフィールドを残す。`review --hook` は情報提供を含む API 変更の各要素に同じ証拠を付け、impact の起点はトップレベルの `change_evidence: [{f,n,k,change_evidence}]` に残す。呼び出し側がゼロでも落とさず、この配列のために停止カテゴリを増やすことはない。
 
 JavaScript・TypeScript・TSX の同一パスの編集では、削除行を含む hunk でも、新側で一意で旧側に名前の無い宣言を `added` と判定する。複数ファイルの差分では、削除されたファイルを含む、ほかの対象ソースの旧側も調べる。同名・同種の宣言がある、差分区間が不完全、旧ソースの読取や構文解析ができない、のいずれかなら保守的な判定を保つ。ソースごとの上限は上記と同じ 1 MiB。staged 解析は index と差分から旧側を復元する。
 
