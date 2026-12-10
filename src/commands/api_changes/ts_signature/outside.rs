@@ -17,8 +17,9 @@ use std::path::{Path, PathBuf};
 use tree_sitter::Node;
 
 use super::repository_audit::{
-    ModuleResolution, OutsideSource, PackageBoundary, audit_source, is_declaration_file,
-    normalize_lexically, reference_attribute, reference_attributes, resolve_module,
+    ModuleResolution, OutsideSource, PackageBoundary, audit_source, has_module_marker,
+    in_unscanned_directory, is_declaration_file, normalize_lexically, reference_attribute,
+    reference_attributes, resolve_module,
 };
 use super::source_scan::{Budget, Needle, Needles, Scan, scan_file};
 use crate::commands::dead_code_default_liveness::static_specifier;
@@ -365,7 +366,11 @@ impl Specifiers<'_> {
             } else {
                 PathBuf::from(text)
             };
-            return !normalize_lexically(&path).is_some_and(|path| path.starts_with(self.root));
+            // 走査しない node_modules・.git の中も、監査できない外として数える。
+            return !normalize_lexically(&path).is_some_and(|path| {
+                path.strip_prefix(self.root)
+                    .is_ok_and(|inner| !in_unscanned_directory(inner))
+            });
         }
         (self.bare)(text)
     }
@@ -412,21 +417,6 @@ fn quoted_prefix(rest: &str) -> Option<Option<&str>> {
         .filter(|character| matches!(character, '"' | '\'' | '`'))?;
     let body = &rest[1..];
     Some(body.find(quote).map(|end| &body[..end]))
-}
-
-/// `.mts`・`.cts` か、トップレベルに import / export 文がある (module である)。
-fn is_module(relative: &str, root: Node<'_>) -> bool {
-    let module_extension = Path::new(relative)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("mts") || extension.eq_ignore_ascii_case("cts")
-        });
-    let mut cursor = root.walk();
-    module_extension
-        || root
-            .named_children(&mut cursor)
-            .any(|statement| matches!(statement.kind(), "import_statement" | "export_statement"))
 }
 
 /// 宣言のファイルを指す指定子に現れる名前。拡張子より前のファイル名で、`index` ならディレクトリの
@@ -518,7 +508,7 @@ impl OutsideScan {
                     } else {
                         if ts {
                             dependencies = collect_dependencies(tree_root, text.as_ref());
-                            global_capable = !is_module(&source.relative, tree_root)
+                            global_capable = !has_module_marker(tree_root)
                                 || memchr::memmem::find(text.as_ref(), b"global").is_some();
                         }
                         if let (Some(standard), Some(packages)) = (jsx_standard, packages) {

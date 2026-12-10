@@ -5,7 +5,7 @@ use super::super::removed_params::{
     dynamic_execution_entry, escaped_identifier, imports_only_unrelated_names,
     object_properties_match, unique_function_declaration,
 };
-use super::super::repository_audit::PackageBoundary;
+use super::super::repository_audit::{PackageBoundary, is_declaration_file};
 use super::*;
 use crate::commands::api_changes::ts_const_arg::collect_bindings_named;
 use crate::commands::api_changes::ts_required_members::{
@@ -119,7 +119,31 @@ fn prove_repository_uses(
     if delta.added_members.is_some() && evidence.declares_global("Object") {
         return None;
     }
-    let consumers = prove_uses(refs, &inventory, evidence.relaxation(), site, delta)?;
+    let (consumers, array_annotations) =
+        prove_uses(refs, &inventory, evidence.relaxation(), site, delta)?;
+    // 配列の型の大域の宣言は、配列リテラルの要素と型注釈の要素の型の照合を変え得る。読み込まれる
+    // 型定義と、プログラムに入るファイルの全体を確かめる手段がまだ無いので、解析するディレクトリ
+    // だけで閉じた TypeScript のプロジェクトに限る: 依存とコンパイラ同梱でない lib が無く、
+    // package.json が入口 (`types`・`exports` など) で相対の解決先を変えず、`node_modules` と
+    // 祖先の設定が無く、ソースが TS 系だけで外を指す指定を持たない (JS が無ければ、JSDoc の
+    // `typeof import("…")` も型検査されない)。
+    if array_annotations
+        && (["Array", "ReadonlyArray"]
+            .iter()
+            .any(|name| evidence.declares_global(name))
+            || !evidence.closed_typescript_sources()
+            || !evidence.relaxation().is_some_and(|packages| {
+                packages.bundled_utility_types && packages.consumers_are_local()
+            }))
+    {
+        return None;
+    }
+    if array_annotations
+        && !(cache.installed_packages_absent(site.dir)
+            && cache.project_configs_absent_above(site.dir))
+    {
+        return None;
+    }
     let names = |role| {
         consumers
             .iter()
@@ -367,13 +391,14 @@ fn check_module_call(
         .then_some(())
 }
 
+/// 全ての参照を証明できたら、値を受ける箇所と、配列の型注釈の要素として使ったかを返す。
 fn prove_uses(
     refs: &[crate::models::reference::SymbolReference],
     inventory: &InventoryView<'_>,
     packages: Option<&PackageBoundary>,
     site: &CompatibleModSite<'_>,
     delta: &Delta,
-) -> Option<Vec<Consumer>> {
+) -> Option<(Vec<Consumer>, bool)> {
     let paths = inventory
         .parsed()
         .map(|(path, _, _, _)| (path.to_owned(), Vec::new()))
@@ -381,6 +406,7 @@ fn prove_uses(
     let mut positions = HashSet::new();
     let mut uses = 0;
     let mut consumers = Vec::new();
+    let mut array_annotations = false;
     for (path, source, root, lang) in inventory.parsed() {
         uses += prove_file(
             path,
@@ -393,6 +419,7 @@ fn prove_uses(
             delta,
             &mut positions,
             &mut consumers,
+            &mut array_annotations,
         )?;
     }
     if (uses == 0 && delta.added_members.is_none())
@@ -408,7 +435,7 @@ fn prove_uses(
     }
     consumers.sort();
     consumers.dedup();
-    Some(consumers)
+    Some((consumers, array_annotations))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,6 +450,7 @@ fn prove_file(
     delta: &Delta,
     positions: &mut HashSet<(String, usize, usize)>,
     consumers: &mut Vec<Consumer>,
+    array_annotations: &mut bool,
 ) -> Option<usize> {
     let nodes = checked_nodes(root)?;
     let declaration = if path == site.new_path {
@@ -567,6 +595,7 @@ fn prove_file(
         return None;
     }
     let mut uses = 0;
+    let mut array_rebound = [None, None];
     for &node in &nodes {
         if !matches!(
             node.kind(),
@@ -598,9 +627,12 @@ fn prove_file(
         {
             continue;
         }
+        // 宣言ファイルの値・関数の本体は `skipLibCheck` で型検査されず、`export as namespace` の
+        // 大域から名前を書かずに読まれ得るので、値を作る箇所にも読む箇所にも数えない。
         if !TS_ONLY_LANGS.contains(&lang)
             || (path != site.new_path && imported.is_empty())
             || node.kind() != "type_identifier"
+            || is_declaration_file(&path.to_ascii_lowercase())
         {
             return None;
         }
@@ -622,6 +654,16 @@ fn prove_file(
         }
         if arity < delta.required || arity > delta.old_arity {
             return None;
+        }
+        // 配列の型注釈の要素の型なら、配列の型の全体を注釈の中身として扱う。
+        let array = delta
+            .added_members
+            .is_some()
+            .then(|| array_type_around(ty, root, source, &mut array_rebound))
+            .flatten();
+        if let Some(array) = array {
+            ty = array;
+            *array_annotations = true;
         }
         let parent = ty.parent()?;
         let nullable = parent.kind() == "union_type";
@@ -646,7 +688,9 @@ fn prove_file(
             return None;
         }
         let owner = annotation.parent()?;
-        if nullable && owner.kind() != "function_declaration" {
+        if (nullable && owner.kind() != "function_declaration")
+            || (array.is_some() && owner.kind() != "variable_declarator")
+        {
             return None;
         }
         let mut role = ValueRole::Binding;
@@ -666,12 +710,13 @@ fn prove_file(
                     {
                         return None;
                     }
-                    prove_nullable_returns(body, source, added, delta.literal_producers_only)?;
+                    prove_nullable_returns(body, source, added, delta)?;
                 } else {
                     if !compatible_object(
                         single_return(owner)?,
                         source,
                         added,
+                        &delta.retained,
                         delta.literal_producers_only,
                     ) {
                         return None;
@@ -693,15 +738,29 @@ fn prove_file(
                 let added = delta.added_members.as_ref()?;
                 let binding = owner.child_by_field_name("name")?;
                 let declaration = owner.parent()?;
+                let value = owner.child_by_field_name("value")?;
+                // 配列の型注釈では、配列リテラルの要素をそれぞれ値を作る object リテラルとして確かめる。
+                // spread や変数の要素は、足したキーを別の型で持ち得るので証明しない。
+                let objects = if array.is_some() {
+                    if value.kind() != "array" || array_has_holes(value) {
+                        return None;
+                    }
+                    children(value)
+                } else {
+                    vec![value]
+                };
                 if binding.kind() != "identifier"
                     || declaration.kind() != "lexical_declaration"
                     || declaration.child_by_field_name("kind")?.kind() != "const"
-                    || !compatible_object(
-                        owner.child_by_field_name("value")?,
-                        source,
-                        added,
-                        delta.literal_producers_only,
-                    )
+                    || !objects.iter().all(|object| {
+                        compatible_object(
+                            *object,
+                            source,
+                            added,
+                            &delta.retained,
+                            delta.literal_producers_only,
+                        )
+                    })
                 {
                     return None;
                 }
@@ -836,15 +895,93 @@ fn prove_consumer(
     })
 }
 
+/// `element` が配列の型注釈 (`T[]`・`readonly T[]`・`Array<T>`・`ReadonlyArray<T>`) の要素の型なら、
+/// 配列の型の全体を返す。`Array` / `ReadonlyArray` をファイルの中で束縛し直していれば None。
+/// `rebound` は、ファイルごとに `Array`・`ReadonlyArray` の順に束縛し直しの有無を覚える。
+fn array_type_around<'tree>(
+    element: Node<'tree>,
+    root: Node<'tree>,
+    source: &[u8],
+    rebound: &mut [Option<bool>; 2],
+) -> Option<Node<'tree>> {
+    let parent = element.parent()?;
+    match parent.kind() {
+        "array_type" => {
+            let outer = parent.parent()?;
+            Some(if outer.kind() == "readonly_type" {
+                outer
+            } else {
+                parent
+            })
+        }
+        "type_arguments" if children(parent).as_slice() == [element] => {
+            let generic = parent.parent()?;
+            let name = generic.child_by_field_name("name")?;
+            if generic.kind() != "generic_type" || name.kind() != "type_identifier" {
+                return None;
+            }
+            let name = text(name, source)?;
+            let slot = match name {
+                "Array" => 0,
+                "ReadonlyArray" => 1,
+                _ => return None,
+            };
+            // `name` field を持つ型の参照 (`Array<T>`・`globalThis.Array`) は束縛ではない。
+            let bound = *rebound[slot].get_or_insert_with(|| {
+                collect_bindings_named(root, source, name)
+                    .iter()
+                    .any(|binding| {
+                        !matches!(binding.kind(), "generic_type" | "nested_type_identifier")
+                    })
+            });
+            (!bound).then_some(generic)
+        }
+        _ => None,
+    }
+}
+
+/// 配列リテラルに要素の省略 (`[a, , b]`) があるか。末尾のカンマ 1 つは省略ではない。
+fn array_has_holes(array: Node<'_>) -> bool {
+    let mut after_separator = true;
+    let mut cursor = array.walk();
+    for child in array
+        .children(&mut cursor)
+        .filter(|child| !child.is_extra())
+    {
+        match child.kind() {
+            "[" | "]" => {}
+            "," if after_separator => return true,
+            "," => after_separator = true,
+            _ => after_separator = false,
+        }
+    }
+    false
+}
+
+/// object リテラルの値の中の `this`。関数式の `this` は文脈から変更後の型を受け、足したキーを
+/// `keyof typeof this` などで観測できる。
+fn value_uses_this(entry: Node<'_>) -> bool {
+    entry.child_by_field_name("value").is_some_and(|value| {
+        any_node(value, Children::Named, |node| {
+            matches!(node.kind(), "this" | "this_type")
+        })
+    })
+}
+
 // プロパティの初期化式は交差型から文脈型を受ける。単純なリテラルだけが独立する。
 fn compatible_object(
     node: Node<'_>,
     source: &[u8],
     added: &HashSet<String>,
+    retained: &HashSet<String>,
     literals_only: bool,
 ) -> bool {
     if !literals_only {
-        return super::super::removed_params::object_omits(node, source, added);
+        // 新しいリテラルは旧型が宣言したキーだけを持てる。メンバーの無い型に最初の任意項目を
+        // 足すと余剰プロパティの検査が始まるので、旧型に無いキーは証明しない。
+        return object_properties_match(node, source, |key, entry| {
+            retained.contains(key) && !added.contains(key) && !value_uses_this(entry)
+        });
     }
     object_properties_match(node, source, |key, entry| {
         !added.contains(key)
@@ -873,7 +1010,7 @@ fn prove_nullable_returns(
     body: Node<'_>,
     source: &[u8],
     added: &HashSet<String>,
-    literals_only: bool,
+    delta: &Delta,
 ) -> Option<()> {
     let mut pending = complete_return_values(body)?;
     while let Some(value) = pending.pop() {
@@ -884,7 +1021,13 @@ fn prove_nullable_returns(
                 value.child_by_field_name("consequence")?,
                 value.child_by_field_name("alternative")?,
             ]),
-            _ if compatible_object(value, source, added, literals_only) => {}
+            _ if compatible_object(
+                value,
+                source,
+                added,
+                &delta.retained,
+                delta.literal_producers_only,
+            ) => {}
             _ => return None,
         }
     }
@@ -1046,6 +1189,9 @@ mod tests {
                 "this_type",
                 "member_expression",
                 "array_type",
+                "readonly_type",
+                "array",
+                "this",
                 "lexical_declaration",
                 "variable_declarator",
                 "export_statement",

@@ -122,6 +122,8 @@ pub(super) struct RemovalEvidence {
     /// 在庫に加えるために読んで解析した外のファイルと、その構文木のノード数 (パスごとに、
     /// 検出の全体で共有する)。None は読めなかった・上限を超えた。
     parsed: RefCell<HashMap<String, Option<ParsedOutside>>>,
+    /// [`Self::closed_typescript_sources`] の値。
+    closed_typescript: bool,
 }
 
 impl RemovalEvidence {
@@ -155,6 +157,13 @@ impl RemovalEvidence {
             .cloned()
             .collect();
         let mut files = RepositoryFiles::walk(dir, &in_base)?;
+        let closed_typescript = files.outside.is_empty()
+            && files.manifests_only_at_root()
+            && !path_collisions(base.files.keys().map(String::as_str))
+            && base.parsed().all(|(_, source, root, lang)| {
+                matches!(lang, LangId::Typescript | LangId::Tsx)
+                    && !reaches_beyond_sources(root, source)
+            });
         let settings = Settings::load(&files);
         let budget = Budget::new(limits);
         let outside = OutsideScan::scan(
@@ -179,6 +188,7 @@ impl RemovalEvidence {
             repository,
             budget,
             parsed: RefCell::new(HashMap::new()),
+            closed_typescript,
         })
     }
 
@@ -226,6 +236,14 @@ impl RemovalEvidence {
         &self,
     ) -> impl Iterator<Item = &super::repository_audit::OutsideSource> {
         self.outside.iter().flat_map(OutsideScan::sources)
+    }
+
+    /// 解析するディレクトリのソースだけで閉じた TypeScript のプロジェクトか: 在庫の外のソース
+    /// (ignore・隠しファイル) が無く、在庫のどのファイルも TS 系 (JS が無いので、どの設定でも
+    /// JSDoc は型検査されない) で、triple-slash の指示と相対でないモジュールの指定子を持たない
+    /// (reference・classic の解決・`paths`・パッケージで、外のファイルがプログラムに入らない)。
+    pub(super) fn closed_typescript_sources(&self) -> bool {
+        self.closed_typescript
     }
 
     /// registry の依存からの named import を受け入れる緩和の材料。監査が成り立つときだけ使う。
@@ -394,6 +412,8 @@ pub(crate) struct OptionalRemovalCache {
     // index snapshot の外にインストールされた宣言も、元の checkout で確認する。
     checkout: Option<String>,
     installed_types_absent: Option<bool>,
+    installed_packages_absent: Option<bool>,
+    project_configs_absent_above: Option<bool>,
     evidence: Option<Option<RemovalEvidence>>,
     /// 対象の名前と宣言のファイルごとの、基本の集合の外から加えるファイル。None は証明しない。
     outside_uses: HashMap<(String, String), Option<OutsideUses>>,
@@ -406,6 +426,31 @@ impl OptionalRemovalCache {
                 .chain(self.checkout.as_deref())
                 .all(|root| {
                     super::repository_audit::installed_types_absent(Path::new(root)) == Some(true)
+                })
+        })
+    }
+
+    /// 解析するディレクトリと元の checkout の配下・祖先に `node_modules` が無いか。
+    pub(super) fn installed_packages_absent(&mut self, dir: &str) -> bool {
+        *self.installed_packages_absent.get_or_insert_with(|| {
+            std::iter::once(dir)
+                .chain(self.checkout.as_deref())
+                .all(|root| {
+                    super::repository_audit::installed_packages_absent(Path::new(root))
+                        == Some(true)
+                })
+        })
+    }
+
+    /// 解析するディレクトリと元の checkout の祖先に、TypeScript の設定が無いか。index の写しを
+    /// 読むときも、元の checkout の祖先の設定はプログラムに効く。
+    pub(super) fn project_configs_absent_above(&mut self, dir: &str) -> bool {
+        *self.project_configs_absent_above.get_or_insert_with(|| {
+            std::iter::once(dir)
+                .chain(self.checkout.as_deref())
+                .all(|root| {
+                    super::repository_audit::project_configs_absent_above(Path::new(root))
+                        == Some(true)
                 })
         })
     }
@@ -1247,6 +1292,78 @@ pub(super) fn dynamic_execution_entry(node: Node<'_>, source: &[u8]) -> bool {
                     Some("globalThis" | "window" | "self" | "global")
                 )
         })
+}
+
+/// 在庫のパスに、大文字小文字を区別しないファイルシステムやディレクトリの解決で同じ指定子に当たり
+/// 得る組があるか: 小文字にして同じパス、TS の拡張子を外して同じパス (`reader.ts` と `reader.d.ts`)、
+/// ファイルとディレクトリ (`Reader.ts` と `reader/index.ts`)。
+fn path_collisions<'a>(paths: impl Iterator<Item = &'a str>) -> bool {
+    let mut files = HashSet::new();
+    let mut stems = HashSet::new();
+    let mut directories = HashSet::new();
+    for path in paths {
+        let lower = path.to_lowercase();
+        for (index, _) in lower.match_indices('/') {
+            directories.insert(lower[..index].to_owned());
+        }
+        let stem = [".d.mts", ".d.cts", ".d.ts", ".mts", ".cts", ".tsx", ".ts"]
+            .iter()
+            .find_map(|extension| lower.strip_suffix(extension))
+            .unwrap_or(&lower)
+            .to_owned();
+        if !stems.insert(stem) || !files.insert(lower) {
+            return true;
+        }
+    }
+    stems.iter().any(|stem| directories.contains(stem))
+}
+
+/// 構文木が、解析するディレクトリのソースの外のファイルをプログラムに入れ得る指定を持つか:
+/// TypeScript が読む triple-slash の指示 (`/// <reference …>`・`/// <amd-…>`) と、相対でない
+/// モジュールの指定子 (import / export の `from`・`import()`・`require()`。classic の解決は祖先の
+/// ディレクトリのファイルにも当たる)。読み切れない構文木も数える。
+fn reaches_beyond_sources(root: Node<'_>, source: &[u8]) -> bool {
+    let Some(nodes) = checked_nodes(root) else {
+        return true;
+    };
+    // TS の拡張子を書いた指定子 (`./reader.d.d.ts` など) は、TypeScript が拡張子を外して解決し得る
+    // ので、在庫の解決と食い違い得る。
+    let relative = |node: Node<'_>| {
+        static_specifier(node, source).is_some_and(|specifier| {
+            let lower = specifier.to_ascii_lowercase();
+            (specifier.starts_with("./")
+                || specifier.starts_with("../")
+                || matches!(specifier, "." | ".."))
+                && ![".ts", ".tsx", ".mts", ".cts"]
+                    .iter()
+                    .any(|extension| lower.ends_with(extension))
+        })
+    };
+    nodes.into_iter().any(|node| match node.kind() {
+        "comment" => node.utf8_text(source).ok().is_none_or(|text| {
+            let text = text.to_ascii_lowercase();
+            text.starts_with("///") && (text.contains("<reference") || text.contains("<amd-"))
+        }),
+        "import_statement" | "export_statement" => node
+            .child_by_field_name("source")
+            .is_some_and(|specifier| !relative(specifier)),
+        "call_expression" => node
+            .child_by_field_name("function")
+            .is_some_and(|function| {
+                (function.kind() == "import" || function.utf8_text(source).ok() == Some("require"))
+                    && node
+                        .child_by_field_name("arguments")
+                        .and_then(|arguments| {
+                            let mut cursor = arguments.walk();
+                            arguments
+                                .named_children(&mut cursor)
+                                .find(|argument| !argument.is_extra())
+                        })
+                        .is_none_or(|argument| !relative(argument))
+            }),
+        "import_require_clause" => true,
+        _ => false,
+    })
 }
 
 pub(super) fn escaped_identifier(node: Node<'_>, source: &[u8]) -> bool {

@@ -454,6 +454,62 @@ fn optional_type_members_verify_key_observers_and_module_augmentations() {
     }
 }
 
+/// 配列の型注釈の要素を object リテラルで作る箇所は、単独の `const one: T = {...}` と同じく
+/// 値を作る箇所として数える (Issue #728)。
+#[test]
+fn optional_type_members_accept_array_annotation_literals() {
+    let before = "export interface Entry {\n\treadonly name: string;\n}\n";
+    let after =
+        "export interface Entry {\n\treadonly name: string;\n\treadonly label?: string;\n}\n";
+    for (annotation, value, compatible) in [
+        ("readonly Entry[]", "[{ name: \"a\" }]", true),
+        ("Entry[]", "[{ name: \"a\" }]", true),
+        ("ReadonlyArray<Entry>", "[{ name: \"a\" }]", true),
+        ("readonly Entry[]", "[{ name: \"a\" }, ...EXTRA]", false),
+    ] {
+        let repo = TestRepo::new();
+        repo.init_git();
+        repo.create_dir_all("lib");
+        repo.write("lib/entry.ts", before);
+        repo.write(
+            "lib/list.ts",
+            format!(
+                "import type {{ Entry }} from \"./entry\";\n\nconst EXTRA = [{{ name: \"b\", label: 1 }}];\nexport const ENTRIES: {annotation} = {value};\n"
+            ),
+        );
+        repo.commit_all("base");
+        repo.write("lib/entry.ts", after);
+        repo.stage_all();
+        for staged in [false, true] {
+            let mut cmd = cargo_bin();
+            cmd.args(["review", "--dir"])
+                .arg(repo.root())
+                .args(["--git", "--hook"]);
+            if staged {
+                repo.write("lib/entry.ts", before);
+                cmd.arg("--staged");
+            }
+            let output = cmd.output().unwrap();
+            let hook: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(if compatible { 0 } else { 1 }),
+                "{annotation} = {value} staged={staged}: {hook}"
+            );
+            let bucket = if compatible { "mod_compat" } else { "mod" };
+            assert!(
+                hook["api"][bucket]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| {
+                        item["n"] == "Entry"
+                            && (!compatible || item["reason"] == "optional_type_members")
+                    })),
+                "{annotation} = {value} staged={staged}: {hook}"
+            );
+        }
+    }
+}
+
 #[test]
 fn property_removal_preserves_unchanged_callable_members() {
     for extension in ["ts", "tsx"] {
