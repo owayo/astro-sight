@@ -378,3 +378,103 @@ fn python_method_closure_staged_opaque_paths_preserve_other_static_proofs() {
         assert_closed(&repo, &format!("_Trail.{method}"), true);
     }
 }
+
+/// Issue #729 の `stages.py`。`Joiner.step` の引数を関数に変え、同じファイルの呼び出しも直す。
+const STAGES: &str = "class Loader:\n    def step(self, source: str) -> str:\n        return source\n\n\nclass Joiner:\n    def step(self, first: str, second: str) -> str:\n        return first + second\n\n\ndef build() -> str:\n    joiner = Joiner()\n    return joiner.step(\"a\", \"b\")\n";
+
+fn stages_updated() -> String {
+    format!(
+        "from typing import Callable\n\n\n{}",
+        STAGES
+            .replace(
+                "def step(self, first: str, second: str) -> str:\n        return first + second",
+                "def step(\n        self, first: Callable[[], str], second: Callable[[], str]\n    ) -> str:\n        return first() + second()",
+            )
+            .replace(
+                "joiner.step(\"a\", \"b\")",
+                "joiner.step(lambda: \"a\", lambda: \"b\")",
+            )
+    )
+}
+
+/// `import stages` の `stages.Loader()` と、テスト関数の中で定義したクラスのインスタンスが同名の
+/// メソッドを呼んでも、`Joiner.step` の変更は同じ差分で閉じる (Issue #729)。
+#[test]
+fn python_method_closure_resolves_module_attribute_and_function_local_receivers() {
+    let (before, after) = (STAGES, stages_updated());
+    for (caller, closed) in [
+        (
+            "import stages\n\n\ndef test_load():\n    loader = stages.Loader()\n    assert loader.step(\"u\") == \"u\"\n",
+            true,
+        ),
+        (
+            "def test_build():\n    class FakeLoader:\n        def step(self, *args):\n            return args\n\n    assert FakeLoader().step(1) == (1,)\n",
+            true,
+        ),
+        (
+            "import stages\n\n\ndef test_join():\n    joiner = stages.Joiner()\n    assert joiner.step(\"a\", \"b\") == \"ab\"\n",
+            false,
+        ),
+    ] {
+        for staged in [false, true] {
+            let repo = TestRepo::new();
+            repo.write("stages.py", before);
+            repo.write("test_stages.py", caller);
+            repo.init_git();
+            repo.commit_all("initial");
+            repo.write("stages.py", &after);
+            if staged {
+                repo.stage_all();
+            }
+            if closed {
+                assert_closed(&repo, "Joiner.step", staged);
+                let (_, json) = hook(&repo, staged);
+                assert!(
+                    json["api"]["mod_closed"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item["n"] == "Joiner.step")),
+                    "{caller}/{staged}: {json}"
+                );
+            } else {
+                assert_blocked(&repo, "Joiner.step", staged);
+            }
+        }
+    }
+}
+
+/// staged の snapshot が書き出さなかった `helpers/__init__.py` の symlink は、実際の checkout では
+/// `helpers.py` より先にパッケージとして選ばれる。別のディレクトリ (`app/helpers/__init__.py`) の
+/// symlink も、スクリプトの実行や pytest の basedir で選ばれ得る。そのモジュールの属性のクラスも、
+/// from-import したクラスも決めない (Issue #729)。
+#[test]
+fn python_method_closure_module_attribute_keeps_omitted_packages_blocking() {
+    let attribute = "import helpers\n\n\ndef test_load():\n    assert helpers.Loader().step(\"a\", \"b\") == (\"a\", \"b\")\n";
+    let imported = "from helpers import Loader\n\n\ndef test_load():\n    assert Loader().step(\"a\", \"b\") == (\"a\", \"b\")\n";
+    for (caller, omitted) in [
+        (attribute, None),
+        (attribute, Some("helpers/__init__.py")),
+        (attribute, Some("app/helpers/__init__.py")),
+        (imported, None),
+        (imported, Some("helpers/__init__.py")),
+    ] {
+        let repo = TestRepo::new();
+        repo.write("stages.py", STAGES);
+        repo.write(
+            "helpers.py",
+            "class Loader:\n    def step(self, *args):\n        return args\n",
+        );
+        repo.write("test_stages.py", caller);
+        repo.init_git();
+        repo.commit_all("initial");
+        if let Some(path) = omitted {
+            commit_opaque_index_entry(&repo, path, "120000");
+        }
+        repo.write("stages.py", stages_updated());
+        repo.git(["add", "stages.py"]);
+        if omitted.is_some() {
+            assert_blocked(&repo, "Joiner.step", true);
+        } else {
+            assert_closed(&repo, "Joiner.step", true);
+        }
+    }
+}

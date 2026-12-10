@@ -83,19 +83,120 @@ pub(super) fn resolve_with_package_check(
     resolve_local(dir, module, false, package_check)
 }
 
+/// `resolve` に加え、staged の snapshot が書き出さなかった要素 (symlink・gitlink) が解決に使う名前を
+/// 隠し得ないことを確かめる。書き出さなかった `__init__.py` の symlink は、実際の checkout では
+/// パッケージを作り、同じ名前の `.py` より先に選ばれる。
+pub(super) fn resolve_in_view(dir: &str, module: &str) -> Option<String> {
+    let resolved = resolve(dir, module)?;
+    let view = crate::git_support::tree_view(Path::new(dir));
+    (!view_hides_module(&view, module)).then_some(resolved)
+}
+
+/// workspace の中で、root と `src` の直下以外の場所にあるモジュール (`x.py`・`x.pyc`・拡張
+/// モジュール)・パッケージ (`x/__init__.py`)・namespace package になり得るディレクトリ (`x/`)・
+/// symlink の名前。スクリプトの実行は自身のディレクトリを、pytest はテストの basedir を `sys.path` の
+/// 先頭に入れるので、そうした場所の同じ名前のモジュールは、root や `src` から解決したファイルより
+/// 先に選ばれ得る (root が `sys.path` に無ければ namespace package も選ばれる)。refs と同じ ignore・
+/// 隠しファイルの規則で走査し (`__pycache__` には入らない)、staged の snapshot が書き出さなかった
+/// symlink の名前と、それを初期化子に持つパッケージの名前も含める。走査できないか、大きすぎるか、
+/// 中身の分からない gitlink があれば `None`。
+pub(super) fn modules_outside_roots(dir: &str) -> Option<std::collections::HashSet<String>> {
+    const MAX_ENTRIES: usize = 200_000;
+    let root = Path::new(dir);
+    let mut names = std::collections::HashSet::new();
+    let mut count = 0usize;
+    for entry in ignore::WalkBuilder::new(root)
+        .filter_entry(|entry| entry.file_name() != "__pycache__")
+        .build()
+    {
+        let entry = entry.ok()?;
+        count += 1;
+        if count > MAX_ENTRIES {
+            return None;
+        }
+        let kind = entry.file_type()?;
+        if let Ok(relative) = entry.path().strip_prefix(root) {
+            record_module(relative, kind.is_dir(), kind.is_symlink(), &mut names);
+        }
+    }
+    let view = crate::git_support::tree_view(root);
+    for (path, kind) in view.omitted()? {
+        count += 1;
+        if count > MAX_ENTRIES || matches!(kind, crate::git_support::OmittedKind::Gitlink) {
+            return None;
+        }
+        record_module(path, false, true, &mut names);
+    }
+    Some(names)
+}
+
+/// `relative` がモジュール・パッケージの初期化子・ディレクトリ・symlink なら、`import` で選ばれ得る
+/// その名前を `names` に入れる。root と `src` の直下のモジュールとパッケージは `resolve` が調べる。
+/// symlink は先がディレクトリやパッケージかもしれないので、置き場によらず名前と親の名前を入れる。
+fn record_module(
+    relative: &Path,
+    directory: bool,
+    link: bool,
+    names: &mut std::collections::HashSet<String>,
+) {
+    let Some(name) = relative.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+    let stem = name.split('.').next().unwrap_or(name);
+    let at_root =
+        |directory: &Path| directory.as_os_str().is_empty() || directory == Path::new("src");
+    if link {
+        names.insert(stem.to_owned());
+        if let Some(package) = parent.file_name().and_then(|package| package.to_str()) {
+            names.insert(package.to_owned());
+        }
+        return;
+    }
+    if directory {
+        if !at_root(parent) {
+            names.insert(name.to_owned());
+        }
+        return;
+    }
+    let module = matches!(
+        Path::new(name)
+            .extension()
+            .and_then(|extension| extension.to_str()),
+        Some("py" | "pyc" | "so" | "pyd")
+    );
+    if !module {
+        return;
+    }
+    if stem == "__init__" {
+        if let Some(package) = parent.file_name().and_then(|package| package.to_str())
+            && !at_root(parent.parent().unwrap_or_else(|| Path::new("")))
+        {
+            names.insert(package.to_owned());
+        }
+    } else if !at_root(parent) {
+        names.insert(stem.to_owned());
+    }
+}
+
 /// 属性の出所を調べる場合は、初期化子のない一意な親ディレクトリにも実在する子を探す。
 pub(super) fn is_inert_package_submodule(dir: &str, module: &str) -> bool {
     if resolve_local(dir, module, true, inert_initializer).is_none() {
         return false;
     }
     let view = crate::git_support::tree_view(Path::new(dir));
+    !view_hides_module(&view, module)
+}
+
+/// 書き出さなかった要素が、`module` の解決に使う名前 (省略された初期化子や競合するモジュール) を
+/// 隠し得るか。記録を使えなければ隠し得るとする。
+fn view_hides_module(view: &crate::git_support::TreeView, module: &str) -> bool {
     let Some(omitted) = view.omitted() else {
-        return false;
+        return true;
     };
     if omitted.is_empty() {
-        return true;
+        return false;
     }
-    // 省略された初期化子や競合するモジュールを「存在しない」と判定しない。
     for mut prefix in [PathBuf::new(), PathBuf::from("src")] {
         for part in module.split('.') {
             prefix.push(part);
@@ -105,11 +206,11 @@ pub(super) fn is_inert_package_submodule(dir: &str, module: &str) -> bool {
                 || view.hides(&prefix.join("__init__.py"))
                 || view.hides(&prefix.join("__init__.so"))
             {
-                return false;
+                return true;
             }
         }
     }
-    true
+    false
 }
 
 fn resolve_local(
