@@ -37,6 +37,8 @@ runs:
     # イメージは Homebrew の rustup を PATH に置いていて、rustup-init がそれを既存の Rust と見て
     # "cannot install while Rust is installed" を出す (-y なので先へ進む)。home を分けているので共存してよく、
     # 誤解を招く error の行を出さないよう確認を飛ばす (このステップだけの環境変数なので鍵には入らない)
+    # Windows のイメージによっては mise の zip を展開する unzip が無いので、先に用意する (#737)
+    - uses: ./.github/actions/windows-unzip
     - uses: jdx/mise-action@v4
       env:
         RUSTUP_INIT_SKIP_PATH_CHECK: "yes"
