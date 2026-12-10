@@ -156,6 +156,36 @@ fn trailing_default_type_params_audits_ignored_sensitive_uses() {
     assert_blocking(&repo);
 }
 
+/// JS の JSDoc は、consumer の名前も型の名前も書かずに、モジュールの型から引数の型のキーを観測
+/// できる (Issue #732)。
+#[test]
+fn trailing_default_type_params_keep_jsdoc_module_observers_blocking() {
+    let config = r#"{ "compilerOptions": { "strict": true, "noEmit": true, "allowJs": true, "checkJs": true }, "include": ["*.ts", "*.js"] }"#;
+    let observer = "/** @typedef {typeof import('./reader')} M */\n/** @type {Record<keyof Parameters<M[keyof M]>[0], true>} */\nexport const keys = { valid: true, content: true };\n";
+    assert_blocking(&repo(
+        BEFORE,
+        AFTER,
+        READER,
+        &[("tsconfig.json", config), ("observer.js", observer)],
+    ));
+    // import を含まない JSDoc は証明を妨げない。
+    assert_compatible(
+        &repo(
+            BEFORE,
+            AFTER,
+            READER,
+            &[
+                ("tsconfig.json", config),
+                (
+                    "observer.js",
+                    "/** @type {number} */\nexport const n = 1;\n",
+                ),
+            ],
+        ),
+        &[],
+    );
+}
+
 #[test]
 fn trailing_default_type_params_keeps_structural_callers_blocking() {
     let calls = "class Secret { valid = true; private metadata = 1; } consume(new Secret());";

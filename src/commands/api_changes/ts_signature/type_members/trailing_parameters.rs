@@ -116,6 +116,12 @@ fn prove_repository_uses(
     {
         return None;
     }
+    // JS の JSDoc は、値を受けた束縛や値を読む関数の名前も型の名前も書かずに、モジュールの型から
+    // キーの集合を観測できる (`typeof import("./m")` と `M[keyof M]`、`Parameters<M[keyof M]>`)。
+    // どのモジュールを読むかは確かめずに、JSDoc に import があれば証明しない。
+    if evidence.jsdoc_imports() {
+        return None;
+    }
     if delta.added_members.is_some() && evidence.declares_global("Object") {
         return None;
     }
