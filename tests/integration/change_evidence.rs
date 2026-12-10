@@ -761,3 +761,72 @@ fn change_evidence_added_typescript_bindings_keep_signature_changes_blocking() {
         .unwrap();
     assert_eq!(impact.status.code(), Some(1), "{impact:?}");
 }
+
+/// Python のクラスのメソッドも、モジュール直下の関数と同じく型注釈だけの変更と引数名の変更を
+/// 区別する。別のクラスに同じ名前のメソッドがあっても、impact の証拠は所有するクラスで
+/// 対応付ける (Issue #730)。
+#[test]
+fn python_class_method_evidence_matches_module_functions() {
+    let annotated =
+        "class Meter:\n    def scale(self, value: str) -> str:\n        return value * 2\n";
+    let named = "class Meter:\n    def scale(self, value):\n        return value * 2\n";
+    let other = "\n\nclass Gauge:\n    def scale(self, value: str) -> str:\n        return value\n";
+    let annotation_only = json!({
+        "analysis": "known",
+        "changed_parts": ["param_annotation"],
+        "annotation_only": true,
+        "call_shape_unchanged": true
+    });
+    for (before, after, expected) in [
+        (
+            annotated.to_owned(),
+            annotated.replace("value: str", "value: int"),
+            annotation_only.clone(),
+        ),
+        (
+            annotated.replace("def scale", "async def scale"),
+            annotated
+                .replace("def scale", "async def scale")
+                .replace("value: str", "value: int"),
+            annotation_only.clone(),
+        ),
+        (
+            format!("{annotated}{other}"),
+            format!("{}{other}", annotated.replace("value: str", "value: int")),
+            annotation_only.clone(),
+        ),
+        (
+            named.to_owned(),
+            named.replace("value", "amount"),
+            json!({
+                "analysis": "known",
+                "changed_parts": ["params", "body"],
+                "annotation_only": false,
+                "call_shape_unchanged": false
+            }),
+        ),
+    ] {
+        let repo = TestRepo::new();
+        repo.init_git();
+        repo.write("units.py", &before);
+        repo.commit_all("base");
+        repo.write("units.py", &after);
+        let review = repo.run_json("review", &["--git"]);
+        let modified: Vec<_> = review["api_changes"]["modified"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|change| change["name"] == "Meter.scale")
+            .collect();
+        assert_eq!(modified.len(), 1, "{review}");
+        assert_eq!(
+            modified[0]["change_evidence"], expected,
+            "{after}: {review}"
+        );
+        assert_eq!(
+            impact_evidence(&review, "units.py", "scale"),
+            &expected,
+            "{after}: {review}"
+        );
+    }
+}
