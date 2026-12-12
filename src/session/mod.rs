@@ -92,6 +92,7 @@ fn read_line_limited<'a, R: BufRead>(
 ) -> io::Result<ReadLine<'a>> {
     scratch.clear();
     let mut total_bytes = 0usize;
+    let mut previous_chunk_ends_in_cr = false;
 
     loop {
         let chunk = reader.fill_buf()?;
@@ -105,6 +106,11 @@ fn read_line_limited<'a, R: BufRead>(
         if let Some(newline_pos) = chunk.iter().position(|&b| b == b'\n') {
             let line_chunk = &chunk[..newline_pos];
             total_bytes += line_chunk.len();
+            // LF が次のバッファの先頭に来た場合も、直前の CR は改行の一部として除く。
+            let has_cr = line_chunk
+                .last()
+                .map_or(previous_chunk_ends_in_cr, |&byte| byte == b'\r');
+            total_bytes -= usize::from(has_cr);
             if scratch.len() <= max_line_size {
                 let remaining = max_line_size
                     .saturating_add(1)
@@ -115,6 +121,7 @@ fn read_line_limited<'a, R: BufRead>(
             break;
         }
 
+        previous_chunk_ends_in_cr = chunk.last() == Some(&b'\r');
         total_bytes += chunk.len();
         if scratch.len() <= max_line_size {
             let remaining = max_line_size
@@ -366,6 +373,39 @@ mod tests {
         match line {
             ReadLine::Line(line) => assert_eq!(line, "{}"),
             _ => panic!("line should be parsed"),
+        }
+    }
+
+    #[test]
+    fn read_line_limited_counts_payload_bytes_with_lf_and_crlf() {
+        let data = b"1234\r\n1234\n12345\r\n12345\n12345678\r\n1234\rX\n1\r23\n1234\r";
+        for capacity in [1, 5, data.len()] {
+            let mut reader = io::BufReader::with_capacity(capacity, &data[..]);
+            let mut scratch = Vec::new();
+            for _ in 0..2 {
+                assert!(matches!(
+                    read_line_limited(&mut reader, 4, &mut scratch).unwrap(),
+                    ReadLine::Line("1234")
+                ));
+            }
+            for bytes in [5, 5, 8, 6] {
+                assert!(matches!(
+                    read_line_limited(&mut reader, 4, &mut scratch).unwrap(),
+                    ReadLine::Oversized(size) if size == bytes
+                ));
+            }
+            assert!(matches!(
+                read_line_limited(&mut reader, 4, &mut scratch).unwrap(),
+                ReadLine::Line("1\r23")
+            ));
+            assert!(matches!(
+                read_line_limited(&mut reader, 4, &mut scratch).unwrap(),
+                ReadLine::Oversized(5)
+            ));
+            assert!(matches!(
+                read_line_limited(&mut reader, 4, &mut scratch).unwrap(),
+                ReadLine::Eof
+            ));
         }
     }
 
