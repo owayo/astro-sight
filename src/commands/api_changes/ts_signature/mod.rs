@@ -64,6 +64,7 @@ pub(crate) use removed_props::{
 pub(crate) use removed_props::{
     RemovedParameterProps, call_omits_removed_props, removed_parameter_props,
 };
+pub(super) use repository_audit::repository_jsdoc_imports;
 pub(crate) use type_members::{
     classify_member_property_removal, classify_member_type_narrowing,
     classify_required_member_addition, detect_trailing_default_type_params_compatible_mod,

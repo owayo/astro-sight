@@ -398,6 +398,27 @@ pub(super) struct Settings {
     pub(super) allow_js: bool,
 }
 
+/// ignore・隠しファイルも含めた JS の JSDoc がモジュールの型を取り込み得るか。
+pub(in crate::commands::api_changes) fn repository_jsdoc_imports(dir: &str) -> Option<bool> {
+    use crate::git_support::{LinkTarget, OmittedKind, tree_view};
+
+    let files = RepositoryFiles::walk(dir, &HashSet::new())?;
+    if files.symlinked
+        || tree_view(&files.root)
+            .omitted()?
+            .iter()
+            .any(|(path, kind)| {
+                !matches!(kind, OmittedKind::Symlink(LinkTarget::RegularFile))
+                    || path
+                        .file_name()
+                        .is_none_or(|name| relevant_name(&name.to_string_lossy()))
+            })
+    {
+        return None;
+    }
+    super::outside::sources_have_jsdoc_imports(&files.outside)
+}
+
 impl Settings {
     /// 読めない・解釈できない設定や package.json、外や node_modules を取り込む設定、外の
     /// ワークスペースの定義があれば None。

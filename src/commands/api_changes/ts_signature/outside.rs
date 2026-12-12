@@ -447,6 +447,29 @@ pub(super) fn jsdoc_may_import(root: Node<'_>, source: &[u8]) -> bool {
         })
 }
 
+/// 基本の在庫を作らない証明でも、同じ印と構文木の判定で JS の JSDoc を確かめる。
+pub(super) fn sources_have_jsdoc_imports(sources: &[OutsideSource]) -> Option<bool> {
+    let budget = Budget::new(super::source_scan::ScanLimits::DEFAULT);
+    let needles = Needles::new(marker_needles().collect());
+    for source in sources
+        .iter()
+        .filter(|source| source.lang == Some(LangId::Javascript))
+    {
+        let scan = scan_file(&source.path, &needles, &budget)?;
+        if Marks::read(&scan, 0, &source.relative).jsdoc
+            && file_may_have_jsdoc_imports(&source.path, &budget)
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn file_may_have_jsdoc_imports(path: &Path, budget: &Budget) -> bool {
+    parse_outside(path, budget)
+        .is_none_or(|(text, tree)| jsdoc_may_import(tree.root_node(), text.as_ref()))
+}
+
 fn jsdoc_comment_imports(comment: &[u8]) -> bool {
     if !comment.starts_with(b"/**") || comment.starts_with(b"/**/") {
         return false;
@@ -601,10 +624,7 @@ impl OutsideScan {
                     }
                 } else if jsdoc {
                     // 読めない・解析の予算を超えるファイルも、import が無いとは決めない。
-                    jsdoc_imports =
-                        parse_outside(&source.path, budget).is_none_or(|(text, tree)| {
-                            jsdoc_may_import(tree.root_node(), text.as_ref())
-                        });
+                    jsdoc_imports = file_may_have_jsdoc_imports(&source.path, budget);
                 }
             }
             files.push(OutsideFile {
