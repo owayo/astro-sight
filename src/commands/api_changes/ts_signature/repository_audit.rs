@@ -91,6 +91,8 @@ pub(super) struct RepositoryFiles {
     /// 先を監査できない symlink (ディレクトリを指すもの、設定・package.json・ソースになり得るもの)
     /// があった。
     symlinked: bool,
+    /// 走査しなかったリンクがプロジェクト設定そのものか、その親ディレクトリになり得る。
+    hidden_configs: bool,
 }
 
 /// 在庫の基本の集合 (ignore と隠しファイルの除外に従う集合) から外れたソース。
@@ -166,11 +168,13 @@ fn relevant_name(name: &str) -> bool {
 /// symlink の先は走査しないので、監査できない。ディレクトリを指すものと、名前から在庫・監査の
 /// 対象になり得るもの (壊れたものを含む) なら true。
 fn symlink_hides_files(path: &Path, name: &str) -> bool {
+    relevant_name(name) || symlink_may_be_directory(path)
+}
+
+fn symlink_may_be_directory(path: &Path) -> bool {
     match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => true,
-        Ok(_) => relevant_name(name),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => relevant_name(name),
-        Err(_) => true,
+        Ok(metadata) => metadata.is_dir(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -282,6 +286,7 @@ impl RepositoryFiles {
             npmrcs: Vec::new(),
             outside: Vec::new(),
             symlinked: false,
+            hidden_configs: false,
         };
         for entry in builder.build() {
             let entry = match entry {
@@ -291,6 +296,7 @@ impl RepositoryFiles {
                         error.kind() == std::io::ErrorKind::PermissionDenied
                     }) =>
                 {
+                    files.hidden_configs = true;
                     continue;
                 }
                 Err(_) => return None,
@@ -311,7 +317,10 @@ impl RepositoryFiles {
             // 役割の判定より先に symlink を調べる。ディレクトリの symlink の中は走査しないので、
             // 黙って外さずに監査を作らない理由にする。
             if entry.path_is_symlink() || kind.is_symlink() {
-                files.symlinked |= symlink_hides_files(entry.path(), name);
+                let directory_link = symlink_may_be_directory(entry.path());
+                files.symlinked |= directory_link || relevant_name(name);
+                files.hidden_configs |=
+                    directory_link || matches!(file_role(name), Some(FileRole::Config));
                 // 中身を読めないパッケージマネージャの設定は、依存の指定を書き換え得る。
                 files.pnpmfile |= matches!(
                     file_role(name),
@@ -353,6 +362,15 @@ impl RepositoryFiles {
         Some(files)
     }
 
+    pub(super) fn relative_import_settings(
+        &self,
+    ) -> Option<super::super::ts_alias_resolution::RelativeImportSettings> {
+        if self.hidden_configs {
+            return None;
+        }
+        super::super::ts_alias_resolution::relative_import_settings(&self.root, &self.configs)
+    }
+
     /// package.json が解析するディレクトリの直下にしか無いか。入れ子の package.json は、同じ名前と
     /// 版を持てば TypeScript が別のファイルの宣言を同じパッケージとして転送し得る。
     pub(super) fn manifests_only_at_root(&self) -> bool {
@@ -378,7 +396,10 @@ pub(super) struct Settings {
 impl Settings {
     /// 読めない・解釈できない設定や package.json、外や node_modules を取り込む設定、外の
     /// ワークスペースの定義があれば None。
-    pub(super) fn load(files: &RepositoryFiles) -> Option<Self> {
+    pub(super) fn load(
+        files: &RepositoryFiles,
+        relative: Option<&super::super::ts_alias_resolution::RelativeImportSettings>,
+    ) -> Option<Self> {
         // pnpmfile は依存の指定を任意に書き換えられるので、どの依存も registry と決められない。
         // .npmrc の `pnpmfile`・`global-pnpmfile` は、別の名前の hook を指定する。
         if files.pnpmfile {
@@ -422,7 +443,11 @@ impl Settings {
         }
         configs.expand_deferred_bases()?;
         let mappings_resolved = configs.resolve_mapping_uses();
-        let packages = PackageBoundary::load(files, &configs)?;
+        let packages = PackageBoundary::load(
+            files,
+            &configs,
+            relative.is_none_or(|settings| settings.maybe_classic),
+        )?;
         let jsx_standard = configs.standard
             && mappings_resolved
             && configs.mappings_stay_inside()
@@ -558,7 +583,7 @@ impl ReactEnvironment {
         if files.symlinked {
             return None;
         }
-        let settings = Settings::load(&files)?;
+        let settings = Settings::load(&files, files.relative_import_settings().as_ref())?;
         if !settings.jsx_standard {
             return None;
         }
@@ -785,7 +810,7 @@ impl ConfigScan {
         }
         let bytes = crate::commands::api_changes::jsonc::json_bytes(&source)?;
         // TypeScript は重複したキーの前の値も効かせ得るが、serde_json は最後の値だけを残す。
-        if has_duplicate_keys(&bytes)? {
+        if crate::commands::api_changes::jsonc::has_duplicate_keys(&bytes)? {
             return None;
         }
         let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -1222,76 +1247,6 @@ fn inner_path(root: &Path, directory: &Path, path: &str) -> Option<PathBuf> {
     }
     let joined = normalize_lexically(&directory.join(path))?;
     Some(joined.strip_prefix(root).ok()?.to_path_buf())
-}
-
-/// JSON の object のどこかに、同じキーが 2 度以上あるか。解析できなければ None。
-fn has_duplicate_keys(bytes: &[u8]) -> Option<bool> {
-    use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
-
-    struct Duplicates(bool);
-
-    impl<'de> Deserialize<'de> for Duplicates {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            deserializer.deserialize_any(DuplicatesVisitor)
-        }
-    }
-
-    struct DuplicatesVisitor;
-
-    impl<'de> Visitor<'de> for DuplicatesVisitor {
-        type Value = Duplicates;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a JSON value")
-        }
-
-        fn visit_bool<E>(self, _: bool) -> Result<Duplicates, E> {
-            Ok(Duplicates(false))
-        }
-
-        fn visit_i64<E>(self, _: i64) -> Result<Duplicates, E> {
-            Ok(Duplicates(false))
-        }
-
-        fn visit_u64<E>(self, _: u64) -> Result<Duplicates, E> {
-            Ok(Duplicates(false))
-        }
-
-        fn visit_f64<E>(self, _: f64) -> Result<Duplicates, E> {
-            Ok(Duplicates(false))
-        }
-
-        fn visit_str<E>(self, _: &str) -> Result<Duplicates, E> {
-            Ok(Duplicates(false))
-        }
-
-        fn visit_unit<E>(self) -> Result<Duplicates, E> {
-            Ok(Duplicates(false))
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Duplicates, A::Error> {
-            let mut duplicate = false;
-            while let Some(Duplicates(inner)) = items.next_element()? {
-                duplicate |= inner;
-            }
-            Ok(Duplicates(duplicate))
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Duplicates, A::Error> {
-            let mut keys = std::collections::HashSet::new();
-            let mut duplicate = false;
-            while let Some(key) = entries.next_key::<String>()? {
-                duplicate |= !keys.insert(key);
-                let Duplicates(inner) = entries.next_value()?;
-                duplicate |= inner;
-            }
-            Ok(Duplicates(duplicate))
-        }
-    }
-
-    serde_json::from_slice::<Duplicates>(bytes)
-        .ok()
-        .map(|Duplicates(duplicate)| duplicate)
 }
 
 /// 走査しない `node_modules` か `.git` の中を指し得るか。大文字小文字を区別しないファイルシステム
@@ -1752,6 +1707,8 @@ impl Manifest {
 
 /// bare specifier が registry の依存を指すかを決める材料。
 pub(super) struct PackageBoundary {
+    /// classic の裸の指定子が解析範囲の外にある祖先のファイルを読めるか。
+    classic_outside: Option<RefCell<BTreeMap<String, bool>>>,
     external_consumers: bool,
     pub(super) bundled_utility_types: bool,
     root: PathBuf,
@@ -1892,8 +1849,9 @@ impl PackageConfig {
 impl PackageBoundary {
     /// 解析するディレクトリの中の全ての package.json と、外の祖先の package.json を読む。
     /// 読めないものや、外にワークスペースの定義があれば None。
-    fn load(files: &RepositoryFiles, configs: &ConfigScan) -> Option<Self> {
+    fn load(files: &RepositoryFiles, configs: &ConfigScan, maybe_classic: bool) -> Option<Self> {
         let mut boundary = Self {
+            classic_outside: maybe_classic.then(RefCell::default),
             external_consumers: false,
             bundled_utility_types: !configs.custom_lib && !files.dependency_state,
             root: files.root.clone(),
@@ -2104,6 +2062,41 @@ impl PackageBoundary {
         }
     }
 
+    fn classic_may_reach_outside(&self, specifier: &str) -> bool {
+        let Some(cache) = &self.classic_outside else {
+            return false;
+        };
+        if package_name(specifier).is_none()
+            || specifier
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return true;
+        }
+        if let Some(result) = cache.borrow().get(specifier) {
+            return *result;
+        }
+        // index の写しでは元の checkout の祖先はここに無い。
+        let candidates =
+            super::super::ts_alias_resolution::module_file_candidates(Path::new(specifier));
+        let possible = !matches!(
+            crate::git_support::tree_view(&self.root).as_ref(),
+            crate::git_support::TreeView::Checkout
+        ) || self
+            .root
+            .ancestors()
+            .skip(1)
+            .enumerate()
+            .any(|(depth, base)| {
+                depth >= MAX_ANCESTORS
+                    || candidates
+                        .iter()
+                        .any(|path| exists(&base.join(path)) != Some(false))
+            });
+        cache.borrow_mut().insert(specifier.to_owned(), possible);
+        possible
+    }
+
     /// bare specifier が、registry から入れた依存を指すか。ワークスペースのパッケージ・パスの
     /// 別名・`baseUrl` の下のローカルのモジュール・どこかの package.json での registry でない
     /// 指定 (`file:`・`workspace:` など) のどれかに当たれば false。
@@ -2111,7 +2104,8 @@ impl PackageBoundary {
         let Some(name) = package_name(specifier) else {
             return false;
         };
-        !(self.workspace_names.contains(name)
+        !(self.classic_may_reach_outside(specifier)
+            || self.workspace_names.contains(name)
             || self.non_registry.contains(name)
             || self
                 .path_keys
@@ -2128,7 +2122,7 @@ impl PackageBoundary {
     /// 書いた設定のディレクトリ) から解く。`..` を含むものは、パッケージの中からも上へ出得るので
     /// 数える。どの別名にも当たらず `baseUrl` も無ければ、node_modules の依存を指す。
     pub(super) fn bare_reaches_outside(&self, specifier: &str) -> bool {
-        if specifier.contains("..") {
+        if specifier.contains("..") || self.classic_may_reach_outside(specifier) {
             return true;
         }
         let inside = |path: &Path| {
@@ -3486,6 +3480,29 @@ mod tests {
         assert!(declares("GlobalTheme"));
         assert!(!declares("ModuleOnly"));
         assert!(!declares("Record"));
+    }
+
+    #[test]
+    fn classic_checks_node_prefixed_ancestor_files() {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let registry = |mode: &str| {
+            let config = format!(r#"{{"compilerOptions":{{"moduleResolution":"{mode}"}}}}"#);
+            write_files(&root, &[("tsconfig.json", &config)]);
+            let files = RepositoryFiles::walk(root.to_str().unwrap(), &HashSet::new()).unwrap();
+            let settings =
+                Settings::load(&files, files.relative_import_settings().as_ref()).unwrap();
+            settings.packages.is_registry_dependency("node:fs")
+        };
+        assert!(registry("classic"));
+        assert!(registry("bundler"));
+        #[cfg(unix)]
+        {
+            std::fs::write(outer.path().join("node:fs.ts"), "export const value = 1;").unwrap();
+            assert!(!registry("classic"));
+            assert!(registry("bundler"));
+        }
     }
 
     #[test]

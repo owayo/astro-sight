@@ -117,6 +117,7 @@ mod integration {
     mod ts_extension_changes;
     mod ts_import_alias;
     mod ts_namespace_collisions;
+    mod ts_relative_directory_imports;
     mod type_annotations;
     mod typescript_grammar;
 }

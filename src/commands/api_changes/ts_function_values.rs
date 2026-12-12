@@ -7,7 +7,8 @@ use tree_sitter::Node;
 
 use super::signature_tokens::{SigTokens, node_signature_tokens, signature_tokens_in_range};
 use super::source_pair::{CompatibleModSite, SignatureSourceCache};
-use crate::commands::dead_code_default_liveness::{resolve_relative_specifier, static_specifier};
+use super::ts_signature::module_targets::{ModuleFiles, ModuleTarget, PathIndex};
+use crate::commands::dead_code_default_liveness::static_specifier;
 use crate::engine::{parser, refs};
 use crate::language::LangId;
 use crate::models::impact::DiffFile;
@@ -38,6 +39,12 @@ impl HandoffCache {
             return false;
         }
         let proof = self.proof.get_or_insert_with(|| {
+            if !super::ts_signature::module_targets::snapshot_project_known(
+                inputs.dir,
+                Some(inputs.checkout),
+            ) {
+                return HandoffProof::default();
+            }
             HandoffProof::build(inputs.dir, inputs.base_blobs, inputs.diff_files)
                 .unwrap_or_default()
         });
@@ -217,7 +224,24 @@ struct FilePair {
 
 struct Inventory {
     files: BTreeMap<String, FilePair>,
-    paths: HashMap<String, Vec<String>>,
+    paths: PathIndex,
+    /// 相対の import の解決先を確かめる解析ルート (旧新でファイルの増減は無い)。
+    modules: ModuleFiles,
+}
+
+impl Inventory {
+    /// `path` の import 文 `statement` の指定子を解く。決まらなければ None。
+    fn import_target(&self, path: &str, statement: Node<'_>, source: &[u8]) -> Option<String> {
+        let ModuleTarget::File(target) = self.modules.resolve(
+            path,
+            statement.child_by_field_name("source")?,
+            source,
+            &self.paths,
+        ) else {
+            return None;
+        };
+        Some(target)
+    }
 }
 
 impl Inventory {
@@ -294,11 +318,11 @@ impl Inventory {
             let old = SourceFile::parse(old, lang, &mut nodes)?;
             files.insert(relative, FilePair { old, new });
         }
-        let paths = files
-            .keys()
-            .map(|path| (path.clone(), Vec::new()))
-            .collect();
-        Some(Self { files, paths })
+        Some(Self {
+            paths: PathIndex::new(files.keys().map(String::as_str)),
+            files,
+            modules: ModuleFiles::new(root, None),
+        })
     }
 }
 
@@ -837,11 +861,9 @@ fn prove_side(
             .into_iter()
             .filter(|node| node.kind() == "import_statement")
         {
-            let source = static_specifier(statement.child_by_field_name("source")?, &file.source)?;
-            let candidates = resolve_relative_specifier(path, source, &inventory.paths);
-            let [target] = candidates.as_slice() else {
-                return None;
-            };
+            // 解決先を確かめられない相対の指定子 (ディレクトリの package.json の入口など) は、旧版の
+            // 関数を渡し得るので証明しない (Issue #733)。
+            let target = inventory.import_target(path, statement, &file.source)?;
             for node in descendants(statement) {
                 if node.kind() != "import_specifier" {
                     continue;
@@ -964,14 +986,10 @@ fn binding_owns(
             path == owner && exported(file, name, "function_declaration").is_some()
         }
         ScopeBinding::Import(import) => {
-            let Some(specifier) = import
-                .child_by_field_name("source")
-                .and_then(|node| static_specifier(node, &file.source))
-            else {
-                return false;
-            };
-            let targets = resolve_relative_specifier(path, specifier, &inventory.paths);
-            single_binding(file, name, import) && targets.as_slice() == [owner]
+            single_binding(file, name, import)
+                && inventory
+                    .import_target(path, import, &file.source)
+                    .is_some_and(|target| target == owner)
         }
         _ => false,
     }

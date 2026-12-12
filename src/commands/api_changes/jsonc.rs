@@ -93,6 +93,76 @@ pub(crate) fn json_bytes(source: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// JSON の object のどこかに、同じキーが 2 度以上あるか。解析できなければ None。
+pub(super) fn has_duplicate_keys(bytes: &[u8]) -> Option<bool> {
+    use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+
+    struct Duplicates(bool);
+
+    impl<'de> Deserialize<'de> for Duplicates {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(DuplicatesVisitor)
+        }
+    }
+
+    struct DuplicatesVisitor;
+
+    impl<'de> Visitor<'de> for DuplicatesVisitor {
+        type Value = Duplicates;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON value")
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Duplicates, E> {
+            Ok(Duplicates(false))
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<Duplicates, E> {
+            Ok(Duplicates(false))
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<Duplicates, E> {
+            Ok(Duplicates(false))
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Duplicates, E> {
+            Ok(Duplicates(false))
+        }
+
+        fn visit_str<E>(self, _: &str) -> Result<Duplicates, E> {
+            Ok(Duplicates(false))
+        }
+
+        fn visit_unit<E>(self) -> Result<Duplicates, E> {
+            Ok(Duplicates(false))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Duplicates, A::Error> {
+            let mut duplicate = false;
+            while let Some(Duplicates(inner)) = items.next_element()? {
+                duplicate |= inner;
+            }
+            Ok(Duplicates(duplicate))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Duplicates, A::Error> {
+            let mut keys = std::collections::HashSet::new();
+            let mut duplicate = false;
+            while let Some(key) = entries.next_key::<String>()? {
+                duplicate |= !keys.insert(key);
+                let Duplicates(inner) = entries.next_value()?;
+                duplicate |= inner;
+            }
+            Ok(Duplicates(duplicate))
+        }
+    }
+
+    serde_json::from_slice::<Duplicates>(bytes)
+        .ok()
+        .map(|Duplicates(duplicate)| duplicate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

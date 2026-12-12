@@ -1,9 +1,10 @@
 //! 既定値付き型引数または optional メンバーの追加について、宣言と利用の両方を検査する。
 
+use super::super::module_targets::ModuleTarget;
 use super::super::removed_params::{
-    InventoryView, OptionalRemovalCache, UseRule, checked_nodes, dependency_target,
-    dynamic_execution_entry, escaped_identifier, imports_only_unrelated_names,
-    object_properties_match, unique_function_declaration,
+    InventoryView, OptionalRemovalCache, UseRule, checked_nodes, dynamic_execution_entry,
+    escaped_identifier, imports_only_unrelated_names, object_properties_match,
+    unique_function_declaration,
 };
 use super::super::repository_audit::{PackageBoundary, is_declaration_file};
 use super::*;
@@ -370,7 +371,7 @@ fn check_module_call(
     call: Node<'_>,
     source: &[u8],
     path: &str,
-    paths: &HashMap<String, Vec<String>>,
+    inventory: &InventoryView<'_>,
     target: &str,
     allow_type_import: bool,
 ) -> Option<()> {
@@ -393,7 +394,8 @@ fn check_module_call(
     let [specifier] = args.as_slice() else {
         return None;
     };
-    (specifier.kind() == "string" && dependency_target(*specifier, source, path, paths)? != target)
+    (specifier.kind() == "string"
+        && inventory.module_target(path, *specifier, source).file()? != target)
         .then_some(())
 }
 
@@ -405,10 +407,6 @@ fn prove_uses(
     site: &CompatibleModSite<'_>,
     delta: &Delta,
 ) -> Option<(Vec<Consumer>, bool)> {
-    let paths = inventory
-        .parsed()
-        .map(|(path, _, _, _)| (path.to_owned(), Vec::new()))
-        .collect();
     let mut positions = HashSet::new();
     let mut uses = 0;
     let mut consumers = Vec::new();
@@ -419,7 +417,7 @@ fn prove_uses(
             source,
             root,
             lang,
-            &paths,
+            inventory,
             packages,
             site,
             delta,
@@ -450,7 +448,7 @@ fn prove_file(
     source: &[u8],
     root: Node<'_>,
     lang: crate::language::LangId,
-    paths: &HashMap<String, Vec<String>>,
+    inventory: &InventoryView<'_>,
     packages: Option<&PackageBoundary>,
     site: &CompatibleModSite<'_>,
     delta: &Delta,
@@ -512,7 +510,7 @@ fn prove_file(
                 node,
                 source,
                 path,
-                paths,
+                inventory,
                 site.new_path,
                 delta.added_members.is_some(),
             )?,
@@ -520,17 +518,25 @@ fn prove_file(
                 let Some(specifier) = node.child_by_field_name("source") else {
                     continue;
                 };
-                let target = dependency_target(specifier, source, path, paths);
-                if target.is_none()
-                    && !(node.kind() == "import_statement"
-                        && imports_only_unrelated_names(node, source, site.name)
-                        && static_specifier(specifier, source).is_some_and(|name| {
-                            packages.is_some_and(|packages| packages.is_registry_dependency(name))
-                        }))
-                {
+                let resolved = inventory.module_target(path, specifier, source);
+                let accepted = match &resolved {
+                    ModuleTarget::File(_) => true,
+                    // ディレクトリの package.json の入口などで、名前を書かずに対象や値を作る箇所の
+                    // モジュールを読み得る (Issue #733)。
+                    ModuleTarget::Unverified => false,
+                    ModuleTarget::NotRelative => {
+                        node.kind() == "import_statement"
+                            && imports_only_unrelated_names(node, source, site.name)
+                            && static_specifier(specifier, source).is_some_and(|name| {
+                                packages
+                                    .is_some_and(|packages| packages.is_registry_dependency(name))
+                            })
+                    }
+                };
+                if !accepted {
                     return None;
                 }
-                if target.as_deref() != Some(site.new_path) {
+                if resolved.file() != Some(site.new_path) {
                     continue;
                 }
                 if node.kind() != "import_statement" {
@@ -1090,10 +1096,6 @@ fn prove_consumer_uses(
     optional_members: bool,
 ) -> Option<bool> {
     let mut resolve_calls = false;
-    let paths = inventory
-        .parsed()
-        .map(|(path, _, _, _)| (path.to_owned(), Vec::new()))
-        .collect();
     for (path, source, root, _) in inventory.parsed() {
         for node in checked_nodes(root)? {
             if escaped_identifier(node, source) || dynamic_execution_entry(node, source) {
@@ -1119,25 +1121,37 @@ fn prove_consumer_uses(
                 {
                     return None;
                 }
-                "call_expression" => {
-                    check_module_call(node, source, path, &paths, &consumer.path, optional_members)?
-                }
+                "call_expression" => check_module_call(
+                    node,
+                    source,
+                    path,
+                    inventory,
+                    &consumer.path,
+                    optional_members,
+                )?,
                 "import_statement" | "export_statement" => {
                     if let Some(specifier) = node.child_by_field_name("source") {
-                        let target = dependency_target(specifier, source, path, &paths);
-                        if target.as_deref() == Some(consumer.path.as_str()) {
+                        let resolved = inventory.module_target(path, specifier, source);
+                        if resolved.file() == Some(consumer.path.as_str()) {
                             if partners.is_none() || node.kind() != "import_statement" {
                                 return None;
                             }
                             resolve_calls = true;
                         }
-                        if target.is_none()
-                            && !static_specifier(specifier, source).is_some_and(|name| {
-                                packages
-                                    .is_some_and(|packages| packages.is_registry_dependency(name))
-                            })
-                        {
-                            return None;
+                        match resolved {
+                            ModuleTarget::File(_) => {}
+                            // ディレクトリの package.json の入口などで、値を受けた束縛のモジュールを
+                            // 名前を書かずに読み得る (Issue #733)。
+                            ModuleTarget::Unverified => return None,
+                            ModuleTarget::NotRelative => {
+                                if !static_specifier(specifier, source).is_some_and(|name| {
+                                    packages.is_some_and(|packages| {
+                                        packages.is_registry_dependency(name)
+                                    })
+                                }) {
+                                    return None;
+                                }
+                            }
                         }
                     }
                 }

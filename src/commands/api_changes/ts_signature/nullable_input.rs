@@ -47,45 +47,48 @@ pub(crate) fn detect_nullable_input_compatible_mod(
     if refs.is_empty() {
         return None;
     }
-    {
-        let evidence = cache.evidence(site.dir)?;
-        let packages = evidence.relaxation()?;
-        if !packages.consumers_are_local() {
-            return None;
-        }
-        let changed_paths = diff_files
-            .iter()
-            .flat_map(|file| [&file.old_path, &file.new_path])
-            .filter(|path| *path != "/dev/null")
-            .map(|path| crate::git_support::normalize_workspace_separators(path))
-            .collect();
-        if !type_dependencies_unchanged(
-            &DependencyEnvironment {
-                target_path: site.new_path,
-                changed_paths: &changed_paths,
-                registry_dependency: &|specifier| packages.is_registry_dependency(specifier),
-                declared_globally: &|name| evidence.declares_global(name),
-            },
-            old.root_node(),
-            &src.old,
-            new.root_node(),
-            &src.new,
-            &analysis.type_roots,
-        ) {
-            return None;
-        }
-    }
-    let (inventory, evidence) = cache.inventory(site.dir, site.name, site.new_path)?;
+    // 在庫を作れない (在庫に選んだ外のファイルを読めない・解析できない・上限を超える) ときや、期待
+    // エラーの指示を読み切れないときは、指示が消えないとは確かめられないので強制の blocking にする。
+    // 後続の判定へ流すと、変更した呼び出し行から mod_closed になり得る (Issue #733)。
+    // パッケージの外に利用者がいる場合も、リポジトリ内の期待エラーは変更後だけ診断になり得る。
+    let Some((inventory, evidence)) = cache.inventory(site.dir, site.name, site.new_path) else {
+        return Some(Err(()));
+    };
     if !inventory.has_source(site.new_path, src.original_new()) {
         return None;
     }
-    if expected_errors::affects_widening(&inventory, site.new_path, site.name)? {
+    if expected_errors::affects_widening(&inventory, site.new_path, site.name) != Some(false) {
         return Some(Err(()));
+    }
+    let packages = evidence.relaxation()?;
+    if !packages.consumers_are_local() {
+        return None;
+    }
+    let changed_paths = diff_files
+        .iter()
+        .flat_map(|file| [&file.old_path, &file.new_path])
+        .filter(|path| *path != "/dev/null")
+        .map(|path| crate::git_support::normalize_workspace_separators(path))
+        .collect();
+    if !type_dependencies_unchanged(
+        &DependencyEnvironment {
+            target_path: site.new_path,
+            changed_paths: &changed_paths,
+            registry_dependency: &|specifier| packages.is_registry_dependency(specifier),
+            declared_globally: &|name| evidence.declares_global(name),
+        },
+        old.root_node(),
+        &src.old,
+        new.root_node(),
+        &src.new,
+        &analysis.type_roots,
+    ) {
+        return None;
     }
     prove_repository_uses(
         refs,
         &inventory,
-        evidence.relaxation(),
+        Some(packages),
         site.new_path,
         site.name,
         UseRule::CallArity(analysis.arity),

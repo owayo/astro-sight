@@ -498,7 +498,7 @@ impl Probe {
 /// TypeScript は指定した名前のまま、拡張子を足した名前、拡張子を読み替えた名前
 /// (`.js` → `.ts`、`.ts` → `.tsx`、`.d.ts` → `.ts`)、任意の拡張子の宣言ファイル
 /// (`a.css` → `a.d.css.ts`) を試す。
-fn module_file_candidates(joined: &Path) -> Vec<PathBuf> {
+pub(super) fn module_file_candidates(joined: &Path) -> Vec<PathBuf> {
     let mut candidates = vec![joined.to_path_buf()];
     candidates.extend(
         RESOLVED_EXTENSIONS
@@ -1024,6 +1024,8 @@ fn has_local_override(value: &Value) -> bool {
 struct ConfigLoader {
     /// 設定を読むファイルシステム (今のものか base の版。Issue #287)。
     fs: ConfigFs,
+    /// 相対 import の証明では継承・参照した設定と JS の有無だけを読み、重複キーを認めない。
+    relative_only: bool,
     bytes: usize,
     raw: HashMap<PathBuf, Option<Rc<Map<String, Value>>>>,
     /// (設定, 辿ってよい範囲) → 合わせた結果。同じ親を何度も書いた `extends` で、探索が指数的に
@@ -1062,10 +1064,108 @@ fn load_projects(
     configs: &[PathBuf],
     fs: ConfigFs,
 ) -> Option<(Vec<Option<Effective>>, bool)> {
-    let mut loader = ConfigLoader {
-        fs,
-        ..ConfigLoader::default()
+    let mut relative_unchanged = true;
+    let projects = map_projects(
+        root,
+        configs,
+        ConfigLoader {
+            fs,
+            ..Default::default()
+        },
+        |loader, path, area, leaf| {
+            let effective = loader
+                .chain(path, area, 0, &mut Vec::new())
+                .and_then(|chain| chain.effective(leaf));
+            relative_unchanged &= loader.relative_unchanged(path, area, 0, &mut HashSet::new());
+            effective
+        },
+    )?;
+    Some((projects, relative_unchanged))
+}
+
+/// 相対 import の解決先を標準の候補で確かめられる場合の JS 設定。
+pub(super) struct RelativeImportSettings {
+    pub(super) allow_js: bool,
+    pub(super) maybe_classic: bool,
+}
+
+pub(super) fn relative_import_settings(
+    root: &Path,
+    configs: &[PathBuf],
+) -> Option<RelativeImportSettings> {
+    let view = crate::git_support::tree_view(root);
+    let omitted = view.omitted()?;
+    if omitted.iter().any(|(path, kind)| {
+        !has_node_modules(path)
+            && (!matches!(
+                kind,
+                crate::git_support::OmittedKind::Symlink(
+                    crate::git_support::LinkTarget::RegularFile
+                )
+            ) || path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_config_name))
+    }) {
+        return None;
+    }
+    let loader = ConfigLoader {
+        relative_only: true,
+        fs: if omitted.is_empty() {
+            ConfigFs::Current
+        } else {
+            ConfigFs::Snapshot {
+                root: root.to_path_buf(),
+                view,
+            }
+        },
+        ..Default::default()
     };
+    let mut allow_js = false;
+    let mut maybe_classic = false;
+    for project in map_projects(root, configs, loader, |loader, path, area, _| {
+        let chain = loader.chain(path, area, 0, &mut Vec::new())?;
+        let option = |name: &str| chain.options.get(name).map(|(value, _)| value);
+        if let Some(roots) = option("rootDirs") {
+            let roots = roots.as_array()?;
+            if roots.len() > 1 || roots.iter().any(|root| !root.is_string()) {
+                return None;
+            }
+        }
+        if let Some(suffixes) = option("moduleSuffixes") {
+            let suffixes = suffixes.as_array()?;
+            if !matches!(suffixes.as_slice(), [suffix] if suffix.as_str() == Some("")) {
+                return None;
+            }
+        }
+        let mut includes_js = false;
+        for key in ["allowJs", "checkJs"] {
+            if let Some(value) = option(key) {
+                includes_js |= value.as_bool()?;
+            }
+        }
+        Some((
+            includes_js,
+            matches!(chain.mode(), None | Some(Mode::MaybeClassic)),
+        ))
+    })? {
+        let (js, classic) = project?;
+        allow_js |= js;
+        maybe_classic |= classic;
+    }
+    Some(RelativeImportSettings {
+        allow_js,
+        maybe_classic,
+    })
+}
+
+/// 全プロジェクトと references の先を同じ探索範囲で読み、読めない設定も None として返す。
+fn map_projects<T>(
+    root: &Path,
+    configs: &[PathBuf],
+    mut loader: ConfigLoader,
+    mut evaluate: impl FnMut(&mut ConfigLoader, &Path, &Path, &Path) -> Option<T>,
+) -> Option<Vec<Option<T>>> {
     // (設定, extends と references で辿ってよい範囲)。
     let mut pending: Vec<(PathBuf, PathBuf)> = configs
         .iter()
@@ -1105,7 +1205,6 @@ fn load_projects(
     }
     let mut seen = HashSet::new();
     let mut projects = Vec::new();
-    let mut relative_unchanged = true;
     while let Some((path, area)) = pending.pop() {
         let Some(canonical) = loader.fs.regular_file(&path) else {
             projects.push(None);
@@ -1140,14 +1239,9 @@ fn load_projects(
                 }
             }
         }
-        projects.push(
-            loader
-                .chain(&canonical, &area, 0, &mut Vec::new())
-                .and_then(|chain| chain.effective(&leaf)),
-        );
-        relative_unchanged &= loader.relative_unchanged(&canonical, &area, 0, &mut HashSet::new());
+        projects.push(evaluate(&mut loader, &canonical, &area, &leaf));
     }
-    Some((projects, relative_unchanged))
+    Some(projects)
 }
 
 impl ConfigLoader {
@@ -1165,6 +1259,9 @@ impl ConfigLoader {
                     return None;
                 }
                 let bytes = super::jsonc::json_bytes(source.trim_start_matches('\u{feff}'))?;
+                if self.relative_only && super::jsonc::has_duplicate_keys(&bytes)? {
+                    return None;
+                }
                 match serde_json::from_slice(&bytes).ok()? {
                     Value::Object(map) => Some(Rc::new(map)),
                     _ => None,
@@ -1273,7 +1370,20 @@ impl ConfigLoader {
         }
         if let Some(options) = raw.get("compilerOptions") {
             let options = options.as_object()?;
-            for key in RESOLUTION_OPTIONS {
+            let keys: &[&str] = if self.relative_only {
+                &[
+                    "rootDirs",
+                    "moduleSuffixes",
+                    "allowJs",
+                    "checkJs",
+                    "moduleResolution",
+                    "module",
+                    "target",
+                ]
+            } else {
+                &RESOLUTION_OPTIONS
+            };
+            for &key in keys {
                 match options.get(key) {
                     None => {}
                     // null で継承を打ち消す書き方は、解釈を確かめていないので読まない。
@@ -1285,6 +1395,16 @@ impl ConfigLoader {
                     }
                 }
             }
+        }
+        if self.relative_only
+            && canonical
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("jsconfig.json"))
+        {
+            chain
+                .options
+                .entry("allowJs".to_owned())
+                .or_insert((Value::Bool(true), directory));
         }
         Some(chain)
     }
@@ -1321,10 +1441,11 @@ impl ConfigLoader {
             if !ancestor.starts_with(area) {
                 return None;
             }
-            let Some(package) = self
-                .fs
-                .canonicalize(&ancestor.join("node_modules").join(name))
-            else {
+            let candidate = ancestor.join("node_modules").join(name);
+            let Some(package) = self.fs.canonicalize(&candidate) else {
+                if self.relative_only && self.fs.is_directory(&candidate)? {
+                    return None;
+                }
                 continue;
             };
             if !package.starts_with(area) {
