@@ -1595,7 +1595,8 @@ fn python_module_attribute_and_function_local_receivers_have_their_own_owner() {
 /// 同じ名前のほかのメソッドもすべて同じ差分で変えたとき (所有するクラスの照合を飛ばす経路) も、
 /// モジュールの属性のクラスは、親のパッケージの初期化が作用を持たないことと、呼び出し側の
 /// ファイルに別名を通した書き換えが無いことを確かめてから別のクラスとみなす。別のモジュールの
-/// 同じ名前のクラスは、定義したファイルで変更対象のクラスと区別する (Issue #729)。
+/// 同じ名前のクラスは、定義したファイルで変更対象のクラスと区別する (Issue #729)。from-import した
+/// クラスも、親のパッケージの初期化子がクラスを差し替えるなら別のクラスとみなさない (Issue #735)。
 #[test]
 fn python_module_attribute_owner_is_checked_when_other_definitions_change() {
     use crate::commands::tests::common::{
@@ -1632,6 +1633,18 @@ fn python_module_attribute_owner_is_checked_when_other_definitions_change() {
             "import pkg.other as other\n\n\ndef test_other():\n    assert other.Joiner().step(\"u\") == \"u\"\n",
             true,
         ),
+        (
+            "from-import in an inert package",
+            "",
+            "from pkg.stages import Loader\n\n\ndef test_load():\n    assert Loader().step(\"u\") == \"u\"\n",
+            true,
+        ),
+        (
+            "from-import of a class the package rebinds",
+            "from . import stages\n\nstages.Loader = stages.Joiner\n",
+            "from pkg.stages import Loader\n\n\ndef test_load():\n    assert Loader().step(\"a\", \"b\") == \"ab\"\n",
+            false,
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
@@ -1667,42 +1680,47 @@ fn python_module_attribute_owner_is_checked_when_other_definitions_change() {
 
 /// 変更対象のクラスの本体が `__class__`・`__new__` を添字や `match` の対象に読むだけか、内包表記の
 /// 変数に使うだけなら、インスタンスのクラスや生成を替えないので、メソッドの引数の契約を決められる
-/// (Issue #729)。
+/// (Issue #729)。同じファイルに特殊な名前をキーワードにした呼び出し (`dict(__class__=value)`) が
+/// あると、フックを差し替え得る呼び出しと区別できないので、そのファイルの受け手 (`build()` の
+/// `joiner`) は信用せず閉じない (Issue #735)。キーワードがあっても契約そのものは決まることは
+/// `python_call_arity` の `dunder_keywords_in_the_class_body_keep_the_method_contract` で確かめる。
 #[test]
 fn python_class_reading_dunder_class_keeps_its_method_contract() {
     use crate::commands::tests::common::{
         detect_api_changes_from_worktree, git_commit_files, init_git_repo_for_test,
     };
     let (before, after) = issue_729_stages();
-    let register = |source: &str| {
-        source.replace(
-            "class Joiner:\n",
-            "class Joiner:\n    registry = {}\n    registry[object.__new__] = 1\n    ids = [__new__ for __new__ in ()]\n    match object.__new__:\n        case object.__new__:\n            pass\n\n    def register(self, registry):\n        registry[self.__class__] = self\n\n    def config(self, value):\n        return dict(__class__=value)\n\n",
-        )
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path();
-    init_git_repo_for_test(repo);
-    git_commit_files(
-        repo,
-        &[
-            ("stages.py", &register(before)),
-            (
-                "test_stages.py",
-                "import stages\n\n\ndef test_load():\n    assert stages.Loader().step(\"u\") == \"u\"\n",
-            ),
-        ],
-        "base",
-    );
-    std::fs::write(repo.join("stages.py"), register(&after)).unwrap();
-    let changes = detect_api_changes_from_worktree(repo);
-    assert!(
-        changes
-            .modified_closed_in_diff
-            .iter()
-            .any(|c| c.name == "Joiner.step"),
-        "{changes:?}"
-    );
+    let reads = "class Joiner:\n    registry = {}\n    registry[object.__new__] = 1\n    ids = [__new__ for __new__ in ()]\n    match object.__new__:\n        case object.__new__:\n            pass\n\n    def register(self, registry):\n        registry[self.__class__] = self\n\n";
+    let keyword = "    def config(self, value):\n        return dict(__class__=value)\n\n";
+    let mut mismatches = Vec::new();
+    for (label, body, closed) in [
+        ("reads only", reads.to_owned(), true),
+        (
+            "dunder keyword in the same file",
+            format!("{reads}{keyword}"),
+            false,
+        ),
+    ] {
+        let register = |source: &str| source.replace("class Joiner:\n", &body);
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        git_commit_files(
+            repo,
+            &[
+                ("stages.py", &register(before)),
+                (
+                    "test_stages.py",
+                    "import stages\n\n\ndef test_load():\n    assert stages.Loader().step(\"u\") == \"u\"\n",
+                ),
+            ],
+            "base",
+        );
+        std::fs::write(repo.join("stages.py"), register(&after)).unwrap();
+        let changes = detect_api_changes_from_worktree(repo);
+        mismatches.extend(joiner_step_mismatch(&changes, closed, label));
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
 
 /// 同じ差分で直した `stages.Joiner().step(...)` も、呼び出し側のファイルが別名でモジュールの
@@ -1960,6 +1978,429 @@ fn python_dotted_module_alias_ignores_rebound_package_attributes() {
             "{prelude:?}: {changes:?}"
         );
     }
+}
+
+/// ファイルの名前で決めるクラス (ファイル直下の定義と from-import) の受け手も、モジュールの属性と
+/// 関数の中のクラスと同じく、受け手の正体を変え得る書き方があれば別のクラスと決めない (Issue #735)。
+/// from-import は、`__main__` のような特殊な名前のモジュールでなく、root と `src` の直下以外の同じ
+/// 名前のモジュールに隠れず、定義元のファイルがモジュールの探索を変えず、書き換え・反射的な操作・
+/// ASCII 以外の識別子を持たないことも確かめる。
+/// 受け手をクラスの本体で評価する (メタクラスの `__prepare__` が名前を用意し得る) 場合と、内側の
+/// クラスの `nonlocal __x` が変換後の綴りで束縛し直し得る変数 (`_Case__loader`) も決めない。
+/// `touch` は同じ名前のほかの定義の定義行もすべて変える (引数の照合だけを通る経路)。
+#[test]
+fn python_named_receivers_are_checked_for_rebinding() {
+    use crate::commands::tests::common::{
+        detect_api_changes_from_worktree, git_commit_files, init_git_repo_for_test,
+    };
+    type Case<'a> = (&'a str, String, &'a [(&'a str, &'a str)], bool, bool);
+    let (before, after) = issue_729_stages();
+    let other_definition = "def step(self, *args):";
+    let plain_helpers: &[(&str, &str)] = &[(
+        "helpers.py",
+        "class Loader:\n    def step(self, *args):\n        return args\n",
+    )];
+    let tests_directory: &[(&str, &str)] = &[
+        (
+            "helpers.py",
+            "class Loader:\n    def step(self, *args):\n        return args\n",
+        ),
+        ("tests/helpers.py", "from stages import Joiner as Loader\n"),
+    ];
+    let self_replacing: &[(&str, &str)] = &[(
+        "helpers.py",
+        "import sys\nfrom types import SimpleNamespace\n\nfrom stages import Joiner\n\n\nclass Loader:\n    def step(self, *args):\n        return args\n\n\nsys.modules[__name__] = SimpleNamespace(Loader=Joiner)\n",
+    )];
+    let normalized_helpers: &[(&str, &str)] = &[(
+        "helpers.py",
+        "from stages import Joiner\n\n\nclass Loader:\n    def step(self, *args):\n        return args\n\n\n\u{FF2C}oader = Joiner\n",
+    )];
+    // クラスの本体の外で別名を通して `__new__` を差し替える (`class_has_dynamic_hooks` は本体しか見ない)。
+    let replaced_constructor: &[(&str, &str)] = &[(
+        "helpers.py",
+        "from stages import Joiner\n\n\nclass Loader:\n    def step(self, *args):\n        return args\n\n\n_alias = Loader\n_alias.__new__ = staticmethod(lambda cls: Joiner())\n",
+    )];
+    let main_module: &[(&str, &str)] = &[(
+        "__main__.py",
+        "class Loader:\n    def step(self, *args):\n        return args\n",
+    )];
+    let imported = "from helpers import Loader\n\n\ndef test_load():\n    return Loader().step(\"a\", \"b\")\n";
+    let prepare = "from stages import Joiner, Loader\n\n\nclass Meta(type):\n    @classmethod\n    def __prepare__(mcs, name, bases):\n        return {\"loader\": Joiner(), \"Loader\": Joiner}\n\n\n";
+    let cases: Vec<Case<'_>> = vec![
+        ("plain from-import", imported.to_owned(), plain_helpers, false, true),
+        (
+            "plain from-import, all definitions touched",
+            imported.to_owned(),
+            plain_helpers,
+            true,
+            true,
+        ),
+        (
+            // pytest は `__init__.py` の無い `tests/` を `sys.path` の先頭に入れ得る。
+            "from-import shadowed in another directory",
+            imported.to_owned(),
+            tests_directory,
+            false,
+            false,
+        ),
+        (
+            // `sys.modules[__name__]` を差し替えると、from-import は差し替えた先の属性を読む。
+            "from-import of a module replacing itself",
+            imported.to_owned(),
+            self_replacing,
+            true,
+            false,
+        ),
+        (
+            "from-import of a class rebound by a normalized name",
+            imported.to_owned(),
+            normalized_helpers,
+            false,
+            false,
+        ),
+        (
+            "from-import of a class whose constructor is replaced through an alias",
+            imported.to_owned(),
+            replaced_constructor,
+            false,
+            false,
+        ),
+        (
+            // `__main__` は実行中のスクリプトを指し、ディスク上の `__main__.py` とは限らない。
+            "from-import of __main__",
+            imported.replace("from helpers", "from __main__"),
+            main_module,
+            false,
+            false,
+        ),
+        (
+            "file-level class swapped through an alias",
+            "from stages import Joiner\n\n\nclass Loader:\n    def step(self, *args):\n        return args\n\n\ndef test_join():\n    loader = Loader()\n    alias = loader\n    alias.__class__ = Joiner\n    return loader.step(\"a\", \"b\")\n".to_owned(),
+            &[],
+            false,
+            false,
+        ),
+        (
+            "file-level class swapped through an alias, all definitions touched",
+            "from stages import Joiner\n\n\nclass Loader:\n    def step(self, *args):\n        return args\n\n\ndef test_join():\n    loader = Loader()\n    alias = loader\n    alias.__class__ = Joiner\n    return loader.step(\"a\", \"b\")\n".to_owned(),
+            &[],
+            true,
+            false,
+        ),
+        (
+            "instance variable in a class body",
+            format!(
+                "{prepare}def test_load():\n    loader = Loader()\n\n    class Holder(metaclass=Meta):\n        value = loader.step(\"a\", \"b\")\n\n    return Holder.value\n"
+            ),
+            &[],
+            false,
+            false,
+        ),
+        (
+            "class object in a class body",
+            format!(
+                "{prepare}def test_load():\n    class Holder(metaclass=Meta):\n        value = Loader.step(Loader(), \"a\", \"b\")\n\n    return Holder.value\n"
+            ),
+            &[],
+            false,
+            false,
+        ),
+        (
+            // 内側のクラスの `nonlocal __loader` は `_Case__loader` を束縛し直す。
+            "mangled spelling of an outer variable",
+            "from stages import Joiner, Loader\n\n\ndef test_load():\n    _Case__loader = Loader()\n\n    class Case:\n        def swap(self):\n            nonlocal __loader\n            __loader = Joiner()\n\n    Case().swap()\n    return _Case__loader.step(\"a\", \"b\")\n".to_owned(),
+            &[],
+            false,
+            false,
+        ),
+    ];
+    let mut mismatches = Vec::new();
+    for (label, caller, extra, touch, closed) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        let mut files = vec![("stages.py", before), ("test_stages.py", caller.as_str())];
+        files.extend_from_slice(extra);
+        git_commit_files(repo, &files, "base");
+        let touched = |source: &str, definition: &str| {
+            source.replace(definition, &format!("{definition}  # touched"))
+        };
+        if touch {
+            std::fs::write(
+                repo.join("stages.py"),
+                touched(&after, "def step(self, source: str) -> str:"),
+            )
+            .unwrap();
+            for (path, source) in files.iter().skip(1) {
+                if source.contains(other_definition) {
+                    std::fs::write(repo.join(path), touched(source, other_definition)).unwrap();
+                }
+            }
+        } else {
+            std::fs::write(repo.join("stages.py"), &after).unwrap();
+        }
+        let changes = detect_api_changes_from_worktree(repo);
+        mismatches.extend(joiner_step_mismatch(&changes, closed, label));
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+/// 受け手のクラスを決めても、受け手の属性を書き換え得る反射的な操作 (`setattr` など) があれば、
+/// staticmethod・classmethod の呼び出しも引数の契約で照合しない。インスタンスの属性に差した
+/// `functools.partial` は、変更対象を違う引数で呼ぶ (Issue #735)。メソッドの名前を識別子として書く
+/// 書き換え (`joiner.step = ...`) は、それ自体が呼び出しでない参照なので従来から blocking に残る。
+/// 書き換えの無い呼び出しは従来どおり閉じる (対照)。
+#[test]
+fn python_static_and_class_method_calls_through_rebound_receivers_are_not_matched() {
+    use crate::commands::tests::common::{
+        detect_api_changes_from_worktree, git_commit_files, init_git_repo_for_test,
+    };
+    let setattr =
+        "    setattr(joiner, \"step\", functools.partial(getattr(Joiner, \"step\"), 0))\n";
+    let mut mismatches = Vec::new();
+    for (label, decorator, first, module, prelude, closed) in [
+        ("static", "@staticmethod", "", false, "", true),
+        (
+            "static replaced by setattr",
+            "@staticmethod",
+            "",
+            false,
+            setattr,
+            false,
+        ),
+        (
+            "static on a module attribute",
+            "@staticmethod",
+            "",
+            true,
+            "",
+            true,
+        ),
+        (
+            "static on a module attribute replaced by setattr",
+            "@staticmethod",
+            "",
+            true,
+            setattr,
+            false,
+        ),
+        ("class", "@classmethod", "cls, ", false, "", true),
+        (
+            "class replaced by setattr",
+            "@classmethod",
+            "cls, ",
+            false,
+            setattr,
+            false,
+        ),
+    ] {
+        let stages = |parameters: &str, value: &str| {
+            format!(
+                "class Joiner:\n    {decorator}\n    def step({first}{parameters}):\n        return {value}\n"
+            )
+        };
+        let (import, class) = if module {
+            ("import stages", "stages.Joiner")
+        } else {
+            ("from stages import Joiner", "Joiner")
+        };
+        let caller = |arguments: &str| {
+            format!(
+                "import functools\n\n{import}\n\n\ndef test_join():\n    joiner = {class}()\n{}    return joiner.step({arguments})\n",
+                prelude.replace("getattr(Joiner,", &format!("getattr({class},"))
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        git_commit_files(
+            repo,
+            &[
+                ("stages.py", &stages("a", "a")),
+                (
+                    "test_stages.py",
+                    &caller(if prelude.is_empty() { "1" } else { "" }),
+                ),
+            ],
+            "base",
+        );
+        std::fs::write(repo.join("stages.py"), stages("a, b", "a + b")).unwrap();
+        std::fs::write(repo.join("test_stages.py"), caller("1, 2")).unwrap();
+        let changes = detect_api_changes_from_worktree(repo);
+        mismatches.extend(joiner_step_mismatch(&changes, closed, label));
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+/// メソッドの先頭の引数 (`self`) と型注釈の付いた引数の受け手も、属性を名前を書かずに書き換える操作
+/// (`setattr`) があれば、束縛済みのメソッドの引数の契約で照合しない。インスタンスの属性に入れた関数は
+/// `self` を受け取らないので、最初の引数が `self` に入る (Issue #735)。メソッドの名前を識別子として
+/// 書く書き換え (`self.step = Joiner.step`) は、それ自体が呼び出しでない参照なので従来から blocking に
+/// 残る。書き換えの無い受け手は従来どおり閉じる (対照)。
+#[test]
+fn python_parameter_receivers_with_rebound_methods_are_not_matched() {
+    use crate::commands::tests::common::{
+        detect_api_changes_from_worktree, git_commit_files, init_git_repo_for_test,
+    };
+    let before = "class Joiner:\n    def step(self, x):\n        return x\n";
+    let after = "class Joiner:\n    def step(self, x, y):\n        return x + y\n";
+    let method = |prelude: &str, arguments: &str| {
+        format!(
+            "from stages import Joiner\n\n\nclass Case(Joiner):\n    def go(self):\n{prelude}        return self.step({arguments})\n"
+        )
+    };
+    let parameter = |prelude: &str, arguments: &str| {
+        format!(
+            "from stages import Joiner\n\n\ndef invoke(j: Joiner):\n{prelude}    return j.step({arguments})\n"
+        )
+    };
+    let mut mismatches = Vec::new();
+    for (label, old, new, closed) in [
+        (
+            "plain self",
+            method("", "\"b\""),
+            method("", "\"a\", \"b\""),
+            true,
+        ),
+        (
+            "self method replaced by setattr",
+            method(
+                "        setattr(self, \"step\", getattr(Joiner, \"step\"))\n",
+                "Joiner(), \"b\"",
+            ),
+            method(
+                "        setattr(self, \"step\", getattr(Joiner, \"step\"))\n",
+                "Joiner(), \"a\"",
+            ),
+            false,
+        ),
+        (
+            "plain typed parameter",
+            parameter("", "\"b\""),
+            parameter("", "\"a\", \"b\""),
+            true,
+        ),
+        (
+            "typed parameter method replaced by setattr",
+            parameter(
+                "    setattr(j, \"step\", getattr(Joiner, \"step\"))\n",
+                "Joiner(), \"b\"",
+            ),
+            parameter(
+                "    setattr(j, \"step\", getattr(Joiner, \"step\"))\n",
+                "Joiner(), \"a\"",
+            ),
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        git_commit_files(
+            repo,
+            &[("stages.py", before), ("test_stages.py", &old)],
+            "base",
+        );
+        std::fs::write(repo.join("stages.py"), after).unwrap();
+        std::fs::write(repo.join("test_stages.py"), &new).unwrap();
+        let changes = detect_api_changes_from_worktree(repo);
+        mismatches.extend(joiner_step_mismatch(&changes, closed, label));
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+/// 変更対象と同じ名前でも、別のファイルで定義したクラスがメソッドを直接定義しなければ、
+/// `__getattr__` が変更対象のメソッドを素の関数として返し得るので、直した呼び出しも変更対象の
+/// インスタンスへの呼び出しとして照合しない (Issue #735)。変更対象のクラスの呼び出しと、同じ名前の
+/// クラスがメソッドを直接定義する場合は従来どおり閉じる (対照)。
+#[test]
+fn python_same_named_class_elsewhere_without_the_method_is_not_matched() {
+    use crate::commands::tests::common::{
+        detect_api_changes_from_worktree, git_commit_files, init_git_repo_for_test,
+    };
+    let before = "class Joiner:\n    def step(self, a):\n        return a\n";
+    let after = "class Joiner:\n    def step(self, a, b):\n        return a + b\n";
+    let proxy = "from stages import Joiner as _Joiner\n\n\nclass Joiner:\n    __getattr__ = lambda self, name: getattr(_Joiner, name)\n";
+    let fake = |parameters: &str| {
+        format!(
+            "from stages import Joiner as Real\n\n\nclass Joiner:\n    def step(self, {parameters}):\n        return a\n"
+        )
+    };
+    let mut mismatches = Vec::new();
+    for (label, files_before, files_after, closed) in [
+        (
+            "target class",
+            vec![(
+                "test_stages.py",
+                "from stages import Joiner\n\n\ndef test_join():\n    return Joiner().step(1)\n".to_owned(),
+            )],
+            vec![(
+                "test_stages.py",
+                "from stages import Joiner\n\n\ndef test_join():\n    return Joiner().step(1, 2)\n".to_owned(),
+            )],
+            true,
+        ),
+        (
+            "same-named class defining the method",
+            vec![(
+                "test_stages.py",
+                format!("{}\n\ndef test_join():\n    return Joiner().step(1)\n", fake("a")),
+            )],
+            vec![(
+                "test_stages.py",
+                format!(
+                    "{}\n\ndef test_join():\n    return Joiner().step(1, 2)\n",
+                    fake("a, b")
+                ),
+            )],
+            true,
+        ),
+        (
+            "same-named class without the method",
+            vec![
+                ("helpers.py", proxy.to_owned()),
+                (
+                    "test_stages.py",
+                    "from helpers import Joiner\nfrom stages import Joiner as Real\n\n\ndef test_join():\n    return Real().step(1)\n".to_owned(),
+                ),
+            ],
+            vec![(
+                "test_stages.py",
+                "from helpers import Joiner\nfrom stages import Joiner as Real\n\n\ndef test_join():\n    return Joiner().step(Real(), 2)\n".to_owned(),
+            )],
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_git_repo_for_test(repo);
+        let mut files = vec![("stages.py", before)];
+        files.extend(files_before.iter().map(|(path, source)| (*path, source.as_str())));
+        git_commit_files(repo, &files, "base");
+        std::fs::write(repo.join("stages.py"), after).unwrap();
+        for (path, source) in &files_after {
+            std::fs::write(repo.join(path), source).unwrap();
+        }
+        let changes = detect_api_changes_from_worktree(repo);
+        mismatches.extend(joiner_step_mismatch(&changes, closed, label));
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+/// `stages.py` の `Joiner.step` が、`closed` なら `modified_closed_in_diff` に、そうでなければ blocking な
+/// `modified` にだけ入っていなければ、その様子。表のテストで、期待と違うケースをすべて報告する。
+fn joiner_step_mismatch(
+    changes: &crate::models::review::ApiChanges,
+    closed: bool,
+    label: &str,
+) -> Option<String> {
+    let target = |c: &crate::models::review::ApiSymbolChange| {
+        c.name == "Joiner.step" && c.file == "stages.py"
+    };
+    let in_closed = changes.modified_closed_in_diff.iter().any(target);
+    let in_modified = changes.modified.iter().any(target);
+    (in_closed != closed || in_modified == closed)
+        .then(|| format!("{label} (closed: {closed}): {changes:?}"))
 }
 
 /// Issue #729 の `stages.py` の変更前と変更後。`Joiner.step` の引数を関数に変え、同じファイルの

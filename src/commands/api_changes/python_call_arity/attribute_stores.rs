@@ -56,8 +56,10 @@ pub(super) fn rebinds_call_target(
 
 /// 名前空間・インスタンス・クロージャ・フレーム・モジュールの探索・クラスの生成の中身を、名前を
 /// 書かずに読み書きできる操作。静的な束縛の突き合わせでは追えない。キーワード引数の名前で属性を
-/// 差し替える `patch.multiple` (別名や `**kwargs` でも渡せる) も含める。
-const REFLECTIVE: [&str; 23] = [
+/// 差し替える `patch.multiple` (別名や `**kwargs` でも渡せる) も含める。`setattr`・`delattr` と同じく
+/// 文字列の名前で属性を書き換える `object.__setattr__`・`type.__setattr__`・`super().__delattr__` などは
+/// `__setattr__`・`__delattr__` で数える。
+const REFLECTIVE: [&str; 25] = [
     "__dict__",
     "__closure__",
     "cell_contents",
@@ -76,6 +78,8 @@ const REFLECTIVE: [&str; 23] = [
     "vars",
     "setattr",
     "delattr",
+    "__setattr__",
+    "__delattr__",
     "exec",
     "eval",
     "builtins",

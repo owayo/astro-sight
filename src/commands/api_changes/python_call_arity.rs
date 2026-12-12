@@ -28,14 +28,18 @@ pub(crate) struct PythonClassCache {
     local_classes: HashMap<(String, String), bool>,
     /// (ファイル, クラス名, メソッド名) → `class_has_direct_method`
     direct_methods: HashMap<(String, String, String), bool>,
+    /// (定義元ファイル, クラスノード id) → クラスや同じファイルの基底がメソッドの束縛を変え得るか
+    indirect_parameter_bindings: HashMap<(String, usize), bool>,
     /// (呼び出し側ファイル, クラス名, メソッド名) → `imported_class`
     imported_classes: HashMap<(String, String, Option<String>), bool>,
     /// ファイル → `module_lookup_is_dynamic`
     dynamic_lookups: HashMap<String, bool>,
     /// (ファイル, クラス名) → `class_import_module`
-    import_modules: HashMap<(String, String), Option<String>>,
+    import_modules: HashMap<(String, String), Option<ClassImport>>,
     /// (ファイル, 名前) → `module_alias`
     module_aliases: HashMap<(String, String), Option<String>>,
+    /// (ファイル, 名前) → `name_clues`
+    name_clues: HashMap<(String, String), NameClues>,
     /// (モジュール名, クラス名, メソッド名) → `module_class`
     module_classes: HashMap<(String, String, Option<String>), bool>,
     /// (ファイル, 関数ノード id, クラス名) → 関数の本体に直接書いたクラス定義の開始位置
@@ -443,12 +447,18 @@ fn class_has_dynamic_hooks(class: Node<'_>, source: &[u8]) -> bool {
     let Some(body) = class.child_by_field_name("body") else {
         return true;
     };
+    class_scope_binds_any(body, source, &["__new__", "__getattribute__"])
+        || attribute_stores::stores(body, source)
+            .attributes
+            .contains("__class__")
+}
+
+/// クラスの本体 `body` のスコープで、`names` のどれかを束縛するか (定義・代入・連鎖した代入・`if` の中・
+/// メソッドの引数の既定値の代入式など。メソッドなどの本体の中と内包表記の変数は数えない)。
+fn class_scope_binds_any(body: Node<'_>, source: &[u8], names: &[&str]) -> bool {
     let mut stack = vec![body];
     while let Some(node) = stack.pop() {
-        if ["__new__", "__getattribute__"]
-            .iter()
-            .any(|hook| scope_binds(node, source, hook))
-        {
+        if names.iter().any(|name| scope_binds(node, source, name)) {
             return true;
         }
         // 内包表記の変数はそのスコープの中だけの束縛で、クラスの本体の内包表記には代入式を
@@ -475,9 +485,7 @@ fn class_has_dynamic_hooks(class: Node<'_>, source: &[u8]) -> bool {
                 .filter(|child| !scoped || Some(child.id()) != own_body),
         );
     }
-    attribute_stores::stores(body, source)
-        .attributes
-        .contains("__class__")
+    false
 }
 
 /// `node` 自身が、そのスコープの名前 `name` を束縛するか。代入の対象は識別子だけを数え、属性や添字
@@ -654,7 +662,8 @@ enum ReceiverKind {
 
 /// 受け手のクラスを定義した場所。
 enum ClassOrigin<'tree> {
-    /// 呼び出し側のファイルの名前で決まるクラス (ファイル直下の定義か from-import)。
+    /// 呼び出し側のファイルの名前で決まるクラス (ファイル直下の定義か from-import)。メソッドの先頭の
+    /// 引数と型注釈の付いた引数 (`exact_class` でない受け手) もここに入る。
     Named,
     /// `import module` で束縛した名前の属性として参照したクラス (値はモジュール名)。
     Module(String),
@@ -662,11 +671,41 @@ enum ClassOrigin<'tree> {
     Nested(Node<'tree>),
 }
 
+/// メソッドの先頭の引数か型注釈の付いた引数として決めた受け手の、クラスの手掛かり。受け手は
+/// そのクラス (か子孫のクラス) のインスタンスとみなすだけで、クラスをちょうど決めない。
+#[derive(Clone, Copy)]
+enum ParameterClass<'tree> {
+    /// メソッドの先頭の引数。値はメソッドを囲むクラスの定義。
+    Enclosing(Node<'tree>),
+    /// 型注釈のクラス (`ResolvedReceiver::owner`。ファイル直下の定義か from-import)。
+    Annotation,
+}
+
 struct ResolvedReceiver<'tree> {
     kind: ReceiverKind,
     owner: String,
-    exact_class: bool,
     origin: ClassOrigin<'tree>,
+    /// 引数として決めた受け手なら、そのクラスの手掛かり (`None` なら受け手のクラスはちょうど `owner`)。
+    parameter: Option<ParameterClass<'tree>>,
+}
+
+impl ResolvedReceiver<'_> {
+    /// 受け手のクラスがちょうど `owner` か (子孫のクラスのインスタンスでありうる引数でないか)。
+    fn exact_class(&self) -> bool {
+        self.parameter.is_none()
+    }
+}
+
+/// 受け手のクラスを決めた結果 (`receiver_kind`)。
+enum ReceiverClass<'tree> {
+    /// 受け手のクラスを決めた。
+    Resolved(ResolvedReceiver<'tree>),
+    /// 受け手の式にクラスの手掛かりが無い (型の分からない引数など。`receiver_names_class`)。
+    Unresolved,
+    /// 受け手やメソッドの束縛を変え得る書き換え・反射的な操作・束縛し直しがある
+    /// (`receiver_may_be_rebound`) か、受け手の式がクラスを名指すのにそのクラスを決めきれない。
+    /// 別のクラスとも、変更対象の束縛の契約で呼ぶとも決めない。
+    Unsafe,
 }
 
 fn local_class(file: PyFile<'_>, name: &str, caches: &mut ApiClosureCaches) -> bool {
@@ -756,6 +795,15 @@ fn imported_class(
     found
 }
 
+/// `name` をファイル直下の from-import (`from module import name`) だけで束縛し、そのモジュールの
+/// 直下に単純なクラス `name` があるか。モジュールの属性のクラス (`module_class`) と同じく、
+/// モジュールを workspace から正確に解決でき (`.pyi`・root の外・親のパッケージの初期化子・staged の
+/// snapshot が書き出さなかった要素は `python_module_path::resolve_in_view` が確かめる)、定義元の
+/// ファイルがモジュールの探索を変えないことを確かめる。root と `src` の直下以外の同じ名前の
+/// モジュールに隠れ得るなら決めない (`module_shadowed`)。`__main__` のような特殊な名前のモジュールは、
+/// ディスク上のファイルではなく実行中のスクリプトを指し得るので決めない (`module_alias` と同じ)。
+/// 同じ import 文の中の束縛し直し (`ClassImport::rebound`) は、クラスを決めたうえで受け手の確認
+/// (`receiver_may_be_rebound`) が信用しない。
 fn imported_class_uncached(
     file: PyFile<'_>,
     dir: &str,
@@ -763,90 +811,10 @@ fn imported_class_uncached(
     method: Option<&str>,
     caches: &mut ApiClosureCaches,
 ) -> bool {
-    let PyFile { root, source, .. } = file;
-    let mut cursor = root.walk();
-    let statements: Vec<_> = root.named_children(&mut cursor).collect();
-    statements.into_iter().any(|node| {
-        if node.kind() != "import_from_statement" {
-            return false;
-        }
-        let Some(module_node) = node.child_by_field_name("module_name") else {
-            return false;
-        };
-        if module_node.kind() != "dotted_name" {
-            return false;
-        }
-        let Some(module) = node_text(module_node, source) else {
-            return false;
-        };
-        let mut imports = node.walk();
-        if !node.named_children(&mut imports).any(|child| {
-            child.id() != module_node.id()
-                && child.kind() == "dotted_name"
-                && node_text(child, source) == Some(name)
-        }) || module.is_empty()
-            || !module.split('.').all(|part| {
-                !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            })
-        {
-            return false;
-        }
-        if has_other_root_binding(file, node, name, caches) {
-            return false;
-        }
-        let relative = module.replace('.', "/");
-        let root_path = std::path::Path::new(dir);
-        let candidates = [
-            root_path.join(format!("{relative}.py")),
-            root_path.join(format!("{relative}/__init__.py")),
-            root_path.join(format!("src/{relative}.py")),
-            root_path.join(format!("src/{relative}/__init__.py")),
-        ];
-        let mut existing = candidates
-            .iter()
-            .filter(|path| path.try_exists().unwrap_or(true));
-        let Some(path) = existing.next() else {
-            return false;
-        };
-        if existing.next().is_some() {
-            return false;
-        }
-        let Ok(canonical_root) = std::fs::canonicalize(root_path) else {
-            return false;
-        };
-        let Ok(canonical_path) = std::fs::canonicalize(path) else {
-            return false;
-        };
-        if !canonical_path.starts_with(&canonical_root)
-            || canonical_path
-                .with_extension("pyi")
-                .try_exists()
-                .unwrap_or(true)
-        {
-            return false;
-        }
-        // 定義ファイルは他の経路と同じ上限付きの読み込み (`parser::read_file`) とキャッシュを通す。
-        let Ok(relative_path) = canonical_path.strip_prefix(&canonical_root) else {
-            return false;
-        };
-        let module_path =
-            crate::git_support::normalize_workspace_separators(&relative_path.to_string_lossy());
-        let Some(module_file) = parsed_ref_file_shared(dir, &module_path, caches) else {
-            return false;
-        };
-        if module_file.source.len() > 1_000_000
-            || module_file.lang_id != crate::language::LangId::Python
-            || module_file.tree.root_node().has_error()
-        {
-            return false;
-        }
-        let module = PyFile {
-            path: &module_path,
-            root: module_file.tree.root_node(),
-            source: &module_file.source,
-        };
-        local_class(module, name, caches)
-            && method.is_none_or(|m| class_has_direct_method(module, name, m, caches))
+    class_import_module(file, name, caches).is_some_and(|import| {
+        !import.module.split('.').any(dunder)
+            && !module_shadowed(dir, &import.module, caches)
+            && module_class(dir, &import.module, name, method, caches)
     })
 }
 
@@ -916,6 +884,13 @@ fn mangling_sensitive(name: &str) -> bool {
         && (name.starts_with("__") || (name.starts_with('_') && name.contains("__")))
 }
 
+/// クラスの中の `__x` を変換した後の綴り (`_C__x`) でありうる名前。先頭の `_` は 1 つで、途中に
+/// `__` を含み、末尾に `__` が付かない。クラスの外の変数でも、内側のクラスの `nonlocal __x` が
+/// この綴りで束縛し直し得る。
+fn mangled_spelling(name: &str) -> bool {
+    mangling_sensitive(name) && !name.starts_with("__")
+}
+
 /// 前後に `__` の付く特殊な名前。メソッドの中の `__class__` はクラスを指す暗黙の束縛になる。
 fn dunder(name: &str) -> bool {
     name.len() > 4 && name.starts_with("__") && name.ends_with("__")
@@ -961,6 +936,8 @@ fn shadowed_by_parameter(node: Node<'_>, source: &[u8], name: &str) -> bool {
 
 /// `site` の位置で識別子 `name` が指すクラス。囲む関数の本体のクラス定義は、その関数の中で
 /// ファイルの名前を隠すので先に見る。`site` を本体に含む関数の引数が名前を隠すときは決めない。
+/// クラスの本体で評価する名前 (メタクラスの `__prepare__` が用意し得る) は `receiver_may_be_rebound`
+/// が受け手ごとに確かめる。
 fn class_named<'tree>(
     site: Node<'tree>,
     file: PyFile<'tree>,
@@ -982,9 +959,6 @@ fn nested_class<'tree>(
     name: &str,
     caches: &mut ApiClosureCaches,
 ) -> Option<Node<'tree>> {
-    if scope_is_class_body(site) {
-        return None;
-    }
     let function = enclosing_function(site)?;
     let body = function.child_by_field_name("body")?;
     let key = (file.path.to_owned(), function.id(), name.to_owned());
@@ -1374,10 +1348,7 @@ fn module_attribute_class<'tree>(
 ) -> Option<(String, ClassOrigin<'tree>)> {
     let object = attribute.child_by_field_name("object")?;
     let member = attribute.child_by_field_name("attribute")?;
-    if object.kind() != "identifier"
-        || member.kind() != "identifier"
-        || scope_is_class_body(attribute)
-    {
+    if object.kind() != "identifier" || member.kind() != "identifier" {
         return None;
     }
     let alias = node_text(object, file.source)?;
@@ -1461,6 +1432,38 @@ fn distinct_from_target(
     }
 }
 
+/// ファイルの名前で決めたクラスを、変更対象のファイル以外で定義しているか (ファイル直下の定義は
+/// 呼び出し側のファイル、from-import は解決したモジュールのファイル)。`distinct_from_target` は
+/// このクラスを名前だけで比べるので、同じ名前の別のファイルのクラスはここで見分ける。
+fn named_class_defined_elsewhere(
+    receiver: &ResolvedReceiver<'_>,
+    file: PyFile<'_>,
+    dir: &str,
+    target_path: &str,
+    caches: &mut ApiClosureCaches,
+) -> bool {
+    if !matches!(receiver.origin, ClassOrigin::Named) {
+        return false;
+    }
+    let origin = if local_class(file, &receiver.owner, caches) {
+        Some(file.path.to_owned())
+    } else {
+        class_import_module(file, &receiver.owner, caches)
+            .and_then(|import| resolved_module_path(dir, &import.module, caches))
+    };
+    let Some(origin) = origin else {
+        return true;
+    };
+    origin != target_path
+        && match (
+            workspace_canonical(dir, &origin),
+            workspace_canonical(dir, target_path),
+        ) {
+            (Some(origin), Some(target)) => origin != target,
+            _ => true,
+        }
+}
+
 fn enclosing_function(node: Node<'_>) -> Option<Node<'_>> {
     let mut current = node.parent();
     while let Some(parent) = current {
@@ -1470,6 +1473,15 @@ fn enclosing_function(node: Node<'_>) -> Option<Node<'_>> {
         current = parent.parent();
     }
     None
+}
+
+/// `node` を本体に含む、最も内側の関数。引数の既定値・注釈・戻り値の注釈は関数の外で評価するので、
+/// そこにある `node` には、その関数の引数や本体の束縛を使わない (`None`)。
+fn function_with_body(node: Node<'_>) -> Option<Node<'_>> {
+    let function = enclosing_function(node)?;
+    let body = function.child_by_field_name("body")?;
+    (body.start_byte() <= node.start_byte() && node.end_byte() <= body.end_byte())
+        .then_some(function)
 }
 
 fn parameter_named(function: Node<'_>, source: &[u8], name: &str) -> bool {
@@ -1501,7 +1513,7 @@ fn local_constructor_binding<'tree>(
     caches: &mut ApiClosureCaches,
 ) -> Option<(String, ClassOrigin<'tree>)> {
     let source = file.source;
-    let function = enclosing_function(receiver)?;
+    let function = function_with_body(receiver)?;
     if parameter_named(function, source, name) {
         return None;
     }
@@ -1528,11 +1540,7 @@ fn local_constructor_binding<'tree>(
         if value.kind() != "call" || has_other_root_binding(file, assignment, name, caches) {
             return None;
         }
-        let (class, origin) = constructor_class(constructor, file, dir, caches)?;
-        // 新しい経路のクラスは、受け手がクラスの本体にあるとき (名前を `__prepare__` が
-        // 用意し得る) は決めない。
-        (matches!(origin, ClassOrigin::Named) || !scope_is_class_body(receiver))
-            .then_some((class, origin))
+        constructor_class(constructor, file, dir, caches)
     })
 }
 
@@ -1560,7 +1568,8 @@ fn parameter_receiver_kind<'tree>(
 ) -> Option<ResolvedReceiver<'tree>> {
     let source = file.source;
     let name = node_text(receiver, source)?;
-    let function = enclosing_function(receiver)?;
+    // 引数の既定値・注釈の `j` は、その関数の引数ではなく外側の名前を引く。
+    let function = function_with_body(receiver)?;
     if function_rebinds_name(file, function, name, caches) {
         return None;
     }
@@ -1582,14 +1591,24 @@ fn parameter_receiver_kind<'tree>(
                 .is_some_and(|p| p.kind() == "class_definition")
         {
             let class = function.parent()?.parent()?;
+            // デコレータの無い暗黙の classmethod・staticmethod の先頭の引数はクラスになる。
+            let method_name = function
+                .child_by_field_name("name")
+                .and_then(|n| node_text(n, source));
+            if matches!(
+                method_name,
+                Some("__init_subclass__" | "__class_getitem__" | "__new__")
+            ) {
+                return None;
+            }
             let owner = class
                 .child_by_field_name("name")
                 .and_then(|n| node_text(n, source))?;
             return Some(ResolvedReceiver {
                 kind: ReceiverKind::Instance,
                 owner: owner.to_owned(),
-                exact_class: false,
                 origin: ClassOrigin::Named,
+                parameter: Some(ParameterClass::Enclosing(class)),
             });
         }
         if parameter.kind() == "typed_parameter" {
@@ -1600,8 +1619,8 @@ fn parameter_receiver_kind<'tree>(
                 return Some(ResolvedReceiver {
                     kind: ReceiverKind::Instance,
                     owner: node_text(annotation, source)?.to_owned(),
-                    exact_class: false,
                     origin: ClassOrigin::Named,
+                    parameter: Some(ParameterClass::Annotation),
                 });
             }
         }
@@ -1609,37 +1628,304 @@ fn parameter_receiver_kind<'tree>(
     None
 }
 
-/// `receiver.method(...)` の受け手のクラス。モジュールの属性と関数の中のクラスから決めたクラスは、
-/// 呼び出し側のファイル (モジュールの属性は定義元も) に呼び出し先を変え得る属性の書き換え
-/// (`alias.Loader = ...`・`alias.__class__ = ...` など) と、反射的な操作 (`__dict__`・`vars()`・
-/// クロージャのセル・フレームなど) や NFKC で同じ名前になり得る ASCII 以外の識別子が無い場合に
-/// 限る。書き換えがあると、受け手がクラスそのものやほかのクラスのインスタンスになり、変更対象への
-/// 呼び出しとしての引数の照合も変わる。
+/// クラスまたは同じファイルの基底が属性の探索を差し替えるか、基底からメタクラスと分かるか。
+fn class_changes_parameter_binding(class: Node<'_>, file: PyFile<'_>) -> bool {
+    let mut pending = vec![class];
+    let mut seen = HashSet::new();
+    while let Some(class) = pending.pop() {
+        if !seen.insert(class.id()) {
+            continue;
+        }
+        if class.child_by_field_name("body").is_none_or(|body| {
+            class_scope_binds_any(body, file.source, &["__getattr__", "__getattribute__"])
+        }) {
+            return true;
+        }
+        let Some(bases) = class.child_by_field_name("superclasses") else {
+            continue;
+        };
+        let mut cursor = bases.walk();
+        for base in bases.named_children(&mut cursor) {
+            let name = match base.kind() {
+                "identifier" => node_text(base, file.source),
+                "attribute" => base
+                    .child_by_field_name("attribute")
+                    .and_then(|member| node_text(member, file.source)),
+                // `metaclass=...` などのキーワードは基底ではない。
+                _ => None,
+            };
+            match name {
+                Some("type" | "ABCMeta" | "EnumMeta" | "EnumType") => return true,
+                Some(name) => pending.extend(top_level_class(file.root, file.source, name)),
+                None => {}
+            }
+        }
+    }
+    false
+}
+
+/// ファイル直下の class 定義 `name` (最初のもの)。
+fn top_level_class<'tree>(root: Node<'tree>, source: &[u8], name: &str) -> Option<Node<'tree>> {
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor).find(|node| {
+        node.kind() == "class_definition"
+            && node
+                .child_by_field_name("name")
+                .is_some_and(|n| node_text(n, source) == Some(name))
+    })
+}
+
+/// `receiver.method(...)` の受け手のクラス。決めたクラスは、どの経路でも受け手の正体を変え得る書き方が
+/// 無い場合に限る (`receiver_may_be_rebound`)。書き換えがあると、受け手がクラスそのものやほかの
+/// クラスのインスタンスになり、メソッドがインスタンスの属性 (素の関数) に替わり得るので、別のクラスと
+/// みなす場合だけでなく、変更対象への呼び出しとして引数を照合する場合も確かめる。
+///
+/// クラスを決めきれない受け手のうち、式がクラスを名指すもの (`receiver_names_class`) は `Unsafe` にする。
+/// 別のクラスのメソッドの呼び出しかもしれず、staticmethod・classmethod の契約に見かけの引数が合って
+/// 変更対象の呼び出しと数えると、ほかに呼び出しが無い変更まで閉じる (基点の解決なら別のクラスと決めて
+/// 除外した呼び出しを含む)。`Unresolved` (契約で照合する) は、式にクラスの手掛かりが無い受け手に限る。
 fn receiver_kind<'tree>(
     receiver: Node<'tree>,
     file: PyFile<'tree>,
     dir: &str,
     method: &str,
     caches: &mut ApiClosureCaches,
-) -> Option<ResolvedReceiver<'tree>> {
-    let resolved = resolve_receiver(receiver, file, dir, caches)?;
-    let module = match &resolved.origin {
-        ClassOrigin::Named => return Some(resolved),
-        ClassOrigin::Nested(_) => None,
-        ClassOrigin::Module(module) => Some(module.clone()),
+) -> ReceiverClass<'tree> {
+    let Some(resolved) = resolve_receiver(receiver, file, dir, caches) else {
+        return if receiver_names_class(receiver, file, caches) {
+            ReceiverClass::Unsafe
+        } else {
+            ReceiverClass::Unresolved
+        };
     };
-    // 変換を受け得る名前の変数は、クラスの外で使っても、内側のクラスの `nonlocal __x` などが変換後の
-    // 綴りで束縛し直し得る。
-    if receiver.kind() == "identifier"
-        && node_text(receiver, file.source).is_none_or(mangling_sensitive)
-    {
-        return None;
+    if receiver_may_be_rebound(receiver, &resolved, file, dir, method, caches) {
+        ReceiverClass::Unsafe
+    } else {
+        ReceiverClass::Resolved(resolved)
     }
+}
+
+/// ファイルの中で名前を束縛する文の種類 (`name_clues`)。
+#[derive(Clone, Copy, Default)]
+struct NameClues {
+    /// class 定義か from-import の項目で束縛する (クラスを指し得る)。
+    class: bool,
+    /// import 文か from-import の項目で束縛する (モジュールを指し得る)。
+    imported: bool,
+}
+
+/// ファイルのどこかで `name` を class 定義・from-import の項目・import 文で束縛するか。
+/// (ファイル, 名前) ごとに 1 回だけ走査する。
+fn name_clues(file: PyFile<'_>, name: &str, caches: &mut ApiClosureCaches) -> NameClues {
+    let key = (file.path.to_owned(), name.to_owned());
+    if let Some(found) = caches.python_classes.name_clues.get(&key) {
+        return *found;
+    }
+    let source = file.source;
+    let mut clues = NameClues::default();
+    let mut stack = vec![file.root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "class_definition"
+                if node
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, source) == Some(name)) =>
+            {
+                clues.class = true;
+            }
+            "import_from_statement" => {
+                let module = node.child_by_field_name("module_name").map(|m| m.id());
+                let mut cursor = node.walk();
+                let binds = node
+                    .named_children(&mut cursor)
+                    .filter(|item| Some(item.id()) != module)
+                    .any(|item| match item.kind() {
+                        "dotted_name" => node_text(item, source) == Some(name),
+                        "aliased_import" => item
+                            .child_by_field_name("alias")
+                            .is_some_and(|alias| node_text(alias, source) == Some(name)),
+                        _ => false,
+                    });
+                if binds {
+                    clues.class = true;
+                    clues.imported = true;
+                }
+            }
+            "import_statement" if import_binds_name(node, source, name) => {
+                clues.imported = true;
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    caches.python_classes.name_clues.insert(key, clues);
+    clues
+}
+
+/// 識別子 `name` (`site` の位置) がクラスを指し得るか。ファイルの中の class 定義か from-import の項目で
+/// 束縛した名前と、メソッドの中の暗黙の `__class__`。
+fn name_may_be_class(
+    site: Node<'_>,
+    file: PyFile<'_>,
+    name: &str,
+    caches: &mut ApiClosureCaches,
+) -> bool {
+    (name == "__class__" && inside_class(site)) || name_clues(file, name, caches).class
+}
+
+/// 呼び出しの関数 `callee` がクラスを名指し得るか。クラスを指し得る名前 (`Loader()`) か、import した
+/// 名前の属性 (`stages.Loader()`・`pkg.mod.Loader()`)。
+fn callee_names_class(callee: Node<'_>, file: PyFile<'_>, caches: &mut ApiClosureCaches) -> bool {
+    match callee.kind() {
+        "identifier" => node_text(callee, file.source)
+            .is_none_or(|name| name_may_be_class(callee, file, name, caches)),
+        "attribute" => {
+            // 属性の連鎖は入力次第で長くなるため、再帰せずループで先頭へ辿る。
+            let mut object = callee;
+            while object.kind() == "attribute" {
+                let Some(next) = object.child_by_field_name("object") else {
+                    return false;
+                };
+                object = next;
+            }
+            object.kind() == "identifier"
+                && node_text(object, file.source)
+                    .is_some_and(|name| name_clues(file, name, caches).imported)
+        }
+        _ => false,
+    }
+}
+
+/// 受け手の式がクラスを名指しているか。クラスを指し得る名前 (`Loader`) とコンストラクタの呼び出し
+/// (`Loader()`・`stages.Loader()`) と、受け手を本体に含む関数の本体 (関数の外ならファイル直下) で受け手
+/// より前にそれらを代入した変数 (`loader = Loader()`)。
+fn receiver_names_class(
+    receiver: Node<'_>,
+    file: PyFile<'_>,
+    caches: &mut ApiClosureCaches,
+) -> bool {
+    let source = file.source;
+    match receiver.kind() {
+        "call" => receiver
+            .child_by_field_name("function")
+            .is_none_or(|callee| callee_names_class(callee, file, caches)),
+        "identifier" => {
+            let Some(name) = node_text(receiver, source) else {
+                return true;
+            };
+            if name_may_be_class(receiver, file, name, caches) {
+                return true;
+            }
+            let scope = match function_with_body(receiver) {
+                Some(function) => function.child_by_field_name("body"),
+                None => Some(file.root),
+            };
+            let Some(scope) = scope else {
+                return false;
+            };
+            let mut cursor = scope.walk();
+            let values: Vec<_> = scope
+                .named_children(&mut cursor)
+                .filter_map(|statement| {
+                    if statement.kind() == "expression_statement" {
+                        statement.named_child(0)
+                    } else {
+                        Some(statement)
+                    }
+                })
+                .filter(|assignment| {
+                    assignment.kind() == "assignment"
+                        && assignment.end_byte() <= receiver.start_byte()
+                        && assignment.child_by_field_name("left").is_some_and(|left| {
+                            left.kind() == "identifier" && node_text(left, source) == Some(name)
+                        })
+                })
+                .filter_map(|assignment| assignment.child_by_field_name("right"))
+                .collect();
+            values.into_iter().any(|value| match value.kind() {
+                "call" => value
+                    .child_by_field_name("function")
+                    .is_none_or(|callee| callee_names_class(callee, file, caches)),
+                "identifier" => node_text(value, source)
+                    .is_none_or(|class| name_may_be_class(value, file, class, caches)),
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// `resolve_receiver` で決めた受け手の正体を、実行時の書き換えが変え得るか。次のどれかがあれば変え得る
+/// とする。
+///
+/// - 受け手をクラスの本体 (メソッドの引数の既定値・デコレータを含む) で評価する。名前はメタクラスの
+///   `__prepare__` が用意する名前空間から先に引く
+/// - 受け手の変数の名前が変換を受け得る。ファイルの名前で決めたクラスの受け手は、クラスの外なら
+///   変換後の綴り (`_C__x`) だけを数える (内側のクラスの `nonlocal __x` が束縛し直し得る。`__x` は
+///   内側のクラスからは書けない)。クラスの中の変換を受け得る名前は `resolve_receiver` が決めない
+/// - 呼び出し側のファイルに、名前を書かずに名前空間などを読み書きする操作か、NFKC で同じ名前になり
+///   得る ASCII 以外の識別子がある (`attribute_stores::reflective_names`。`ｊ = Joiner` のように
+///   綴りの違う名前で引数やクラスの名前を束縛し直す形もここで数える)
+/// - 呼び出し側のファイルに、呼び出し先を変え得る属性の書き換えがある (別名を通した
+///   `alias.__class__ = ...`・`alias.step = ...` など。`attribute_stores::rebinds_call_target`)
+/// - クラスの名前を同じ import 文のほかの項目が束縛し直す (`from stages import Loader, Joiner as Loader`)
+/// - クラスを別のモジュールから引く (`import module` の属性か from-import) なら、呼び出し側がモジュールの
+///   探索を動的に変える、モジュールを workspace から正確に解決できない、root と `src` の直下以外の同じ
+///   名前のモジュールに隠れ得る、定義元のファイルが探索を変えるか、上の 2 つを持つ
+///
+/// メソッドの先頭の引数と型注釈の付いた引数 (`exact_class` でない受け手) は、クラスを別のクラスとの
+/// 区別に使わず、インスタンスの束縛済みのメソッドを呼ぶことだけに使う。受け手がクラスそのものになる形
+/// (`ｓelf = Joiner`) と、インスタンスの属性に素の関数を入れる形 (`__init__` の
+/// `setattr(self, "step", ...)`) を、呼び出し側のファイルと、型注釈のクラスを from-import していれば
+/// その定義元のファイルで確かめる (モジュールの探索や隠れは、インスタンスであることを変えないので見ない)。
+/// そのクラスが `__getattr__`・`__getattribute__` で属性を返し得るか、型注釈のクラスがメソッドを本体に
+/// 定義しなければ、メソッドは束縛済みとは限らない (`parameter_class_forwards`)。変更対象のファイルの
+/// 書き換えは、契約で照合する前に `contract_binding_may_be_replaced` が確かめる。
+fn receiver_may_be_rebound(
+    receiver: Node<'_>,
+    resolved: &ResolvedReceiver<'_>,
+    file: PyFile<'_>,
+    dir: &str,
+    method: &str,
+    caches: &mut ApiClosureCaches,
+) -> bool {
+    if scope_is_class_body(receiver) {
+        return true;
+    }
+    if receiver.kind() == "identifier" {
+        let Some(name) = node_text(receiver, file.source) else {
+            return true;
+        };
+        let rebindable = match resolved.origin {
+            ClassOrigin::Named => mangled_spelling(name),
+            ClassOrigin::Module(_) | ClassOrigin::Nested(_) => mangling_sensitive(name),
+        };
+        if rebindable {
+            return true;
+        }
+    }
+    let module = match &resolved.origin {
+        ClassOrigin::Module(module) => Some(module.clone()),
+        // ファイル直下のクラスとメソッドを囲むクラスは呼び出し側のファイルが定義元。それ以外は
+        // from-import したクラス。
+        ClassOrigin::Named if !local_class(file, &resolved.owner, caches) => {
+            match class_import_module(file, &resolved.owner, caches) {
+                Some(import) if import.rebound => return true,
+                Some(import) => Some(import.module),
+                // `self` のクラス (基底を持つなど `local_class` でないものを含む) は呼び出し側で定義する。
+                None if !resolved.exact_class() => None,
+                None => return true,
+            }
+        }
+        ClassOrigin::Named | ClassOrigin::Nested(_) => None,
+    };
     // `import pkg.impl as m` は親のパッケージの属性 `impl` を読むので、その書き換えも数える。
-    let packages: Vec<&str> = module
-        .as_deref()
-        .map(|module| module.split('.').skip(1).collect())
-        .unwrap_or_default();
+    // from-import は `sys.modules` のモジュールの属性を直接読むので、親のパッケージの属性を読まない。
+    let packages: Vec<&str> = match &resolved.origin {
+        ClassOrigin::Module(module) => module.split('.').skip(1).collect(),
+        ClassOrigin::Named | ClassOrigin::Nested(_) => Vec::new(),
+    };
     if attribute_stores::reflective_names(file, caches)
         || attribute_stores::rebinds_call_target(
             file,
@@ -1650,33 +1936,95 @@ fn receiver_kind<'tree>(
             caches,
         )
     {
-        return None;
+        return true;
     }
-    if let Some(module) = &module {
-        if module_shadowed(dir, module, caches) {
-            return None;
-        }
-        let path = resolved_module_path(dir, module, caches)?;
-        let parsed = parsed_ref_file_shared(dir, &path, caches)?;
-        let origin = PyFile {
-            path: &path,
-            root: parsed.tree.root_node(),
-            source: &parsed.source,
-        };
-        if attribute_stores::reflective_names(origin, caches)
-            || attribute_stores::rebinds_call_target(
-                origin,
-                method,
-                &resolved.owner,
-                &packages,
-                false,
-                caches,
-            )
-        {
-            return None;
-        }
+    let Some(module) = module else {
+        return parameter_class_forwards(resolved, file, method, caches);
+    };
+    if resolved.exact_class()
+        && (module_lookup_is_dynamic(file, caches) || module_shadowed(dir, &module, caches))
+    {
+        return true;
     }
-    Some(resolved)
+    let Some(path) = resolved_module_path(dir, &module, caches) else {
+        return true;
+    };
+    let Some(parsed) = parsed_ref_file_shared(dir, &path, caches) else {
+        return true;
+    };
+    let origin = PyFile {
+        path: &path,
+        root: parsed.tree.root_node(),
+        source: &parsed.source,
+    };
+    (resolved.exact_class() && module_lookup_is_dynamic(origin, caches))
+        || attribute_stores::reflective_names(origin, caches)
+        || attribute_stores::rebinds_call_target(
+            origin,
+            method,
+            &resolved.owner,
+            &packages,
+            false,
+            caches,
+        )
+        || parameter_class_forwards(resolved, origin, method, caches)
+}
+
+/// 引数として決めた受け手のクラス (`file` で定義する、メソッドを囲むクラスか型注釈のクラス) から、
+/// `method` が束縛済みのメソッドとは限らないか。クラスが `__getattr__`・`__getattribute__` で属性を
+/// 返し得る (`getattr(Joiner, name)` は素の関数を返す) か、型注釈のクラスが `method` を本体に定義しない
+/// (渡されるインスタンスのメソッドの出所が分からない) 場合。
+fn parameter_class_forwards(
+    resolved: &ResolvedReceiver<'_>,
+    file: PyFile<'_>,
+    method: &str,
+    caches: &mut ApiClosureCaches,
+) -> bool {
+    let (class, annotation) = match resolved.parameter {
+        None => return false,
+        Some(ParameterClass::Enclosing(class)) => (class, false),
+        Some(ParameterClass::Annotation) => {
+            let Some(class) = top_level_class(file.root, file.source, &resolved.owner) else {
+                return true;
+            };
+            (class, true)
+        }
+    };
+    let Some(body) = class.child_by_field_name("body") else {
+        return true;
+    };
+    let changes_binding = caches
+        .python_classes
+        .indirect_parameter_bindings
+        .entry((file.path.to_owned(), class.id()))
+        .or_insert_with(|| class_changes_parameter_binding(class, file));
+    *changes_binding || (annotation && !class_defines_method(body, file.source, method))
+}
+
+/// クラスの本体 `body` が `method` を 1 つだけ定義する (デコレータ付きを含む) か。本体のほかの束縛で
+/// 名前を書き換えるなら定義とみなさない。
+fn class_defines_method(body: Node<'_>, source: &[u8], method: &str) -> bool {
+    let mut cursor = body.walk();
+    let definitions: Vec<_> = body
+        .named_children(&mut cursor)
+        .filter_map(|statement| {
+            if statement.kind() == "decorated_definition" {
+                statement.child_by_field_name("definition")
+            } else {
+                Some(statement)
+            }
+        })
+        .filter(|definition| {
+            definition.kind() == "function_definition"
+                && definition
+                    .child_by_field_name("name")
+                    .is_some_and(|name| node_text(name, source) == Some(method))
+        })
+        .collect();
+    let [definition] = definitions[..] else {
+        return false;
+    };
+    !has_other_binding(body, definition, source, method)
 }
 
 /// `module` の先頭の名前のモジュールかパッケージが、root と `src` の直下以外にもあるか
@@ -1715,8 +2063,10 @@ fn resolve_receiver<'tree>(
         }
         current = parent.parent();
     }
+    // 前後に `__` の付く名前は暗黙の束縛になり得る (メソッドの中の `__class__` は囲むクラスを指す) ので、
+    // 同じ名前のファイル直下のクラスや変数・引数として決めない。
     if receiver.kind() == "identifier"
-        && (node_text(receiver, source).is_none()
+        && (node_text(receiver, source).is_none_or(dunder)
             || inside_class(receiver)
                 && node_text(receiver, source).is_some_and(mangling_sensitive))
     {
@@ -1739,8 +2089,8 @@ fn resolve_receiver<'tree>(
         return Some(ResolvedReceiver {
             kind: ReceiverKind::Instance,
             owner,
-            exact_class: true,
             origin,
+            parameter: None,
         });
     }
     match receiver.kind() {
@@ -1752,8 +2102,8 @@ fn resolve_receiver<'tree>(
                 return Some(ResolvedReceiver {
                     kind: ReceiverKind::Class,
                     owner: name.to_owned(),
-                    exact_class: true,
                     origin: ClassOrigin::Named,
+                    parameter: None,
                 });
             }
             if let Some(resolved) = parameter_receiver_kind(receiver, file, dir, caches) {
@@ -1763,8 +2113,8 @@ fn resolve_receiver<'tree>(
                 ResolvedReceiver {
                     kind: ReceiverKind::Instance,
                     owner,
-                    exact_class: true,
                     origin,
+                    parameter: None,
                 }
             })
         }
@@ -1774,8 +2124,8 @@ fn resolve_receiver<'tree>(
             Some(ResolvedReceiver {
                 kind: ReceiverKind::Instance,
                 owner,
-                exact_class: true,
                 origin,
+                parameter: None,
             })
         }
         _ => None,
@@ -1953,11 +2303,21 @@ fn module_lookup_is_dynamic_uncached(root: Node<'_>, source: &[u8]) -> bool {
     imports_sys && !alias_only_reads_attributes(root, source, "sys")
 }
 
+/// ファイル直下の from-import で束縛したクラスの名前 (`class_import_module`)。
+#[derive(Clone)]
+struct ClassImport {
+    /// import 元のモジュール名。
+    module: String,
+    /// 同じ文のほかの項目も同じ名前を束縛する (`from stages import Loader, Joiner as Loader` の
+    /// `Loader` は後の項目の `Joiner`)。名前は決まるが、受け手は信用しない (`receiver_may_be_rebound`)。
+    rebound: bool,
+}
+
 fn class_import_module(
     file: PyFile<'_>,
     name: &str,
     caches: &mut ApiClosureCaches,
-) -> Option<String> {
+) -> Option<ClassImport> {
     let key = (file.path.to_owned(), name.to_owned());
     if let Some(found) = caches.python_classes.import_modules.get(&key) {
         return found.clone();
@@ -1970,11 +2330,14 @@ fn class_import_module(
     found
 }
 
+/// `name` をファイル直下の 1 つの from-import の別名の無い項目だけで束縛していれば、そのモジュール名。
+/// `has_other_root_binding` は文を丸ごと除くので、同じ文の中でローカル名が `name` のほかの項目は
+/// `rebound` として数える。
 fn class_import_module_uncached(
     file: PyFile<'_>,
     name: &str,
     caches: &mut ApiClosureCaches,
-) -> Option<String> {
+) -> Option<ClassImport> {
     let PyFile { root, source, .. } = file;
     let mut found = None;
     let mut cursor = root.walk();
@@ -1994,10 +2357,31 @@ fn class_import_module_uncached(
             if found.is_some() || has_other_root_binding(file, node, name, caches) {
                 return None;
             }
-            found = Some(node_text(module, source)?.to_owned());
+            found = Some(ClassImport {
+                module: node_text(module, source)?.to_owned(),
+                rebound: import_items_binding(node, module, source, name) != 1,
+            });
         }
     }
     found
+}
+
+/// from-import の文 `statement` の項目のうち、ローカル名 `name` を束縛するものの数 (`Joiner as Loader`
+/// は `Loader` を束縛し、`*` はどの名前も束縛し得る)。
+fn import_items_binding(statement: Node<'_>, module: Node<'_>, source: &[u8], name: &str) -> usize {
+    let mut cursor = statement.walk();
+    statement
+        .named_children(&mut cursor)
+        .filter(|item| item.id() != module.id())
+        .filter(|item| match item.kind() {
+            "wildcard_import" => true,
+            "aliased_import" => item
+                .child_by_field_name("alias")
+                .is_some_and(|alias| node_text(alias, source) == Some(name)),
+            "dotted_name" => node_text(*item, source) == Some(name),
+            _ => false,
+        })
+        .count()
 }
 
 /// 他 owner の無変更定義を除外する追加証拠。曖昧な receiver は除外しない。
@@ -2053,13 +2437,13 @@ pub(super) fn method_reference_owner(
     }) {
         return MethodCallMatch::Unknown;
     }
-    let Some(receiver) = attribute
+    let Some(ReceiverClass::Resolved(receiver)) = attribute
         .child_by_field_name("object")
-        .and_then(|r| receiver_kind(r, caller_file, dir, method_name, caches))
+        .map(|r| receiver_kind(r, caller_file, dir, method_name, caches))
     else {
         return MethodCallMatch::Unknown;
     };
-    if !receiver.exact_class {
+    if !receiver.exact_class() {
         return MethodCallMatch::Unknown;
     }
     let ResolvedReceiver { owner, origin, .. } = receiver;
@@ -2075,10 +2459,10 @@ pub(super) fn method_reference_owner(
         ClassOrigin::Module(module) => Some(module),
         ClassOrigin::Named if local_class(caller_file, &owner, caches) => None,
         ClassOrigin::Named => {
-            let Some(module) = class_import_module(caller_file, &owner, caches) else {
+            let Some(import) = class_import_module(caller_file, &owner, caches) else {
                 return MethodCallMatch::Unknown;
             };
-            Some(module)
+            Some(import.module)
         }
     };
     let origin = match module {
@@ -2117,6 +2501,35 @@ pub(super) fn method_reference_owner(
     } else {
         MethodCallMatch::Unknown
     }
+}
+
+/// 呼び出し側のファイルか変更対象のメソッドを定義したファイルに、メソッドの呼び出し先を名前を書かずに
+/// 差し替え得る操作 (`attribute_stores::reflective_names`。`setattr`・`__dict__` など) か、呼び出し先を
+/// 変え得る属性の書き換え (`attribute_stores::rebinds_call_target`) があるか。受け手のクラスを確かめて
+/// いない呼び出しを、変更対象の契約で照合してよいかの確認に使う。読めないファイルは書き換え得るとする。
+fn contract_binding_may_be_replaced(
+    caller: PyFile<'_>,
+    dir: &str,
+    target_path: &str,
+    method: &str,
+    class_name: &str,
+    caches: &mut ApiClosureCaches,
+) -> bool {
+    if attribute_stores::reflective_names(caller, caches)
+        || attribute_stores::rebinds_call_target(caller, method, class_name, &[], true, caches)
+    {
+        return true;
+    }
+    let Some(parsed) = parsed_ref_file_shared(dir, target_path, caches) else {
+        return true;
+    };
+    let target = PyFile {
+        path: target_path,
+        root: parsed.tree.root_node(),
+        source: &parsed.source,
+    };
+    attribute_stores::reflective_names(target, caches)
+        || attribute_stores::rebinds_call_target(target, method, class_name, &[], false, caches)
 }
 
 pub(super) fn changed_method_call_matches_signature(
@@ -2189,20 +2602,46 @@ pub(super) fn changed_method_call_matches_signature(
         .map(|(_, method)| method)
         .unwrap_or(name);
     let resolved =
-        receiver.and_then(|node| receiver_kind(node, caller_file, dir, method_name, caches));
+        match receiver.map(|node| receiver_kind(node, caller_file, dir, method_name, caches)) {
+            // 受け手やメソッドの束縛が変わり得るので、staticmethod・classmethod の契約でも照合しない。
+            Some(ReceiverClass::Unsafe) => return MethodCallMatch::Unknown,
+            Some(ReceiverClass::Resolved(resolved)) => Some(resolved),
+            Some(ReceiverClass::Unresolved) | None => None,
+        };
     if let Some(other) = &resolved
-        && other.exact_class
-        && distinct_from_target(other, &contract.class_name, target_path, dir, caches)
+        && other.exact_class()
     {
-        if receiver_has_direct_method(other, caller_file, dir, method_name, caches) {
-            return MethodCallMatch::Other;
-        }
-        // モジュールの属性と関数の中のクラスで別のクラスと決めた受け手が `method` を直接定義しない
-        // なら、`__getattr__` などが変更対象のメソッドを素の関数として返し得るので、変更対象の
-        // インスタンスの引数の契約で照合しない。
-        if !matches!(other.origin, ClassOrigin::Named) {
+        let distinct = distinct_from_target(other, &contract.class_name, target_path, dir, caches);
+        // 別のクラスと決めた受け手が `method` を直接定義しないなら、`__getattr__` などが変更対象の
+        // メソッドを素の関数として返し得るので、変更対象のインスタンスの引数の契約で照合しない。
+        // ファイルの名前で決めたクラスは名前で比べるので、変更対象と同じ名前の別のファイルのクラスも
+        // 同じく確かめる (メソッドを直接定義するなら、従来どおり変更対象の契約で照合する)。
+        if (distinct || named_class_defined_elsewhere(other, caller_file, dir, target_path, caches))
+            && !receiver_has_direct_method(other, caller_file, dir, method_name, caches)
+        {
             return MethodCallMatch::Unknown;
         }
+        if distinct {
+            return MethodCallMatch::Other;
+        }
+    }
+    // 受け手のクラスを確かめていない (分からないか、インスタンスであることしか分からない) 呼び出しも、
+    // staticmethod・classmethod を含めて変更対象の契約で照合する前に、呼び出し側と変更対象のファイルの
+    // 書き換えを確かめる。インスタンスの属性に差した関数 (`setattr(obj, "step", partial(...))` や
+    // 変更対象の `__init__` の `setattr(self, "step", ...)`) は、変更対象を違う引数で呼ぶ。
+    if resolved
+        .as_ref()
+        .is_none_or(|receiver| !receiver.exact_class())
+        && contract_binding_may_be_replaced(
+            caller_file,
+            dir,
+            target_path,
+            method_name,
+            &contract.class_name,
+            caches,
+        )
+    {
+        return MethodCallMatch::Unknown;
     }
     let selected = match contract.binding {
         MethodBinding::Static => &contract.full,
@@ -2398,6 +2837,25 @@ mod tests {
                 && stats.binding_scans <= 6,
             "参照数 ({calls}) に比例して解析し直してはならない: {stats:?}"
         );
+    }
+
+    /// 変更対象のクラスの本体の呼び出しのキーワードにした `__class__` (`dict(__class__=value)`) は
+    /// 属性の書き換えではないので、メソッドの引数の契約は決まる (Issue #729)。同じファイルの受け手を
+    /// 信用しないのは呼び出し側の確認 (`receiver_may_be_rebound`) で、契約とは別 (Issue #735)。
+    #[test]
+    fn dunder_keywords_in_the_class_body_keep_the_method_contract() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("stages.py"),
+            "class Joiner:\n    def config(self, value):\n        return dict(__class__=value)\n\n    def step(self, first, second):\n        return first + second\n",
+        )
+        .expect("write");
+        let dir_str = dir.path().to_str().expect("utf-8");
+        let mut caches = ApiClosureCaches::default();
+        let contract = method_contract_for_target(dir_str, "stages.py", "Joiner.step", &mut caches)
+            .expect("contract");
+        assert_eq!(contract.class_name, "Joiner");
+        assert!(matches!(contract.binding, MethodBinding::Instance));
     }
 
     #[test]
