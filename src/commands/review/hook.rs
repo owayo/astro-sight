@@ -1003,7 +1003,7 @@ fn add_change_evidence(report: &mut HookReport, result: &ReviewResult) {
             change.affected_symbols.iter().filter_map(|symbol| {
                 Some(HookChangeEvidence {
                     f: &change.path,
-                    n: &symbol.name,
+                    n: symbol.qualified_name.as_deref().unwrap_or(&symbol.name),
                     k: &symbol.kind,
                     change_evidence: symbol.change_evidence.as_ref()?,
                 })

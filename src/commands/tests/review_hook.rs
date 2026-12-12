@@ -30,6 +30,7 @@ fn change_evidence_hook_requires_proven_change_or_existing_detection() {
                 path: "a.rs".into(),
                 hunks: Vec::new(),
                 affected_symbols: vec![AffectedSymbol {
+                    qualified_name: None,
                     name: "helper".into(),
                     kind: "function".into(),
                     change_type: "modified".into(),
@@ -61,6 +62,7 @@ fn change_evidence_hook_requires_proven_change_or_existing_detection() {
     reported.impact.changes[0]
         .affected_symbols
         .push(AffectedSymbol {
+            qualified_name: None,
             name: "main".into(),
             kind: "function".into(),
             change_type: "modified".into(),
@@ -402,6 +404,7 @@ fn build_review_hook_json_compatible_modified_impact_is_informational() {
                 path: "TaskDetailHeader.tsx".to_string(),
                 hunks: Vec::new(),
                 affected_symbols: vec![crate::models::impact::AffectedSymbol {
+                    qualified_name: None,
                     change_evidence: None,
                     name: "TaskDetailHeader".to_string(),
                     kind: "function".to_string(),
@@ -503,12 +506,14 @@ fn build_review_hook_json_mixed_compatible_and_breaking_impact_keeps_breaking_on
                 hunks: Vec::new(),
                 affected_symbols: vec![
                     crate::models::impact::AffectedSymbol {
+                        qualified_name: None,
                         change_evidence: None,
                         name: "TaskDetailHeader".to_string(),
                         kind: "function".to_string(),
                         change_type: "modified".to_string(),
                     },
                     crate::models::impact::AffectedSymbol {
+                        qualified_name: None,
                         change_evidence: None,
                         name: "loadTask".to_string(),
                         kind: "function".to_string(),
@@ -841,6 +846,7 @@ fn build_review_hook_json_impact_info_only_is_informational() {
                 path: "src/lib.ts".to_string(),
                 hunks: Vec::new(),
                 affected_symbols: vec![crate::models::impact::AffectedSymbol {
+                    qualified_name: None,
                     change_evidence: None,
                     name: "compute".to_string(),
                     kind: "function".to_string(),
@@ -1684,6 +1690,7 @@ fn build_review_hook_json_uses_changed_symbols_in_summary() {
                 path: "src/lib.rs".to_string(),
                 hunks: Vec::new(),
                 affected_symbols: vec![crate::models::impact::AffectedSymbol {
+                    qualified_name: None,
                     change_evidence: None,
                     name: "compute".to_string(),
                     kind: "function".to_string(),
@@ -1773,18 +1780,21 @@ fn build_review_hook_json_filters_non_causal_affected_symbols_from_syms() {
                 hunks: Vec::new(),
                 affected_symbols: vec![
                     crate::models::impact::AffectedSymbol {
+                        qualified_name: None,
                         change_evidence: None,
                         name: "foo".to_string(),
                         kind: "function".to_string(),
                         change_type: "modified".to_string(),
                     },
                     crate::models::impact::AffectedSymbol {
+                        qualified_name: None,
                         change_evidence: None,
                         name: "PRIVATE_CONST".to_string(),
                         kind: "constant".to_string(),
                         change_type: "modified".to_string(),
                     },
                     crate::models::impact::AffectedSymbol {
+                        qualified_name: None,
                         change_evidence: None,
                         name: "unchanged_export".to_string(),
                         kind: "function".to_string(),
@@ -1877,6 +1887,7 @@ fn build_review_hook_json_added_only_caller_is_not_blocking() {
                 path: "src/constants.rs".to_string(),
                 hunks: Vec::new(),
                 affected_symbols: vec![crate::models::impact::AffectedSymbol {
+                    qualified_name: None,
                     change_evidence: None,
                     name: "FOO".to_string(),
                     kind: "constant".to_string(),
@@ -1973,12 +1984,14 @@ fn build_review_hook_json_mixed_added_and_modified_keeps_only_modified() {
                 hunks: Vec::new(),
                 affected_symbols: vec![
                     crate::models::impact::AffectedSymbol {
+                        qualified_name: None,
                         change_evidence: None,
                         name: "modified_fn".to_string(),
                         kind: "function".to_string(),
                         change_type: "modified".to_string(),
                     },
                     crate::models::impact::AffectedSymbol {
+                        qualified_name: None,
                         change_evidence: None,
                         name: "NEW_CONST".to_string(),
                         kind: "constant".to_string(),
@@ -1986,6 +1999,7 @@ fn build_review_hook_json_mixed_added_and_modified_keeps_only_modified() {
                     },
                     // 別 owner の同名追加が後続しても、先の modified を失わない。
                     crate::models::impact::AffectedSymbol {
+                        qualified_name: None,
                         change_evidence: None,
                         name: "modified_fn".to_string(),
                         kind: "function".to_string(),
@@ -2189,6 +2203,7 @@ fn build_review_hook_json_resolves_updated_call_line_in_diff_file() {
                 path: "util.py".to_string(),
                 hunks: Vec::new(),
                 affected_symbols: vec![crate::models::impact::AffectedSymbol {
+                    qualified_name: None,
                     change_evidence: None,
                     name: "helper".to_string(),
                     kind: "function".to_string(),
@@ -2331,6 +2346,7 @@ fn build_review_hook_json_blocking_categories_match_filtered_output_and_exit() {
             path: "changed.ts".into(),
             hunks: vec![],
             affected_symbols: vec![AffectedSymbol {
+                qualified_name: None,
                 change_evidence: None,
                 name: "changed".into(),
                 kind: "function".into(),

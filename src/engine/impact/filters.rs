@@ -669,6 +669,7 @@ mod tests {
 
     fn affected(name: &str, kind: &str, change_type: &str) -> AffectedSymbol {
         AffectedSymbol {
+            qualified_name: None,
             change_evidence: None,
             name: name.to_string(),
             kind: kind.to_string(),
