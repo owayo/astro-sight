@@ -649,14 +649,14 @@ impl ImpactCollector<'_> {
     ) {
         let index = lines.get_or_insert_with(|| refs::LineIndex::new(source));
         let point = node.start_position();
-        let context = refs::extract_line_context_indexed(source, index, point.row);
+        let line = refs::TrimmedLine::new(source, index, point.row);
         self.collect_ref(
             refs::RefVisitEvent {
                 sym_ix: sym,
                 line: point.row,
                 column: point.column,
-                context_column: refs::context_column(point.column, source, index, point.row),
-                context: &context,
+                context_column: line.column(point.column),
+                context: &line.context(),
                 is_def: false,
                 confidence: crate::models::reference::RefConfidence::ExactOwner,
                 rust_macro_callee: false,

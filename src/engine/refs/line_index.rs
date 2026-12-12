@@ -112,37 +112,42 @@ pub(crate) fn absolute_position(base: (usize, usize), rel: (usize, usize)) -> (u
     }
 }
 
-/// `LineIndex` を共有して指定行を O(1) で取り出す tree-sitter 経路向け実装。
-/// minified/生成コードの巨大行によるメモリ爆発を防ぐため 256B で切り詰める。
-/// 1 ファイル内で M 件の参照を処理する場合、O(M × filesize) → O(M + filesize) に削減する。
-pub(crate) fn extract_line_context_indexed(source: &[u8], index: &LineIndex, row: usize) -> String {
-    const MAX_CTX: usize = 256;
-    let Some((start, end)) = index.line_bounds(source.len(), row) else {
-        return String::new();
-    };
-    // 必要な範囲のみ UTF-8 変換する（失敗時は空コンテキストを返す）
-    let line = std::str::from_utf8(&source[start..end])
-        .unwrap_or("")
-        .trim();
-    if line.len() <= MAX_CTX {
-        line.to_string()
-    } else {
-        // UTF-8 境界で安全に切り詰める
-        let truncated = &line[..line.floor_char_boundary(MAX_CTX)];
-        format!("{truncated}...")
+/// tree-sitter の参照に載せる行本文と、元の行頭から本文までのバイト数。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TrimmedLine<'a> {
+    text: &'a str,
+    indent: usize,
+}
+
+impl<'a> TrimmedLine<'a> {
+    pub(crate) fn new(source: &'a [u8], index: &LineIndex, row: usize) -> Self {
+        let Some((start, end)) = index.line_bounds(source.len(), row) else {
+            return Self::default();
+        };
+        let line = std::str::from_utf8(&source[start..end]).unwrap_or("");
+        let content = line.trim_start();
+        Self {
+            text: content.trim_end(),
+            indent: line.len() - content.len(),
+        }
+    }
+
+    pub(crate) fn context(self) -> String {
+        const MAX_CTX: usize = 256;
+        if self.text.len() <= MAX_CTX {
+            self.text.to_string()
+        } else {
+            let prefix = &self.text[..self.text.floor_char_boundary(MAX_CTX)];
+            format!("{prefix}...")
+        }
+    }
+
+    pub(crate) fn column(self, column: usize) -> usize {
+        column.saturating_sub(self.indent)
     }
 }
 
-pub(crate) fn context_column(column: usize, source: &[u8], index: &LineIndex, row: usize) -> usize {
-    column.saturating_sub(line_trim_start_offset(source, index, row))
-}
-
-fn line_trim_start_offset(source: &[u8], index: &LineIndex, row: usize) -> usize {
-    let Some((start, end)) = index.line_bounds(source.len(), row) else {
-        return 0;
-    };
-    let Ok(line) = std::str::from_utf8(&source[start..end]) else {
-        return 0;
-    };
-    line.len() - line.trim_start().len()
+#[cfg(test)]
+pub(super) fn extract_line_context_indexed(source: &[u8], index: &LineIndex, row: usize) -> String {
+    TrimmedLine::new(source, index, row).context()
 }

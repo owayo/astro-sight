@@ -24,7 +24,7 @@ use super::definition::rust::{
     is_rust_struct_field_non_callable, rust_attr_string_ref_segments,
 };
 use super::definition::{is_definition_context, is_identifier_kind, is_ignored_identifier_context};
-use super::line_index::{LineIndex, context_column, extract_line_context_indexed};
+use super::line_index::{LineIndex, TrimmedLine};
 use super::role::{
     RefUsageRole, classify_method_ref_confidence, classify_ref_usage_role,
     is_rust_macro_invocation_callee,
@@ -252,6 +252,7 @@ pub(crate) struct RawRefHit<'idx, 'tree> {
 pub(crate) struct RefEnvironment<'a> {
     source: &'a [u8],
     line_index: Option<&'a LineIndex>,
+    last_line: std::cell::Cell<Option<(usize, TrimmedLine<'a>)>>,
     lang_id: LangId,
     /// Rust の closure 束縛判定で使う名前別メモ。walk 1 回 (= 1 ファイル) の寿命に
     /// 閉じることで、ポインタ再利用による前ファイル結果の誤用を構造的に防ぐ。
@@ -263,23 +264,20 @@ pub(crate) struct RefEnvironment<'a> {
     bash_declarations: Vec<crate::engine::bash_parse_recovery::UnparsedBashDeclaration>,
 }
 
-impl RefEnvironment<'_> {
-    /// 指定行の trim 済み context 文字列を返す (line_index を必要とする sink 専用)。
-    #[inline]
-    fn line_context(&self, row: usize) -> String {
-        match self.line_index {
-            Some(idx) => extract_line_context_indexed(self.source, idx, row),
-            None => String::new(),
+impl<'a> RefEnvironment<'a> {
+    /// 同じ行に出現が続くときは、行全体の UTF-8 検証と空白の除去を一度で済ませる。
+    fn line(&self, row: usize) -> TrimmedLine<'a> {
+        if let Some((previous, line)) = self.last_line.get()
+            && previous == row
+        {
+            return line;
         }
-    }
-
-    /// context 行内の相対列を返す (インデント分を差し引く)。
-    #[inline]
-    fn ctx_column(&self, column: usize, row: usize) -> usize {
-        match self.line_index {
-            Some(idx) => context_column(column, self.source, idx, row),
-            None => column,
-        }
+        let line = self
+            .line_index
+            .map(|index| TrimmedLine::new(self.source, index, row))
+            .unwrap_or_default();
+        self.last_line.set(Some((row, line)));
+        line
     }
 }
 
@@ -389,7 +387,7 @@ impl<const SHELL_VARS: bool> RawRefSink for NamespaceReferenceSink<'_, SHELL_VAR
             RefKind::Reference
         });
         // context は 1 hit につき 1 回だけ抽出し、複数 index には clone で配る。
-        let context = env.line_context(hit.line);
+        let context = env.line(hit.line).context();
         match hit.matches {
             MatchSet::One(ix) => {
                 self.buckets[ix].push(SymbolReference {
@@ -430,8 +428,9 @@ impl<V: RefVisitor> RawRefSink for VisitorAdapter<'_, V> {
     const EXCLUDES_NON_CALLABLE_FIELDS: bool = true;
 
     fn on_hit(&mut self, hit: RawRefHit<'_, '_>, env: &RefEnvironment<'_>) {
-        let context = env.line_context(hit.line);
-        let context_column = env.ctx_column(hit.column, hit.line);
+        let line = env.line(hit.line);
+        let context = line.context();
+        let context_column = line.column(hit.column);
         let js_signature_site = match hit.origin {
             HitOrigin::Identifier(node)
                 if !hit.is_def
@@ -805,6 +804,7 @@ pub(crate) fn run_ref_walk<M: RefMatcher, S: RawRefSink>(
     let env = RefEnvironment {
         source,
         line_index: line_index.as_ref(),
+        last_line: std::cell::Cell::new(None),
         lang_id,
         rust_binding_cache: RustPatternBindingCache::default(),
         python_scope_index: std::cell::OnceCell::new(),

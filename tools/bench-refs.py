@@ -176,6 +176,29 @@ def cases(input_root):
     return result
 
 
+def line_context_cases(input_root):
+    """同じ参照を一行に詰めた入力と、出現ごとに改行した入力を比較する。"""
+    result = []
+
+    def add(name, directory, *options):
+        result.append((name, ["refs", "--dir", directory, "--format", "json", *options]))
+
+    for count in (2048, 8192, 32768):
+        for layout, separator in (("line", " "), ("lines", "\n")):
+            name = f"{layout}-{count}"
+            file = f"{name}.js"
+            body = separator.join(["consume(value);"] * count)
+            (input_root / file).write_bytes(f"function use(value) {{\n{body}\n}}\n".encode())
+            add(name, input_root, "--glob", file, "--name", "value")
+    largest = "line-32768.js"
+    add("absent", input_root, "--glob", largest, "--name", "AbsentName")
+    add("batch", input_root, "--glob", largest, "--names", "consume,value")
+    root = Path(__file__).resolve().parents[1]
+    add("fixtures", root / "tests" / "fixtures", "--names", "main,greet,add")
+    add("repo", root / "src", "--name", "new")
+    return result
+
+
 def escape_cases(input_root):
     """書式マクロの名前とエスケープを含むが検索名を含まないファイルが多い入力と、対照を測る。
 
@@ -342,7 +365,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=9)
     parser.add_argument("--mode", choices=("cli", "session"), default="cli")
     parser.add_argument(
-        "--suite", choices=("refs", "symbols", "escapes"), default="refs"
+        "--suite", choices=("refs", "symbols", "escapes", "lines"), default="refs"
     )
     options = parser.parse_args()
     if options.repeats < 3:
@@ -355,9 +378,13 @@ def main():
         "after": options.candidate.resolve(strict=True),
     }
     rows, summary = [], []
-    selected = {"refs": cases, "symbols": symbol_cases, "escapes": escape_cases}[
-        options.suite
-    ](inputs)
+    suites = {
+        "refs": cases,
+        "symbols": symbol_cases,
+        "escapes": escape_cases,
+        "lines": line_context_cases,
+    }
+    selected = suites[options.suite](inputs)
     if options.mode == "session":
         # ディレクトリの symbols は NDJSON 複数行なので CLI だけで測る。
         selected = [

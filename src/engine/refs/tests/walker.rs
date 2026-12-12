@@ -264,40 +264,47 @@ fn bash_trap_unquoted_word_not_double_counted() {
 /// `context_column` に trim 済み context 行内の相対列を運ぶ (インデント行で両者がずれる)。
 #[test]
 fn ref_visit_event_carries_absolute_and_context_columns() {
-    struct Recorder {
-        // (line, column, context_column, is_def)
-        events: Vec<(usize, usize, usize, bool)>,
-    }
+    struct Recorder(Vec<(usize, usize, usize, String)>);
     impl RefVisitor for Recorder {
         fn on_ref(&mut self, event: RefVisitEvent<'_>) {
-            self.events
-                .push((event.line, event.column, event.context_column, event.is_def));
+            if !event.is_def {
+                self.0.push((
+                    event.line,
+                    event.column,
+                    event.context_column,
+                    event.context.to_owned(),
+                ));
+            }
         }
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("sample.ts");
-    // 参照行は行頭スペース 4 のインデント付き
-    std::fs::write(
-        &path,
-        "function targetFn(): void {}\nfunction run(): void {\n    targetFn();\n}\n",
-    )
-    .unwrap();
-
     let names = vec!["targetFn".to_string()];
     let ac = build_ac_case_insensitive(&names).unwrap();
-    let utf8_path = camino::Utf8Path::from_path(&path).expect("utf-8 path");
-    let mut recorder = Recorder { events: Vec::new() };
-    visit_refs_and_defs_in_file_cb(&names, &ac, utf8_path, &mut recorder).unwrap();
+    let mut recorder = Recorder(Vec::new());
+    for (file, source) in [
+        (
+            "first.ts",
+            "function targetFn(): void {}\nfunction run() {\n    targetFn(); targetFn();\n  targetFn(1);\n}\n",
+        ),
+        ("second.ts", "\n\n\n\tother(targetFn());\r\n"),
+    ] {
+        let path = dir.path().join(file);
+        std::fs::write(&path, source).unwrap();
+        let path = camino::Utf8Path::from_path(&path).unwrap();
+        visit_refs_and_defs_in_file_cb(&names, &ac, path, &mut recorder).unwrap();
+    }
 
-    let (line, column, context_column, _) = *recorder
-        .events
-        .iter()
-        .find(|(_, _, _, is_def)| !is_def)
-        .expect("targetFn の参照イベントが 1 件はあるはず");
-    assert_eq!(line, 2, "参照は 3 行目 (0-indexed 2)");
-    assert_eq!(column, 4, "column はファイル絶対列 (インデント 4 込み)");
-    assert_eq!(context_column, 0, "context_column は trim 済み行内の相対列");
+    assert_eq!(
+        recorder.0,
+        [
+            (2, 4, 0, "targetFn(); targetFn();"),
+            (2, 16, 12, "targetFn(); targetFn();"),
+            (3, 2, 0, "targetFn(1);"),
+            (3, 7, 6, "other(targetFn());"),
+        ]
+        .map(|(row, col, ctx_col, ctx)| (row, col, ctx_col, ctx.to_owned()))
+    );
 }
 
 /// Rust の参照 usage role 分類 (Issue 2026-07-12-bevy-systemparam-optional-res-impact-fp)。
