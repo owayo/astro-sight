@@ -26,12 +26,19 @@ pub(super) enum Namespace {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Visibility {
     Crate,
+    Parent,
     Private,
 }
 
 impl Visibility {
     fn allows(self, owner: &[String], caller: &[String]) -> bool {
-        matches!(self, Self::Crate) || caller.starts_with(owner)
+        match self {
+            Self::Crate => true,
+            Self::Parent => owner
+                .split_last()
+                .is_some_and(|(_, parent)| caller.starts_with(parent)),
+            Self::Private => caller.starts_with(owner),
+        }
     }
 }
 
@@ -670,7 +677,24 @@ fn resolve_name(
         return None;
     }
     if let Some(visibility) = declarations.get(name) {
-        return visibility.allows(module, caller).then_some(file);
+        if !visibility.allows(module, caller) {
+            return None;
+        }
+        if *visibility == Visibility::Parent && !caller.starts_with(module) {
+            // 条件付きの mod が無効なら、同名のファイルがあっても use の別名を指し得る。
+            for path in seen
+                .iter()
+                .map(|(path, _, _)| path.as_slice())
+                .chain([caller])
+            {
+                if cached_module_file(dir, src, path, project)?
+                    != project.declared_module_file(src, path)?
+                {
+                    return None;
+                }
+            }
+        }
+        return Some(file);
     }
     if imports.len() > 1 {
         return None;
@@ -1190,6 +1214,12 @@ fn visibility(node: Node<'_>, source: &[u8]) -> Visibility {
         .is_some_and(|rest| rest.starts_with(char::is_whitespace))
     {
         Visibility::Crate
+    } else if node.kind() == "function_item"
+        && super::rust_visibility_scope::visibility_modifier(node)
+            .and_then(|modifier| modifier.named_child(0))
+            .is_some_and(|path| path.kind() == "super")
+    {
+        Visibility::Parent
     } else {
         Visibility::Private
     }

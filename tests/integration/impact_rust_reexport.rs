@@ -936,3 +936,96 @@ fn impact_rust_prefixless_group_imports_keep_their_names_unproven() {
         }
     }
 }
+
+#[test]
+fn grouped_import_of_parent_visible_function_keeps_only_the_real_caller() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("src/change");
+    repo.create_dir_all("src/consumer");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"example\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    repo.write("src/lib.rs", "pub mod change;\npub mod consumer;\n");
+    repo.write("src/consumer/mod.rs", "mod patterns;\npub mod reader;\n");
+    repo.write(
+        "src/consumer/patterns.rs",
+        "pub(super) fn helper(x: u32) -> u32 { x }\npub(super) fn tokens(x: u32) -> u32 { x }\n",
+    );
+    repo.write(
+        "src/consumer/reader.rs",
+        "use super::patterns::{\n    helper, tokens,\n};\npub fn read() -> u32 { tokens(helper(1)) }\n",
+    );
+    let original = "mod child;\nfn tokens(x: u32) -> u32 { x }\n";
+    repo.write("src/change.rs", original);
+    repo.write(
+        "src/change/child.rs",
+        "use super::tokens;\npub fn read() -> u32 { tokens(1) }\n",
+    );
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write(
+        "src/change.rs",
+        "mod child;\nfn tokens(x: u32, y: u32) -> u32 { x + y }\n#[cfg(test)] mod tests {}\n",
+    );
+    let context = repo.run_json("context", &["--git"]);
+    let callers = context["changes"][0]["impacted_callers"]
+        .as_array()
+        .unwrap();
+    assert!(
+        callers
+            .iter()
+            .any(|c| c["path"] == "src/change/child.rs" && c["line"] == 1),
+        "{context}"
+    );
+    assert!(
+        !callers
+            .iter()
+            .any(|c| c["path"] == "src/consumer/reader.rs"),
+        "{context}"
+    );
+}
+
+#[test]
+fn grouped_import_through_conditional_module_alias_keeps_real_caller() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("src/change/sub");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"example\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    repo.write("src/lib.rs", "mod change;\n");
+    repo.write(
+        "src/change.rs",
+        "mod sub;\nfn tokens(x: u32) -> u32 { x }\n",
+    );
+    repo.write(
+        "src/change/sub.rs",
+        "#[cfg(any())]\nmod patterns;\nuse crate::change as patterns;\nmod reader;\n",
+    );
+    repo.write(
+        "src/change/sub/patterns.rs",
+        "pub(super) fn tokens(x: u32) -> u32 { x }\n",
+    );
+    let caller = "src/change/sub/reader.rs";
+    repo.write(
+        caller,
+        "use super::patterns::{tokens};\npub fn read() -> u32 { tokens(1) }\n",
+    );
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write(
+        "src/change.rs",
+        "mod sub;\nfn tokens(x: u32, y: u32) -> u32 { x + y }\n",
+    );
+    let context = repo.run_json("context", &["--git"]);
+    let callers = context["changes"][0]["impacted_callers"]
+        .as_array()
+        .unwrap();
+    assert!(
+        callers
+            .iter()
+            .any(|c| c["path"] == caller && c["line"] == 1),
+        "{context}"
+    );
+}
