@@ -129,6 +129,12 @@ filter = 'binary_id(astro-sight::integration) & (test(=integration::deep_nesting
 priority = 100
 threads-required = 2
 
+# 名前付きフィールドを反復するクロージャを、8 通りの Git 差分で比較する。
+[[profile.default.overrides]]
+filter = 'test(=commands::api_changes::rust_opaque_return::tests::iterator_closure_distinguishes_inherent_methods_of_named_field_elements)'
+priority = 50
+threads-required = 2
+
 # 深い module の範囲と依存の伝播を確認する回帰を先に実行し、CPU の取り合いを減らす。
 [[profile.default.overrides]]
 filter = 'test(=commands::api_changes::rust_opaque_return::tests::opaque_returns_mark_only_their_own_module_scope) | test(=commands::api_changes::rust_opaque_return::tests::opaque_returns_keep_deep_private_module_dependencies_local)'

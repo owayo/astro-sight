@@ -1163,11 +1163,12 @@ fn member_name(name: &str) -> String {
     format!(".{name}")
 }
 
-/// 全ファイルを読んでから束縛を確かめる修飾パスの先頭、またはタプルフィールドの型。
+/// 全ファイルを読んでから束縛を確かめる修飾パスの先頭、またはフィールドを経由するメソッドの受け手。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum MemberReceiver {
     Path(Vec<String>),
     TupleVecField,
+    IteratorElement(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1273,7 +1274,7 @@ fn block_shadows(block: tree_sitter::Node<'_>, source: &[u8]) -> bool {
 
 /// 識別子の出現の位置を見分ける文脈 (Issue #696)。
 struct Positions<'a> {
-    vec_fields: &'a [usize],
+    fields: Option<&'a receivers::Fields>,
     source: &'a [u8],
     /// 出現を囲む inline module の経路 (ファイルの中。修飾パスの前の部分を引くスコープ)。
     scope: &'a [String],
@@ -1383,6 +1384,18 @@ impl Positions<'_> {
                 }
                 "call_expression" => {
                     // メソッドの呼び出し (`x.m()`・`x.m::<T>()`) の名前は関連項目の名前にする。
+                    if shadowed == 0
+                        && let Some((field, element, name)) = self
+                            .fields
+                            .and_then(|fields| receivers::closure_method(node, source, fields))
+                    {
+                        found.qualified.insert(Qualified {
+                            scope: self.scope.to_vec(),
+                            prefix: MemberReceiver::IteratorElement(element.to_owned()),
+                            name,
+                        });
+                        marks.insert(field, Mark::Done);
+                    }
                     let function = node.child_by_field_name("function");
                     let method = function.and_then(|function| match function.kind() {
                         "field_expression" => Some(function),
@@ -1394,8 +1407,9 @@ impl Positions<'_> {
                     if let Some(method) = method
                         && let Some(field) = method.child_by_field_name("field")
                     {
-                        if receivers::on_vec_field(method, source, self.vec_fields)
-                            && let Some(name) = reference_name(field, source)
+                        if self.fields.is_some_and(|fields| {
+                            receivers::on_vec_field(method, source, &fields.tuple)
+                        }) && let Some(name) = reference_name(field, source)
                         {
                             found.qualified.insert(Qualified {
                                 scope: self.scope.to_vec(),
@@ -1404,7 +1418,7 @@ impl Positions<'_> {
                             });
                             marks.insert(field.id(), Mark::Done);
                         } else {
-                            marks.insert(field.id(), Mark::Member);
+                            marks.entry(field.id()).or_insert(Mark::Member);
                         }
                         // メソッドはスコープの trait からも解決する (Issue #697)。
                         found.methods = true;
@@ -2447,7 +2461,7 @@ impl Snapshot {
                     } else {
                         let module = file.scope_module(&position_inline);
                         let positions = Positions {
-                            vec_fields: &[],
+                            fields: None,
                             source,
                             scope: &position_inline,
                             module: module.as_deref(),
@@ -2751,7 +2765,7 @@ impl Snapshot {
                 node, source,
             ));
             let positions = Positions {
-                vec_fields: scopes
+                fields: scopes
                     .last()
                     .and_then(|s| s.inherent_struct.as_ref())
                     .and_then(|name| structs.get(name))
@@ -2759,8 +2773,7 @@ impl Snapshot {
                         !fields.is_empty()
                             && preceding.is_empty()
                             && receivers::plain_method(node, source)
-                    })
-                    .map_or(&[], Vec::as_slice),
+                    }),
                 source,
                 scope: &inline,
                 module: path_in_crate.as_deref(),
@@ -2919,6 +2932,15 @@ impl Snapshot {
                         item_fingerprint(node, source, None, Some(visibility))
                     })
             });
+            if preceding.is_empty()
+                && let Some(owner) = scopes
+                    .last()
+                    .and_then(|scope| scope.inherent_struct.as_deref())
+                && structs.get(owner).is_some_and(|fields| fields.is_element)
+                && receivers::shared_method(node, source)
+            {
+                bound_names.insert(receivers::method_key(path, owner, &name));
+            }
             bound_names.extend(private_key);
             // 項目マクロの展開が作る束縛は木に現れない。同じ module の宣言と mod 宣言が
             // 参照する印を使い、呼び出しの引数や macro_rules! の定義の変化を呼び出し元に伝える。
@@ -4361,6 +4383,7 @@ fn resolve_qualified(
     // (ファイル, inline module の経路, 前の部分) ごとの、型に解けるかと module に解けるか (Issue #697)。
     type PrefixPlace = (String, Vec<String>, MemberReceiver);
     let mut types: HashMap<PrefixPlace, (bool, bool)> = HashMap::new();
+    let mut element_methods = HashMap::<String, [bool; 2]>::new();
     for snapshot in [&*old, &*new] {
         for ((path, ..), declarations) in &snapshot.declarations {
             for declaration in declarations {
@@ -4374,6 +4397,11 @@ fn resolve_qualified(
                     .chain(&declaration.body_qualified)
                     .chain(public)
                 {
+                    if let MemberReceiver::IteratorElement(element) = &qualified.prefix {
+                        element_methods
+                            .entry(receivers::method_key(path, element, &qualified.name))
+                            .or_default();
+                    }
                     types
                         .entry((
                             path.clone(),
@@ -4385,10 +4413,22 @@ fn resolve_qualified(
             }
         }
     }
+    // 旧新の両方で同じ型の inherent メソッドが呼べる場合だけ、所有型の鍵で照合する。
+    if !element_methods.is_empty() {
+        for (index, snapshot) in [&*old, &*new].into_iter().enumerate() {
+            for declaration in snapshot.declarations.values().flatten() {
+                for key in &declaration.bound_names {
+                    if let Some(versions) = element_methods.get_mut(key) {
+                        versions[index] = true;
+                    }
+                }
+            }
+        }
+    }
     if let Some(library) = library {
         let closed_receivers = types
             .keys()
-            .any(|(_, _, prefix)| *prefix == MemberReceiver::TupleVecField)
+            .any(|(_, _, prefix)| !matches!(prefix, MemberReceiver::Path(_)))
             && [(&*old, &library.old), (&*new, &library.new)]
                 .into_iter()
                 .all(|(snapshot, version)| {
@@ -4418,7 +4458,7 @@ fn resolve_qualified(
                             all = all && version.is_type(path, scope, segments);
                             modules = modules && version.is_module(path, scope, segments);
                         }
-                        MemberReceiver::TupleVecField => {
+                        MemberReceiver::TupleVecField | MemberReceiver::IteratorElement(_) => {
                             all = all && closed_receivers && version.is_prelude_vec(path, scope);
                             modules = false;
                         }
@@ -4445,7 +4485,20 @@ fn resolve_qualified(
             if !module {
                 references.extend(markers.iter().cloned());
             }
-            if qualified.prefix == MemberReceiver::TupleVecField {
+            if let MemberReceiver::IteratorElement(element) = &qualified.prefix {
+                let key = receivers::method_key(path, element, &qualified.name);
+                let uncertain = [qualified.name.as_str(), "iter", "filter", "map"]
+                    .into_iter()
+                    .any(|name| {
+                        old.other_members.contains(name) || new.other_members.contains(name)
+                    });
+                if typed && !uncertain && element_methods.get(&key) == Some(&[true, true]) {
+                    references.insert(key);
+                    references.insert(element.clone());
+                } else {
+                    references.insert(member_name(&qualified.name));
+                }
+            } else if qualified.prefix == MemberReceiver::TupleVecField {
                 // 標準 Vec とその deref 先のスライスには、別の構造体の inherent メソッドは届かない。
                 if !typed
                     || old.other_members.contains(&qualified.name)
@@ -5170,6 +5223,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn iterator_closure_distinguishes_inherent_methods_of_named_field_elements() {
+        let canvas = "pub(crate) struct Canvas { pub width: usize }\nimpl Canvas { pub fn is_open(&self) -> bool { self.width > 0 } }\n";
+        let shelf = "pub struct Label { pub open: bool }\nimpl Label { pub fn is_open(&self) -> bool { self.open } }\npub struct Shelf { labels: Vec<Label> }\nimpl Shelf { pub fn shown(&self) -> impl Iterator<Item=&Label> { self.labels.iter().filter(|label| label.is_open()) } }\n";
+        let check = |reader: &str, changed: &str, after: &str| {
+            changes(
+                &[
+                    ("src/lib.rs", "mod canvas; pub mod shelf;\n"),
+                    ("src/canvas.rs", canvas),
+                    ("src/shelf.rs", reader),
+                ],
+                &[(changed, after)],
+            )
+        };
+        let canvas_changed =
+            canvas.replace("pub width: usize", "pub width: usize, pub height: usize");
+        for (reader, blocking) in [
+            (shelf.to_owned(), false),
+            (
+                shelf.replace("label.is_open()", "{ label.is_open() }"),
+                false,
+            ),
+            (shelf.replace("Vec<Label>", "[Label; 2]"), false),
+            (shelf.replace("Vec<Label>", "&'static [Label]"), false),
+            (
+                format!(
+                    "fn current() -> &'static crate::canvas::Canvas {{ loop {{}} }}\n{}",
+                    shelf.replace(
+                        "label.is_open()",
+                        "{ let label = current(); label.is_open() }"
+                    )
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "trait Check {{ fn is_open(self) -> bool; }}\nimpl Check for &&Label {{ fn is_open(self) -> bool {{ true }} }}\n{shelf}"
+                ),
+                true,
+            ),
+        ] {
+            let api = check(&reader, "src/canvas.rs", &canvas_changed);
+            assert_eq!(modified(&api, "Shelf.shown"), blocking, "{reader}: {api:?}");
+        }
+        let changed = shelf.replace(
+            "pub open: bool",
+            "pub open: bool, pub tag: std::cell::Cell<usize>",
+        );
+        let api = check(shelf, "src/shelf.rs", &changed);
+        assert!(modified(&api, "Shelf.shown"), "{api:?}");
+        let mapped = shelf
+            .replace("Iterator<Item=&Label>", "Iterator")
+            .replace(".filter(", ".map(");
+        let changed = mapped.replace("-> bool { self.open }", "-> u8 { u8::from(self.open) }");
+        let api = check(&mapped, "src/shelf.rs", &changed);
+        assert!(modified(&api, "Shelf.shown"), "{api:?}");
     }
 
     #[test]
