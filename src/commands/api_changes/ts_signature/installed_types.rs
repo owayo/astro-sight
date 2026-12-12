@@ -83,8 +83,8 @@ const MANIFEST_ENTRY_FIELDS: [&str; 6] = [
 /// reference の指示で許す属性 ([`allowed_reference`])。
 const REFERENCE_ATTRIBUTES: [&str; 5] =
     ["path", "types", "lib", "no-default-lib", "resolution-mode"];
-/// 処理系で空白・識別子の扱いが分かれる文字: NEL (U+0085。TypeScript の字句と Rust は空白、ECMAScript
-/// では空白でも行の終わりでもなく、tree-sitter は識別子の一部にする)、U+180E (古い Unicode の空白。
+/// 処理系で空白・識別子の扱いが分かれる文字。NEL (U+0085。TypeScript と同梱の TS・TSX 文法、
+/// Rust が空白として扱い、ECMAScript の空白・改行からは外れる)、U+180E (古い Unicode の空白。
 /// tree-sitter は識別子の一部)、U+200B (TypeScript と tree-sitter は空白、ECMAScript は空白でない)、
 /// U+2060 (tree-sitter は空白)、U+FEFF (ECMAScript は空白、Rust は空白でない)。
 const AMBIGUOUS_CHARACTERS: [char; 5] = ['\u{85}', '\u{180e}', '\u{200b}', '\u{2060}', '\u{feff}'];
@@ -856,8 +856,7 @@ impl ReadContext {
         bare.dedup();
         let mut names = BTreeSet::new();
         if may_declare_object(text, &mut trivia)? {
-            // tree-sitter と TypeScript で空白・識別子の扱いが分かれる文字があれば、宣言の名前と範囲を
-            // 決められない (`interface Object<NEL>{ … }` の名前を、tree-sitter は `Object<NEL>` と読む)。
+            // 大域 Object の宣言候補があるファイルに、字句規則で扱いの分かれる文字があれば監査を保留する。
             if text.contains(AMBIGUOUS_CHARACTERS) {
                 return None;
             }

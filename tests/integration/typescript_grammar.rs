@@ -21,6 +21,64 @@ fn typescript_cli_json(command: &str, path: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).expect("invalid JSON")
 }
 
+#[test]
+fn typescript_next_line_separates_identifiers_in_ts_and_tsx() {
+    for extension in ["ts", "tsx"] {
+        let repo = TestRepo::new();
+        let name = format!("global.{extension}");
+        let source = "interface\u{85}Object\u{85}{ tone: number }\nclass Box { #tone\u{85}= 1; }\n";
+        repo.write(&name, source);
+        for (line, col, kind, spelling) in [
+            ("0", "13", "type_identifier", "Object"),
+            ("1", "15", "private_property_identifier", "#tone"),
+        ] {
+            let ast =
+                typescript_cli_json("ast", &repo.path(&name), &["--line", line, "--col", col]);
+            assert_eq!(ast["ast"][0]["kind"], kind, "{ast}");
+            assert_eq!(ast["ast"][0]["text"], spelling, "{ast}");
+        }
+    }
+}
+
+#[test]
+fn typescript_next_line_in_global_object_declaration_keeps_conflicts_blocking() {
+    for (global, expected_code, bucket) in [
+        ("interface Object\u{85}{ tone: number }", 1, "mod"),
+        ("interface Other\u{85}{ tone: number }", 0, "mod_compat"),
+    ] {
+        let repo = TestRepo::new();
+        repo.init_git();
+        repo.write("globals.d.ts", global);
+        repo.write(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"strict":true,"noEmit":true,"types":[]}}"#,
+        );
+        repo.write("model.ts", "export interface Entry { name: string }\n");
+        repo.write(
+            "reader.ts",
+            "import type { Entry } from './model';\nexport const one: Entry = { name: 'a' };\n",
+        );
+        repo.commit_all("base");
+        repo.write(
+            "model.ts",
+            "export interface Entry { name: string; tone?: string }\n",
+        );
+        let output = cargo_bin()
+            .args(["review", "--git", "--hook", "--dir"])
+            .arg(repo.path(""))
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(expected_code), "{report}");
+        assert!(
+            report["api"][bucket]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["n"] == "Entry")),
+            "{report}"
+        );
+    }
+}
+
 fn typescript_ast_nodes(value: &Value) -> Vec<&Value> {
     let mut nodes = Vec::new();
     let mut pending = vec![value];

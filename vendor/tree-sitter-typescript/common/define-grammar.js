@@ -1,8 +1,14 @@
 const JavaScript = require('tree-sitter-javascript/grammar');
 
+// TypeScript は U+0085 を識別子の外の空白として扱う。
+const identifierStart = /[^\x00-\x1F\u0085\s\p{Zs}0-9:;`"'@#.,|^&<=>+\-*/\\%?!~()\[\]{}\uFEFF\u2060\u200B\u2028\u2029]|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\}/;
+const identifierPart = /[^\x00-\x1F\u0085\s\p{Zs}:;`"'@#.,|^&<=>+\-*/\\%?!~()\[\]{}\uFEFF\u2060\u200B\u2028\u2029]|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\}/;
+
 module.exports = function defineGrammar(dialect) {
   return grammar(JavaScript, {
     name: dialect,
+
+    extras: (_, previous) => previous.concat([/\u0085/]),
 
     externals: ($, previous) => previous.concat([
       $._function_signature_automatic_semicolon,
@@ -132,6 +138,9 @@ module.exports = function defineGrammar(dialect) {
       ]),
 
     rules: {
+      identifier: _ => token(seq(identifierStart, repeat(identifierPart))),
+      private_property_identifier: _ => token(seq('#', identifierStart, repeat(identifierPart))),
+
       public_field_definition: $ => seq(
         repeat(field('decorator', $.decorator)),
         optional(choice(
