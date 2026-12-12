@@ -343,6 +343,46 @@ fn session_ast_includes_diagnostics() {
 }
 
 #[test]
+fn session_split_identifier_enforces_count_and_utf8_byte_limits_per_request() {
+    use std::io::{Seek, Write};
+
+    let at_byte_limit = "é".repeat(512);
+    let mut requests = tempfile::tempfile().unwrap();
+    for mut request in [
+        serde_json::json!({"names": vec!["x"; 10_001]}),
+        serde_json::json!({"name": format!("{at_byte_limit}x")}),
+        serde_json::json!({"names": [&at_byte_limit, "HTTPServer2"]}),
+        serde_json::json!({"names": vec!["x"; 10_000]}),
+    ] {
+        request["command"] = "split_identifier".into();
+        writeln!(requests, "{request}").unwrap();
+    }
+    requests.rewind().unwrap();
+    let output = cargo_bin()
+        .arg("session")
+        .env("ASTRO_SIGHT_WORKSPACE", env!("CARGO_MANIFEST_DIR"))
+        .stdin(requests)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let replies: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    for error in &replies[..2] {
+        assert_eq!(error["error"]["code"], "INVALID_REQUEST");
+    }
+    assert_eq!(
+        replies[2]["parts"],
+        serde_json::json!([[at_byte_limit], ["HTTP", "Server", "2"]])
+    );
+    let parts = replies[3]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 10_000);
+}
+
+#[test]
 fn session_refs_requires_name_or_names() {
     use std::io::Write;
     use std::process::Stdio;
