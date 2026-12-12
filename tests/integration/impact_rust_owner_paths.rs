@@ -123,6 +123,106 @@ fn rust_free_function_distinguishes_direct_child_module_calls() {
 }
 
 #[test]
+fn rust_child_function_in_method_with_real_caller_in_println() {
+    let main = "mod garden;\nmod harvest;\nfn main() {\n    println!(\"{}\", garden::Row(3).yield_count());\n    println!(\"{}\", harvest::yield_count(4));\n}\n";
+    let local = "pub(super) fn yield_count(trees: u32) -> u32 { trees * 11 }";
+    let call = "pear::yield_count(self.0)";
+    for (declaration, child, expression, independent) in [
+        ("mod pear;", local, call, true),
+        ("mod pear;", local, "self::pear::yield_count(self.0)", true),
+        (
+            "mod pear;",
+            "pub fn yield_count(x: u32) -> u32 { x }",
+            call,
+            true,
+        ),
+        (
+            "mod pear;",
+            local,
+            "use crate::harvest as pear; pear::yield_count(self.0)",
+            false,
+        ),
+        (
+            "mod pear;",
+            "pub(super) use crate::harvest::yield_count;",
+            call,
+            false,
+        ),
+        (
+            "#[cfg(any())] mod pear;\nuse crate::harvest as pear;",
+            local,
+            call,
+            false,
+        ),
+    ] {
+        let repo = TestRepo::new();
+        repo.create_dir_all("src/garden");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname='orchard'\nversion='0.1.0'\nedition='2024'\n",
+        );
+        repo.write("src/main.rs", main);
+        repo.write(
+            "src/harvest.rs",
+            "pub fn yield_count(x: u32) -> u32 { x * 5 }\n",
+        );
+        repo.write("src/garden/pear.rs", child);
+        repo.write("src/garden.rs", format!("{declaration}\npub struct Row(pub u32);\nimpl Row {{\n    pub fn yield_count(&self) -> u32 {{\n        {expression}\n    }}\n}}\n"));
+        repo.init_git();
+        repo.commit_all("base");
+        repo.write(
+            "src/harvest.rs",
+            "pub fn yield_count(x: u32, loose: u32) -> u32 { x * 5 + loose }\n",
+        );
+
+        let run = |args: &[&str]| {
+            cargo_bin()
+                .args(args)
+                .args(["--git", "--dir"])
+                .arg(repo.root())
+                .env("__CARGO_TEST_ROOT", repo.root().canonicalize().unwrap())
+                .output()
+                .unwrap()
+        };
+        for updated in [false, true] {
+            if updated {
+                repo.write(
+                    "src/main.rs",
+                    main.replace("yield_count(4)", "yield_count(4, 2)"),
+                );
+            }
+            let expected = i32::from(!independent || !updated);
+            let impact = run(&["impact"]);
+            let stderr = String::from_utf8(impact.stderr).unwrap();
+            assert_eq!(
+                impact.status.code(),
+                Some(expected),
+                "{declaration} / {expression}: {stderr}"
+            );
+            assert_eq!(stderr.contains("src/main.rs:"), !updated, "{stderr}");
+            assert_eq!(stderr.contains("src/garden.rs:"), !independent, "{stderr}");
+
+            let hook = run(&["review", "--hook"]);
+            let report: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
+            assert_eq!(
+                hook.status.code(),
+                Some(expected),
+                "{declaration} / {expression}: {report}"
+            );
+            let paths: BTreeSet<_> = report["impacts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|impact| impact["refs"].as_array().unwrap())
+                .map(|site| site["p"].as_str().unwrap())
+                .collect();
+            assert_eq!(paths.contains("src/main.rs"), !updated, "{report}");
+            assert_eq!(paths.contains("src/garden.rs"), !independent, "{report}");
+        }
+    }
+}
+
+#[test]
 fn rust_associated_function_distinguishes_same_spelled_local_types() {
     let producer =
         "struct Names;\nimpl Names {\n    fn collect() -> Self { Self }\n}\nmod child;\n";

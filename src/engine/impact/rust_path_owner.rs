@@ -2653,10 +2653,10 @@ impl RustPathOwnerIndex {
             if !parent
                 .child_by_field_name("name")
                 .is_some_and(|last| last.id() == node.id())
-                || !project.allows_module_paths()
             {
                 return None;
             }
+            let ordinary = project.allows_module_paths();
             let mut segments = path_segments(parent, source)?;
             if let [child, function] = segments.as_slice()
                 && self.unshadowed_qualified_paths.contains(&parent.id())
@@ -2670,6 +2670,7 @@ impl RustPathOwnerIndex {
                     .inline_child_functions
                     .get(child)
                     .is_some_and(|functions| functions.contains(function))
+                    && ordinary
                     && project.ordinary_private_module(ref_file).is_some()
                 {
                     return Some(ref_file.to_owned());
@@ -2679,8 +2680,15 @@ impl RustPathOwnerIndex {
                     .as_ref()
                     .is_some_and(|evidence| evidence.modules.contains(child))
                 {
+                    if !ordinary {
+                        return self
+                            .declared_child_function(dir, ref_file, child, function, project);
+                    }
                     segments.insert(0, "self".to_owned());
                 }
+            }
+            if !ordinary {
+                return None;
             }
             self.current.as_ref()?;
             let owner = self.resolve_qualified(dir, ref_file, &segments, project)?;
@@ -2692,6 +2700,37 @@ impl RustPathOwnerIndex {
             .free_functions
             .contains(name)
             .then(|| ref_file.to_owned())
+    }
+
+    fn declared_child_function(
+        &self,
+        dir: &Path,
+        ref_file: &Path,
+        child: &str,
+        function: &str,
+        project: &RustPathOwnerProjectProof,
+    ) -> Option<PathBuf> {
+        // 標準マクロの引数だけを変えた親でも、旧新の mod 宣言と子の直接定義を照合できる。
+        if !project.private_scope_wiring_unchanged || !project.allows_reexport_paths() {
+            return None;
+        }
+        let (_, src, modules) = self
+            .module_context
+            .get_or_init(|| source_module_path(dir, ref_file))
+            .as_ref()?;
+        if project.declared_module_file(src, modules)?.as_path() != ref_file {
+            return None;
+        }
+        let mut target = modules.clone();
+        target.push(child.to_owned());
+        let owner = project.declared_module_file(src, &target)?;
+        if project.reexport_old_sources.contains_key(&owner) {
+            return None;
+        }
+        self.evidence(ref_file, &owner, project)?
+            .free_functions
+            .contains(function)
+            .then_some(owner)
     }
 
     /// パスの途中の名前は、自由関数を指さない。
