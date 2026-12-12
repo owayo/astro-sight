@@ -230,7 +230,11 @@ impl Visibility {
 
 /// module `current` (crate root からの経路) の中の項目 `item` の見える範囲。読めない `pub(in …)` は
 /// どこからも見えるとする (glob が余分に取り込むだけで、見逃しにはならない)。
-fn visibility(item: tree_sitter::Node<'_>, source: &[u8], current: &[String]) -> Visibility {
+pub(super) fn visibility(
+    item: tree_sitter::Node<'_>,
+    source: &[u8],
+    current: &[String],
+) -> Visibility {
     let mut cursor = item.walk();
     let Some(modifier) = item
         .named_children(&mut cursor)
