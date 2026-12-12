@@ -971,6 +971,18 @@ impl Prover<'_, '_> {
         }
         // JSDoc と、文字列で書いた名前 (`rows["toRow"]`) は名前の参照に現れない。最後に、
         // 走査の要る確認をする。
+        let adds_required = match &self.delta.mode {
+            MemberChangeMode::Addition => true,
+            MemberChangeMode::Removal(removed) => !removed.required_additions.is_empty(),
+            MemberChangeMode::Narrowing => false,
+        };
+        if adds_required
+            && *caches.ts_jsdoc_imports.get_or_insert_with(|| {
+                super::ts_signature::repository_jsdoc_imports(self.scope.dir) != Some(false)
+            })
+        {
+            return false;
+        }
         let string_names: Vec<&str> = names.iter().copied().collect();
         names.insert(self.scope.type_name);
         let comment_names: Vec<&str> = names.into_iter().collect();

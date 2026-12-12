@@ -2481,6 +2481,73 @@ fn producer_updated_in_same_diff_closes_required_member_addition() {
 }
 
 #[test]
+fn required_member_factory_checks_jsdoc_module_observers() {
+    let safe = "// typeof import('./reader')\n/** @type {number} */\nexport const n = 1;\n";
+    let factory = "import type { Entry } from './model';\nexport function make(): Entry {\n  return { name: 'a' };\n}\n";
+    for (path, reader, observes) in [
+        ("observer.js", "./reader", true),
+        (".hidden/observer.js", "../reader", true),
+        ("generated/observer.js", "../reader", true),
+        ("generated/observer.js", "../reader", false),
+    ] {
+        let observer = format!(
+            "/** @typedef {{typeof import('{reader}')}} M */\n/** @type {{Record<keyof ReturnType<M[keyof M]>, true>}} */\nexport const keys = {{ name: true }};\n"
+        );
+        let repo = TestRepo::new();
+        repo.init_git();
+        repo.create_dir_all(".hidden");
+        repo.create_dir_all("generated");
+        repo.write(".gitignore", "generated/\n");
+        repo.write("tsconfig.json", jsdoc_config(", \"checkJs\": true"));
+        repo.write("model.ts", JSDOC_MODEL_BEFORE);
+        repo.write("reader.ts", factory);
+        repo.write(path, if observes { &observer } else { safe });
+        repo.git(["add", "-f", "."]);
+        repo.git(["commit", "-q", "-m", "base"]);
+        repo.write(
+            "model.ts",
+            JSDOC_MODEL_BEFORE.replace(" }", "; label: string }"),
+        );
+        repo.write(
+            "reader.ts",
+            factory.replace("name: 'a'", "name: 'a', label: 'b'"),
+        );
+        repo.stage_all();
+        for staged in [false, true] {
+            let mut command = cargo_bin();
+            command
+                .args(["review", "--git", "--hook", "--dir"])
+                .arg(repo.root());
+            if staged {
+                repo.write(path, if observes { safe } else { &observer });
+                command.arg("--staged");
+            }
+            let output = command.output().unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            let (bucket, other) = if observes {
+                ("mod", "mod_closed")
+            } else {
+                ("mod_closed", "mod")
+            };
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(observes)),
+                "{path} staged={staged}: {json}"
+            );
+            let has_entry = |bucket: &str| {
+                json["api"][bucket]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item["n"] == "Entry"))
+            };
+            assert!(
+                has_entry(bucket) && !has_entry(other),
+                "{path} staged={staged}: {json}"
+            );
+        }
+    }
+}
+
+#[test]
 fn local_producer_binding_hook_matches_worktree_and_index() {
     for extension in ["ts", "tsx"] {
         for (extra, expected) in [

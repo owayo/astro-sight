@@ -1698,6 +1698,8 @@ pub(crate) struct ApiClosureCaches {
     /// JSDoc と文字列で書いた名前を調べる、tsc が型検査するファイルの一覧。外 `None` = 未取得、
     /// 内 `None` = 取得失敗。
     pub(super) ts_checked_files: Option<Option<std::rc::Rc<Vec<std::path::PathBuf>>>>,
+    /// JS の JSDoc が、変更した型や値の名前を書かずにモジュールを観測し得るか。
+    pub(super) ts_jsdoc_imports: Option<bool>,
     /// 別名の閉包で、名前索引の外に隠れる出現・module 輸送を監査した結果。
     pub(super) ts_alias_inventories: std::collections::HashMap<(String, String), bool>,
     /// (移動元, 移動先) → 移動先の変更行のうち、移動元に同じ行が無いもの
