@@ -1,7 +1,8 @@
 //! `impl Trait` と async の戻り値に漏れる auto trait を、本体と宣言の依存から保守的に比べる。
 //!
 //! 変更された library package の宣言を名前でつなぐ。単純な直接呼び出しは、同じ module の
-//! 無条件の非公開関数が一意なときだけその宣言に結ぶ。ほかは同名の候補も依存に残す。公開面と、
+//! 無条件の非公開関数が一意なときだけその宣言に結ぶ。属性のない非公開の型・値の名前は、旧新の配置と展開を
+//! 確かめられたときだけ定義した module とその子孫へ伝える。ほかは同名の候補も依存に残す。公開面と、
 //! 両立しない cfg の判定は既存の証明を使う。ファイル数・読み込み量・parse の不足は申告する。
 //!
 //! glob の import は束縛名を決められない。可視性の修飾の無い glob が変える束縛は、置いた module M と
@@ -133,7 +134,7 @@ struct Branch {
     conditions: Vec<AvailabilityAttr>,
     /// 変化が局所の値の束縛 ([`Declaration::local_names`]) を経ずに済むと言える範囲 (Issue #682)。
     functions: Functions,
-    /// use の束縛や非公開関数の名前が届く module とその子孫。None なら crate 全体。
+    /// 名前の変化が届く module とその子孫。None なら crate 全体。
     within: Option<BTreeSet<Vec<String>>>,
     /// 項目マクロの見えない生成項目にまで広げる分岐か。
     item_macros: bool,
@@ -285,6 +286,8 @@ struct Declaration {
     stable: Option<Stable>,
     /// use 宣言の束縛 (use 宣言でなければ None。Issue #697)。
     imports: Option<Imports>,
+    /// 定義した module とその子孫だけが名指せる型・値。旧新の配置や展開が不明なら解除する。
+    private_item: bool,
     /// 置いた module のメソッドの解決の印 ([`module_references`])。型に解けた修飾パスの後ろの名前を関連項目の名前に
     /// したとき、同じ参照に足す ([`resolve_qualified`]。Issue #697)。
     method_markers: BTreeSet<String>,
@@ -294,6 +297,18 @@ struct Declaration {
 }
 
 impl Declaration {
+    /// この宣言から伝わる名前の可視範囲。関連項目や生成項目の印は別の場所にも届き得る。
+    fn name_scope(&self, name: &str) -> Option<&[String]> {
+        if self.private_item && name == self.name {
+            self.place.as_deref()
+        } else {
+            self.imports
+                .as_ref()
+                .and_then(Imports::within)
+                .filter(|_| !name.starts_with('@'))
+        }
+    }
+
     /// 宣言の変化として伝える名前: 宣言の名前、関連項目の名前 ([`Self::member`]。Issue #696)、束縛名と、use 宣言は
     /// 置いた module の取り込みの印 (Issue #697)。
     fn names(&self) -> impl Iterator<Item = &String> {
@@ -2466,6 +2481,9 @@ impl Snapshot {
             let keys = scopes
                 .last()
                 .map_or_else(|| file_keys.clone(), |scope| scope.modules.clone());
+            let module_item = scopes
+                .last()
+                .is_none_or(|scope| scope.name.starts_with("mod_item:"));
             // 置いた位置の inline module の経路と取り込みの印 (`mod` の宣言も親の module のもの。Issue #697)。
             let position_inline = inline_modules(&scopes);
             let here = || import_markers(path, &position_inline, keys.as_deref());
@@ -3084,9 +3102,29 @@ impl Snapshot {
             {
                 self.other_members.insert(name.clone());
             }
+            let private_item = module_item
+                && matches!(
+                    kind,
+                    "struct_item"
+                        | "enum_item"
+                        | "union_item"
+                        | "trait_item"
+                        | "type_item"
+                        | "const_item"
+                        | "static_item"
+                )
+                && preceding.is_empty()
+                && path_in_crate.as_ref().is_some_and(|module| {
+                    !module.is_empty()
+                        && matches!(
+                            super::rust_dependencies::visibility(node, source, module),
+                            super::rust_dependencies::Visibility::Within(scope) if scope == *module
+                        )
+                });
             self.declarations.entry(key).or_default().push(Declaration {
                 fingerprint: full_fingerprint,
                 local_implementation,
+                private_item,
                 member: associated.then(|| member_name(&name)),
                 name,
                 bound_names,
@@ -3724,7 +3762,7 @@ fn propagate(
                 if !branch.item_macros && declaration.name == ITEM_MACROS {
                     continue;
                 }
-                // 範囲の限られた use の束縛の変化は、範囲と子孫の外の宣言に届かない (Issue #697)。
+                // 可視範囲が分かる束縛の変化は、範囲と子孫の外の宣言に届かない。
                 if !branch.reaches(declaration.place.as_deref())
                     || (branch.functions != Functions::No && declaration.path_only.contains(&name))
                 {
@@ -3753,21 +3791,19 @@ fn propagate(
                     let functions = dependents.reached(path, declaration);
                     visit(declaration, &names, &conditions, &functions);
                     // 束縛の可視範囲を、参照する側への伝播にも引き継ぐ。
-                    let within = declaration.imports.as_ref().and_then(Imports::within);
                     let macros = if branch.item_macros {
                         dependents.macro_reach(declaration)
                     } else {
                         MacroReach::None
                     };
                     for name in names {
-                        let within = within.filter(|_| !name.starts_with('@'));
                         enqueue_name(
                             changes,
                             pending,
                             name,
                             &conditions,
                             &functions,
-                            within,
+                            declaration.name_scope(name),
                             macros,
                         );
                     }
@@ -3902,14 +3938,17 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
                 {
                     let functions =
                         dependents.functions(&key.0, declaration, counterpart(declaration));
-                    remember_names(
-                        &mut changes,
-                        &mut pending,
-                        declaration.names(),
-                        &declaration.conditions,
-                        &functions,
-                        dependents.macro_reach(declaration),
-                    );
+                    for name in declaration.names() {
+                        enqueue_name(
+                            &mut changes,
+                            &mut pending,
+                            name,
+                            &declaration.conditions,
+                            &functions,
+                            declaration.name_scope(name),
+                            dependents.macro_reach(declaration),
+                        );
+                    }
                 }
             }
         }
@@ -4889,7 +4928,7 @@ fn glob_target_markers(targets: Option<&[Target]>, references: &mut BTreeSet<Str
 /// std の derive とマクロの名前を crate が別のマクロに当て得る (同じ名前の `macro_rules!`、std の外からの同じ名前の
 /// 取り込み、crate の外への glob、std の外の `#[macro_use] extern crate`) module と、module か祖先に属性マクロが
 /// 付くか、ファイルを文字列のパスで読み得る ([`Snapshot::confines`]) module。
-fn mark_unseen(old: &mut Snapshot, new: &mut Snapshot) {
+fn mark_unseen(old: &mut Snapshot, new: &mut Snapshot, library: Option<&LibraryVersions<'_>>) {
     let mut unseen: BTreeSet<String> = BTreeSet::new();
     for snapshot in [&*old, &*new] {
         for (marker, expansions) in &snapshot.expansions {
@@ -4904,6 +4943,15 @@ fn mark_unseen(old: &mut Snapshot, new: &mut Snapshot) {
             }
         }
     }
+    // ソースの別の位置への取り込みや、展開が作る別名を排除できない場合は、非公開項目も名前だけで追う。
+    let private_scopes_known = unseen.is_empty()
+        && library.is_some_and(|library| {
+            [(&*old, &library.old), (&*new, &library.new)]
+                .into_iter()
+                .all(|(snapshot, version)| {
+                    snapshot.confinable(Some(version.placements())) && snapshot.included.is_empty()
+                })
+        });
     // 置いた module の範囲を確かめ切れない (ファイル, module)。
     let mut unconfined: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
     for snapshot in [&*old, &*new] {
@@ -4920,6 +4968,7 @@ fn mark_unseen(old: &mut Snapshot, new: &mut Snapshot) {
     for snapshot in [old, new] {
         for ((path, ..), declarations) in &mut snapshot.declarations {
             for declaration in declarations {
+                declaration.private_item &= private_scopes_known;
                 let Some(imports) = &mut declaration.imports else {
                     continue;
                 };
@@ -5132,7 +5181,7 @@ pub(super) fn record(
             .as_ref()
             .map(super::rust_dependencies::crates::possible_extern_prelude);
         resolve_qualified(old, new, library, externs.as_ref(), dependencies.as_ref());
-        mark_unseen(old, new);
+        mark_unseen(old, new, library);
         // use 宣言の束縛は、比べるファイルを全てそろえてから旧新の版の crate で解く (Issue #697)。
         classify_imports(old, new, library, package, externs.as_ref());
         clap_help::compare(old, new, library, inputs, package);
@@ -6138,6 +6187,62 @@ pub mod consumer {
                 assert_eq!(modified(&api, name), expected, "{name}: {api:?}");
             }
         }
+    }
+
+    #[test]
+    fn opaque_returns_distinguish_private_types_in_sibling_modules() {
+        let draft = "type Count = u8;\npub(self) struct Tally { count: Count }\n\
+            pub struct Parcel(Tally);\npub type Published = Parcel;\n\
+            pub fn value() -> impl Sized { None::<Tally> }\n\
+            pub mod child { pub fn item() -> impl Sized { None::<super::Tally> } }";
+        let ledger = "struct Tally { rows: Vec<u32> }\n\
+            pub fn totals() -> impl Iterator<Item = u32> {\n\
+                None::<Tally>.into_iter().flat_map(|tally| tally.rows)\n\
+            }";
+        let root = "pub mod draft;\npub mod ledger;\n\
+            pub fn exported() -> impl Sized { draft::value() }\n\
+            pub fn aliased() -> impl Sized { None::<draft::Published> }";
+        let files = [
+            ("src/lib.rs", root),
+            ("src/draft.rs", draft),
+            ("src/ledger.rs", ledger),
+        ];
+        for changed in [
+            draft.replace("count: Count", "count: Count, extra: std::rc::Rc<u8>"),
+            draft.replace("type Count = u8", "type Count = std::rc::Rc<u8>"),
+        ] {
+            let api = changes(&files, &[("src/draft.rs", &changed)]);
+            assert!(!modified(&api, "totals"), "{api:?}");
+            for name in ["value", "item", "exported", "aliased"] {
+                assert!(modified(&api, name), "{name}: {api:?}");
+            }
+        }
+        let changed = ledger.replace("rows: Vec<u32>", "guard: std::rc::Rc<u8>, rows: Vec<u32>");
+        let api = changes(&files, &[("src/ledger.rs", &changed)]);
+        assert!(modified(&api, "totals"), "{api:?}");
+        for name in ["value", "item", "exported", "aliased"] {
+            assert!(!modified(&api, name), "{name}: {api:?}");
+        }
+    }
+
+    #[test]
+    fn opaque_returns_keep_private_types_reached_through_included_files() {
+        let draft = "struct Tally { count: u8 }\n\
+            pub mod included { include!(\"ledger/stored.rs\"); }";
+        let stored = "pub fn held() -> impl Sized { None::<super::Tally> }";
+        let api = changes(
+            &[
+                ("src/lib.rs", "pub mod draft;\npub mod ledger;"),
+                ("src/draft.rs", draft),
+                ("src/ledger.rs", "struct Tally;\npub mod stored;"),
+                ("src/ledger/stored.rs", stored),
+            ],
+            &[(
+                "src/draft.rs",
+                &draft.replace("count: u8", "count: std::rc::Rc<u8>"),
+            )],
+        );
+        assert!(modified(&api, "held"), "{api:?}");
     }
 
     #[test]
