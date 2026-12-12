@@ -445,6 +445,17 @@ fn check_module_call(
         .then_some(())
 }
 
+/// 通常の行コメントにある名前は参照ではない。指示やブロックコメントは従来どおり調べる。
+fn comment_may_reference(comment: &str, name: &str) -> bool {
+    if let Some(line) = comment.strip_prefix("//") {
+        let tag = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if !line.starts_with('/') && !tag.starts_with(['@', '#']) && !line.contains("@internal") {
+            return false;
+        }
+    }
+    comment.contains(name) || comment.contains("\\u")
+}
+
 /// 全ての参照を証明できたら、値を受ける箇所と、配列の型注釈の要素として使ったかを返す。
 fn prove_uses(
     refs: &[crate::models::reference::SymbolReference],
@@ -540,9 +551,9 @@ fn prove_file(
             | "import_require_clause"
             | "meta_property" => return None,
             "comment"
-                if node.utf8_text(source).is_ok_and(|comment| {
-                    comment.contains(site.name) || comment.contains("\\u")
-                }) =>
+                if node
+                    .utf8_text(source)
+                    .is_ok_and(|comment| comment_may_reference(comment, site.name)) =>
             {
                 return None;
             }
@@ -1155,9 +1166,9 @@ fn prove_consumer_uses(
                 | "import_require_clause"
                 | "meta_property" => return None,
                 "comment"
-                    if node.utf8_text(source).is_ok_and(|comment| {
-                        comment.contains(&consumer.name) || comment.contains("\\u")
-                    }) =>
+                    if node
+                        .utf8_text(source)
+                        .is_ok_and(|comment| comment_may_reference(comment, &consumer.name)) =>
                 {
                     return None;
                 }
@@ -1234,6 +1245,32 @@ fn prove_consumer_uses(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn line_comment_names_only_matter_in_directives() {
+        for text in [
+            "// one",
+            "// tone",
+            r"// \u006fne",
+            "// mail someone@example.com",
+        ] {
+            assert!(!super::comment_may_reference(text, "one"), "{text}");
+        }
+        for text in [
+            "/** @type {typeof one} */",
+            "/// <reference path='./one.d.ts' />",
+            "//\u{feff}@ts-check one",
+            "// @ts-expect-error one",
+            "//# sourceMappingURL=one.js.map",
+            "// one @internal",
+        ] {
+            assert!(super::comment_may_reference(text, "one"), "{text}");
+        }
+        assert!(!super::comment_may_reference(
+            "/** @type {number} */",
+            "one"
+        ));
+    }
+
     #[test]
     fn trailing_default_type_params_node_kinds_exist_in_both_grammars() {
         for lang in [
