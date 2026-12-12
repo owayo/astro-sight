@@ -199,7 +199,7 @@ A non-UTF-8 data file larger than 1 MiB may contain the name of a changed functi
 
 In `let run = engine.run(input);`, the two occurrences of `run` are checked separately. Both can have low confidence when the method resolves to the same upstream `async fn` and the binding directly receives its future. A change to a local destructor signature, or to a function or constant it uses, keeps the reference blocking.
 
-Build the driver from the astro-sight checkout using the official Rust 1.100.0 toolchain and its matching compiler libraries. Install the components once for that toolchain.
+The CLI uses the Rust version in `mise.toml`. The optional driver targets the compiler ABI of Rust 1.100.0. Build it from the astro-sight checkout with the official 1.100.0 toolchain and install the matching compiler libraries once.
 
 ```sh
 rustup component add --toolchain 1.100.0 rustc-dev llvm-tools

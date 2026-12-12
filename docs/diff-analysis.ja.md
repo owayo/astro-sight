@@ -198,7 +198,7 @@ astro-sight impact --dir /work/example --git --rust-type-evidence /tmp/model-lib
 
 たとえば `let run = engine.run(input);` では、左右の `run` を別々に照合します。右辺が同じ上流クレートの `async fn` で、その Future を左辺が直接受け取ると確認できれば、両方を低確信度に分類できます。ローカルの `Drop` 実装の署名や、そこで使う関数・定数の変化が見つかったときは判定を保留します。
 
-ドライバーは astro-sight のソースから、公式の Rust 1.100.0 と同じ版のコンパイラライブラリを使ってビルドします。最初に、そのツールチェーンへ必要なコンポーネントを追加します。
+CLI のビルドには `mise.toml` で指定した Rust を使います。任意のドライバーは Rust 1.100.0 のコンパイラ ABI を使うため、公式の 1.100.0 ツールチェーンで astro-sight のソースからビルドします。最初に、その版のコンパイラライブラリを追加します。
 
 ```sh
 rustup component add --toolchain 1.100.0 rustc-dev llvm-tools
