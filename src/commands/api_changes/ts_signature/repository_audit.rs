@@ -181,16 +181,18 @@ fn symlink_may_be_directory(path: &Path) -> bool {
 // tsc は起動位置や設定のあるディレクトリの祖先から、暗黙の @types と標準 lib を探す。
 pub(super) fn installed_types_absent(dir: &Path) -> Option<bool> {
     node_modules_absent(dir, |modules| {
-        !["@types", "@typescript"]
-            .iter()
-            .all(|scope| exists(&modules.join(scope)) == Some(false))
+        Some(
+            !["@types", "@typescript"]
+                .iter()
+                .all(|scope| exists(&modules.join(scope)) == Some(false)),
+        )
     })
 }
 
 /// 配下と祖先に `node_modules` が 1 つも無いか。宣言の無い依存のパッケージも、import すれば大域の
 /// 型を拡張できる。
 pub(super) fn installed_packages_absent(dir: &Path) -> Option<bool> {
-    node_modules_absent(dir, |modules| exists(modules) != Some(false))
+    node_modules_absent(dir, |modules| Some(exists(modules) != Some(false)))
 }
 
 /// 祖先 (自分を除く。実体の祖先を含む) に TypeScript の設定 (`tsconfig.json`・`jsconfig.json`)
@@ -214,8 +216,11 @@ pub(super) fn project_configs_absent_above(dir: &Path) -> Option<bool> {
 }
 
 /// 配下と祖先 (実体の祖先を含む) の `node_modules` のうち、`installed` が true を返すものが無いか。
-/// 確かめられなければ None。
-fn node_modules_absent(dir: &Path, installed: impl Fn(&Path) -> bool) -> Option<bool> {
+/// `installed` が決められない (None) とき・確かめられないときは None。
+pub(super) fn node_modules_absent(
+    dir: &Path,
+    mut installed: impl FnMut(&Path) -> Option<bool>,
+) -> Option<bool> {
     let logical = std::path::absolute(dir).ok()?;
     let root = logical.canonicalize().ok()?;
     use crate::git_support::{LinkTarget, OmittedKind, tree_view};
@@ -227,7 +232,7 @@ fn node_modules_absent(dir: &Path, installed: impl Fn(&Path) -> bool) -> Option<
         return None;
     }
     for parent in logical.ancestors().chain(root.ancestors()) {
-        if installed(&parent.join("node_modules")) {
+        if installed(&parent.join("node_modules"))? {
             return Some(false);
         }
     }
@@ -241,7 +246,7 @@ fn node_modules_absent(dir: &Path, installed: impl Fn(&Path) -> bool) -> Option<
             }
             let path = entry.path();
             if name.eq_ignore_ascii_case("node_modules") {
-                if installed(&path) {
+                if installed(&path)? {
                     return Some(false);
                 }
                 continue;
@@ -680,6 +685,13 @@ struct ConfigScan {
     types: Vec<String>,
     /// どれかの設定が `allowJs`・`checkJs` を有効にした (jsconfig は既定で有効)。
     allow_js: bool,
+    /// どれかの設定が `preserveSymlinks` を有効にした。
+    preserve_symlinks: bool,
+    /// node_modules の JS 系のファイルを読み得る (どれかの設定の `maxNodeModuleJsDepth` が 0 でないか、
+    /// 既定が 2 の jsconfig を読んだ)。
+    node_module_js: bool,
+    /// `node_modules/@types` でない `typeRoots` がある (`${configDir}` を含むものを含む)。
+    custom_type_roots: bool,
     /// 読んだ設定 (正規化したパス) → プロジェクトとしての実効値を求める材料。
     configs: BTreeMap<PathBuf, ConfigEntry>,
     /// `${configDir}` で始まる `files`・`include`・`typeRoots`・相対の `types` と、書いた設定
@@ -774,6 +786,9 @@ impl ConfigScan {
             path_mappings: Vec::new(),
             types: Vec::new(),
             allow_js: false,
+            preserve_symlinks: false,
+            node_module_js: false,
+            custom_type_roots: false,
             configs: BTreeMap::new(),
             deferred: Vec::new(),
             deferred_bases: Vec::new(),
@@ -832,6 +847,14 @@ impl ConfigScan {
         if jsconfig && explicit_allow_js != Some(false) {
             self.allow_js = true;
         }
+        // node_modules の JS 系のファイルを読む深さ。jsconfig の既定は 2、tsconfig の既定は 0。
+        let module_js_depth = config
+            .get("compilerOptions")
+            .and_then(|options| options.get("maxNodeModuleJsDepth"));
+        self.node_module_js |= match module_js_depth {
+            Some(module_js_depth) => module_js_depth.as_u64() != Some(0),
+            None => jsconfig,
+        };
         if let Some(options) = config.get("compilerOptions") {
             let options = options.as_object()?;
             self.custom_lib |= options
@@ -905,6 +928,10 @@ impl ConfigScan {
             }) {
                 self.allow_js = true;
             }
+            // link の先のファイルの相対の指定子を、実体でなく link の位置から解く。
+            self.preserve_symlinks |= options
+                .get("preserveSymlinks")
+                .is_some_and(|value| value.as_bool() != Some(false));
             if let Some(paths) = options.get("paths") {
                 let entry_paths = entry.paths.insert(Vec::new());
                 for (key, patterns) in paths.as_object()? {
@@ -952,6 +979,11 @@ impl ConfigScan {
             if let Some(roots) = options.get("typeRoots") {
                 for root in roots.as_array()? {
                     let root = root.as_str()?;
+                    // node_modules の `@types` でない型の起点は、その下のパッケージがリポジトリの
+                    // ファイルを入口にし得る。
+                    self.custom_type_roots |= root.contains(CONFIG_DIR)
+                        || !normalize_lexically(&directory.join(root))
+                            .is_some_and(|path| path.ends_with("node_modules/@types"));
                     if root.contains(CONFIG_DIR) {
                         self.deferred
                             .push((canonical.clone(), "typeRoots", root.to_owned()));
@@ -1277,7 +1309,7 @@ fn reaches_git_directory(path: &Path) -> bool {
 }
 
 /// `path` があるか。読めない (権限など) ときは None。
-fn exists(path: &Path) -> Option<bool> {
+pub(super) fn exists(path: &Path) -> Option<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Some(true),
         Err(error)
@@ -1319,7 +1351,7 @@ fn path_key_matches(key: &str, specifier: &str) -> bool {
 /// 出ないか (`resolve` で確かめる)。捕獲の `..` と `.`・空の区切りは指定子の側で数えるので、`*` に
 /// 区切りの無い名前と空を入れて解く。`*` を含む区切りの固定の部分が `.` だけで、捕獲と合わせて
 /// `..` になり得るもの (`.*`・`*.` など) と、`*` が 2 つ以上のものは拒む。
-fn pattern_stays_inside(pattern: &str, resolve: impl Fn(&str) -> bool) -> bool {
+pub(super) fn pattern_stays_inside(pattern: &str, resolve: impl Fn(&str) -> bool) -> bool {
     if pattern.matches('*').count() > 1 {
         return false;
     }
@@ -1349,6 +1381,18 @@ fn entry_inside(root: &Path, directory: &Path, target: &str) -> bool {
                     .is_ok_and(|inner| !in_unscanned_directory(inner))
             })
         })
+}
+
+/// bare の指定子の先頭 (`@scope/name` か最初の区切り)。パッケージ名として正しいかは問わず、`node_modules`
+/// の下や `baseUrl` の下で探される名前を返す。
+pub(super) fn specifier_head(specifier: &str) -> &str {
+    let mut separators = specifier.match_indices(['/', '\\']).map(|(index, _)| index);
+    let end = if specifier.starts_with('@') {
+        separators.nth(1)
+    } else {
+        separators.next()
+    };
+    &specifier[..end.unwrap_or(specifier.len())]
 }
 
 /// `paths` のキーやモジュール宣言の名前が、React の import 元 (`react` とその配下。
@@ -1733,6 +1777,16 @@ pub(super) struct PackageBoundary {
     catalogs: Vec<CatalogEntry>,
     /// 解析するディレクトリの中の package.json の、型とモジュールの入口が外を指す。
     entries_escape: bool,
+    /// どれかの設定が `preserveSymlinks` を有効にした。link の先のファイルの相対の指定子を link の
+    /// 位置から解くので、実体の位置で確かめた `node_modules` の範囲の外を読み得る。
+    pub(super) preserve_symlinks: bool,
+    /// どれかの設定が JS 系のファイルをプログラムに入れる (`allowJs`・`checkJs`・jsconfig)。
+    pub(super) allow_js: bool,
+    /// node_modules の JS 系のファイルも読み得る (`maxNodeModuleJsDepth` が 0 でない)。
+    pub(super) node_module_js: bool,
+    /// `node_modules/@types` でない `typeRoots` がある。その下のパッケージ (リポジトリの中のものを含む)
+    /// が、bare の指定子の解決先になり得る。
+    pub(super) custom_type_roots: bool,
 }
 
 /// pnpm-workspace.yaml の catalog の 1 項目。
@@ -1866,6 +1920,10 @@ impl PackageBoundary {
             foreign: false,
             catalogs: Vec::new(),
             entries_escape: false,
+            preserve_symlinks: configs.preserve_symlinks,
+            allow_js: configs.allow_js,
+            node_module_js: configs.node_module_js,
+            custom_type_roots: configs.custom_type_roots,
         };
         let mut bytes = 0;
         let mut package_configs = Vec::new();
@@ -2115,6 +2173,72 @@ impl PackageBoundary {
                 .base_dirs
                 .iter()
                 .any(|base| has_local_module(base, name) != Some(false)))
+    }
+
+    /// bare の指定子がどれも、`paths`・`baseUrl`・ワークスペース・registry でない指定の依存で、リポジトリの
+    /// 中や registry の外に解決されないか。classic の探索では指定子を書いた場所の祖先が候補になるが、
+    /// ここに渡る集合にはその場所が無い。`baseUrl` の下では、先頭の区切りと同じ名前で始まるエントリが
+    /// ある場合だけファイルを探す。
+    pub(super) fn all_registry_dependencies<'a>(
+        &self,
+        specifiers: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        if self.classic_outside.is_some() {
+            return specifiers.into_iter().next().is_none();
+        }
+        let mut names = BTreeSet::new();
+        for specifier in specifiers {
+            if self
+                .path_keys
+                .iter()
+                .any(|key| path_key_matches(key, specifier))
+            {
+                return false;
+            }
+            match package_name(specifier) {
+                Some(name) => {
+                    if self.workspace_names.contains(name) || self.non_registry.contains(name) {
+                        return false;
+                    }
+                    names.insert(name);
+                }
+                None => {
+                    names.insert(specifier_head(specifier));
+                }
+            }
+        }
+        if self.base_dirs.is_empty() {
+            return true;
+        }
+        let mut listings = Vec::new();
+        for base in &self.base_dirs {
+            let entries = match std::fs::read_dir(base) {
+                Ok(entries) => entries
+                    .map(|entry| {
+                        entry
+                            .ok()
+                            .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+                    })
+                    .collect::<Option<Vec<_>>>(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+                Err(_) => None,
+            };
+            let Some(entries) = entries else {
+                return false;
+            };
+            listings.push((base, entries));
+        }
+        names.into_iter().all(|name| {
+            let first = name
+                .split(['/', '\\'])
+                .next()
+                .unwrap_or(name)
+                .to_lowercase();
+            listings.iter().all(|(base, entries)| {
+                !entries.iter().any(|entry| entry.starts_with(&first))
+                    || has_local_module(base, name) == Some(false)
+            })
+        })
     }
 
     /// 相対でも絶対でもない指定子が、`paths` の別名か `baseUrl` の下の解決で、解析するディレクトリの
@@ -3480,6 +3604,99 @@ mod tests {
         assert!(declares("GlobalTheme"));
         assert!(!declares("ModuleOnly"));
         assert!(!declares("Record"));
+    }
+
+    /// `preserveSymlinks` を有効にした設定を覚え、bare の指定子の集まりを 1 つずつの判定と同じに
+    /// 決める (Issue #731)。
+    #[test]
+    fn package_boundary_reads_symlink_options_and_specifier_sets() {
+        for (config, expected) in [
+            (
+                r#"{ "compilerOptions": { "preserveSymlinks": true } }"#,
+                true,
+            ),
+            (
+                r#"{ "compilerOptions": { "preserveSymlinks": false } }"#,
+                false,
+            ),
+            (r#"{ "compilerOptions": {} }"#, false),
+        ] {
+            let (_directory, loaded) = evidence(&[("tsconfig.json", config)]);
+            assert_eq!(
+                loaded.unwrap().relaxation().unwrap().preserve_symlinks,
+                expected,
+                "{config}"
+            );
+        }
+        let (_directory, loaded) = evidence(&[
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "baseUrl": "./src", "paths": { "@/*": ["./src/*"] } } }"#,
+            ),
+            ("src/local.ts", "export const local = 1;\n"),
+            (
+                "package.json",
+                r#"{ "name": "app", "dependencies": { "shared": "file:./vendor/shared" } }"#,
+            ),
+        ]);
+        let loaded = loaded.unwrap();
+        let packages = loaded.relaxation().unwrap();
+        for (specifiers, expected) in [
+            (vec![], true),
+            (
+                vec!["react", "react/jsx-runtime", "node:fs", "@types/node"],
+                true,
+            ),
+            (vec!["react", "@/model"], false),
+            (vec!["local"], false),
+            (vec!["app/x"], false),
+            (vec!["shared"], false),
+        ] {
+            assert_eq!(
+                packages.all_registry_dependencies(specifiers.iter().copied()),
+                expected,
+                "{specifiers:?}"
+            );
+            assert_eq!(
+                specifiers
+                    .iter()
+                    .all(|specifier| packages.is_registry_dependency(specifier)),
+                expected,
+                "{specifiers:?}"
+            );
+        }
+        // パッケージ名にならない指定子 (依存のコメントの言葉など) は、`paths` と `baseUrl` でだけ解決
+        // され得る。
+        assert!(packages.all_registry_dependencies(["bad name", "a: b/c"]));
+        assert!(!packages.all_registry_dependencies(["bad name", "local"]));
+        let (_directory, loaded) = evidence(&[(
+            "tsconfig.json",
+            r#"{ "compilerOptions": { "paths": { "*": ["./src/*"] } } }"#,
+        )]);
+        assert!(
+            !loaded
+                .unwrap()
+                .relaxation()
+                .unwrap()
+                .all_registry_dependencies(["bad name"])
+        );
+        #[cfg(unix)]
+        {
+            let (_directory, loaded) = evidence(&[
+                (
+                    "tsconfig.json",
+                    r#"{ "compilerOptions": { "moduleResolution": "bundler", "baseUrl": "./src" } }"#,
+                ),
+                ("src/node:fs.ts", "export const local = 1;"),
+            ]);
+            let loaded = loaded.unwrap();
+            let packages = loaded.relaxation().unwrap();
+            assert!(!packages.all_registry_dependencies(["node:fs"]));
+            assert!(packages.all_registry_dependencies(["node:path"]));
+        }
+        assert_eq!(specifier_head("@scope/name/sub"), "@scope/name");
+        assert_eq!(specifier_head("name\\sub"), "name");
+        assert_eq!(specifier_head("bad name"), "bad name");
     }
 
     #[test]

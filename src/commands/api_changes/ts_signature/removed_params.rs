@@ -475,6 +475,11 @@ pub(crate) struct OptionalRemovalCache {
     checkout: Option<String>,
     installed_types_absent: Option<bool>,
     installed_packages_absent: Option<bool>,
+    /// JS 系のファイルを読む範囲ごとの、[`Self::installed_type_facts`] の結果 (1 回の検出では同じ範囲)。
+    installed_type_facts: Option<(
+        super::installed_types::JavaScriptScan,
+        Option<Rc<super::installed_types::InstalledTypeFacts>>,
+    )>,
     project_configs_absent_above: Option<bool>,
     evidence: Option<Option<RemovalEvidence>>,
     /// 対象の名前と宣言のファイルごとの、基本の集合の外から加えるファイル。None は証明しない。
@@ -506,6 +511,29 @@ impl OptionalRemovalCache {
                         == Some(true)
                 })
         })
+    }
+
+    /// 解析するディレクトリと元の checkout の配下・祖先の `node_modules` の型定義から分かる事実
+    /// ([`super::installed_types::installed_type_facts`])。index の写しには ignore した
+    /// `node_modules` が無いので、元の checkout でも読む (両方の共通の祖先の `node_modules` は 1 度だけ
+    /// 読む)。決められなければ None。
+    pub(super) fn installed_type_facts(
+        &mut self,
+        dir: &str,
+        javascript: super::installed_types::JavaScriptScan,
+    ) -> Option<Rc<super::installed_types::InstalledTypeFacts>> {
+        if let Some((scanned, facts)) = &self.installed_type_facts
+            && *scanned == javascript
+        {
+            return facts.clone();
+        }
+        let roots: Vec<&Path> = std::iter::once(dir)
+            .chain(self.checkout.as_deref())
+            .map(Path::new)
+            .collect();
+        let facts = super::installed_types::installed_type_facts(&roots, javascript).map(Rc::new);
+        self.installed_type_facts = Some((javascript, facts.clone()));
+        facts
     }
 
     /// 解析するディレクトリと元の checkout の祖先に、TypeScript の設定が無いか。index の写しを

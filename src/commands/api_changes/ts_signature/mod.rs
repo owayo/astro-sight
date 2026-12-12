@@ -17,6 +17,7 @@ mod callback_contract;
 mod constructor_params;
 mod dependency_changes;
 mod function_params;
+mod installed_types;
 mod literal_union;
 pub(super) mod module_targets;
 mod nullable_input;
