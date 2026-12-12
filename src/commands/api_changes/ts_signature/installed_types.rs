@@ -18,12 +18,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tree_sitter::Node;
 
-use super::removed_params::escaped_identifier;
 use super::repository_audit::{
     exists, has_module_marker, node_modules_absent, pattern_stays_inside, source_language,
     specifier_head,
 };
 use crate::commands::api_changes::jsonc::has_duplicate_keys;
+use crate::commands::api_changes::ref_index::escaped_identifier;
 use crate::commands::api_changes::ts_const_arg::collect_bindings_named;
 use crate::commands::api_changes::ts_module_paths::package_name;
 use crate::engine::parse_budget::{ParseBudget, map_with_budget};

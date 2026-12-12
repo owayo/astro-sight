@@ -19,9 +19,9 @@ use tree_sitter::Node;
 use super::outside::{
     OutsideScan, audit_sources, checks_specifiers, parse_outside, reaches_outside,
 };
-use super::removed_params::{RemovalInventory, escaped_identifier};
+use super::removed_params::RemovalInventory;
 use super::source_scan::{Budget, Needle, Needles, ScanLimits, scan_file};
-use crate::commands::api_changes::ref_index::contains_js_word;
+use crate::commands::api_changes::ref_index::{contains_js_word, escaped_identifier};
 use crate::commands::api_changes::ts_const_arg::collect_bindings_named;
 pub(super) use crate::commands::api_changes::ts_module_paths::normalize_lexically;
 use crate::commands::api_changes::ts_module_paths::{

@@ -4,11 +4,11 @@ use super::super::installed_types::JavaScriptScan;
 use super::super::module_targets::ModuleTarget;
 use super::super::removed_params::{
     InventoryView, OptionalRemovalCache, UseRule, checked_nodes, dynamic_execution_entry,
-    escaped_identifier, imports_only_unrelated_names, object_properties_match,
-    unique_function_declaration,
+    imports_only_unrelated_names, object_properties_match, unique_function_declaration,
 };
 use super::super::repository_audit::{PackageBoundary, is_declaration_file};
 use super::*;
+use crate::commands::api_changes::ref_index::escaped_identifier;
 use crate::commands::api_changes::ts_const_arg::collect_bindings_named;
 use crate::commands::api_changes::ts_required_members::{
     TypeAtom, body_rebinds_or_queries, complete_return_values, only_named_child, simple_type,

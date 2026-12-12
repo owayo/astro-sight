@@ -2096,6 +2096,35 @@ mod tests {
     use crate::language::LangId;
 
     #[test]
+    fn escapes_are_detected_only_in_identifier_nodes() {
+        use crate::engine::tree_walk::{Children, any_node};
+
+        for lang in [LangId::Javascript, LangId::Typescript, LangId::Tsx] {
+            for (source, expected) in [
+                (r"const \u0061 = 1;", true),
+                (r"class \u0041 {}", true),
+                (r"const o = { \u0061: 1 };", true),
+                (r"class C { #\u0061 = 1; }", true),
+                (r"const o = { \u0061 };", true),
+                (r"const { \u0061 } = o;", true),
+                (r"\u0061: while (false) { break; }", true),
+                ("const a = 1;", false),
+                (r"const s = '\u0061';", false),
+                (r"// \u0061", false),
+            ] {
+                let bytes = source.as_bytes();
+                let tree = parser::parse_source(bytes, lang).unwrap();
+                let root = tree.root_node();
+                assert!(!root.has_error(), "{lang:?} {source}");
+                let found = any_node(root, Children::Named, |node| {
+                    escaped_identifier(node, bytes)
+                });
+                assert_eq!(found, expected, "{lang:?} {source}");
+            }
+        }
+    }
+
+    #[test]
     fn reexport_exclusion_is_exact_and_preserves_renamed_and_value_uses() {
         for (marked, expected) in [
             ("export {@Card} from './module';", true),

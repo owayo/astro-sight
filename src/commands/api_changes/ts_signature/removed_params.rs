@@ -15,6 +15,7 @@ use super::repository_audit::{
 };
 use super::source_scan::{Budget, ScanLimits};
 use super::*;
+use crate::commands::api_changes::ref_index::escaped_identifier;
 use crate::commands::api_changes::ts_const_arg::collect_bindings_named;
 use crate::commands::dead_code_default_liveness::static_specifier;
 use crate::engine::parser::SourceBuf;
@@ -1459,19 +1460,6 @@ fn reaches_beyond_sources(root: Node<'_>, source: &[u8]) -> bool {
         "import_require_clause" => true,
         _ => false,
     })
-}
-
-pub(super) fn escaped_identifier(node: Node<'_>, source: &[u8]) -> bool {
-    matches!(
-        node.kind(),
-        "identifier"
-            | "type_identifier"
-            | "property_identifier"
-            | "private_property_identifier"
-            | "shorthand_property_identifier"
-            | "shorthand_property_identifier_pattern"
-            | "statement_identifier"
-    ) && node.utf8_text(source).is_ok_and(|text| text.contains('\\'))
 }
 
 #[cfg(test)]
