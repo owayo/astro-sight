@@ -89,6 +89,36 @@ impl<'a> CrateVersion<'a> {
         }
     }
 
+    /// 同じ版の別 target のソースを列挙する。manifest や module を変更した場合と、木をたどれない場合は None。
+    pub(crate) fn unchanged_target_files(
+        &self,
+        manifest: &str,
+        root: String,
+    ) -> Option<BTreeSet<String>> {
+        if self.changed.contains(manifest) {
+            return None;
+        }
+        let target = CrateVersion::new(
+            root,
+            Box::new(|path| self.read(path)),
+            self.changed.clone(),
+            self.shared.clone(),
+        );
+        let placements = target.placements();
+        if placements.incomplete.is_some() || !placements.unknown.is_empty() {
+            return None;
+        }
+        let mut paths = BTreeSet::new();
+        for placement in placements.files.values().flatten() {
+            placement.index.as_ref()?;
+            if self.changed.contains(&placement.file) {
+                return None;
+            }
+            paths.insert(placement.file.clone());
+        }
+        Some(paths)
+    }
+
     /// crate root のパス (`dir` 相対)。
     pub(crate) fn root_path(&self) -> &str {
         &self.root
