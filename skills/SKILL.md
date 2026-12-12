@@ -266,15 +266,15 @@ PowerShell:
 ```
 
 Session commands: `ast`, `symbols`, `doctor`, `calls`, `refs`, `context`,
-`imports`, `lint`, `sequence`, `cochange`, `metrics`. `review`, `impact`, and `dead-code`
+`imports`, `lint`, `sequence`, `cochange`, `metrics`, `scan_symbols`, and `split_identifier`. `review`, `impact`, and `dead-code`
 are CLI-only. Session fields are not CLI flags: use `column` rather than `col`,
 `context_lines` rather than `context`, and arrays for `names` / `source_files`.
 Session `symbols` needs a file `path`; it does not provide CLI `symbols --dir`.
 Session `context` needs the actual diff in `diff`; it does not run `--git`.
 Session `cochange` needs nonempty `source_files`, even when a base is supplied.
 
-Session paths stay within the workspace. `ASTRO_SIGHT_WORKSPACE`, when set,
-selects that root and the base for relative paths; invalid roots fail closed.
+Set `ASTRO_SIGHT_WORKSPACE` to restrict session requests to that directory and
+resolve relative paths from it. An invalid value prevents the session from starting.
 Do not work around `PATH_OUT_OF_BOUNDS`; use the intended workspace.
 
 Most file-oriented CLI commands also accept `--paths a.rs,b.rs` or

@@ -10,7 +10,7 @@ AGENTS.md (CLAUDE.md はこのファイルへの symlink) は、セッション�
 
 ## Architecture
 
-CLI (`src/cli.rs` の clap derive と `src/main.rs` のディスパッチ)、`session` (NDJSON)、`mcp` (rmcp による stdio の MCP サーバー) は、どれも `src/service.rs` の `AppService` を通してコアの処理を呼ぶ。session と MCP はワークスペースの外のパスを拒否する。主なディレクトリの役割は次のとおり。
+CLI (`src/cli.rs` の clap derive と `src/main.rs` のディスパッチ)、`session` (NDJSON)、`mcp` (rmcp による stdio の MCP サーバー) は、どれも `src/service.rs` の `AppService` を通してコアの処理を呼ぶ。session は `ASTRO_SIGHT_WORKSPACE` を指定した場合にそのディレクトリ内にアクセスを制限し、設定値が不正なら起動時にエラーを返す。MCP は常に起動ディレクトリ内にアクセスを制限する。主なディレクトリの役割は次のとおり。
 
 - `src/engine/` は解析エンジン。`parser.rs` が tree-sitter の Parser を言語ごとに再利用し、`query_cache.rs` がクエリのコンパイル結果を保持する。主なモジュールは `symbols/` (シンボル抽出・循環的複雑度)、`metrics/` (依存解決・複雑度・グラフ指標・循環経路・基準比較。ファイル／ディレクトリ単位)、`refs/` (参照検索。走査は `walker.rs` の `walk_refs` 1 本)、`impact/` (diff の影響分析。Pass 1 の変更ファイルの解析は `pass1.rs`)、`diff.rs` (unified diff のパーサ。diff を行ごとに読む処理は `DiffLines` / `FileDiffLines` 1 本を通す)、`calls.rs`、`imports.rs`、`cochange.rs`、`sequence.rs`、`lint.rs`
 - `src/commands/` は各コマンドの実装で、`commands.rs` が入口。`api_changes/` は API 差分 (api.add / api.rm / api.mod) とその互換判定、`review/` は影響・共変更・API 差分・dead-code をまとめ、Stop hook 用の出力も作る (`--staged` は index のスナップショットを解析する)。dead-code は `dead_code.rs` と `dead_code_member_liveness/`、`--git` の差分入力は `git_input.rs`、index・基準コミットの展開は共通の `git_snapshot.rs`

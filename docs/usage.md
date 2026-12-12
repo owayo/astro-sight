@@ -341,7 +341,7 @@ astro-sight doctor
 echo '{"command":"symbols","path":"src/main.rs"}' | astro-sight session
 ```
 
-`session` reads NDJSON requests from stdin and writes NDJSON responses to stdout, handling any number of requests in a row. It supports `ast`, `symbols`, `doctor`, `calls`, `refs`, `context`, `imports`, `lint`, `sequence`, `cochange`, and `scan_symbols`. Each line is limited to 100MB (the raw input size without the newline). When `ASTRO_SIGHT_WORKSPACE` is set, only paths under that directory are handled, and relative `path` / `dir` values in requests are resolved from the workspace root. An invalid workspace value (an empty string, non-UTF-8, a path that does not exist, and so on) ends the session with `INVALID_REQUEST`.
+`session` reads NDJSON requests from stdin and writes NDJSON responses to stdout, handling any number of requests in a row. It supports `ast`, `symbols`, `doctor`, `calls`, `refs`, `context`, `imports`, `lint`, `sequence`, `cochange`, `metrics`, `scan_symbols`, and `split_identifier`. Each request can contain up to 100 MiB (104,857,600 bytes), excluding the LF or CRLF line ending. When `ASTRO_SIGHT_WORKSPACE` is set, only paths under that directory are handled, and relative `path` / `dir` values in requests are resolved from the workspace root. An invalid workspace value (an empty string, non-UTF-8, a path that does not exist, and so on) ends the session with `INVALID_REQUEST`.
 
 ```bash
 # calls
@@ -355,6 +355,8 @@ printf '%s\n' '{"command":"context","dir":".","diff":"--- a/src/main.rs\n+++ b/s
 ```
 
 `refs` in a session also requires `name` or `names` (not an empty string).
+
+`split_identifier` accepts `name` or an array of `names`. For example, `{"command":"split_identifier","name":"HTTPServer2"}` returns `{"parts":[["HTTP","Server","2"]]}`. Requests accept up to 10,000 identifiers, each up to 1,024 UTF-8 bytes.
 
 `scan_symbols` collects symbols for a project dictionary (`{"command":"scan_symbols","dir":"."}`). With `source_files` (paths relative to `dir`), it reads only those paths again. Full and incremental scans apply the same selection: `.gitignore`, `.ignore`, `.git/info/exclude`, and global excludes, hidden files, language detection, the 1 MiB limit, and the generated-file decision.
 

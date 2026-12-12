@@ -33,7 +33,7 @@
 
 astro-sight は、AI エージェントがコードを編集するときに必要な構造情報を返す CLI です。識別子の定義・参照、差分の影響、公開 API の変更、デッドコード候補、複雑度と依存構造を調べられます。
 
-tree-sitter の構文木を使い、識別子の検索ではコメントや文字列を除外します。出力は compact JSON が既定で、TOON も選べます。CLI・NDJSON session・MCP から利用できます。
+tree-sitter の構文木を使って識別子の参照を検索します。通常のコメントや文字列の本文は検索対象から外し、PHP の `'Controller@method'` 形式のように識別子を参照する文字列は拾います。出力は compact JSON が既定で、TOON も選べます。CLI・NDJSON session・MCP から利用できます。
 
 ## 機能
 

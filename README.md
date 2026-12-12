@@ -33,7 +33,7 @@
 
 astro-sight gives AI coding agents structural information while they edit code: symbol definitions and references, diff impact, public API changes, dead-code candidates, complexity, and dependencies.
 
-It queries tree-sitter syntax trees, excluding comments and strings from identifier searches. Output is compact JSON by default, with TOON available. Use it from the CLI, an NDJSON session, or an MCP server.
+It queries tree-sitter syntax trees for identifier references. Searches skip ordinary comments and string text, and recognize references in forms such as PHP’s `'Controller@method'` callables. Output is compact JSON by default, with TOON available. Use it from the CLI, an NDJSON session, or an MCP server.
 
 ## Features
 

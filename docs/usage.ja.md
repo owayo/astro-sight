@@ -343,7 +343,7 @@ astro-sight doctor
 echo '{"command":"symbols","path":"src/main.rs"}' | astro-sight session
 ```
 
-stdin から NDJSON リクエストを受け取り、stdout に NDJSON レスポンスを返す。複数リクエストの連続処理に対応。`ast`, `symbols`, `doctor`, `calls`, `refs`, `context`, `imports`, `lint`, `sequence`, `cochange`, `scan_symbols` をサポートする。1 行あたり 100MB（改行を除く生入力サイズ）を上限としている。`ASTRO_SIGHT_WORKSPACE` を指定した場合はそのディレクトリ配下だけを扱い、リクエスト内の相対 `path` / `dir` はワークスペースルート基準で解決する。空文字・非 UTF-8・存在しないパスなどの不正なワークスペース値は `INVALID_REQUEST` で終了する。
+stdin から NDJSON リクエストを受け取り、stdout に NDJSON レスポンスを返す。複数リクエストの連続処理に対応。`ast`, `symbols`, `doctor`, `calls`, `refs`, `context`, `imports`, `lint`, `sequence`, `cochange`, `metrics`, `scan_symbols`, `split_identifier` をサポートする。1 リクエストの上限は 100 MiB（104,857,600 バイト）で、行末の LF または CRLF は数えない。`ASTRO_SIGHT_WORKSPACE` を指定した場合はそのディレクトリ配下だけを扱い、リクエスト内の相対 `path` / `dir` はワークスペースルート基準で解決する。空文字・非 UTF-8・存在しないパスなどの不正なワークスペース値は `INVALID_REQUEST` で終了する。
 
 ```bash
 # calls コマンド
@@ -357,6 +357,8 @@ printf '%s\n' '{"command":"context","dir":".","diff":"--- a/src/main.rs\n+++ b/s
 ```
 
 `refs` を session で使う場合も `name` または `names` の指定が必須（空文字不可）。
+
+`split_identifier` は `name` または `names` の配列を受け取る。例えば `{"command":"split_identifier","name":"HTTPServer2"}` の結果は `{"parts":[["HTTP","Server","2"]]}`。1 リクエストにつき最大 10,000 件、各識別子は UTF-8 で 1,024 バイトまで指定できる。
 
 `scan_symbols` は、プロジェクト辞書のためにシンボルを集める（`{"command":"scan_symbols","dir":"."}`）。`source_files`（`dir` からの相対パス）を渡すと、そのパスだけを読み直す。全体と差分のどちらも同じ選別（`.gitignore`・`.ignore`・`.git/info/exclude`・global の除外、隠しファイル、言語、1MiB の上限、生成物の判定）を当てる。
 
