@@ -8,15 +8,19 @@
 //! 得るファイルだけを残す: `include!` の文字列のパスが名指すファイル、マクロの引数・属性の文字列 (書いたファイル
 //! からと package root から。`$CARGO_MANIFEST_DIR` で始まれば package root から) が名指すファイルとディレクトリの
 //! 中 (`automod::dir!` などはディレクトリの中のファイルを module にする)、`OUT_DIR` の生成物を取り込むなら
-//! build script の文字列が名指すファイルとディレクトリの中 (ディレクトリを列挙する build script では、package root
+//! build script とその module が実行時やマクロで名指すファイルとディレクトリの中 (ディレクトリを列挙する build script では、package root
 //! を指す `.`・`CARGO_MANIFEST_DIR`・`current_dir` は package の全て)。残したファイルの構成も同じように数える。
 //! 取り込み得るファイルを決め切れない版では、今までどおり
 //! 全てのファイルを比べる: lib の木をたどり切れないか全てを読めていない、取り込み先の決まらない `include` がある、
 //! マクロの中に `mod <名前>;` がある (木に無いファイルを module にし得る)、`OUT_DIR` の取り込みで組み込みのマクロを
 //! 隠し得る名前があるか build script を読めない。
 
+mod build_output;
+
 use super::*;
 use crate::commands::api_changes::rust_dependencies::crates::{join_path, parent_dir};
+use build_output::Binding;
+use std::collections::HashMap;
 use tree_sitter::Node;
 
 /// `include!(concat!(env!("OUT_DIR"), ..))` の形で使う組み込みのマクロの名前。
@@ -498,7 +502,7 @@ fn covers(paths: &BTreeSet<String>, path: &str) -> bool {
     })
 }
 
-/// 版 `version` の package `package` の build script の文字列が名指すパス (dir 相対、小文字)。生成物
+/// 版 `version` の package `package` の build script とその module が入力に使い得るパス (dir 相対、小文字)。生成物
 /// (`OUT_DIR`) は build script が書くので、build script が名指すファイルとディレクトリの中を、生成物が取り込み得る
 /// (追跡中のファイルを写す・絶対パスで取り込むコードを書く)。package root の参照 (`.` の文字列、package root を
 /// 指す環境変数の名前、作業ディレクトリ `current_dir`。build script は package root で動く) は、build script が
@@ -513,7 +517,8 @@ fn build_paths(version: &CrateVersion<'_>, package: &str) -> Option<BTreeSet<Str
             format!("{package}/{name}")
         }
     };
-    let manifest = version.read(&in_package("Cargo.toml"))?;
+    let manifest_path = in_package("Cargo.toml");
+    let manifest = version.read(&manifest_path)?;
     let manifest = toml::from_str::<toml::Value>(std::str::from_utf8(&manifest).ok()?).ok()?;
     let script = match manifest.get("package").and_then(|table| table.get("build")) {
         None | Some(toml::Value::Boolean(true)) => "build.rs".to_owned(),
@@ -522,49 +527,349 @@ fn build_paths(version: &CrateVersion<'_>, package: &str) -> Option<BTreeSet<Str
         Some(_) => return None,
     };
     let script = join_path(package, &script)?;
-    let source = version.read(&script)?;
-    let tree = parser::parse_source(&source, crate::language::LangId::Rust).ok()?;
-    let root = tree.root_node();
-    if root.has_error() {
-        return None;
+    // 生成器自身を変えた差分は、数表の配列長などを経て lib の型に届き得る。
+    let files = version.unchanged_target_files(&manifest_path, script)?;
+    let mut inputs = BuildInputs::default();
+    for path in files {
+        let source = version.read(&path)?;
+        let tree = parser::parse_source(&source, crate::language::LangId::Rust).ok()?;
+        inputs.scan(tree.root_node(), &source, &path, package)?;
     }
-    let mut paths = BTreeSet::new();
-    let mut readable = true;
-    // package root の参照と、ディレクトリの中の列挙があるか。
-    let (mut rooted, mut enumerates) = (false, false);
-    let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, _| {
-        if matches!(node.kind(), "identifier" | "type_identifier") {
-            let name = name_of(node, &source);
-            rooted |= name == "current_dir";
-            enumerates |= ENUMERATING_NAMES.contains(&name.as_str());
-            return ControlFlow::Continue(Walk::Skip);
+    if inputs.rooted && inputs.enumerates {
+        inputs.paths.insert(package.to_lowercase());
+    }
+    if inputs.has_module_paths {
+        // 外部の生成器や追い切れない入力を持つとき、生成物には任意のファイルが入り得る。
+        let has_deps = |table: &toml::Value| {
+            ["build-dependencies", "build_dependencies"]
+                .iter()
+                .any(|key| table.get(*key).is_some())
+        };
+        if has_deps(&manifest)
+            || manifest
+                .get("target")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|targets| targets.values().any(has_deps))
+            || inputs.opaque
+            || !inputs.calls.is_subset(&inputs.functions)
+            || !inputs.scope_roots.is_subset(&inputs.modules)
+            || !inputs.needed_numbers.is_disjoint(&inputs.non_numbers)
+        {
+            return None;
         }
-        if !matches!(node.kind(), "string_literal" | "raw_string_literal") {
-            return ControlFlow::Continue(Walk::Descend);
+    }
+    Some(inputs.paths)
+}
+
+#[derive(Default)]
+struct BuildInputs {
+    paths: BTreeSet<String>,
+    // 単独の #[path] を入力のリテラルから除いた版だけ、生成器を閉じて確認する。
+    has_module_paths: bool,
+    functions: HashSet<String>,
+    modules: HashSet<String>,
+    scope_roots: HashSet<String>,
+    non_numbers: HashSet<String>,
+    needed_numbers: HashSet<String>,
+    calls: HashSet<String>,
+    rooted: bool,
+    enumerates: bool,
+    opaque: bool,
+}
+
+impl BuildInputs {
+    fn scan(&mut self, root: Node<'_>, source: &[u8], path: &str, package: &str) -> Option<()> {
+        if root.has_error() {
+            return None;
         }
-        match super::string_value(node, &source) {
-            Some(value) => {
-                let value = value.replace('\\', "/");
-                let relative = value.trim_start_matches("./").trim_matches('/');
-                if PACKAGE_ROOT_VARIABLES.contains(&value.as_str())
-                    || relative == "."
-                    || (relative.is_empty() && value.contains('.'))
+        let module_literals = module_path_literals(root, source);
+        self.has_module_paths |= !module_literals.is_empty();
+        let mut text_bindings = HashMap::new();
+        let scan = walk_preorder(root, Children::Named, |node, _| {
+            match node.kind() {
+                "function_item" => {
+                    if let Some(name) = node.child_by_field_name("name") {
+                        let name = name_of(name, source);
+                        if !build_output::returns_numbers(node, source) {
+                            self.non_numbers.insert(name.clone());
+                        }
+                        self.functions.insert(name);
+                    }
+                }
+                "mod_item" => {
+                    if let Some(name) = node.child_by_field_name("name") {
+                        self.modules.insert(name_of(name, source));
+                    }
+                }
+                "use_declaration" => {
+                    self.opaque |= !node
+                        .child_by_field_name("argument")
+                        .is_some_and(|argument| {
+                            let text = name_of(argument, source);
+                            let words: Vec<_> = text
+                                .split(|c: char| c != '_' && !c.is_alphanumeric())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            matches!(words.first().copied(), Some("crate" | "self" | "super"))
+                                || (words.first() == Some(&"std")
+                                    && words.iter().all(|word| {
+                                        matches!(
+                                            *word,
+                                            "std" | "fs" | "env" | "path" | "Path" | "PathBuf"
+                                        )
+                                    }))
+                        });
+                }
+                "block" => {
+                    let mut previous = None;
+                    let mut cursor = node.walk();
+                    for statement in node.named_children(&mut cursor) {
+                        let next = build_output::binding(
+                            statement,
+                            source,
+                            previous.as_ref(),
+                            &mut self.needed_numbers,
+                        );
+                        if let Some(binding) = previous.take() {
+                            text_bindings.insert(statement.start_byte(), binding);
+                        }
+                        previous = next;
+                    }
+                }
+                "call_expression" => self.call(node, source, &text_bindings),
+                // 関数値を別の名前で呼べる場合は、呼び出しの名前から入力を決めない。
+                "let_declaration"
+                    if node.child_by_field_name("value").is_some_and(|value| {
+                        matches!(
+                            value.kind(),
+                            "identifier"
+                                | "scoped_identifier"
+                                | "closure_expression"
+                                | "reference_expression"
+                        )
+                    }) =>
                 {
-                    rooted = true;
-                } else if !relative.is_empty()
-                    && let Some(path) = join_path(package, relative)
+                    self.opaque = true
+                }
+                "macro_invocation" => {
+                    let name = node
+                        .child_by_field_name("macro")
+                        .and_then(|name| last_segment(name, source));
+                    match name.as_deref() {
+                        Some(name @ ("format" | "vec")) => {
+                            // マクロの引数の呼び出しは call_expression にならない。
+                            let mut cursor = node.walk();
+                            let args = node
+                                .named_children(&mut cursor)
+                                .find(|n| n.kind() == "token_tree");
+                            self.opaque |= !args
+                                .is_some_and(|args| simple_build_arguments(name, args, source));
+                        }
+                        _ => self.opaque = true,
+                    }
+                }
+                "macro_definition"
+                | "foreign_mod_item"
+                | "extern_crate_declaration"
+                | "use_as_clause"
+                | "use_wildcard"
+                | "unsafe_block"
+                | "impl_item"
+                | "trait_item"
+                | "type_item"
+                | "enum_item"
+                | "struct_item"
+                | "union_item"
+                | "closure_expression"
+                | "char_literal"
+                | "type_cast_expression"
+                | "function_type"
+                | "assignment_expression" => self.opaque = true,
+                _ => {}
+            }
+            if matches!(node.kind(), "identifier" | "type_identifier") {
+                let name = name_of(node, source);
+                self.rooted |= name == "current_dir";
+                self.enumerates |= ENUMERATING_NAMES.contains(&name.as_str());
+                // include! の先で宣言する module は build script の木に載らない。
+                if name == "include" {
+                    return ControlFlow::Break(());
+                }
+                return ControlFlow::Continue(Walk::Skip);
+            }
+            if node.kind() == "token_tree" {
+                let mut cursor = node.walk();
+                if node
+                    .children(&mut cursor)
+                    .any(|child| child.kind() == "mod")
                 {
-                    paths.insert(path.to_lowercase());
+                    return ControlFlow::Break(());
                 }
             }
-            None => readable = false,
-        }
-        ControlFlow::Continue(Walk::Skip)
-    });
-    if rooted && enumerates {
-        paths.insert(package.to_lowercase());
+            if !matches!(node.kind(), "string_literal" | "raw_string_literal") {
+                return ControlFlow::Continue(Walk::Descend);
+            }
+            let Some(value) = super::string_value(node, source) else {
+                return ControlFlow::Break(());
+            };
+            let value = value.replace('\\', "/");
+            let relative = value.trim_start_matches("./").trim_matches('/');
+            if module_literals.contains(&node.id()) {
+                return ControlFlow::Continue(Walk::Skip);
+            }
+            // 生成する Rust 自体に module やマクロを書き込む場合は、さらに別の入力を開き得る。
+            self.opaque |= value.contains(['!', '#'])
+                || value
+                    .split(|c: char| c != '_' && !c.is_alphanumeric())
+                    .any(|word| word == "mod");
+            if PACKAGE_ROOT_VARIABLES.contains(&value.as_str())
+                || relative == "."
+                || (relative.is_empty() && value.contains('.'))
+            {
+                self.rooted = true;
+            } else if !relative.is_empty() {
+                // ファイル操作は package root、include_str! などは呼び出し元が基準になる。
+                for dir in [package, parent_dir(path)] {
+                    if let Some(target) = join_path(dir, relative) {
+                        self.paths.insert(target.to_lowercase());
+                    }
+                }
+            }
+            ControlFlow::Continue(Walk::Skip)
+        });
+        scan.is_continue().then_some(())
     }
-    readable.then_some(paths)
+
+    fn call(&mut self, node: Node<'_>, source: &[u8], bindings: &HashMap<usize, Binding>) {
+        let Some(function) = node.child_by_field_name("function") else {
+            self.opaque = true;
+            return;
+        };
+        if function.kind() == "field_expression" {
+            self.opaque |= !function.child_by_field_name("field").is_some_and(|field| {
+                matches!(name_of(field, source).as_str(), "join" | "len" | "unwrap")
+            });
+            return;
+        }
+        let path: String = name_of(function, source).split_whitespace().collect();
+        let path = path.trim_start_matches("::");
+        match path {
+            "env::var" | "env::var_os" | "std::env::var" | "std::env::var_os" => {
+                let value = node
+                    .child_by_field_name("arguments")
+                    .and_then(|args| args.named_child(0))
+                    .filter(|arg| matches!(arg.kind(), "string_literal" | "raw_string_literal"))
+                    .and_then(|arg| super::string_value(arg, source));
+                self.opaque |= value.as_deref() != Some("OUT_DIR");
+            }
+            "fs::write" | "std::fs::write" => {
+                let data = node
+                    .child_by_field_name("arguments")
+                    .and_then(|args| args.named_child(1));
+                let previous = bindings.get(&node.start_byte());
+                self.opaque |= !data.is_some_and(|data| {
+                    build_output::is_data(data, source, previous, &mut self.needed_numbers)
+                        || (data.kind() == "identifier"
+                            && matches!(previous, Some(Binding::Text(name)) if *name == name_of(data, source)))
+                });
+            }
+            "Path::new" | "std::path::Path::new" | "PathBuf::from" | "std::path::PathBuf::from" => {
+            }
+            _ => {
+                // 標準ライブラリの呼び出しを同名のローカル関数に当てない。
+                if matches!(function.kind(), "identifier" | "scoped_identifier")
+                    && let Some(name) = last_segment(function, source)
+                {
+                    if let Some((first, _)) = path.split_once("::")
+                        && !LOCAL_ROOTS.contains(&first)
+                    {
+                        if STANDARD_CRATES.contains(&first)
+                            || matches!(first, "fs" | "env" | "Path" | "PathBuf")
+                        {
+                            self.opaque = true;
+                        }
+                        self.scope_roots.insert(first.to_owned());
+                    }
+                    self.calls.insert(name);
+                } else {
+                    self.opaque = true;
+                }
+            }
+        }
+    }
+}
+
+/// 数表の format! は、長さの十進数と Debug 表示だけを補間する。任意の文字列を Rust の字句として
+/// 埋め込める書式や、トークンの中で評価される不明な呼び出しがあれば、生成物の入力を決めない。
+fn simple_build_arguments(name: &str, tree: Node<'_>, source: &[u8]) -> bool {
+    let tokens = inner_tokens(tree);
+    let mut args = tokens.split(|token| token.kind() == ",");
+    if name == "vec" {
+        return args.all(
+            |arg| matches!(arg, [item] if matches!(item.kind(), "identifier" | "integer_literal")),
+        );
+    }
+    let Some([literal]) = args.next() else {
+        return false;
+    };
+    if !matches!(literal.kind(), "string_literal" | "raw_string_literal") {
+        return false;
+    }
+    let Some(format) = super::string_value(*literal, source) else {
+        return false;
+    };
+    let mut rest = format.as_str();
+    while let Some((prefix, tail)) = rest.split_once('{') {
+        let Some((specifier, tail)) = tail.split_once('}') else {
+            return false;
+        };
+        if prefix.contains('}') {
+            return false;
+        }
+        match (specifier, args.next()) {
+            (":?", Some([value])) if matches!(value.kind(), "identifier" | "integer_literal") => {}
+            ("", Some([binding, dot, method, call]))
+                if binding.kind() == "identifier"
+                    && dot.kind() == "."
+                    && method.kind() == "identifier"
+                    && name_of(*method, source) == "len"
+                    && call.kind() == "token_tree"
+                    && inner_tokens(*call).is_empty() => {}
+            _ => return false,
+        }
+        rest = tail;
+    }
+    !rest.contains('}') && args.next().is_none()
+}
+
+/// ファイル直下の外部 module に単独で付いた `#[path = "…"]` の文字列。他の属性が module を書き換え得る場合は残す。
+fn module_path_literals(root: Node<'_>, source: &[u8]) -> HashSet<usize> {
+    let mut literals = HashSet::new();
+    let mut attributes = Vec::new();
+    let mut cursor = root.walk();
+    for item in root.named_children(&mut cursor) {
+        match item.kind() {
+            "line_comment" | "block_comment" => continue,
+            "attribute_item" => {
+                attributes.push(item);
+                continue;
+            }
+            "mod_item" if item.child_by_field_name("body").is_none() => {
+                if let [outer] = attributes.as_slice()
+                    && let Some(attribute) = outer.named_child(0)
+                    && let Some(name) = attribute.named_child(0)
+                    && name.kind() == "identifier"
+                    && name_of(name, source) == "path"
+                    && let Some(value) = attribute.child_by_field_name("value")
+                {
+                    literals.insert(value.id());
+                }
+            }
+            _ => {}
+        }
+        attributes.clear();
+    }
+    literals
 }
 
 /// 識別子 `node` の名前 (`r#` を外す)。

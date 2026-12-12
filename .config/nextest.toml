@@ -14,6 +14,12 @@ filter = 'binary_id(astro-sight::integration) & test(integration::impact_rust_gl
 priority = 50
 threads-required = 2
 
+# build script が別の crate として使う module と、生成物に入る Rust ソースを作業ツリー・index で比べる。
+[[profile.default.overrides]]
+filter = 'binary_id(astro-sight::integration) & test(integration::rust_build_module_inputs::)'
+priority = 50
+threads-required = 2
+
 # Rust の同じ行の宣言を、複数の Git 差分と index で比較する。
 [[profile.default.overrides]]
 filter = 'binary_id(astro-sight::integration) & test(integration::impact_rust_line_endings::adjacent_rust_declarations_)'
