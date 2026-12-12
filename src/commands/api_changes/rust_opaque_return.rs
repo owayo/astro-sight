@@ -38,6 +38,7 @@
 //! 名前の変化でだけ変わるとする。束縛は edition が 2018 以降と決まる版でだけ解く。
 
 mod clap_help;
+mod field_iterators;
 mod outside_files;
 mod receivers;
 
@@ -432,6 +433,7 @@ const AUTO_TRAITS: [&str; 5] = ["Send", "Sync", "Unpin", "UnwindSafe", "RefUnwin
 
 #[derive(Default)]
 struct Snapshot {
+    field_iterators: Option<field_iterators::Methods>,
     declarations: BTreeMap<Key, Vec<Declaration>>,
     /// 同名の関連項目のうち、ローカルな構造体の inherent 項目に限れないもの。
     other_members: BTreeSet<String>,
@@ -2433,6 +2435,9 @@ impl Snapshot {
         let root = tree.root_node();
         if root.has_error() {
             return None;
+        }
+        if matches!(file.modules.as_deref(), Some([module]) if module.is_empty()) {
+            self.field_iterators = field_iterators::Methods::read(root, source);
         }
         self.sources.scan(root, source, path);
         let (symbols, contexts) = extract_deleted_exported_facts(path, source, strip)?;
@@ -5186,6 +5191,7 @@ pub(super) fn record(
         classify_imports(old, new, library, package, externs.as_ref());
         clap_help::compare(old, new, library, inputs, package);
         confine(old, new, library);
+        field_iterators::compare(old, new, library, dependencies.as_ref());
     }
     for (old, new) in snapshots.values() {
         let dependents = dependents(old, new);
@@ -5327,6 +5333,125 @@ mod tests {
 
     fn modified(api: &ApiChanges, name: &str) -> bool {
         api.modified.iter().any(|change| change.name == name)
+    }
+
+    const BORROWED_FILTER: &str = "pub struct Span { pub n: usize }
+pub struct Shelf { rows: Vec<String>, threshold: usize }
+impl Shelf {
+    pub fn selected(&self) -> impl Iterator<Item = &String> {
+        self.rows.iter().filter(|row| row.len() < self.threshold)
+    }
+}
+";
+
+    fn filter_changes(old: &str, new: &str) -> ApiChanges {
+        changes(&[("src/lib.rs", old)], &[("src/lib.rs", new)])
+    }
+
+    #[test]
+    fn borrowed_filter_preserves_auto_traits_after_plain_field_additions() {
+        // 同じ型のレイアウトに依存する別の opaque return へは、従来通り変更を届ける。
+        let layout = "pub fn layout() -> impl Iterator<Item = u8> {
+    [0u8; std::mem::size_of::<Shelf>()].into_iter()
+}
+";
+        let helpers = "impl Shelf {
+    pub fn new(rows: Vec<String>, threshold: usize) -> Self { Self { rows, threshold } }
+    pub fn count(&self) -> usize { 0 }
+}
+";
+        for derives in ["", "#[derive(Debug, Copy, Clone, PartialEq, Eq)]\n"] {
+            let old = format!("{derives}{BORROWED_FILTER}{helpers}{layout}");
+            for (field, initializer, count) in [
+                ("extra: usize", "extra: 0", "self.extra"),
+                ("extra: Vec<Span>", "extra: Vec::new()", "self.extra.len()"),
+            ] {
+                let new = old
+                    .replace(
+                        "threshold: usize }",
+                        &format!("{field}, threshold: usize }}"),
+                    )
+                    .replace(
+                        "Self { rows, threshold }",
+                        &format!("Self {{ rows, threshold, {initializer} }}"),
+                    )
+                    .replace("usize { 0 }", &format!("usize {{ {count} }}"));
+                let api = filter_changes(&old, &new);
+                assert!(!modified(&api, "Shelf.selected"), "{derives} {field}");
+                assert!(modified(&api, "layout"), "{derives} {field}");
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_filter_keeps_unproven_field_or_method_changes() {
+        let old = BORROWED_FILTER;
+        let added = old.replace("threshold: usize", "extra: usize, threshold: usize");
+        for (before, after) in [
+            (
+                old.to_owned(),
+                added.replace("extra: usize", "extra: std::cell::Cell<usize>"),
+            ),
+            (
+                old.to_owned(),
+                added.replace("extra: usize", "extra: std::rc::Rc<usize>"),
+            ),
+            (
+                old.to_owned(),
+                added
+                    .replace("threshold: usize", "threshold: u32")
+                    .replace("self.threshold)", "self.threshold as usize)"),
+            ),
+            (old.to_owned(), added.replace(" < ", " <= ")),
+            (
+                old.to_owned(),
+                added.replace("pub struct Shelf", "#[derive(Debug)]\npub struct Shelf"),
+            ),
+        ] {
+            assert!(
+                modified(&filter_changes(&before, &after), "Shelf.selected"),
+                "{after}"
+            );
+        }
+        for prefix in [
+            "type usize = std::primitive::usize;\n",
+            "type Vec<T> = std::vec::Vec<T>;\n",
+            "use std::vec::*;\n",
+        ] {
+            let before = format!("{prefix}{old}");
+            let after = format!("{prefix}{added}");
+            assert!(
+                modified(&filter_changes(&before, &after), "Shelf.selected"),
+                "{prefix}"
+            );
+        }
+        for before in [
+            old.replace("self.threshold)", "std::mem::size_of::<Self>())"),
+            old.replace("pub struct Shelf {", "pub struct Shelf { retained: u16,"),
+            old.replace(
+                "Iterator<Item = &String>",
+                "Iterator<Item = &String> + Send",
+            ),
+        ] {
+            let after = before
+                .replace("threshold: usize", "extra: usize, threshold: usize")
+                .replace("retained: u16", "retained: u32");
+            assert!(
+                modified(&filter_changes(&before, &after), "Shelf.selected"),
+                "{after}"
+            );
+        }
+        let generic = old
+            .replace(
+                "struct Shelf {",
+                "struct Shelf<T> { marker: std::marker::PhantomData<T>,",
+            )
+            .replace("impl Shelf {", "impl<T> Shelf<T> {");
+        let after = generic.replace("threshold: usize", "extra: T, threshold: usize");
+        assert!(modified(
+            &filter_changes(&generic, &after),
+            "Shelf.selected"
+        ));
     }
 
     #[test]

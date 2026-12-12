@@ -277,3 +277,9 @@ threads-required = 2
 [profile.ci]
 fail-fast = false
 failure-output = "immediate-final"
+
+# 借用した反復子の auto trait を、フィールド・型の束縛・戻り値を変えた複数の Git 差分で比べる。
+[[profile.default.overrides]]
+filter = 'test(commands::api_changes::rust_opaque_return::tests::borrowed_filter_)'
+priority = 50
+threads-required = 2
