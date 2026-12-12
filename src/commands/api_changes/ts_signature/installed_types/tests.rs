@@ -1092,7 +1092,7 @@ fn installed_type_facts_read_only_complete_reference_directives() {
     }
 }
 
-/// U+0085 は TypeScript が空白として扱い、tree-sitter が識別子の一部として扱う。
+/// 型パッケージの監査は、U+0085 を含む大域宣言やモジュール指定子の判定を保留する。
 #[test]
 fn installed_type_facts_reject_characters_read_differently() {
     let host = "repo/node_modules/@types/host/index.d.ts";

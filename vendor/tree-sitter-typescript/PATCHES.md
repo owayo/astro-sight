@@ -126,6 +126,15 @@ Both forms keep the `type` token directly under `export_statement` and require
 a module string in its `source` field. The namespace form uses the existing
 `namespace_export` node for `* as Rows`. [Issue #567](https://github.com/owayo/astro-sight/issues/567)
 
+## U+0085 between tokens (#752)
+
+TypeScript accepts U+0085 (NEXT LINE) as whitespace between an interface name
+and its body. The inherited JavaScript identifier patterns consumed that
+character as part of the name. The TypeScript and TSX lexers now recognize it
+as whitespace and exclude it from ordinary and private identifiers. This
+preserves the spelling of global declarations used by the API review.
+[Issue #752](https://github.com/owayo/astro-sight/issues/752)
+
 ## Regenerate
 
 Use tree-sitter CLI **0.26.6**, with grammar ABI **14**, and Node.js/npm:
