@@ -2408,6 +2408,7 @@ mod tests {
             let mut affected = super::super::find_affected_symbols(&syms, &hunks, Some(&facts));
             if let Some(kind) = extra {
                 affected.push(AffectedSymbol {
+                    qualified_name: None,
                     change_evidence: None,
                     name: "isOpen".into(),
                     kind: kind.into(),

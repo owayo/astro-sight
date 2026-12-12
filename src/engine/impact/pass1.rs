@@ -565,6 +565,7 @@ fn analyze_changed_file(
                 (
                     sym,
                     AffectedSymbol {
+                        qualified_name: None,
                         change_evidence: None,
                         name: sym.name.clone(),
                         kind: if lang_id == LangId::Rust
@@ -1032,11 +1033,13 @@ fn analyze_changed_file(
     for (symbol, original) in affected.iter_mut().zip(&originals) {
         if symbol.change_type == "modified" {
             // Python のメソッドの証拠は、所有するクラスの名前を付けたキーで引く。
-            let name = match (lang_id, &original.container) {
-                (LangId::Python, Some(owner)) => format!("{owner}.{}", original.name),
-                _ => symbol.name.clone(),
-            };
-            symbol.change_evidence = Some(syntax_evidence.get(&name, &symbol.kind, lang_id));
+            if lang_id == LangId::Python
+                && let Some(owner) = &original.container
+            {
+                symbol.qualified_name = Some(format!("{owner}.{}", original.name));
+            }
+            let name = symbol.qualified_name.as_deref().unwrap_or(&symbol.name);
+            symbol.change_evidence = Some(syntax_evidence.get(name, &symbol.kind, lang_id));
         }
     }
     Some(AnalyzedChangedFile {
@@ -1138,6 +1141,7 @@ fn add_derived_contract_declarations<'s>(
         {
             originals.push(original);
             affected.push(AffectedSymbol {
+                qualified_name: None,
                 change_evidence: None,
                 name: original.name.clone(),
                 kind: symbol_kind_str(original.kind).to_owned(),

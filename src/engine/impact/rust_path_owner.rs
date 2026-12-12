@@ -5954,6 +5954,7 @@ mod tests {
         );
         let tree = parser::parse_source(new.as_bytes(), LangId::Rust).unwrap();
         let changed = [crate::models::impact::AffectedSymbol {
+            qualified_name: None,
             change_evidence: None,
             name: "parse".into(),
             kind: "function".into(),

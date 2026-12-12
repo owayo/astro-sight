@@ -397,6 +397,7 @@ mod tests {
             lang,
             &syms,
             &[AffectedSymbol {
+                qualified_name: None,
                 change_evidence: None,
                 name: "ControlPanel".into(),
                 kind: "function".into(),

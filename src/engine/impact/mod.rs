@@ -672,6 +672,7 @@ fn find_affected_symbols(
     syms.iter()
         .filter_map(|sym| {
             classify_symbol_change(sym, hunks, facts).map(|change_type| AffectedSymbol {
+                qualified_name: None,
                 change_evidence: None,
                 name: sym.name.clone(),
                 kind: symbol_kind_str(sym.kind).to_string(),

@@ -15,6 +15,9 @@ pub struct HunkInfo {
 /// 変更の影響を受けるシンボル。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AffectedSymbol {
+    /// 証拠の表示に使う所有型付きの名前。参照の照合には name を使う。
+    #[serde(skip)]
+    pub qualified_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_evidence: Option<crate::models::change_evidence::ChangeEvidence>,
     pub name: String,

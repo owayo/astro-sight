@@ -579,6 +579,7 @@ mod tests {
             LangId::Typescript,
             &syms,
             &[AffectedSymbol {
+                qualified_name: None,
                 change_evidence: None,
                 name: "layout".to_string(),
                 kind: "variable".to_string(),

@@ -830,3 +830,49 @@ fn python_class_method_evidence_matches_module_functions() {
         );
     }
 }
+
+#[test]
+fn python_hook_qualifies_same_named_method_evidence_by_class() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    let before = "class Meter:\n    def scale(self, x: int):\n        return x * 2\n\n\nclass Gauge:\n    def scale(self, x: int):\n        return x * 3\n\n\ndef scale(x):\n    return x\n";
+    repo.write("meters.py", before);
+    repo.commit_all("base");
+    let after = before
+        .replacen("x: int", "x: float", 1)
+        .replace("x: int", "x: int, factor: int = 3")
+        .replace("x * 3", "x * factor")
+        .replace("    return x\n", "    return -x\n");
+    repo.write("meters.py", &after);
+    let review = repo.run_json("review", &["--git"]);
+    let symbols = review["impact"]["changes"][0]["affected_symbols"]
+        .as_array()
+        .unwrap();
+    assert_eq!(symbols.iter().filter(|s| s["name"] == "scale").count(), 3);
+    for staged in [false, true] {
+        if staged {
+            repo.stage_all();
+            repo.write("meters.py", before);
+        }
+        let (out, _) = hook(&repo, staged);
+        let entries = out["change_evidence"].as_array().unwrap();
+        for (name, parts) in [
+            ("Meter.scale", json!(["param_annotation"])),
+            (
+                "Gauge.scale",
+                json!(["param_annotation", "params", "default_value", "body"]),
+            ),
+            ("scale", json!(["body"])),
+        ] {
+            let matches: Vec<_> = entries
+                .iter()
+                .filter(|e| e["f"] == "meters.py" && e["n"] == name)
+                .collect();
+            assert_eq!(matches.len(), 1, "{name}: {out}");
+            assert_eq!(
+                matches[0]["change_evidence"]["changed_parts"], parts,
+                "{out}"
+            );
+        }
+    }
+}

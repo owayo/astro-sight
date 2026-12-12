@@ -3032,6 +3032,7 @@ mod tests {
     fn js_signature_route_requires_each_source_and_reference_boundary() {
         let mut context = file_context(
             vec![AffectedSymbol {
+                qualified_name: None,
                 change_evidence: None,
                 name: "target".to_owned(),
                 kind: "function".to_owned(),
@@ -3132,6 +3133,7 @@ mod tests {
             let barrels = super::super::ts_barrels::TsBarrelIndex::default();
             let mut context = file_context(
                 vec![AffectedSymbol {
+                    qualified_name: None,
                     change_evidence: None,
                     name: "run".to_owned(),
                     kind: "function".to_owned(),
@@ -3413,6 +3415,7 @@ mod tests {
     #[test]
     fn rust_scope_kind_proof_is_per_context_and_requires_all_same_named_kinds() {
         let symbol = |kind: &str| AffectedSymbol {
+            qualified_name: None,
             change_evidence: None,
             name: "comments".to_owned(),
             kind: kind.to_owned(),
@@ -3475,6 +3478,7 @@ mod tests {
 
         let modified = file_context(
             vec![AffectedSymbol {
+                qualified_name: None,
                 change_evidence: None,
                 name: "target".to_string(),
                 kind: "function".to_string(),
