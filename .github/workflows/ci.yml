@@ -55,8 +55,8 @@ jobs:
   test:
     name: Test (${{ matrix.os }}, ${{ matrix.partition }}/2)
     runs-on: ${{ matrix.os }}
-    # macOS は正常なビルド・検査でも20分に達するため、終了処理を含めて余裕を持たせる。
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 30 || 20 }}
+    # macOS はキャッシュなしでテスト開始までに15〜17分かかることがある。テストと終了処理の時間も確保する。
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 40 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -92,7 +92,7 @@ jobs:
   test-windows:
     name: Test (windows-latest, ${{ matrix.partition }}/5)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
