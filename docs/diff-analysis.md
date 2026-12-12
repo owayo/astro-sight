@@ -885,6 +885,8 @@ When a public `async fn` or a function returning `impl Trait` calls a private he
 
 Changing a helper from private to `pub(super)`, or back, preserves a direct call that resolves to the same function in its defining module. A glob import in another module can gain or lose that name. Review continues to report opaque return types that may depend on such an import.
 
+A method borrowing an existing `Vec` field through `self.rows.iter().filter(...)` can keep the same hidden iterator type after its receiver gains a field. Review checks the method's borrowed item type, its comparison predicate and the receiver's fields in both versions. It recognizes ordinary scalar fields and collections such as `Vec<Mark>` when a local record's fields also preserve the standard library's auto traits. This proof applies to simple single-file libraries with unambiguous type names. A `Cell`, an `Rc`, an unresolved type or a return type that depends on the receiver's layout can still produce a blocking `api.mod`.
+
 On a struct using Clap 4 from crates.io, editing only the literal in `#[command(about = "…")]` following `#[derive(clap::Parser)]` changes the command's help text. Review preserves the API classification of unchanged async functions, including functions that take this struct as an argument. With an additional derive or a Cargo source override, the same attribute can affect a generated type, so review keeps the change blocking.
 
 ### Rust items moved behind `pub use`
