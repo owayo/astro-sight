@@ -52,6 +52,7 @@ mod integration {
     mod impact_rust_owner_paths;
     mod impact_rust_private_cross_crate;
     mod impact_rust_private_helpers;
+    mod impact_rust_private_include;
     mod impact_rust_reexport;
     mod impact_rust_replaced_types;
     mod impact_rust_same_named_constants;

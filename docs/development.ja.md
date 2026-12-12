@@ -21,7 +21,7 @@ Linux と macOS の CI は `make setup` と、`make ci` を構成するターゲ
 
 `make test` は単体テストと結合テストを cargo-nextest で 1 件ずつ別のプロセスとして走らせ（設定は `.config/nextest.toml`）、nextest が扱わない doctest を `cargo test --doc` で回す。一部のテストだけを走らせるときは `mise exec -- cargo nextest run <filter>` のように mise 経由で呼ぶ。
 
-Rust の同名所有元の回帰は `impact_rust_private_helpers` にある。関数・非 leaf モジュールの定数・enum variant・標準 `format!` の引数を、実際の呼び出し元、再束縛、マクロの差し替え、`#[path]`、`include!` と対比する。変更元の関数の本体に標準でないマクロがある場合の、書式の暗黙キャプチャと crate 起点の import の回帰は `impact_rust_same_named_constants` にある。直接の staged 解析では追加証明を使わず、通常の解析だけで候補を除く。
+Rust の同名所有元の回帰は `impact_rust_private_helpers` にある。関数・非 leaf モジュールの定数・enum variant・標準 `format!` の引数を、実際の呼び出し元、再束縛、マクロの差し替え、`#[path]`、`include!` と対比する。変更元の関数の本体に標準でないマクロがある場合の、書式の暗黙キャプチャと crate 起点の import の回帰は `impact_rust_same_named_constants` にある。直接の staged 解析では追加証明を使わず、通常の解析だけで候補を除く。`impact_rust_private_include` は、ライブラリ・バイナリ・別の workspace メンバーの字面で決まる取り込みと、取り込みやマクロによって届く実際の呼び出しを確かめる。
 
 `rust_private_inline_test` は、inline test の呼び出し引数の追従が、private module の配置の証拠を無効にしないことを確認する。この比較は inline module のヘッダーと閉じ境界、import、属性、マクロを保ち、通常の関数本文を除く。未追従の実際の子孫 caller は blocking に残し、無関係な同名メソッドの出現も `refs` には残す。
 
