@@ -4,14 +4,19 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use tree_sitter::Node;
 
+use super::module_targets::{ModuleFiles, ModuleTarget, PathIndex};
 use super::*;
 use crate::commands::api_changes::ref_index::{ParsedRefFile, parsed_ref_file_shared};
 use crate::commands::api_changes::ts_const_arg::collect_bindings_named;
-use crate::commands::dead_code_default_liveness::{resolve_relative_specifier, static_specifier};
 use crate::engine::refs::{FileScanOptions, collect_files_scan};
 use crate::git_support::normalize_workspace_separators;
 
-type Inventory = BTreeMap<String, Rc<ParsedRefFile>>;
+/// 走査したソースと、その相対の import の解決先を確かめる解析ルート。
+struct Inventory {
+    files: BTreeMap<String, Rc<ParsedRefFile>>,
+    paths: PathIndex,
+    modules: ModuleFiles,
+}
 
 #[derive(Default)]
 pub(crate) struct FixedCallbackCache {
@@ -27,6 +32,9 @@ fn inventory(dir: &str, caches: &mut ApiClosureCaches) -> Option<Rc<Inventory>> 
 }
 
 fn load_inventory(dir: &str, caches: &mut ApiClosureCaches) -> Option<Inventory> {
+    if !caches.optional_removal.snapshot_project_known(dir) {
+        return None;
+    }
     let root = std::path::Path::new(dir).canonicalize().ok()?;
     let collection = collect_files_scan(
         &root,
@@ -70,7 +78,11 @@ fn load_inventory(dir: &str, caches: &mut ApiClosureCaches) -> Option<Inventory>
         }
         files.insert(relative, file);
     }
-    Some(files)
+    Some(Inventory {
+        paths: PathIndex::new(files.keys().map(String::as_str)),
+        files,
+        modules: ModuleFiles::new(root, None),
+    })
 }
 
 fn uncertain_access(node: Node<'_>, source: &[u8]) -> bool {
@@ -130,16 +142,16 @@ pub(crate) fn detect_fixed_callback_contract_compatible_mod(
         return None;
     }
     let refs = index.refs_for(site.name)?;
-    let files = inventory(site.dir, caches)?;
-    if files.get(site.new_path)?.source.as_ref() != new_source {
+    let inventory = inventory(site.dir, caches)?;
+    if inventory.files.get(site.new_path)?.source.as_ref() != new_source {
         return None;
     }
-    if prove_default_imports(&files, site.new_path, site.name, new.arity)? == 0 {
+    if prove_default_imports(&inventory, site.new_path, site.name, new.arity)? == 0 {
         return None;
     }
     for reference in refs {
         let path = normalize_workspace_separators(&reference.path);
-        let file = files.get(&path)?;
+        let file = inventory.files.get(&path)?;
         let point = tree_sitter::Point::new(reference.line, reference.column);
         let node = file
             .tree
@@ -164,17 +176,13 @@ pub(crate) fn detect_fixed_callback_contract_compatible_mod(
 }
 
 fn prove_default_imports(
-    files: &Inventory,
+    inventory: &Inventory,
     target: &str,
     name: &str,
     arity: usize,
 ) -> Option<usize> {
     let mut calls = 0;
-    let paths = files
-        .keys()
-        .map(|path| (path.clone(), Vec::new()))
-        .collect();
-    for (path, file) in files {
+    for (path, file) in &inventory.files {
         let root = file.tree.root_node();
         let source = &file.source;
         let nodes = checked_nodes(root)?;
@@ -193,16 +201,16 @@ fn prove_default_imports(
             let Some(specifier) = statement.child_by_field_name("source") else {
                 continue;
             };
-            let specifier = static_specifier(specifier, source)?;
-            // 設定に依存する alias や外部モジュールの再 export は証明しない。
-            if !specifier.starts_with('.') {
+            // 設定に依存する alias や外部モジュールの再 export、解決先を確かめられない相対の指定子
+            // (ディレクトリの package.json の入口など。Issue #733) は証明しない。
+            let ModuleTarget::File(resolved) =
+                inventory
+                    .modules
+                    .resolve(path, specifier, source, &inventory.paths)
+            else {
                 return None;
-            }
-            let candidates = resolve_relative_specifier(path, specifier, &paths);
-            if candidates.len() != 1 {
-                return None;
-            }
-            if !candidates.iter().any(|candidate| candidate == target) {
+            };
+            if resolved != target {
                 continue;
             }
             if statement.kind() != "import_statement" {
@@ -518,6 +526,7 @@ mod tests {
         assert_eq!(
             load_inventory(dir, &mut ApiClosureCaches::default())
                 .unwrap()
+                .files
                 .len(),
             512
         );

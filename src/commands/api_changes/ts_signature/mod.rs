@@ -18,6 +18,7 @@ mod constructor_params;
 mod dependency_changes;
 mod function_params;
 mod literal_union;
+pub(super) mod module_targets;
 mod nullable_input;
 mod object_members;
 mod outside;

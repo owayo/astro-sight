@@ -87,6 +87,15 @@ impl Needle {
         }
     }
 
+    /// JS の識別子の単語として現れる `text` (ASCII の大文字小文字を区別しない)。
+    pub(super) fn word_ignore_case(text: &str) -> Self {
+        Self {
+            bytes: text.as_bytes().to_vec(),
+            ignore_case: true,
+            word: true,
+        }
+    }
+
     /// どこかに現れる `text` (大文字小文字を区別する)。
     pub(super) fn text(text: &str) -> Self {
         Self {
@@ -349,7 +358,16 @@ mod tests {
             Needle::text("JSX"),
             Needle::ignore_case("<reference"),
             Needle::word("Pan"),
+            Needle::word_ignore_case("reader"),
         ]
+    }
+
+    #[test]
+    fn source_scan_finds_words_ignoring_case() {
+        // 大文字小文字だけが違う単語も数えるが、識別子の一部は数えない。
+        assert!(scan(b"import * as M from './READER';", needles()).found(4));
+        assert!(!scan(b"const readers = 1;", needles()).found(4));
+        assert!(!scan(b"import * as M from './READER';", needles()).found(0));
     }
 
     #[test]

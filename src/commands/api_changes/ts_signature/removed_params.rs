@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use tree_sitter::Node;
 
+use super::module_targets::{ModuleFiles, ModuleTarget, PathIndex};
 use super::outside::{OutsideScan, jsdoc_may_import, module_word};
 use super::repository_audit::{
     PackageBoundary, RepositoryAudit, RepositoryFiles, Settings, declares_jsx_name,
@@ -15,7 +16,7 @@ use super::repository_audit::{
 use super::source_scan::{Budget, ScanLimits};
 use super::*;
 use crate::commands::api_changes::ts_const_arg::collect_bindings_named;
-use crate::commands::dead_code_default_liveness::{resolve_relative_specifier, static_specifier};
+use crate::commands::dead_code_default_liveness::static_specifier;
 use crate::engine::parser::SourceBuf;
 use crate::engine::refs::{FileScanOptions, collect_files_scan};
 use crate::git_support::normalize_workspace_separators;
@@ -33,8 +34,9 @@ pub(super) struct RemovalFile {
     lang: LangId,
 }
 
-/// 基本の集合の外から在庫に加えたファイル (`dir` 相対のパス → 解析した中身)。
-type OutsideUses = BTreeMap<String, Rc<RemovalFile>>;
+/// 基本の集合の外から在庫に加えたファイル (`dir` 相対のパス → 解析した中身と、確かめるだけで
+/// ほかのファイルの import の解決先には使わないか。[`OutsideScan::selected`])。
+type OutsideUses = BTreeMap<String, (Rc<RemovalFile>, bool)>;
 
 /// 解析した外のファイルと、その構文木のノード数。
 type ParsedOutside = (Rc<RemovalFile>, usize);
@@ -109,6 +111,9 @@ fn load_base_inventory(root: &Path, paths: &[PathBuf]) -> Option<RemovalInventor
 /// 利用の在庫の基本の集合、その外のファイルを 1 回読んだ結果、設定と package.json、監査。
 pub(super) struct RemovalEvidence {
     pub(super) base: RemovalInventory,
+    /// 解析ルート (staged では index の写し) のファイルシステム。在庫の相対の import の解決先を、
+    /// ディレクトリの package.json・在庫の外の候補・リンクと照らす (Issue #733)。
+    modules: ModuleFiles,
     /// 同じ宣言ファイル・指定子を使う関数の間で、解決と base 側ソースの照合を共用する。
     local_type_exports: RefCell<HashMap<(String, String), BTreeSet<String>>>,
     /// 在庫の外のファイル。読めない・上限を超えたら None (どの証明もしない)。
@@ -129,6 +134,13 @@ pub(super) struct RemovalEvidence {
 }
 
 impl RemovalEvidence {
+    fn load_for_checkout(dir: &str, checkout: Option<&str>, words: &[String]) -> Option<Self> {
+        if !super::module_targets::snapshot_project_known(dir, checkout) {
+            return None;
+        }
+        Self::load(dir, words)
+    }
+
     pub(super) fn load(dir: &str, words: &[String]) -> Option<Self> {
         Self::load_with(dir, words, ScanLimits::DEFAULT)
     }
@@ -166,14 +178,20 @@ impl RemovalEvidence {
                 matches!(lang, LangId::Typescript | LangId::Tsx)
                     && !reaches_beyond_sources(root, source)
             });
-        let settings = Settings::load(&files);
+        let relative = files.relative_import_settings();
+        let settings = Settings::load(&files, relative.as_ref());
+        let allow_js = settings
+            .as_ref()
+            .map(|settings| settings.allow_js)
+            .or_else(|| relative.as_ref().map(|settings| settings.allow_js))
+            .unwrap_or(true);
         let budget = Budget::new(limits);
         let outside = OutsideScan::scan(
             &root,
             std::mem::take(&mut files.outside),
             words.to_vec(),
             settings.as_ref().map(|settings| &settings.packages),
-            settings.as_ref().is_some_and(|settings| settings.allow_js),
+            allow_js,
             &budget,
         );
         let repository = RepositoryAudit::load(
@@ -189,6 +207,7 @@ impl RemovalEvidence {
             });
         Some(Self {
             base,
+            modules: ModuleFiles::new(root, Some(relative.is_some())),
             local_type_exports: RefCell::default(),
             outside,
             settings,
@@ -207,14 +226,14 @@ impl RemovalEvidence {
         let packages = self.settings.as_ref().map(|settings| &settings.packages);
         let mut totals = self.base.totals;
         let mut extra = BTreeMap::new();
-        for source in outside.selected(name, target, packages, &self.budget)? {
+        for (source, check_only) in outside.selected(name, target, packages, &self.budget)? {
             let size = usize::try_from(std::fs::metadata(&source.path).ok()?.len()).ok()?;
             if totals.bytes.checked_add(size)? > MAX_BYTES {
                 return None;
             }
             let (file, nodes) = self.parsed_outside(source)?;
             totals = totals.add(file.source.len(), nodes)?;
-            extra.insert(source.relative.clone(), file);
+            extra.insert(source.relative.clone(), (file, check_only));
         }
         Some(extra)
     }
@@ -336,26 +355,37 @@ impl RemovalEvidence {
 pub(super) struct InventoryView<'a> {
     base: &'a RemovalInventory,
     extra: &'a OutsideUses,
-    /// 相対 import の解決先の候補 (在庫の全てのパス)。
-    paths: HashMap<String, Vec<String>>,
+    /// 相対 import の解決先の候補。確かめるだけの外のファイルは含めない (それに解決していた
+    /// 指定子を、従来どおり解決できないものとする)。
+    paths: PathIndex,
+    /// 在庫の候補を確かめる解析ルート。
+    modules: &'a ModuleFiles,
 }
 
 impl<'a> InventoryView<'a> {
-    fn new(base: &'a RemovalInventory, extra: &'a OutsideUses) -> Self {
-        let paths = base
-            .files
-            .keys()
-            .chain(extra.keys())
-            .map(|path| (path.clone(), Vec::new()))
-            .collect();
-        Self { base, extra, paths }
+    fn new(base: &'a RemovalInventory, extra: &'a OutsideUses, modules: &'a ModuleFiles) -> Self {
+        let paths = PathIndex::new(
+            base.files.keys().map(String::as_str).chain(
+                extra
+                    .iter()
+                    .filter(|(_, (_, check_only))| !check_only)
+                    .map(|(path, _)| path.as_str()),
+            ),
+        );
+        Self {
+            base,
+            extra,
+            paths,
+            modules,
+        }
     }
 
     fn files(&self) -> impl Iterator<Item = (&'a String, &'a RemovalFile)> {
-        self.base
-            .files
-            .iter()
-            .chain(self.extra.iter().map(|(path, file)| (path, file.as_ref())))
+        self.base.files.iter().chain(
+            self.extra
+                .iter()
+                .map(|(path, (file, _))| (path, file.as_ref())),
+        )
     }
 
     pub(super) fn parsed(&self) -> impl Iterator<Item = (&str, &[u8], Node<'_>, LangId)> {
@@ -369,18 +399,27 @@ impl<'a> InventoryView<'a> {
         })
     }
 
+    /// `path` (在庫のパス) の `node` の指定子を、この在庫と解析ルートで解く
+    /// ([`ModuleFiles::resolve`])。
+    pub(super) fn module_target(&self, path: &str, node: Node<'_>, source: &[u8]) -> ModuleTarget {
+        self.modules.resolve(path, node, source, &self.paths)
+    }
+
+    /// import 文の指定子の解決先。`import M = require("…")` は require の中の指定子を解く。指定子の
+    /// 無い文は相対でないとみなす。
     pub(super) fn import_target(
         &self,
         path: &str,
         import: Node<'_>,
         source: &[u8],
-    ) -> Option<String> {
-        dependency_target(
-            import.child_by_field_name("source")?,
-            source,
-            path,
-            &self.paths,
-        )
+    ) -> ModuleTarget {
+        let specifier = import.child_by_field_name("source").or_else(|| {
+            require_clause(import).and_then(|clause| clause.child_by_field_name("source"))
+        });
+        match specifier {
+            Some(node) => self.module_target(path, node, source),
+            None => ModuleTarget::NotRelative,
+        }
     }
 
     /// 在庫に読んだ `path` の内容が `source` と同じか。
@@ -388,9 +427,17 @@ impl<'a> InventoryView<'a> {
         self.base
             .files
             .get(path)
-            .or_else(|| self.extra.get(path).map(Rc::as_ref))
+            .or_else(|| self.extra.get(path).map(|(file, _)| file.as_ref()))
             .is_some_and(|file| file.source.as_ref() == source)
     }
+}
+
+/// import 文の `import M = require("…")` の部分。
+pub(super) fn require_clause(import: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = import.walk();
+    import
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "import_require_clause")
 }
 
 /// 在庫の外と照合する語。変えた関数の名前 (`.` を含むメンバー名は除く) と、変えた TS 系の
@@ -435,6 +482,10 @@ pub(crate) struct OptionalRemovalCache {
 }
 
 impl OptionalRemovalCache {
+    pub(super) fn snapshot_project_known(&self, dir: &str) -> bool {
+        super::module_targets::snapshot_project_known(dir, self.checkout.as_deref())
+    }
+
     pub(super) fn installed_types_absent(&mut self, dir: &str) -> bool {
         *self.installed_types_absent.get_or_insert_with(|| {
             std::iter::once(dir)
@@ -488,10 +539,15 @@ impl OptionalRemovalCache {
     /// 証拠 (基本の集合・在庫の外・設定・監査) を返す。基本の集合を作れなければ None。
     pub(super) fn evidence(&mut self, dir: &str) -> Option<&RemovalEvidence> {
         let Self {
-            words, evidence, ..
+            words,
+            checkout,
+            evidence,
+            ..
         } = self;
         evidence
-            .get_or_insert_with(|| RemovalEvidence::load(dir, words))
+            .get_or_insert_with(|| {
+                RemovalEvidence::load_for_checkout(dir, checkout.as_deref(), words)
+            })
             .as_ref()
     }
 
@@ -506,18 +562,24 @@ impl OptionalRemovalCache {
     ) -> Option<(InventoryView<'_>, &RemovalEvidence)> {
         let Self {
             words,
+            checkout,
             evidence,
             outside_uses,
             ..
         } = self;
         let evidence = evidence
-            .get_or_insert_with(|| RemovalEvidence::load(dir, words))
+            .get_or_insert_with(|| {
+                RemovalEvidence::load_for_checkout(dir, checkout.as_deref(), words)
+            })
             .as_ref()?;
         let extra = outside_uses
             .entry((name.to_owned(), target.to_owned()))
             .or_insert_with(|| evidence.outside_uses(name, target))
             .as_ref()?;
-        Some((InventoryView::new(&evidence.base, extra), evidence))
+        Some((
+            InventoryView::new(&evidence.base, extra, &evidence.modules),
+            evidence,
+        ))
     }
 }
 
@@ -559,7 +621,7 @@ pub(super) fn prove_repository_uses(
             name,
             rule,
             FileContext {
-                paths: &inventory.paths,
+                inventory,
                 packages,
                 outside: inventory.extra.contains_key(path),
             },
@@ -782,23 +844,6 @@ fn removal_arity(
     Some(new_parts.params.len())
 }
 
-pub(super) fn dependency_target(
-    node: Node<'_>,
-    source: &[u8],
-    path: &str,
-    paths: &HashMap<String, Vec<String>>,
-) -> Option<String> {
-    if !matches!(node.kind(), "string" | "template_string") {
-        return None;
-    }
-    let specifier = static_specifier(node, source)?;
-    let candidates = resolve_relative_specifier(path, specifier, paths);
-    let [target] = candidates.as_slice() else {
-        return None;
-    };
-    Some(target.clone())
-}
-
 /// 対象と別の名前だけを、通常の named import で束縛する文か。default・namespace・文字列の
 /// 名前・`default as X`・対象と同じ名前 (import する名前か別名) を含む文は、解決して確かめる。
 pub(super) fn imports_only_unrelated_names(statement: Node<'_>, source: &[u8], name: &str) -> bool {
@@ -917,7 +962,8 @@ fn unrelated_local_function(file: &RemovalFile, name: &str, nodes: &[Node<'_>]) 
 /// 在庫のファイルを証明するときに共有する、依存の解決の材料。
 #[derive(Clone, Copy)]
 struct FileContext<'a> {
-    paths: &'a HashMap<String, Vec<String>>,
+    /// 相対の import の解決先を決める在庫。
+    inventory: &'a InventoryView<'a>,
     /// registry の依存を見分ける材料。None なら解決できない import を 1 つも許さない。
     packages: Option<&'a PackageBoundary>,
     outside: bool,
@@ -933,7 +979,7 @@ fn prove_file(
     positions: &mut HashSet<(String, usize, usize)>,
 ) -> Option<usize> {
     let FileContext {
-        paths,
+        inventory,
         packages,
         outside,
     } = context;
@@ -986,27 +1032,33 @@ fn prove_file(
             "import_statement" | "export_statement" => {
                 let resolved = match node.child_by_field_name("source") {
                     None => None,
-                    Some(specifier) => match dependency_target(specifier, source, path, paths) {
-                        Some(resolved) => Some(resolved),
-                        None if matches!(rule, UseRule::AddedProps(props) if props.audited_react)
-                            && static_specifier(specifier, source) == Some("react") =>
+                    Some(specifier) => match inventory.module_target(path, specifier, source) {
+                        ModuleTarget::File(resolved) => Some(resolved),
+                        // ディレクトリの package.json の入口などで、対象に解かれ得る (Issue #733)。
+                        ModuleTarget::Unverified => return None,
+                        ModuleTarget::NotRelative
+                            if matches!(rule, UseRule::AddedProps(props) if props.audited_react)
+                                && static_specifier(specifier, source) == Some("react") =>
                         {
                             None
                         }
                         // registry の依存から、対象と別の名前だけを束縛する named import は、
                         // 対象を運ばない (Issue #175 の輸送の監査と同じ構文上の規則)。ワークスペース
                         // や `file:` の依存は、node_modules の中から対象を別名で再 export し得る。
-                        None if node.kind() == "import_statement"
-                            && imports_only_unrelated_names(*node, source, name)
-                            && static_specifier(specifier, source).is_some_and(|specifier| {
-                                packages.is_some_and(|packages| {
-                                    packages.is_registry_dependency(specifier)
-                                })
-                            }) =>
+                        ModuleTarget::NotRelative
+                            if node.kind() == "import_statement"
+                                && imports_only_unrelated_names(*node, source, name)
+                                && static_specifier(specifier, source).is_some_and(
+                                    |specifier| {
+                                        packages.is_some_and(|packages| {
+                                            packages.is_registry_dependency(specifier)
+                                        })
+                                    },
+                                ) =>
                         {
                             None
                         }
-                        None => return None,
+                        ModuleTarget::NotRelative => return None,
                     },
                 };
                 if resolved.as_deref() == Some(target) {
@@ -1071,7 +1123,7 @@ fn prove_file(
                 if let Some(specifier) = node.child_by_field_name("name")
                     && specifier.kind() == "string"
                     && !static_specifier(specifier, source).is_some_and(|name| name.contains('*'))
-                    && dependency_target(specifier, source, path, paths)? == target
+                    && inventory.module_target(path, specifier, source).file()? == target
                 {
                     return None;
                 }
@@ -1087,7 +1139,7 @@ fn prove_file(
                     let first = arguments
                         .named_children(&mut cursor)
                         .find(|child| child.kind() != "comment")?;
-                    if dependency_target(first, source, path, paths)? == target {
+                    if inventory.module_target(path, first, source).file()? == target {
                         return None;
                     }
                 }

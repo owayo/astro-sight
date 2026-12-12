@@ -22,6 +22,11 @@ pub(crate) enum ConfigFs {
     /// 今のファイルシステム (作業ツリー)。
     #[default]
     Current,
+    /// 展開済みの index。省かれたパスは、実際の checkout で存在するか確認できない。
+    Snapshot {
+        root: PathBuf,
+        view: std::sync::Arc<crate::git_support::TreeView>,
+    },
     /// base の版。
     Base(Rc<BaseTree>),
     /// 部分展開した index。追跡した node_modules の設定も同じ tree にある。
@@ -216,10 +221,20 @@ impl BaseTree {
 }
 
 impl ConfigFs {
+    fn visible(&self, path: &Path) -> Option<()> {
+        if let Self::Snapshot { root, view } = self
+            && let Ok(relative) = path.strip_prefix(root)
+            && view.hides(relative)
+        {
+            return None;
+        }
+        Some(())
+    }
+
     /// `path` を base の tree から読むなら、その tree と root 相対のパス。
     fn base(&self, path: &Path) -> Option<(&BaseTree, String)> {
         match self {
-            ConfigFs::Current => None,
+            ConfigFs::Current | ConfigFs::Snapshot { .. } => None,
             ConfigFs::Base(tree) | ConfigFs::Index(tree) => {
                 let path = tree.relative(path, matches!(self, ConfigFs::Index(_)))?;
                 Some((tree, tree.spelled(path)))
@@ -229,6 +244,7 @@ impl ConfigFs {
 
     /// symlink でない通常のファイルがあるか。symlink か、読めないときは None。
     pub(crate) fn is_regular_file(&self, path: &Path) -> Option<bool> {
+        self.visible(path)?;
         match self.base(path) {
             Some((tree, relative)) => {
                 (!tree.is_special(&relative)).then(|| tree.files.contains(&relative))
@@ -239,6 +255,7 @@ impl ConfigFs {
 
     /// symlink でないディレクトリがあるか。symlink か、読めないときは None。
     pub(crate) fn is_directory(&self, path: &Path) -> Option<bool> {
+        self.visible(path)?;
         match self.base(path) {
             Some((tree, relative)) => {
                 (!tree.is_special(&relative)).then(|| tree.directories.contains_key(&relative))
@@ -250,6 +267,7 @@ impl ConfigFs {
     /// 正規化したパス。base の tree の中は、あるファイルかディレクトリだけ (symlink と submodule
     /// とその下は確かめられない)。無ければ None。
     pub(crate) fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
+        self.visible(path)?;
         match self.base(path) {
             Some((tree, relative)) => (!tree.is_special(&relative)
                 && (tree.files.contains(&relative) || tree.directories.contains_key(&relative)))

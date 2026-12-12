@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::Node;
 
+use super::module_targets::{directory_may_redirect, may_name};
 use super::repository_audit::{
     ModuleResolution, OutsideSource, PackageBoundary, audit_source, has_module_marker,
     in_unscanned_directory, is_declaration_file, normalize_lexically, reference_attribute,
@@ -27,6 +28,7 @@ use super::source_scan::{Budget, Needle, Needles, Scan, scan_file};
 use crate::commands::dead_code_default_liveness::static_specifier;
 use crate::engine::parser::{self, SourceBuf};
 use crate::engine::tree_walk::{Children, Walk, any_node, walk_preorder};
+use crate::git_support::{TreeView, normalize_workspace_separators};
 use crate::language::LangId;
 
 /// 解析する在庫の外のファイル 1 つの上限。
@@ -486,21 +488,28 @@ fn ts_expression_source(source: &OutsideSource) -> bool {
 struct OutsideFile {
     source: OutsideSource,
     scan: Scan,
-    /// TS 系のファイルの依存の指定子。
+    /// TS 系のファイル (と allowJs の JS 系のファイル) の依存の指定子。
     dependencies: Vec<Dependency>,
+    /// `dependencies` が JS 系のファイルの通常の import・再 export から集めたもの (Issue #733)。
+    script_dependencies: bool,
     /// 大域の宣言を持ち得る TS 系のファイル (module でないか `global` を含む。解析しなかったものを
     /// 含む)。
     global_capable: bool,
 }
+
+/// (語, 大文字小文字を区別しないか) → ファイルごとの出現。None は読めなかった・上限を超えた。
+type LaterWords = HashMap<(String, bool), Option<Vec<bool>>>;
 
 /// 在庫の外のファイルを 1 回流して読んだ結果。
 pub(super) struct OutsideScan {
     root: PathBuf,
     /// 照合した語 (候補の関数名と、宣言のファイルを指す名前)。番号は needle の番号と同じ。
     words: Vec<String>,
+    /// 同じ語を大文字小文字を区別せずに照合した needle の、最初の番号。
+    folded_start: usize,
     files: Vec<OutsideFile>,
-    /// 走査で照合しなかった語の、ファイルごとの出現。None は読めなかった・上限を超えた。
-    later_words: RefCell<HashMap<String, Option<Vec<bool>>>>,
+    /// 走査で照合しなかった語の、ファイルごとの出現。
+    later_words: RefCell<LaterWords>,
     /// 外のファイルが JSX の型環境を差し替えていないか。監査できなかったら None。
     pub(super) jsx_standard: Option<bool>,
     /// 外の JS 系のファイルの JSDoc に `import` があり得るか ([`jsdoc_may_import`])。印のある JS を
@@ -520,11 +529,13 @@ impl OutsideScan {
         budget: &Budget,
     ) -> Option<Self> {
         let marker_start = words.len();
+        let folded_start = marker_start + marker_needles().count();
         let needles = Needles::new(
             words
                 .iter()
                 .map(|word| Needle::word(word))
                 .chain(marker_needles())
+                .chain(words.iter().map(|word| Needle::word_ignore_case(word)))
                 .collect(),
         );
         let mut jsx_standard = packages.map(|_| true);
@@ -533,6 +544,7 @@ impl OutsideScan {
         for source in sources {
             let scan = scan_file(&source.path, &needles, budget)?;
             let mut dependencies = Vec::new();
+            let mut script_dependencies = false;
             let mut global_capable = false;
             if let Some(lang) = source.lang {
                 let ts = matches!(lang, LangId::Typescript | LangId::Tsx);
@@ -558,6 +570,11 @@ impl OutsideScan {
                             dependencies = collect_dependencies(tree_root, text.as_ref());
                             global_capable = !has_module_marker(tree_root)
                                 || memchr::memmem::find(text.as_ref(), b"global").is_some();
+                        } else if specifiers {
+                            // allowJs の JS も、JSDoc に import が無くても、通常の namespace import・
+                            // 再 export で読んだモジュールの型を JSDoc で観測できる (Issue #733)。
+                            dependencies = collect_dependencies(tree_root, text.as_ref());
+                            script_dependencies = true;
                         }
                         if let (Some(standard), Some(packages)) = (jsx_standard, packages) {
                             jsx_standard = audit_source(
@@ -594,12 +611,14 @@ impl OutsideScan {
                 source,
                 scan,
                 dependencies,
+                script_dependencies,
                 global_capable,
             });
         }
         Some(Self {
             root: root.to_path_buf(),
             words,
+            folded_start,
             files,
             later_words: RefCell::new(HashMap::new()),
             jsx_standard,
@@ -621,132 +640,208 @@ impl OutsideScan {
             .map(|file| &file.source)
     }
 
-    /// ファイルごとの `word` の出現 (escape を含む)。走査で照合しなかった語は、もう一度流して
-    /// 読む (読む量は検出の全体で共有する)。読めないときは None。
-    fn mentions(&self, word: &str, budget: &Budget) -> Option<Vec<bool>> {
+    /// ファイルごとの `word` の出現 (escape を含む)。`folded` なら大文字小文字を区別しない。走査で
+    /// 照合しなかった語は、もう一度流して読む (読む量は検出の全体で共有する)。読めないときは None。
+    fn mentions(&self, word: &str, folded: bool, budget: &Budget) -> Option<Vec<bool>> {
+        let escaped = |file: &OutsideFile| {
+            if folded {
+                file.scan.escapes_any(&word.to_lowercase())
+                    || file.scan.escapes_any(&word.to_uppercase())
+            } else {
+                file.scan.escapes_any(word)
+            }
+        };
         if let Some(index) = self.words.iter().position(|scanned| scanned == word) {
+            let index = if folded {
+                self.folded_start + index
+            } else {
+                index
+            };
             return Some(
                 self.files
                     .iter()
-                    .map(|file| file.scan.found(index) || file.scan.escapes_any(word))
+                    .map(|file| file.scan.found(index) || escaped(file))
                     .collect(),
             );
         }
-        if let Some(found) = self.later_words.borrow().get(word) {
+        let key = (word.to_owned(), folded);
+        if let Some(found) = self.later_words.borrow().get(&key) {
             return found.clone();
         }
-        let needles = Needles::new(vec![Needle::word(word)]);
+        let needle = if folded {
+            Needle::word_ignore_case(word)
+        } else {
+            Needle::word(word)
+        };
+        let needles = Needles::new(vec![needle]);
         let found = self
             .files
             .iter()
             .map(|file| {
                 scan_file(&file.source.path, &needles, budget)
-                    .map(|scan| scan.found_any() || file.scan.escapes_any(word))
+                    .map(|scan| scan.found_any() || escaped(file))
             })
             .collect::<Option<Vec<bool>>>();
-        self.later_words
-            .borrow_mut()
-            .insert(word.to_owned(), found.clone());
+        self.later_words.borrow_mut().insert(key, found.clone());
         found
     }
 
-    /// 宣言のファイル `target` にある `name` のために、在庫に加えるファイル。名前 (宣言でない
-    /// TS 系では宣言のファイルを指す名前も) が現れるファイルと、宣言のファイルに解決し得るか解決先を
-    /// 決められない依存を持つ TS 系のファイル。埋め込みのソースに名前が現れる・読めないときは None。
+    /// 宣言のファイル `target` にある `name` のために、在庫に加えるファイルと、確かめるだけのものか
+    /// (true)。名前 (宣言でない TS 系では宣言のファイルを指す名前も) が現れるファイルと、宣言のファイル
+    /// に解決し得るか解決先を決められない依存を持つ TS 系のファイルは、従来どおり在庫に加える。
+    /// 従来は選ばなかったファイル (package.json のあるディレクトリ・大文字小文字の違い・完全な名前で
+    /// 宣言のファイルを読み得る依存、allowJs の JS の依存、大文字小文字だけが違うファイル名の語) は、
+    /// 確かめるが、ほかのファイルの import の解決先には使わない (止める材料にだけ使う。Issue #733)。
+    /// 埋め込みのソースに名前が現れる・読めないときは None。
     pub(super) fn selected(
         &self,
         name: &str,
         target: &str,
         packages: Option<&PackageBoundary>,
         budget: &Budget,
-    ) -> Option<Vec<&OutsideSource>> {
-        let names = self.mentions(name, budget)?;
+    ) -> Option<Vec<(&OutsideSource, bool)>> {
+        let names = self.mentions(name, false, budget)?;
         let module = module_word(target).filter(|module| *module != name);
-        let modules = match module {
-            Some(module) => Some(self.mentions(module, budget)?),
-            None => None,
+        let (modules, folded_modules) = match module {
+            Some(module) => (
+                Some(self.mentions(module, false, budget)?),
+                Some(self.mentions(module, true, budget)?),
+            ),
+            None => (None, None),
         };
+        let view = crate::git_support::tree_view(&self.root);
         let mut selected = Vec::new();
         for (index, file) in self.files.iter().enumerate() {
             let source = &file.source;
+            let expression = ts_expression_source(source);
             let mentioned = names[index]
-                || (ts_expression_source(source)
-                    && modules.as_ref().is_some_and(|modules| modules[index]));
+                || (expression && modules.as_ref().is_some_and(|modules| modules[index]));
             if mentioned {
                 // 埋め込みのソースの中の利用は、構文を解析できないので証明しない。
                 source.lang?;
-                selected.push(source);
+                selected.push((source, false));
                 continue;
             }
-            let depends = file.dependencies.iter().any(|dependency| {
-                may_reach(dependency, &self.root, &source.relative, target, packages)
-            });
-            if depends {
-                selected.push(source);
+            let reach = file
+                .dependencies
+                .iter()
+                .map(|dependency| {
+                    may_reach(
+                        dependency,
+                        &self.root,
+                        &view,
+                        &source.relative,
+                        target,
+                        packages,
+                    )
+                })
+                .max()
+                .unwrap_or(Reach::No);
+            if reach == Reach::Yes && !file.script_dependencies {
+                selected.push((source, false));
+            } else if reach != Reach::No
+                || (expression
+                    && folded_modules
+                        .as_ref()
+                        .is_some_and(|modules| modules[index]))
+            {
+                selected.push((source, true));
             }
         }
         Some(selected)
     }
 }
 
+/// 依存が宣言のファイルに解決され得るか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    No,
+    /// 従来の解決では別のファイルだが、ディレクトリの package.json の入口、大文字小文字を区別しない
+    /// ファイルシステム、拡張子を書いた指定子の完全な名前で、宣言のファイルを読み得る (Issue #733)。
+    Possibly,
+    /// 宣言のファイルに解決され得るか、解決先を決められない。
+    Yes,
+}
+
 /// 依存が宣言のファイル `target` に解決され得るか。相対の指定子は、ファイル (拡張子の補完を
 /// 含む)・ディレクトリの index の順に実際のファイルで解く。ディレクトリに package.json がある
-/// (types・main・exports で何でも指せる) か、何も無ければ決められない。bare specifier は
-/// `paths`・`baseUrl`・リポジトリの package で解く。registry の依存と決められず解決先も確かめ
-/// られない依存も true。
+/// (types・typings・main・typesVersions で何でも指せる) か、何も無ければ決められない。bare specifier
+/// は `paths`・`baseUrl`・リポジトリの package で解く。registry の依存と決められず解決先も確かめ
+/// られない依存も [`Reach::Yes`]。ほかのファイルに解決される指定子でも、import の指定子と
+/// `/// <reference types>` のディレクトリに package.json がある (node10 は `proxy.js` より
+/// ディレクトリの入口を選ぶ) か、TypeScript が読み得る名前が大文字小文字を区別せずに宣言のファイルに
+/// 当たる (`./READER`・node10 の `./proxy.js` が読む `proxy.js.ts`) なら [`Reach::Possibly`]。
 fn may_reach(
     dependency: &Dependency,
     root: &Path,
+    view: &TreeView,
     importer: &str,
     target: &str,
     packages: Option<&PackageBoundary>,
-) -> bool {
-    let relative = |specifier: &str| {
+) -> Reach {
+    let relative = |specifier: &str, package_entry: bool| {
         let directory = matches!(specifier.rsplit('/').next(), Some("" | "." | ".."));
         let importer_directory = Path::new(importer).parent().unwrap_or(Path::new(""));
         // 途中で解析するディレクトリの外へ出て戻る指定子もあるので、最後の位置で決める。
         let Some(joined) = normalize_lexically(&root.join(importer_directory).join(specifier))
         else {
-            return false;
+            return Reach::No;
         };
         // 解析するディレクトリの外のモジュールは、宣言のファイルではない。
-        joined.starts_with(root)
-            && !matches!(
-                resolve_module(root, &joined, directory, target),
-                ModuleResolution::Elsewhere
-            )
+        let Ok(inner) = joined.strip_prefix(root) else {
+            return Reach::No;
+        };
+        if !matches!(
+            resolve_module(root, &joined, directory, target),
+            ModuleResolution::Elsewhere
+        ) {
+            return Reach::Yes;
+        }
+        let relative = normalize_workspace_separators(&inner.to_string_lossy());
+        if (package_entry && directory_may_redirect(root, inner, view))
+            || may_name(&relative, directory, target)
+        {
+            Reach::Possibly
+        } else {
+            Reach::No
+        }
     };
     let bare = |specifier: &str| {
-        packages.is_none_or(|packages| packages.bare_may_reach(specifier, target))
+        if packages.is_none_or(|packages| packages.bare_may_reach(specifier, target)) {
+            Reach::Yes
+        } else {
+            Reach::No
+        }
     };
     match dependency {
-        Dependency::Unknown => true,
+        Dependency::Unknown => Reach::Yes,
         Dependency::Specifier(specifier) => {
             if specifier.starts_with("./")
                 || specifier.starts_with("../")
                 || matches!(specifier.as_str(), "." | "..")
             {
-                relative(specifier)
+                relative(specifier, true)
             } else if specifier.starts_with('/') {
-                true
+                Reach::Yes
             } else {
                 bare(specifier)
             }
         }
+        // reference の `path` はファイルの名前で、ディレクトリの package.json の入口を読まない。
         Dependency::ReferencePath(path) => {
             if path.starts_with('/') || path.contains('\\') {
-                true
+                Reach::Yes
             } else if path.starts_with("./") || path.starts_with("../") {
-                relative(path)
+                relative(path, false)
             } else {
-                relative(&format!("./{path}"))
+                relative(&format!("./{path}"), false)
             }
         }
         Dependency::ReferenceTypes(types) => {
             if types.starts_with("./") || types.starts_with("../") {
-                relative(types)
+                relative(types, true)
             } else if types.starts_with('/') {
-                true
+                Reach::Yes
             } else {
                 bare(types)
             }
@@ -920,43 +1015,170 @@ const i = import(`./${name}`);
             ("ui/package.json", "{ \"types\": \"./components.tsx\" }\n"),
             ("ui/components.tsx", "export {};\n"),
             ("styles.css", "a {}\n"),
+            ("proxy.js", "module.exports = {};\n"),
+            ("proxy/package.json", r#"{"types":"../src/index.tsx"}"#),
+            ("proxy/index.ts", "export {};\n"),
         ] {
             std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
             std::fs::write(root.join(path), source).unwrap();
         }
+        let view = crate::git_support::tree_view(&root);
+        let reach_to = |dependency: Dependency, importer: &str, target: &str| {
+            may_reach(&dependency, &root, &view, importer, target, None)
+        };
         let reach = |dependency: Dependency, importer: &str| {
-            may_reach(&dependency, &root, importer, "src/index.tsx", None)
+            reach_to(dependency, importer, "src/index.tsx")
         };
         let specifier = |text: &str| Dependency::Specifier(text.to_owned());
         // ファイル・ディレクトリの index・`.js` の読み替えで、宣言のファイルに当たる。
-        assert!(reach(specifier("."), "src/ignored-use.ts"));
-        assert!(reach(specifier("../src"), "generated/x.ts"));
-        assert!(reach(specifier("../src/index.js"), "generated/x.ts"));
-        assert!(reach(
-            Dependency::ReferencePath("index.tsx".to_owned()),
-            "src/types.d.ts"
-        ));
+        assert_eq!(reach(specifier("."), "src/ignored-use.ts"), Reach::Yes);
+        assert_eq!(reach(specifier("../src"), "generated/x.ts"), Reach::Yes);
+        assert_eq!(
+            reach(specifier("../src/index.js"), "generated/x.ts"),
+            Reach::Yes
+        );
+        assert_eq!(
+            reach(
+                Dependency::ReferencePath("index.tsx".to_owned()),
+                "src/types.d.ts"
+            ),
+            Reach::Yes
+        );
         // ほかのファイルに解決されるものは届かない。
-        assert!(!reach(specifier("./other"), "src/ignored-use.ts"));
-        assert!(!reach(specifier("../lib"), "src/x.ts"));
-        assert!(!reach(specifier("../styles.css"), "src/x.ts"));
-        assert!(!reach(specifier("../../outside"), "src/x.ts"));
+        assert_eq!(reach(specifier("./other"), "src/ignored-use.ts"), Reach::No);
+        assert_eq!(reach(specifier("../lib"), "src/x.ts"), Reach::No);
+        assert_eq!(reach(specifier("../styles.css"), "src/x.ts"), Reach::No);
+        assert_eq!(reach(specifier("../../outside"), "src/x.ts"), Reach::No);
         // 解析するディレクトリの外へ一度出て戻る指定子は、最後の位置で決める。
         let name = root.file_name().unwrap().to_str().unwrap().to_owned();
-        assert!(reach(
-            specifier(&format!("../../{name}/src/index")),
-            "generated/exports.d.ts"
-        ));
-        assert!(!reach(
-            specifier(&format!("../../{name}/src/other")),
-            "generated/exports.d.ts"
-        ));
-        // package.json のあるディレクトリ (types・main・exports で何でも指せる) と、何も無い
-        // 指定子は決められない。
-        assert!(reach(specifier("../ui"), "generated/gallery.tsx"));
-        assert!(reach(specifier("./missing"), "src/x.ts"));
+        assert_eq!(
+            reach(
+                specifier(&format!("../../{name}/src/index")),
+                "generated/exports.d.ts"
+            ),
+            Reach::Yes
+        );
+        assert_eq!(
+            reach(
+                specifier(&format!("../../{name}/src/other")),
+                "generated/exports.d.ts"
+            ),
+            Reach::No
+        );
+        // package.json のあるディレクトリ (types・typings・main・typesVersions で何でも指せる) と、
+        // 何も無い指定子は決められない。
+        assert_eq!(
+            reach(specifier("../ui"), "generated/gallery.tsx"),
+            Reach::Yes
+        );
+        assert_eq!(reach(specifier("./missing"), "src/x.ts"), Reach::Yes);
+        // 同名のファイルがあっても、package.json のあるディレクトリは読み得る (node10 は `proxy.js`
+        // よりディレクトリの入口を選ぶ)。ファイルを明示した指定子と reference の `path` はファイルに解く。
+        assert_eq!(reach(specifier("./proxy"), "x.ts"), Reach::Possibly);
+        assert_eq!(
+            reach(Dependency::ReferenceTypes("./proxy".to_owned()), "x.d.ts"),
+            Reach::Possibly
+        );
+        assert_eq!(reach(specifier("./proxy/index.js"), "x.ts"), Reach::No);
+        assert_eq!(
+            reach(Dependency::ReferencePath("./proxy.js".to_owned()), "x.d.ts"),
+            Reach::No
+        );
+        // 大文字小文字だけが違う名前 (区別するファイルシステムでは何も無いパス) と、node10 が
+        // `./proxy.js` で読む `proxy.js.ts` も、宣言のファイルを読み得る。
+        assert_ne!(reach(specifier("./INDEX"), "src/x.ts"), Reach::No);
+        assert_eq!(
+            reach_to(specifier("./proxy.js"), "x.ts", "proxy.js.ts"),
+            Reach::Possibly
+        );
         // bare specifier は、依存の判定の材料が無ければ解決先を決められない。
-        assert!(reach(specifier("react"), "generated/x.ts"));
-        assert!(reach(Dependency::Unknown, "generated/x.ts"));
+        assert_eq!(reach(specifier("react"), "generated/x.ts"), Reach::Yes);
+        assert_eq!(reach(Dependency::Unknown, "generated/x.ts"), Reach::Yes);
+        // 入口の指定を外すと、proxy は src/index.tsx に届かない。
+        std::fs::write(root.join("proxy/package.json"), "{}").unwrap();
+        assert_eq!(reach(specifier("./proxy"), "x.ts"), Reach::No);
+    }
+
+    #[test]
+    fn outside_selection_keeps_new_reaches_for_checking_only() {
+        use super::super::repository_audit::source_language;
+        use super::super::source_scan::ScanLimits;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        for (path, text) in [
+            (
+                "lib.ts",
+                "export function spacing(): number { return 1; }\n",
+            ),
+            ("other.ts", "export const x = 1;\n"),
+            ("proxy.js", "module.exports = {};\n"),
+            ("proxy/package.json", r#"{"types":"../lib.ts"}"#),
+            ("proxy/index.ts", "export {};\n"),
+        ] {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let outside = [
+            ("named.ts", "export const n = spacing;\n"),
+            (
+                "redirect.ts",
+                "import * as P from './proxy';\nexport { P };\n",
+            ),
+            ("folded.ts", "export const Lib = 1;\n"),
+            ("script.js", "import * as L from './lib';\nexport { L };\n"),
+            (
+                "unrelated.ts",
+                "import { x } from './other';\nexport { x };\n",
+            ),
+        ];
+        let selected = |allow_js: bool| {
+            let sources = outside
+                .iter()
+                .map(|(relative, text)| {
+                    let path = root.join(relative);
+                    std::fs::write(&path, text).unwrap();
+                    OutsideSource {
+                        path,
+                        relative: (*relative).to_owned(),
+                        lang: source_language(relative).flatten(),
+                    }
+                })
+                .collect();
+            let budget = Budget::new(ScanLimits::DEFAULT);
+            let words = vec!["spacing".to_owned(), "lib".to_owned()];
+            let scan = OutsideScan::scan(&root, sources, words, None, allow_js, &budget).unwrap();
+            scan.selected("spacing", "lib.ts", None, &budget)
+                .unwrap()
+                .into_iter()
+                .map(|(source, check_only)| (source.relative.clone(), check_only))
+                .collect::<Vec<_>>()
+        };
+        // 名前の現れるファイルは従来どおり在庫に加える。package.json のあるディレクトリ・大文字小文字
+        // だけが違うファイル名の語・allowJs の JS の依存で選んだファイルは、確かめるだけにする。
+        let owned = |entries: &[(&str, bool)]| {
+            entries
+                .iter()
+                .map(|(path, check_only)| ((*path).to_owned(), *check_only))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            selected(true),
+            owned(&[
+                ("named.ts", false),
+                ("redirect.ts", true),
+                ("folded.ts", true),
+                ("script.js", true),
+            ])
+        );
+        // allowJs が無ければ、JS の依存は TypeScript のプログラムに入らない。
+        assert_eq!(
+            selected(false),
+            owned(&[
+                ("named.ts", false),
+                ("redirect.ts", true),
+                ("folded.ts", true)
+            ])
+        );
     }
 }

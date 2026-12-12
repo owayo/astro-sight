@@ -4,7 +4,9 @@ use std::{collections::HashMap, ops::Range};
 use tree_sitter::Node;
 
 use super::super::callable::unwrap_parentheses;
-use super::super::removed_params::{InventoryView, checked_nodes, unique_function_declaration};
+use super::super::removed_params::{
+    InventoryView, checked_nodes, require_clause, unique_function_declaration,
+};
 use crate::commands::api_changes::{
     static_js_string_text, ts_export_bindings::visit_value_imports,
 };
@@ -132,6 +134,23 @@ fn call_binding<'a>(call: Node<'a>, source: &[u8], name: &str) -> Option<(Node<'
     (object.kind() == "identifier").then_some((object, true))
 }
 
+/// `import M = require("…")` が値として束縛する名前 (`import type` は除く)。
+fn require_binding(import: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut cursor = import.walk();
+    if import
+        .children(&mut cursor)
+        .any(|child| child.kind() == "type")
+    {
+        return None;
+    }
+    let clause = require_clause(import)?;
+    let mut cursor = clause.walk();
+    let local = clause
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "identifier")?;
+    decoded(local.utf8_text(source).ok()?).map(|name| name.into_owned())
+}
+
 /// 対象関数の宣言・呼び出しに掛かる指示は、呼び出し行も同時に編集していても残す。
 pub(super) fn affects_widening(
     inventory: &InventoryView<'_>,
@@ -147,12 +166,18 @@ pub(super) fn affects_widening(
             .named_children(&mut root.walk())
             .filter(|n| n.kind() == "import_statement")
         {
-            if inventory.import_target(path, import, source).as_deref() == Some(target) {
+            // 解決先を確かめられない相対の指定子 (ディレクトリの package.json の入口など) は、対象を
+            // 読むかもしれないものとして数える。外すと、対象の呼び出しの指示を見失う (Issue #733)。
+            if inventory.import_target(path, import, source).may_be(target) {
                 visit_value_imports(import, source, |local, exported| {
                     if exported.as_deref().is_none_or(|exported| exported == name) {
                         imports.insert(local, (import, exported.is_none()));
                     }
                 });
+                // `import M = require("…")` は、名前空間の import と同じく M にモジュールを束縛する。
+                if let Some(local) = require_binding(import, source) {
+                    imports.insert(local, (import, true));
+                }
             }
         }
         if path != target && imports.is_empty() {

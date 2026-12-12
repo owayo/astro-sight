@@ -26,8 +26,13 @@ change blocking, including when the caller is edited in the same diff. For
 example, widening `word(text: string)` to `word(text: string | null)` makes
 the directive above `word(null)` a compiler error (TS2578). Review follows the
 directive to its target line, including calls through named or namespace
-imports and JSX uses. It leaves a call such as `word(14)` under review too,
-because another diagnostic on the same line can keep the directive in use.
+imports, `import M = require("./words")`, and JSX uses. An import whose file
+cannot be confirmed, such as a directory whose `package.json` sets a `types` entry, counts as an
+import of the function's module. When the repository inventory cannot be built,
+for example because a selected file nests too deeply to parse, the directives
+cannot be checked and the change stays blocking. Review also leaves a call such
+as `word(14)` under review, because another diagnostic on the same line can
+keep the directive in use.
 
 The proof scans repository consumers using the existing bounded source,
 configuration, dependency and ignored-file audits. Every use must be an ordinary
