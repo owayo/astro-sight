@@ -3,28 +3,36 @@
 
 use std::path::{Path, PathBuf};
 
-fn exact_entry(parent: &Path, name: &str) -> Option<PathBuf> {
+/// `parent` の直下の `name` の項目 (`Some(None)` は無い)。symlink と、大文字小文字だけが違う名前の
+/// 項目 (大文字小文字を区別しないファイルシステムでは同じ項目を指し得る) があれば決めない (`None`)。
+fn exact_entry(parent: &Path, name: &str) -> Option<Option<PathBuf>> {
     let mut result = None;
     for entry in std::fs::read_dir(parent).ok()? {
         let entry = entry.ok()?;
-        if entry.file_name() == name {
-            if entry.file_type().ok()?.is_symlink() || result.is_some() {
-                return None;
-            }
-            result = Some(entry.path());
+        let file = entry.file_name();
+        if !file.to_string_lossy().eq_ignore_ascii_case(name) {
+            continue;
         }
+        if file != name || entry.file_type().ok()?.is_symlink() || result.is_some() {
+            return None;
+        }
+        result = Some(entry.path());
     }
-    result
+    Some(result)
 }
 
+/// `parent` の直下に、`name` を拡張モジュール・バイトコード・スタブ (`.so`・`.pyd`・`.pyc`・`.pyi`) と
+/// して持つ項目があるか。大文字小文字を区別しないファイルシステムでは `HELPERS.PYI` も `helpers` の
+/// スタブになるので、大文字小文字を区別せずに比べる。
 fn competing_module(parent: &Path, name: &str) -> Option<bool> {
+    let prefix = format!("{}.", name.to_ascii_lowercase());
     for entry in std::fs::read_dir(parent).ok()? {
         let entry = entry.ok()?;
         let file = entry.file_name();
-        let file = file.to_str()?;
-        if file.starts_with(&format!("{name}."))
+        let file = file.to_str()?.to_ascii_lowercase();
+        if file.starts_with(&prefix)
             && matches!(
-                Path::new(file).extension().and_then(|e| e.to_str()),
+                Path::new(&file).extension().and_then(|e| e.to_str()),
                 Some("so" | "pyd" | "pyc" | "pyi")
             )
         {
@@ -38,7 +46,7 @@ fn package_initializer(parent: &Path) -> Option<PathBuf> {
     if competing_module(parent, "__init__")? {
         return None;
     }
-    exact_entry(parent, "__init__.py")
+    exact_entry(parent, "__init__.py").flatten()
 }
 
 fn inert_initializer(init: &Path) -> Option<()> {
@@ -262,7 +270,7 @@ fn resolve_local(
         {
             return None;
         }
-        parent = exact_entry(&parent, package)?;
+        parent = exact_entry(&parent, package).flatten()?;
         if !parent.is_dir() {
             return None;
         }
@@ -277,11 +285,11 @@ fn resolve_local(
     if competing_module(&parent, name)? {
         return None;
     }
-    let file = exact_entry(&parent, &format!("{name}.py"));
+    let file = exact_entry(&parent, &format!("{name}.py"))?;
     if file.is_none() && parent.join(format!("{name}.py")).try_exists().ok()? {
         return None;
     }
-    let package_dir = exact_entry(&parent, name);
+    let package_dir = exact_entry(&parent, name)?;
     if package_dir.is_none() && parent.join(name).try_exists().ok()? {
         return None;
     }
@@ -290,7 +298,7 @@ fn resolve_local(
             && (p.join("__init__.py").try_exists().ok()? || competing_module(&p, "__init__")?)
         {
             package_check(&package_initializer(&p)?)?;
-            Some(exact_entry(&p, "__init__.py")?)
+            Some(exact_entry(&p, "__init__.py").flatten()?)
         } else {
             None
         }
@@ -325,6 +333,34 @@ mod tests {
             root.path().to_str().unwrap(),
             "pkg.u"
         ));
+    }
+
+    /// 大文字小文字を区別しないファイルシステムでは `HELPERS.PYI` も `helpers` のスタブになるので、
+    /// 大文字小文字だけが違うスタブ・拡張モジュールもモジュールと競合させ、解決しない。競合する項目が
+    /// 無ければ従来どおり解決する (対照)。
+    #[test]
+    fn competing_modules_differing_only_in_case_prevent_resolution() {
+        for stub in [
+            "HELPERS.PYI",
+            "Helpers.pyi",
+            "helpers.PYD",
+            "HELPERS.cpython-312-x86_64-linux-gnu.so",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("helpers.py"), "class Loader:\n    pass\n").unwrap();
+            std::fs::write(dir.path().join(stub), "").unwrap();
+            assert_eq!(
+                resolve(dir.path().to_str().unwrap(), "helpers"),
+                None,
+                "{stub}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("helpers.py"), "class Loader:\n    pass\n").unwrap();
+        assert_eq!(
+            resolve(dir.path().to_str().unwrap(), "helpers").as_deref(),
+            Some("helpers.py")
+        );
     }
 
     #[test]
