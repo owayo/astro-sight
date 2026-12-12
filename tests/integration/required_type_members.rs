@@ -319,12 +319,21 @@ fn pick_intersection_checks_ambient_packages_and_literal_producers() {
     let before =
         "interface Entry { name: string }\nexport type SavedEntry = Pick<Entry, 'name'>;\n";
     let after = before.replace("'>;", "'> & { pending?: boolean };");
-    for (location, package, compatible) in [
-        ("root", "@types/host", false),
-        ("ancestor", "@types/host", false),
-        ("nested", "@types/host", false),
-        ("nested", "@typescript/lib-es5", false),
-        ("nested", "ordinary", true),
+    let pending = "interface Object { pending: number }";
+    for (location, package, augmentation, compatible) in [
+        ("root", "@types/host", pending, false),
+        ("ancestor", "@types/host", pending, false),
+        ("nested", "@types/host", pending, false),
+        ("nested", "@typescript/lib-es5", pending, false),
+        // 自動では読まれないパッケージも、import などで読まれれば大域の `Object` を拡張する。
+        // 足したキーと名前の違うメンバーなら照合を変えない (Issue #731)。
+        ("nested", "ordinary", pending, false),
+        (
+            "nested",
+            "ordinary",
+            "interface Object { other: number }",
+            true,
+        ),
     ] {
         let parent = TestRepo::new();
         let repo = TestRepo::new_in(parent.root());
@@ -341,10 +350,7 @@ fn pick_intersection_checks_ambient_packages_and_literal_producers() {
         };
         let installed = format!("{modules}/{package}");
         install.create_dir_all(&installed);
-        install.write(
-            format!("{installed}/index.d.ts"),
-            "interface Object { pending: number }",
-        );
+        install.write(format!("{installed}/index.d.ts"), augmentation);
         repo.write("src/model.ts", &after);
         repo.stage_all();
         check_pick_hook(&repo, "src/model.ts", before, compatible);
@@ -701,6 +707,577 @@ fn optional_type_members_read_jsdoc_observers_from_the_index() {
             check_jsdoc_hook(&repo, staged, read == safe, &format!("observer={read}"));
         }
     }
+}
+
+/// インストールした型定義の 1 つの構成。
+#[derive(Default)]
+struct InstalledTypesCase {
+    /// `node_modules` の下に置くファイル。
+    installed: Vec<(&'static str, Vec<u8>)>,
+    /// リポジトリの親 (解析するディレクトリの外) に置くファイル。
+    outside: Vec<(&'static str, &'static str)>,
+    /// リポジトリの中に置いてコミットするファイル (`model.ts` などのほか)。
+    repository: Vec<(&'static str, &'static str)>,
+    /// tsconfig.json の `types` (JSON の配列の中身)。
+    types: &'static str,
+    /// tsconfig.json の compilerOptions に足す項目 (`, ` で始める)。
+    options: &'static str,
+    /// `Entry` に足す任意プロパティ。
+    member: &'static str,
+    /// `node_modules` を .gitignore で無視するか (しなければコミットする)。
+    ignored: bool,
+    compatible: bool,
+}
+
+/// `Entry` に `member` を足した変更を、作業ツリーと index の写しで review し、期待と違えば理由を返す。
+fn installed_types_case_failures(case: &InstalledTypesCase) -> Vec<String> {
+    let before = "export interface Entry { name: string }\n";
+    let after = format!(
+        "export interface Entry {{ name: string; {} }}\n",
+        case.member
+    );
+    let parent = TestRepo::new();
+    let repo = TestRepo::new_in(parent.root());
+    repo.init_git();
+    for (path, content) in &case.outside {
+        parent.write(path, content);
+    }
+    if case.ignored {
+        repo.write(".gitignore", "node_modules/\n");
+    }
+    repo.write(
+        "tsconfig.json",
+        format!(
+            r#"{{ "compilerOptions": {{ "strict": true, "noEmit": true, "types": [{}]{} }} }}"#,
+            case.types, case.options
+        ),
+    );
+    repo.write("model.ts", before);
+    repo.write(
+        "reader.ts",
+        "import type { Entry } from \"./model\";\nexport const one: Entry = { name: \"a\" };\n",
+    );
+    for (path, content) in &case.repository {
+        repo.create_dir_all(std::path::Path::new(path).parent().unwrap());
+        repo.write(path, content);
+    }
+    for (path, content) in &case.installed {
+        let path = format!("node_modules/{path}");
+        repo.create_dir_all(std::path::Path::new(&path).parent().unwrap());
+        repo.write(&path, content);
+    }
+    repo.commit_all("base");
+    repo.write("model.ts", &after);
+    repo.stage_all();
+    let label = case
+        .installed
+        .iter()
+        .map(|(path, _)| *path)
+        .collect::<Vec<_>>();
+    let mut failures = Vec::new();
+    for staged in [false, true] {
+        let mut cmd = cargo_bin();
+        cmd.args(["review", "--dir"])
+            .arg(repo.root())
+            .args(["--git", "--hook"]);
+        if staged {
+            repo.write("model.ts", before);
+            cmd.arg("--staged");
+        }
+        let output = cmd.output().unwrap();
+        let hook: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        let bucket = if case.compatible { "mod_compat" } else { "mod" };
+        let reported = hook["api"][bucket].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["n"] == "Entry"
+                    && (!case.compatible || item["reason"] == "optional_type_members")
+            })
+        });
+        if output.status.code() != Some(if case.compatible { 0 } else { 1 }) || !reported {
+            failures.push(format!(
+                "{label:?} {} ignored={} staged={staged}: {hook}",
+                case.member, case.ignored
+            ));
+        }
+    }
+    failures
+}
+
+/// `lib.es5.d.ts` と同じ形の、標準のメンバーだけを持つ `interface Object` と値の `Object`。
+const LIB_LIKE_OBJECT: &str = "interface Object {\n  constructor: Function;\n  toString(): string;\n  toLocaleString(): string;\n  valueOf(): Object;\n  hasOwnProperty(v: PropertyKey): boolean;\n  isPrototypeOf(v: Object): boolean;\n  propertyIsEnumerable(v: PropertyKey): boolean;\n}\ndeclare var Object: ObjectConstructor;\n";
+
+/// インストールした型定義が大域の `Object` にメンバーを足していると、object リテラルの見かけの
+/// プロパティとして足した任意プロパティと照合され、変更前は通る型検査が変更後に失敗する
+/// (Issue #731)。node_modules は ignore したもの (index の写しには無く、元の checkout にだけある)
+/// と、コミットしたものの両方で確かめる。
+#[test]
+fn optional_type_members_check_installed_object_augmentations() {
+    let object = "interface Object { label: number }\n";
+    let global = "export {};\ndeclare global { interface Object { label: number } }\n";
+    // `extends` で足すメンバーは名前を決められない。
+    let inherited = "interface Labeled { label: number }\ninterface Object extends Labeled {}\n";
+    let plain = "interface ObjectConstructor { label(): number }\ndeclare function keys(value: Object): string[];\n";
+    let case = |path: &'static str, content: &str, types, ignored, compatible| InstalledTypesCase {
+        installed: vec![(path, content.as_bytes().to_vec())],
+        types,
+        member: "label?: string",
+        ignored,
+        compatible,
+        ..InstalledTypesCase::default()
+    };
+    let cases = [
+        case("@types/host/index.d.ts", object, "\"host\"", true, false),
+        case("@types/host/index.d.ts", object, "\"host\"", false, false),
+        case("dep/index.d.ts", global, "\"dep\"", true, false),
+        case("@types/host/index.d.ts", inherited, "\"host\"", true, false),
+        // 足したキーと名前の違うメンバー (`@types/chai` の `should` など) は照合を変えない。
+        case(
+            "@types/chai/index.d.ts",
+            "interface Object { should: number }\n",
+            "\"chai\"",
+            true,
+            true,
+        ),
+        // TypeScript 同梱の lib (5.x までの `typescript/lib` と、7.x の platform のパッケージ) も
+        // 同じ規則で読む。標準のメンバー (`toString` など) と値の `declare var Object` は妨げない。
+        case(
+            "typescript/lib/lib.es5.d.ts",
+            LIB_LIKE_OBJECT,
+            "",
+            true,
+            true,
+        ),
+        case(
+            "@typescript/typescript-win32-x64/lib/lib.es5.d.ts",
+            LIB_LIKE_OBJECT,
+            "",
+            true,
+            true,
+        ),
+        case("@types/plain/index.d.ts", plain, "\"plain\"", true, true),
+    ];
+    let failures: Vec<String> = cases
+        .iter()
+        .flat_map(installed_types_case_failures)
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// インストール済みの型が走査範囲外の宣言を読み込む場合と、参照先まで確認できる場合を比べる。
+#[test]
+fn optional_type_members_check_installed_declarations_reaching_outside() {
+    let object = "interface Object { label: number }\n";
+    let utf16: Vec<u8> = [0xff, 0xfe]
+        .into_iter()
+        .chain(object.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    let no_default_lib = "/// <reference no-default-lib=\"true\" />\ndeclare class Object { label: number }\ninterface Array<T> {}\ninterface Boolean {}\ninterface CallableFunction {}\ninterface Function {}\ninterface IArguments {}\ninterface NewableFunction {}\ninterface Number {}\ninterface RegExp {}\ninterface String {}\n";
+    let host = |content: &str| ("@types/host/index.d.ts", content.as_bytes().to_vec());
+    let case = |installed: Vec<(&'static str, Vec<u8>)>, reaches_outside: bool, types, member| {
+        InstalledTypesCase {
+            installed,
+            outside: if reaches_outside {
+                vec![("ambient.d.ts", object)]
+            } else {
+                Vec::new()
+            },
+            repository: Vec::new(),
+            types,
+            options: "",
+            member,
+            ignored: true,
+            compatible: false,
+        }
+    };
+    let label = "label?: string";
+    let aliased = r#", "paths": { "@app/*": ["./*"] }"#;
+    let mut cases = vec![
+        case(
+            vec![host("/// <reference path=\"../../../../ambient.d.ts\" />\n")],
+            true,
+            "\"host\"",
+            label,
+        ),
+        case(
+            vec![(
+                "@types/host/package.json",
+                br#"{"types": "../../../../ambient.d.ts"}"#.to_vec(),
+            )],
+            true,
+            "\"host\"",
+            label,
+        ),
+        case(
+            vec![
+                (
+                    "@types/host/package.json",
+                    br#"{"types": "index.d.ts", "typesVersions": {"*": {"*": ["../../../../ambient.d.ts"]}}}"#
+                        .to_vec(),
+                ),
+                host("export {};\n"),
+            ],
+            true,
+            "\"host\"",
+            label,
+        ),
+        case(
+            vec![host("import \"../../../../ambient\";\nexport {};\n")],
+            true,
+            "\"host\"",
+            label,
+        ),
+        case(
+            vec![("@types/host/index.d.ts", utf16)],
+            false,
+            "\"host\"",
+            label,
+        ),
+        case(
+            vec![host(
+                "interface L { label: number }\ninterface Object\u{a0}extends L {}\n",
+            )],
+            false,
+            "\"host\"",
+            label,
+        ),
+        case(
+            vec![
+                (
+                    "@typescript/typescript-helper/package.json",
+                    br#"{"types": "lib/index.d.ts"}"#.to_vec(),
+                ),
+                (
+                    "@typescript/typescript-helper/lib/index.d.ts",
+                    object.as_bytes().to_vec(),
+                ),
+            ],
+            false,
+            "\"@typescript/typescript-helper\"",
+            label,
+        ),
+        // TypeScript はどちらの名前も `"Infinity"` として照合する。
+        case(
+            vec![host("interface Object { 1e999: number }\n")],
+            false,
+            "\"host\"",
+            "Infinity?: string",
+        ),
+        case(vec![host(no_default_lib)], false, "\"host\"", label),
+        case(
+            vec![host(
+                "export {};\ndeclare module \"../../../model\" { interface Entry { label?: number } }\n",
+            )],
+            false,
+            "\"host\"",
+            label,
+        ),
+        // `paths` の別名でリポジトリのモジュールを拡張する。node_modules の中のモジュールを拡張しても、
+        // それがリポジトリの型を再 export していれば同じ宣言に足される。
+        InstalledTypesCase {
+            options: aliased,
+            ..case(
+                vec![host(
+                    "export {};\ndeclare module \"@app/model\" { interface Entry { label?: number } }\n",
+                )],
+                false,
+                "\"host\"",
+                label,
+            )
+        },
+        // `preserveSymlinks` では link の先の相対の指定子を link の位置から解くので、読む範囲を決められない。
+        InstalledTypesCase {
+            options: r#", "preserveSymlinks": true"#,
+            ..case(
+                vec![host("interface Object { should: number }\n")],
+                false,
+                "\"host\"",
+                label,
+            )
+        },
+        InstalledTypesCase {
+            options: aliased,
+            ..case(
+                vec![
+                    host("export { Entry } from \"@app/model\";\nimport \"./augment\";\n"),
+                    (
+                        "@types/host/augment.d.ts",
+                        b"import \"./index\";\ndeclare module \"./index\" { interface Entry { label?: number } }\n"
+                            .to_vec(),
+                    ),
+                ],
+                false,
+                "\"host\"",
+                label,
+            )
+        },
+    ];
+    // 対照: 標準のメンバーだけの宣言と値の `Object`、パッケージの中への reference、registry の
+    // パッケージの augmentation。
+    for installed in [
+        vec![host(LIB_LIKE_OBJECT)],
+        vec![
+            host("/// <reference path=\"./globals.d.ts\" />\n"),
+            (
+                "@types/host/globals.d.ts",
+                b"interface Object { should: number }\n".to_vec(),
+            ),
+        ],
+        vec![
+            host("import \"vue\";\ndeclare module \"vue\" { interface App { extra?: number } }\n"),
+            ("vue/index.d.ts", b"export interface App {}\n".to_vec()),
+        ],
+    ] {
+        cases.push(InstalledTypesCase {
+            compatible: true,
+            ..case(installed, false, "\"host\"", label)
+        });
+    }
+    let failures: Vec<String> = cases
+        .iter()
+        .flat_map(installed_types_case_failures)
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// 型の拡張を読み込む経路には typeRoots、paths、JavaScript や manifest からの参照もある。
+#[test]
+fn optional_type_members_check_installed_declarations_resolved_like_typescript() {
+    let object = "interface Object { tone: number }\n";
+    let member = "tone?: string";
+    let host = |path: &'static str, content: &str| (path, content.as_bytes().to_vec());
+    let blocking =
+        |installed, outside: Vec<(&'static str, &'static str)>, options| InstalledTypesCase {
+            installed,
+            outside,
+            types: "\"host\"",
+            options,
+            member,
+            ignored: true,
+            compatible: false,
+            ..InstalledTypesCase::default()
+        };
+    let ambient = || vec![("ambient.d.ts", object)];
+    let observes_reader = |options, compatible| InstalledTypesCase {
+        installed: vec![
+            host(
+                "@types/host/index.d.ts",
+                "type Check<T extends true> = T; type Stable = Check<'tone' extends keyof typeof import('reader').one ? false : true>;",
+            ),
+            host("reader/index.d.ts", "export const one: { name: string };"),
+        ],
+        types: "\"host\"",
+        options,
+        member,
+        ignored: true,
+        compatible,
+        ..InstalledTypesCase::default()
+    };
+    let cases = [
+        // classic はリポジトリの reader.ts を、bundler は node_modules/reader を読む。
+        observes_reader(
+            r#", "module": "esnext", "moduleResolution": "classic""#,
+            false,
+        ),
+        observes_reader(
+            r#", "module": "esnext", "moduleResolution": "bundler""#,
+            true,
+        ),
+        InstalledTypesCase {
+            repository: vec![("types/local/package.json", r#"{"types":"../../model.ts"}"#)],
+            ..blocking(
+                vec![
+                    host(
+                        "@types/host/index.d.ts",
+                        "export { Entry } from \"local\";\nimport \"./augment\";\n",
+                    ),
+                    host(
+                        "@types/host/augment.d.ts",
+                        "import \"./index\";\ndeclare module \"./index\" { interface Entry { tone?: number } }\n",
+                    ),
+                ],
+                Vec::new(),
+                r#", "typeRoots": ["./types", "./node_modules/@types"]"#,
+            )
+        },
+        blocking(
+            vec![host(
+                "@types/host/index.d.ts",
+                "import type { Entry } from \"@app/model\";\nexport interface Derived extends Entry { tone: number }\n",
+            )],
+            Vec::new(),
+            r#", "paths": { "@app/*": ["./*"] }"#,
+        ),
+        blocking(
+            vec![
+                host(
+                    "@types/host/index.d.ts",
+                    "import \"pkg/../../../ambient\";\nexport {};\n",
+                ),
+                host("pkg/index.d.ts", "export {};\n"),
+            ],
+            ambient(),
+            "",
+        ),
+        blocking(
+            vec![
+                host(
+                    "@types/host/index.d.ts",
+                    "import \"./bridge\";\nexport {};\n",
+                ),
+                host(
+                    "@types/host/bridge.js",
+                    "/// <reference path=\"../../../../ambient.d.ts\" />\nmodule.exports = {};\n",
+                ),
+            ],
+            ambient(),
+            r#", "allowJs": true, "maxNodeModuleJsDepth": 2"#,
+        ),
+        blocking(
+            vec![host(
+                "@types/host/index.d.ts",
+                "/* license */ /// <reference path=\"../../../../ambient.d.ts\" />\nexport {};\n",
+            )],
+            ambient(),
+            "",
+        ),
+        blocking(
+            vec![
+                host(
+                    "@types/host/package.json",
+                    "{ // generated\u{2028} \"types\": \"../../../../ambient.d.ts\" }",
+                ),
+                host("@types/host/index.d.ts", "export {};\n"),
+            ],
+            ambient(),
+            "",
+        ),
+        blocking(
+            vec![host(
+                "@types/host/index.d.ts",
+                "type Banner = \"a\u{2028}b\"; interface Object { tone: number }\n",
+            )],
+            Vec::new(),
+            "",
+        ),
+        blocking(
+            vec![host(
+                "@types/host/index.d.ts",
+                "import \"../../../../\\uD83D\\uDE00\";\nexport {};\n",
+            )],
+            vec![("\u{1F600}.ts", object)],
+            "",
+        ),
+    ];
+    let failures: Vec<String> = cases
+        .iter()
+        .flat_map(installed_types_case_failures)
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// reference、空白、package.json の imports が解釈できるかを作業ツリーと index の両方で確かめる。
+#[test]
+fn optional_type_members_check_installed_declarations_read_in_allowed_forms() {
+    let object = "interface Object { tone: number }\n";
+    let member = "tone?: string";
+    let host = |path: &'static str, content: &str| (path, content.as_bytes().to_vec());
+    let empty = || host("@types/host/empty.d.ts", "export {};\n");
+    let case = |installed, outside: Vec<(&'static str, &'static str)>, options, compatible| {
+        InstalledTypesCase {
+            installed,
+            outside,
+            types: "\"host\"",
+            options,
+            member,
+            ignored: true,
+            compatible,
+            ..InstalledTypesCase::default()
+        }
+    };
+    let ambient = || vec![("ambient.d.ts", object)];
+    let bundler = r#", "moduleResolution": "bundler", "module": "esnext""#;
+    let mut cases = Vec::new();
+    for directive in [
+        "/// <reference x\u{85}path=\"./empty.d.ts\" path=\"../../../../ambient.d.ts\" />",
+        "/// <reference path=\"foo/>bar\" path=\"../../../../ambient.d.ts\" />",
+        "/// <reference path=\"./empty.d.ts\" path=\"../../../../ambient.d.ts\" />",
+    ] {
+        cases.push(case(
+            vec![
+                host(
+                    "@types/host/index.d.ts",
+                    &format!("{directive}\nexport {{}};\n"),
+                ),
+                empty(),
+            ],
+            ambient(),
+            "",
+            false,
+        ));
+    }
+    for declaration in [
+        "interface Object { tone\u{85}: number }\n",
+        "interface Object\u{85}{ tone: number }\n",
+        "interface\u{85}Object { tone: number }\n",
+    ] {
+        cases.push(case(
+            vec![host("@types/host/index.d.ts", declaration)],
+            Vec::new(),
+            "",
+            false,
+        ));
+    }
+    cases.push(InstalledTypesCase {
+        repository: vec![(
+            "package.json",
+            r##"{"name": "repo", "imports": {"#model": "./model.js"}}"##,
+        )],
+        ..case(
+            vec![host(
+                "@types/host/index.d.ts",
+                "declare module \"#model\" {\n  interface Entry { tone?: number }\n}\nexport {};\n",
+            )],
+            Vec::new(),
+            bundler,
+            false,
+        )
+    });
+    cases.push(case(
+        vec![
+            host(
+                "@types/host/package.json",
+                r##"{"name": "@types/host", "types": "index.d.ts", "imports": {"#vendor": {"types": "./vendor/index.d.ts", "default": "./vendor/index.js"}}}"##,
+            ),
+            host(
+                "@types/host/index.d.ts",
+                "import type { Shade } from \"#vendor\";\nexport declare const shade: Shade;\n",
+            ),
+            host("@types/host/vendor/index.d.ts", "export type Shade = string;\n"),
+        ],
+        Vec::new(),
+        bundler,
+        true,
+    ));
+    cases.push(case(
+        vec![
+            host(
+                "@types/host/index.d.ts",
+                "///<reference path='./globals.d.ts'/>\n/// <reference lib=\"es2015\" />\nexport {};\n",
+            ),
+            host(
+                "@types/host/globals.d.ts",
+                "interface Object { should: number }\n",
+            ),
+        ],
+        Vec::new(),
+        "",
+        true,
+    ));
+    let failures: Vec<String> = cases
+        .iter()
+        .flat_map(installed_types_case_failures)
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! 既定値付き型引数または optional メンバーの追加について、宣言と利用の両方を検査する。
 
+use super::super::installed_types::JavaScriptScan;
 use super::super::module_targets::ModuleTarget;
 use super::super::removed_params::{
     InventoryView, OptionalRemovalCache, UseRule, checked_nodes, dynamic_execution_entry,
@@ -123,6 +124,8 @@ fn prove_repository_uses(
     if evidence.jsdoc_imports() {
         return None;
     }
+    // object リテラルの見かけのプロパティ (大域の `Object` のメンバー) も、足したキーと照合される。
+    // リポジトリの宣言はここで、インストールした型定義は最後に確かめる。
     if delta.added_members.is_some() && evidence.declares_global("Object") {
         return None;
     }
@@ -184,6 +187,49 @@ fn prove_repository_uses(
                 &consumer.name,
                 UseRule::DirectCalls,
             )?;
+        }
+    }
+    // インストールした型定義 (`node_modules`) が大域の `Object` に足すメンバーとも、足したキーが
+    // 重ならないこと (Issue #731)。node_modules の bare の指定子は、どれも registry の依存を指し、
+    // `paths`・`baseUrl`・ワークスペースでリポジトリのモジュールに解決されないこと (依存がリポジトリの型を
+    // 拡張・継承すれば、足したキーで壊れ得る)。`preserveSymlinks` では link の先のファイルの相対の
+    // 指定子を link の位置から解き、`node_modules/@types` でない `typeRoots` はリポジトリの中のパッケージ
+    // を解決先にし得るので、走査で確かめた範囲を頼れない。`node_modules` を読むので、ほかの条件を
+    // 確かめた後に回す。
+    if let Some(added) = &delta.added_members {
+        // escape で綴った名前は、TypeScript が照合する名前と文字列では比べられない。
+        if added.iter().any(|name| name.contains('\\')) {
+            return None;
+        }
+        let javascript = {
+            let packages = cache
+                .inventory(site.dir, site.name, site.new_path)?
+                .1
+                .relaxation()?;
+            if packages.preserve_symlinks || packages.custom_type_roots {
+                return None;
+            }
+            match (packages.allow_js, packages.node_module_js) {
+                (false, _) => JavaScriptScan::Off,
+                (true, false) => JavaScriptScan::OutsideNodeModules,
+                (true, true) => JavaScriptScan::Everywhere,
+            }
+        };
+        let installed = cache.installed_type_facts(site.dir, javascript)?;
+        if added
+            .iter()
+            .any(|name| installed.object_members.contains(name))
+        {
+            return None;
+        }
+        if !installed.bare_specifiers.is_empty() {
+            let (_, evidence) = cache.inventory(site.dir, site.name, site.new_path)?;
+            if !evidence
+                .relaxation()?
+                .all_registry_dependencies(installed.bare_specifiers.iter().map(String::as_str))
+            {
+                return None;
+            }
         }
     }
     Some(())
