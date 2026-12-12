@@ -1284,7 +1284,7 @@ fn literal_include(node: Node<'_>, source: &[u8], file: &Path, root_dir: &Path) 
     Some(target)
 }
 
-fn path_target(attribute: Node<'_>, source: &[u8], file: &Path) -> Option<PathBuf> {
+pub(super) fn path_target(attribute: Node<'_>, source: &[u8], file: &Path) -> Option<PathBuf> {
     if attribute_name(attribute, source) != Some("path") {
         return None;
     }

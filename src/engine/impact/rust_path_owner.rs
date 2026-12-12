@@ -26,6 +26,7 @@ mod binary_dependencies;
 mod enum_owner;
 mod format_owner;
 mod function_pointer;
+mod include_inventory;
 pub(super) mod literal_assertion;
 mod macro_copy;
 mod macro_crate;
@@ -35,6 +36,7 @@ mod tracing_fields;
 mod visibility_names;
 mod workspace_members;
 
+use include_inventory::IncludeInventory;
 pub(super) use macro_copy::MacroCopy;
 pub(super) use macro_crate::RuleName;
 
@@ -294,7 +296,14 @@ pub(super) struct RustPathOwnerProjectProof {
     /// 公開し得る属性の付いた `macro_rules!` の名前。走査できなければ `None`。
     macro_definitions: OnceLock<Option<HashSet<String>>>,
     safe_macro_value_environment: OnceLock<bool>,
-    no_source_inclusion: OnceLock<bool>,
+    /// 中身ごと確かめた字面のパスの `include!` の一覧 ([`include_inventory::IncludeInventory`])。
+    /// 木を読み切れなければ `None`。
+    include_inventory: OnceLock<Option<include_inventory::IncludeInventory>>,
+    /// 差分で変わったファイル (root 相対) と、その場で書き換えた変更か (追加・削除・名前の変更は偽)。
+    changed_files: HashMap<PathBuf, bool>,
+    /// 差分の入力 (変わった `.rs` でない取り込み先の旧側の中身を組み立てる)。
+    diff_input: Box<str>,
+
     /// `include!` を 1 つも許さない配置 ([`enum_owner::static_layout`])。
     static_source_layout: OnceLock<Option<Vec<PathBuf>>>,
     /// 文字列リテラルの `include!` の取り込み先と元を保留して許す配置と、それを受け入れたか、
@@ -341,7 +350,14 @@ impl RustPathOwnerProjectProof {
         diff_input: &str,
     ) -> Self {
         let mut reexport_old_sources = HashMap::new();
+        let mut changed_files = HashMap::new();
         for file in diff_files {
+            let in_place = file.old_path == file.new_path;
+            for path in [&file.old_path, &file.new_path] {
+                if path != "/dev/null" {
+                    changed_files.insert(PathBuf::from(path), in_place);
+                }
+            }
             let path = PathBuf::from(&file.new_path);
             if path.extension().is_some_and(|ext| ext == "rs") {
                 let old = read_input_file(&root.join(&path)).and_then(|new_source| {
@@ -392,7 +408,17 @@ impl RustPathOwnerProjectProof {
             static_module_bindings: OnceLock::new(),
             macro_definitions: OnceLock::new(),
             safe_macro_value_environment: OnceLock::new(),
-            no_source_inclusion: OnceLock::new(),
+            include_inventory: OnceLock::new(),
+            // .rs の旧側はすでに復元済み。他のファイルの旧側が必要になり得る差分だけを保持する。
+            diff_input: if changed_files
+                .keys()
+                .any(|path| !reexport_old_sources.contains_key(path))
+            {
+                diff_input.into()
+            } else {
+                Box::default()
+            },
+            changed_files,
             static_source_layout: OnceLock::new(),
             private_layout: OnceLock::new(),
             private_modules: Mutex::new(HashMap::new()),
@@ -1862,16 +1888,9 @@ impl RustPathOwnerProjectProof {
         })
     }
 
-    /// A leaf module has no other source file in its privacy subtree. A
-    /// separate include! could inline it into a crate root, so reject that
-    /// project-wide before using the local declaration as a leaf proof.
+    /// 外部の子を持たない変更元が、別のモジュールにも取り込まれていないことを確かめる。
     pub(super) fn private_source_is_leaf(&self, source_path: &str) -> bool {
-        if !self.private_scope_wiring_unchanged
-            || !self.layout_cargo_settings_known()
-            || !*self
-                .no_source_inclusion
-                .get_or_init(|| scan_no_source_inclusion(&self.root))
-        {
+        if !self.private_scope_wiring_unchanged || !self.layout_cargo_settings_known() {
             return false;
         }
         if let Some(found) = self
@@ -1884,15 +1903,24 @@ impl RustPathOwnerProjectProof {
         }
         let found = (|| {
             let file = self.root.join(source_path);
-            if !file
-                .canonicalize()
-                .ok()?
-                .starts_with(self.canonical_root.as_ref()?)
-            {
+            let absolute = file.canonicalize().ok()?;
+            if !absolute.starts_with(self.canonical_root.as_ref()?) {
                 return None;
             }
             let source = read_input_file(&file)?;
-            Some(!source_has_external_child_module(&source))
+            if source_has_external_child_module(&source) {
+                return Some(false);
+            }
+            let includes = self.include_inventory.get_or_init(|| {
+                if scan_no_source_inclusion(&self.root, None) {
+                    return Some(IncludeInventory::default());
+                }
+                let inventory = IncludeInventory::scan(&self.root, self)?;
+                (!inventory.targets.is_empty()
+                    && scan_no_source_inclusion(&self.root, Some(&inventory)))
+                .then_some(inventory)
+            });
+            Some(includes.as_ref()?.avoids(&absolute))
         })()
         .unwrap_or(false);
         self.leaf_sources
@@ -4346,7 +4374,9 @@ fn scan_project_sources(
     true
 }
 
-fn scan_no_source_inclusion(root: &Path) -> bool {
+/// どのソースも別のソースを取り込まないか。`inventory` が中身ごと確かめた `include!` の呼び出しは、
+/// 中身をその位置に書いたのと同じなので数えない (取り込み先が変更元などでないかは使う側が確かめる)。
+fn scan_no_source_inclusion(root: &Path, inventory: Option<&IncludeInventory>) -> bool {
     let Ok(root) = root.canonicalize() else {
         return false;
     };
@@ -4398,16 +4428,18 @@ fn scan_no_source_inclusion(root: &Path) -> bool {
                     return false;
                 }
                 if extension.eq_ignore_ascii_case("rs") {
-                    let Some(source) = read_input_file(&entry.path()) else {
+                    let path = entry.path();
+                    let Some(source) = read_input_file(&path) else {
                         return false;
                     };
-                    sources.push((entry.path(), blake3::hash(&source)));
-                    if source_has_include_macro(&source) {
+                    sources.push((path.clone(), blake3::hash(&source)));
+                    let sites = inventory.and_then(|inventory| inventory.offsets(&path));
+                    if source_has_include_macro_except(&source, &HashSet::new(), sites) {
                         let possible = super::rust_assert_include::candidate_offsets(&source);
-                        if source_has_include_macro_except(&source, &possible) {
+                        if source_has_include_macro_except(&source, &possible, sites) {
                             return false;
                         }
-                        candidates.push((entry.path(), source));
+                        candidates.push((path, source));
                     }
                 }
             }
@@ -4421,17 +4453,25 @@ fn scan_no_source_inclusion(root: &Path) -> bool {
         return false;
     };
     candidates.into_iter().all(|(path, source)| {
+        let sites = inventory.and_then(|inventory| inventory.offsets(&path));
         proof
             .receiver_offsets(&path, &source)
-            .is_some_and(|offsets| !source_has_include_macro_except(&source, &offsets))
+            .is_some_and(|offsets| !source_has_include_macro_except(&source, &offsets, sites))
     })
 }
 
+#[cfg(test)]
 fn source_has_include_macro(source: &[u8]) -> bool {
-    source_has_include_macro_except(source, &HashSet::new())
+    source_has_include_macro_except(source, &HashSet::new(), None)
 }
 
-fn source_has_include_macro_except(source: &[u8], receivers: &HashSet<usize>) -> bool {
+/// `receivers` は `assert!` の受け手と証明した `include` の位置、`sites` は中身ごと確かめた
+/// `include!` の呼び出しの開始位置 ([`IncludeInventory::offsets`])。どちらも取り込みに数えない。
+fn source_has_include_macro_except(
+    source: &[u8],
+    receivers: &HashSet<usize>,
+    sites: Option<&HashMap<usize, PathBuf>>,
+) -> bool {
     if memchr::memmem::find(source, b"include").is_none() {
         return false;
     }
@@ -4457,6 +4497,7 @@ fn source_has_include_macro_except(source: &[u8], receivers: &HashSet<usize>) ->
         }
         if node.kind() == "macro_invocation"
             && last_macro_identifier(node, source).is_none_or(|name| name == "include")
+            && !sites.is_some_and(|sites| sites.contains_key(&node.start_byte()))
         {
             return true;
         }
@@ -4479,13 +4520,24 @@ fn source_has_external_child_module(source: &[u8]) -> bool {
     tree_has_external_child_module(tree.root_node(), source)
 }
 
+/// マクロの引数内の `mod` は展開後に外部モジュールの宣言になり得る。
+fn token_tree_declares_module(node: Node<'_>) -> bool {
+    matches!(node.kind(), "token_tree" | "token_repetition") && {
+        let mut cursor = node.walk();
+        node.children(&mut cursor)
+            .any(|token| token.kind() == "mod")
+    }
+}
+
 pub(super) fn tree_has_external_child_module(root: Node<'_>, source: &[u8]) -> bool {
     if root.has_error() {
         return true;
     }
     let mut pending = vec![(root, false)];
     while let Some((node, in_function)) = pending.pop() {
-        if node.kind() == "mod_item" && node.child_by_field_name("body").is_none() {
+        if token_tree_declares_module(node)
+            || node.kind() == "mod_item" && node.child_by_field_name("body").is_none()
+        {
             return true;
         }
         if matches!(node.kind(), "attribute_item" | "inner_attribute_item")
@@ -5340,7 +5392,10 @@ mod tests {
         ] {
             let root = snapshot_project(entries);
             assert!(scan_ordinary_sources(root.path()), "{entries}");
-            assert!(super::scan_no_source_inclusion(root.path()), "{entries}");
+            assert!(
+                super::scan_no_source_inclusion(root.path(), None),
+                "{entries}"
+            );
             assert_eq!(
                 super::checked_is_file(root.path(), std::path::Path::new("src/lib.rs")),
                 Some(true)
@@ -5355,12 +5410,15 @@ mod tests {
         ] {
             let root = snapshot_project(entries);
             assert!(!scan_ordinary_sources(root.path()), "{entries}");
-            assert!(!super::scan_no_source_inclusion(root.path()), "{entries}");
+            assert!(
+                !super::scan_no_source_inclusion(root.path(), None),
+                "{entries}"
+            );
         }
         let root =
             snapshot_project("{\"path\":\"target\",\"kind\":\"symlink\",\"target\":\"directory\"}");
         assert!(scan_ordinary_sources(root.path()));
-        assert!(!super::scan_no_source_inclusion(root.path()));
+        assert!(!super::scan_no_source_inclusion(root.path(), None));
         // 書き出さなかった第 2 の crate root と、gitlink の下のファイルの有無は決めない。書き出さなかった
         // symlink のディレクトリで開けない名前 (`src/other.rs`) も、その別名でありうるので決めない。
         let root = snapshot_project(

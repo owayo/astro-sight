@@ -237,6 +237,12 @@ filter = 'binary_id(astro-sight::integration) & (test(integration::impact_rust_s
 priority = 50
 threads-required = 2
 
+# Rust の非公開関数と include! の配置を複数の workspace で確かめる。
+[[profile.default.overrides]]
+filter = 'binary_id(astro-sight::integration) & test(integration::impact_rust_private_include::)'
+priority = 50
+threads-required = 2
+
 # TS / TSX の generic tagged template と互換性を通常・index で確認する回帰を先に実行する。
 [[profile.default.overrides]]
 filter = 'binary_id(astro-sight::integration) & test(=integration::typescript_grammar::typescript_generic_tagged_template_keeps_optional_parameter_compatibility)'
