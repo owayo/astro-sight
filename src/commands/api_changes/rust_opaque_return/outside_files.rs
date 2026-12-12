@@ -901,6 +901,21 @@ fn include_name(name: Node<'_>, source: &[u8]) -> Option<bool> {
     }
 }
 
+/// Cargo の OUT_DIR に生成される Rust ソースを取り込む項目マクロか。
+pub(super) fn includes_build_output(call: Node<'_>, source: &[u8]) -> bool {
+    if call
+        .child_by_field_name("macro")
+        .and_then(|name| include_name(name, source))
+        != Some(true)
+    {
+        return false;
+    }
+    let mut cursor = call.walk();
+    call.named_children(&mut cursor)
+        .find(|child| child.kind() == "token_tree")
+        .is_some_and(|argument| out_dir_path(&inner_tokens(argument), source).is_some())
+}
+
 /// トークンの並び `tokens` の `index` の名前が、経路の無い名前か、core・std (先頭の `::` も可) の直下の名前か。
 fn builtin_position(tokens: &[Node<'_>], index: usize, source: &[u8]) -> bool {
     let kind = |offset: usize| index.checked_sub(offset).map(|at| tokens[at].kind());

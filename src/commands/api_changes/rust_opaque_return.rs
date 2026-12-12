@@ -3023,10 +3023,28 @@ impl Snapshot {
                 bound_names.insert(receivers::method_key(path, owner, &name));
             }
             bound_names.extend(private_key);
+            // 同じファイルの同じスコープにある型別名は、include! 先でも名前解決に使われる。
+            let type_aliases = || format!("@include-type-aliases:{path}:{}", scope.to_hex());
+            if kind == "type_item" && !associated {
+                bound_names.insert(type_aliases());
+            }
             // 項目マクロの展開が作る束縛は木に現れない。同じ module の宣言と mod 宣言が
             // 参照する印を使い、呼び出しの引数や macro_rules! の定義の変化を呼び出し元に伝える。
             if item_macro {
                 bound_names.extend(import_marks.iter().cloned());
+                // include! 先では呼び出し側の use の別名を参照できる。その名前は引数の構文木に現れない。
+                if macro_call(node)
+                    .is_some_and(|call| outside_files::includes_build_output(call, source))
+                {
+                    // 生成した宣言の名前は構文木から取れず、別の module でもそれを使い得る。
+                    bound_names.insert(UNKNOWN_IMPORTS.to_owned());
+                    references.insert(type_aliases());
+                    references.extend(module_references(
+                        EXPORTS_SCOPE,
+                        ANY_EXPORTS_SCOPE,
+                        keys.as_deref(),
+                    ));
+                }
             }
             let start = node.start_position();
             let public = if opaque_function(node) {
@@ -5556,6 +5574,37 @@ impl Shelf {
         let changed = mapped.replace("-> bool { self.open }", "-> u8 { u8::from(self.open) }");
         let api = check(&mapped, "src/shelf.rs", &changed);
         assert!(modified(&api, "Shelf.shown"), "{api:?}");
+    }
+
+    #[test]
+    fn generated_items_depend_on_bindings_at_the_include_site() {
+        let script = r#"fn main() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("rows.rs"), "pub const ROWS: [u8; 0] = [];").unwrap();
+}"#;
+        let before = "pub(crate) type Scalar = core::primitive::u8;";
+        let after = "pub(crate) type Scalar = std::rc::Rc<()>;";
+        for (bindings, reported) in [
+            ("use crate::engine::Scalar as u8;", true),
+            ("mod other { use crate::engine::Scalar as u8; }", false),
+            ("type u8 = crate::engine::Scalar;", true),
+            ("mod other { type u8 = crate::engine::Scalar; }", false),
+        ] {
+            let library = format!(
+                "mod engine;\n{bindings}\ninclude!(concat!(env!(\"OUT_DIR\"), \"/rows.rs\"));\npub fn values() -> impl std::fmt::Debug {{ ROWS.into_iter() }}\npub mod consumer {{ pub fn forwarded() -> impl std::fmt::Debug {{ super::ROWS.into_iter() }} }}\n"
+            );
+            let api = changes(
+                &[
+                    ("src/lib.rs", &library),
+                    ("src/engine.rs", before),
+                    ("build.rs", script),
+                ],
+                &[("src/engine.rs", after)],
+            );
+            for name in ["values", "forwarded"] {
+                assert_eq!(modified(&api, name), reported, "{bindings}: {api:?}");
+            }
+        }
     }
 
     #[test]
