@@ -585,7 +585,7 @@ fn optional_type_members_keep_jsdoc_module_observers_blocking() {
             "/** @typedef {{typeof import(\"{reader}\")}} M */\n/** @type {{Record<keyof M[keyof M], true>}} */\nexport const keys = {{ name: true }};\n"
         )
     };
-    let unrelated = "// typeof import(\"./reader\") in a line comment\n/** @type {number} */\nexport const n = 1;\n";
+    let unrelated = "// tone, one and Entry are plain text\n// typeof import(\"./reader\") in a line comment\n/** @type {number} */\nexport const n = 1;\n";
     let cases = [
         // Issue の再現 (allowJs・checkJs)。
         (
@@ -687,7 +687,8 @@ fn optional_type_members_keep_jsdoc_module_observers_blocking() {
 /// `--staged` は index の写しの JSDoc を読み、作業ツリーの版で補わない (Issue #732)。
 #[test]
 fn optional_type_members_read_jsdoc_observers_from_the_index() {
-    let safe = "/** @type {Record<\"name\", true>} */\nexport const keys = { name: true };\n";
+    let safe =
+        "// tone\n/** @type {Record<\"name\", true>} */\nexport const keys = { name: true };\n";
     let observed = "/** @typedef {typeof import(\"../reader\")} M */\n/** @type {Record<keyof M[keyof M], true>} */\nexport const keys = { name: true };\n";
     for (indexed, working) in [(observed, safe), (safe, observed)] {
         let repo = TestRepo::new();
