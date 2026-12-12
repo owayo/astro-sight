@@ -50,9 +50,7 @@ use super::rust_dependencies::{
     Candidate, CrateFiles, Opened, Resolver, Target, candidates_cover, candidates_in_context,
 };
 use super::*;
-use crate::engine::rust_use_tree::{
-    RustPubUseEdge, UsePathOrigin, expand_rust_use_tree_edges_marking_self,
-};
+use crate::engine::rust_use_tree::{RustPubUseEdge, UsePathOrigin, expand_rust_use_bindings};
 use crate::engine::tree_walk::{Children, Walk, any_node, walk_preorder};
 use crate::models::review::{ApiModificationUnverified, ApiModificationUnverifiedReason};
 use crate::models::truncation::{TruncationInfo, TruncationReason};
@@ -321,7 +319,7 @@ struct Imports {
     methods: BTreeSet<String>,
     /// 置いた module の束縛の変化 ([`module_changes`])。module を取り込む glob に伝える。
     exports: BTreeSet<String>,
-    /// 束縛 (glob も)。束縛を展開できない use 宣言 (`_` の取り込み・解けない経路) は None。
+    /// 束縛 (glob も)。展開できないか、匿名の取り込みの経路を確かめ切れない use 宣言は None。
     bindings: Option<Vec<ImportBinding>>,
     /// 置いたスコープ (ファイルの中の inline module の経路)。
     scope: Vec<String>,
@@ -367,7 +365,7 @@ struct ImportBinding {
     /// 束縛名・経路の起点 ([`UsePathOrigin`])・経路・可視性と、`self` の取り込み (型の名前空間の名前だけを作る) か。
     /// 旧新で同じ識別の束縛は同じものを取り込む。
     identity: String,
-    /// 束縛名 (glob は無く、use 宣言の束縛名の印を使う)。
+    /// 書かれた束縛名 (匿名の取り込みは `_`、glob は None)。
     name: Option<String>,
     /// 経路の名前 (取り込む module の経路と項目の名前。glob は module の経路) と経路の起点。外の crate から始まる
     /// 経路は、先頭の名前だけを経路にする ([`classify_imports`])。
@@ -916,7 +914,7 @@ struct ImportBindings {
     /// 束縛の経路: 取り込む module と項目の名前 (書いた経路を crate root から並べたもの) から、その名前を通る
     /// 束縛名 (別名も。glob は束縛名の印) へ (Issue #683)。use 宣言の文面が変わらなければ、経路の名前の変化で
     /// 変わるのはその名前を通る束縛だけで、ほかの束縛と置いたスコープの名前の解決は変わらない。展開できない
-    /// use 宣言 (`_` の trait import、解決できない経路) は None。外の crate から始まる経路の束縛は、版の crate で
+    /// use 宣言 (解決できない経路など) は None。外の crate から始まる経路の束縛は、版の crate で
     /// 先頭の名前を解いてから先頭の名前だけにする ([`classify_imports`]。Issue #697)。
     routes: Option<BTreeMap<String, BTreeSet<String>>>,
     /// 束縛 ([`Imports::bindings`]。Issue #697)。展開できない use 宣言は None。
@@ -957,25 +955,8 @@ fn import_bound_names(
                 module
             }
         };
-        let argument = argument?;
-        expand_rust_use_tree_edges_marking_self(
-            argument,
-            source,
-            &[],
-            &module,
-            &module,
-            None,
-            &mut edges,
-            &mut self_edges,
-        )?;
-        // `_` の trait import は束縛名を作らず、メソッド解決を変え得る。
-        (!any_node(argument, Children::Named, |node| {
-            node.kind() == "use_as_clause"
-                && node
-                    .child_by_field_name("alias")
-                    .is_some_and(|alias| alias.utf8_text(source) == Ok("_"))
-        }))
-        .then_some(())
+        let argument = argument.filter(|node| !node.has_error())?;
+        expand_rust_use_bindings(argument, source, &module, &mut edges, &mut self_edges)
     })();
     let known = expanded.is_some() && !edges.is_empty();
     if !known {
@@ -1054,7 +1035,14 @@ fn import_bound_names(
             } => {
                 let mut route = target_module;
                 route.push(target_item);
-                (vec![normalize(&exported_name)], route)
+                let bound = if exported_name == "_" {
+                    module_changes(METHODS_SCOPE, ANY_METHODS_SCOPE, keys)
+                        .into_iter()
+                        .collect()
+                } else {
+                    vec![normalize(&exported_name)]
+                };
+                (bound, route)
             }
             RustPubUseEdge::Wildcard { target_module, .. } => {
                 let bound = match scope
@@ -3918,6 +3906,7 @@ fn import_changes(
         }
         for (declaration, imports, binding) in before.into_iter().chain(after) {
             let globs: Vec<&String> = match &binding.name {
+                Some(name) if name == "_" => Vec::new(),
                 // 束縛名は、束縛を名指せる module の範囲にだけ届ける。
                 Some(name) => {
                     if let Some(branch) = remember_within(
@@ -4529,6 +4518,8 @@ fn classify_imports(
         let version = version.filter(|version| {
             version.edition(package) == Some(crate::engine::rust_edition::RustEdition::E2018OrLater)
         });
+        let known_placements =
+            version.is_some_and(|version| snapshot.confinable(Some(version.placements())));
         // ファイルごとの、版の crate で開いたファイルとそこから解く resolver と、ファイルを置く設定 (たどれなければ
         // 条件の無い枝 1 つ)。use 宣言ごとに作り直さない。
         type FileResolver<'v> = (super::rust_dependencies::File, Resolver<'v>);
@@ -4573,6 +4564,33 @@ fn classify_imports(
                         })
                     })
                 });
+                // 匿名の取り込みには引ける束縛名が無い。extern prelude の crate を直接指すと確かめた
+                // 経路だけを絞る。root の `extern crate self as std` も同名の束縛に含める。
+                let external_unnamed = |binding: &ImportBinding| {
+                    let Some((file, resolver)) = opened else {
+                        return false;
+                    };
+                    let Some(first) = binding.route.first() else {
+                        return false;
+                    };
+                    known_placements
+                        && !imports.opaque
+                        && !imports.unseen
+                        && binding.origin != UsePathOrigin::Anchored
+                        && externs.is_some_and(|names| names.contains(first))
+                        && (binding.origin == UsePathOrigin::Global
+                            || prelude_only(resolver, file, &imports.scope, first))
+                        && root.as_ref().is_some_and(|(resolver, file)| {
+                            prelude_only(resolver, file, &[], first)
+                        })
+                };
+                if imports.bindings.iter().flatten().any(|binding| {
+                    binding.name.as_deref() == Some("_") && !external_unnamed(binding)
+                }) {
+                    declaration.bound_names.insert(UNKNOWN_IMPORTS.to_owned());
+                    declaration.routes = None;
+                    imports.bindings = None;
+                }
                 if let (Some((file, resolver)), Some(bindings)) = (opened, &imports.bindings) {
                     let placements: &[Vec<String>] =
                         placements.entry(path.clone()).or_insert_with(|| {
@@ -4591,7 +4609,12 @@ fn classify_imports(
                         .iter()
                         .filter_map(|binding| binding.name.as_ref())
                         .filter(|name| {
-                            trait_like(resolver.resolve_type_binding(file, &imports.scope, name))
+                            *name == "_"
+                                || trait_like(resolver.resolve_type_binding(
+                                    file,
+                                    &imports.scope,
+                                    name,
+                                ))
                                 || trait_like(resolver.resolve_type_glob_name(
                                     file,
                                     &imports.scope,
@@ -4956,11 +4979,11 @@ pub(super) fn record(
             .as_ref()
             .map(super::rust_dependencies::crates::possible_extern_prelude);
         resolve_qualified(old, new, library, externs.as_ref(), dependencies.as_ref());
+        mark_unseen(old, new);
         // use 宣言の束縛は、比べるファイルを全てそろえてから旧新の版の crate で解く (Issue #697)。
         classify_imports(old, new, library, package, externs.as_ref());
         clap_help::compare(old, new, library, inputs, package);
         confine(old, new, library);
-        mark_unseen(old, new);
     }
     for (old, new) in snapshots.values() {
         let dependents = dependents(old, new);
@@ -5247,7 +5270,7 @@ pub fn forwarded() -> impl Iterator<Item = u8> { make() }
         // 文面の変わった use 宣言は束縛ごとに比べ、同じものを取り込む束縛は変化にしない (Issue #697)
         let lists = ROUTED_LISTS.replace("use crate::b::Token;", "use crate::b::{Token};");
         assert!(routed_reported(&[], &[("src/lists.rs", &lists)]).is_empty());
-        // `_` の trait import を含む use 宣言は、束縛の経路を狭めない (メソッドの解決を変え得る)
+        // crate の中を指す `_` の trait import を含む use 宣言は、束縛の経路を狭めない (メソッドの解決を変え得る)
         let marked = format!("{ROUTED_A}pub trait Marker {{}}\n");
         let lists = ROUTED_LISTS.replace(
             "use crate::a::{items as make, Other};",
@@ -7979,8 +8002,7 @@ pub fn wide() -> impl Copy {
     /// Issue #697: trait を取り込み得る束縛 (crate の外の項目・解けない経路) の変化は、置いた module のメソッドの
     /// 解決の印で、メソッドを呼ぶ宣言 (`doubled`) に届く。trait でないと確かめた束縛 (定数・構造体・関数・module・
     /// 型別名) の変化は届かない。書いた trait の関連項目 (`<u8 as Ext>::twice`) はスコープの trait で解決しないので、
-    /// 印を参照しない。`_` の取り込みと glob は、今までどおり module の全ての宣言に伝える (`_` は束縛を展開できない。
-    /// glob は module の範囲の印)。
+    /// 印を参照しない。外の crate を指すと決められない `_` の取り込みと glob は従来どおり広く伝える。
     #[test]
     fn opaque_returns_follow_import_changes_that_may_bring_traits() {
         for to in [
@@ -7994,6 +8016,7 @@ pub fn wide() -> impl Copy {
         }
         for to in [
             "use crate::b::LIMIT;\nuse std::fmt::Write;",
+            "use crate::b::LIMIT;\nuse std::fmt::Write as _;",
             "use crate::b::LIMIT;\nuse serde::Serialize;",
             "use crate::b::LIMIT;\nuse crate::missing::Thing;",
         ] {
@@ -8527,6 +8550,21 @@ pub fn wide() -> impl Copy {
             &["written", "unrelated"],
         );
         assert_eq!(reported, ["written"]);
+        // 匿名で再公開した trait も glob で取り込む。Display のほかに Debug が入ると fmt の解決が変わる。
+        let formatter_api = "use crate::prelude::*;\n\npub fn rendered(value: u8, f: &mut std::fmt::Formatter<'_>) -> impl Sized {\n    value.fmt(f)\n}\n\npub fn unrelated() -> impl Copy { 0u8 }\n";
+        let reported = import_reported(
+            &files,
+            &[
+                ("src/api.rs", formatter_api),
+                ("src/prelude.rs", "pub use std::fmt::Display as _;\n"),
+            ],
+            &[(
+                "src/prelude.rs",
+                "pub use std::fmt::{Display as _, Debug as _};\n",
+            )],
+            &["rendered", "unrelated"],
+        );
+        assert_eq!(reported, ["rendered"]);
         // glob で取り込まない module (`other`) の trait の取り込みの変化は、glob で取り込む module (`api`) のメソッドの
         // 解決に届かない (glob の use 宣言は、その glob で取り込む module の印だけを参照する。束縛を展開できない use
         // 宣言も)
@@ -8962,7 +9000,7 @@ pub fn wide() -> impl Copy {
     /// 後ろの名前の変化 (`tools` の再公開の変更) で変わり得る。
     #[test]
     fn opaque_returns_route_external_imports_through_their_crate_names() {
-        let root = "pub mod m;\npub mod tools;\n\npub fn fmt() -> u8 {\n    1\n}\n";
+        let root = "pub mod m;\npub mod tools;\nstruct Write { n: u8 }\n\npub fn fmt() -> u8 {\n    1\n}\n";
         let tools = "pub use std::fmt::Write;\n";
         let m = |imports: &str| {
             format!(
@@ -8970,33 +9008,59 @@ pub fn wide() -> impl Copy {
             )
         };
         let changed = root.replace("-> u8", "-> u16");
-        for imports in ["use std::fmt::Write;", "use ::std::fmt::Write;"] {
+        for imports in [
+            "use std::fmt::Write;",
+            "use ::std::fmt::Write;",
+            "use std::fmt::Write as _;",
+            "use ::std::fmt::{Debug, Write as _};",
+        ] {
             let m = m(imports);
             let files = [
                 ("src/lib.rs", root),
                 ("src/tools.rs", tools),
                 ("src/m.rs", m.as_str()),
             ];
-            let reported = import_reported(&files, &[], &[("src/lib.rs", &changed)], &["written"]);
-            assert!(reported.is_empty(), "{imports}");
+            for changed in [&changed, &root.replace("n: u8", "n: u8, m: u8")] {
+                let reported =
+                    import_reported(&files, &[], &[("src/lib.rs", changed)], &["written"]);
+                assert!(reported.is_empty(), "{imports}: {changed}");
+            }
         }
+        // 別のスコープでも同じソースを取り込める場合、そこにある std の束縛は確定しない。
+        let unknown = format!("{root}mod generated {{ include!(env!(\"RUST_SOURCE_PATH\")); }}\n");
+        let anonymous = m("use std::fmt::Write as _;");
+        let files = [
+            ("src/lib.rs", unknown.as_str()),
+            ("src/tools.rs", tools),
+            ("src/m.rs", anonymous.as_str()),
+        ];
+        let edited = unknown.replace("-> u8", "-> u16");
+        assert_eq!(
+            import_reported(&files, &[], &[("src/lib.rs", &edited)], &["written"]),
+            ["written"],
+        );
         // 対照: 先頭の名前が crate の中の module に解ける経路 (extern prelude に入り得る名前 (build の依存) と同じでも、
         // 置いたスコープの束縛で決める)
         let manifest = format!("{CARGO}[build-dependencies]\ntools = \"1\"\n");
-        let m = m("use crate::tools;\nuse tools::Write;");
-        let files = [
-            ("Cargo.toml", manifest.as_str()),
-            ("src/lib.rs", root),
-            ("src/tools.rs", tools),
-            ("src/m.rs", m.as_str()),
-        ];
-        let reported = import_reported(
-            &files,
-            &[],
-            &[("src/tools.rs", "pub use std::io::Write;\n")],
-            &["written"],
-        );
-        assert_eq!(reported, ["written"]);
+        for imports in [
+            "use crate::tools;\nuse tools::Write;",
+            "use crate::tools as std;\nuse std::Write as _;",
+        ] {
+            let m = m(imports);
+            let files = [
+                ("Cargo.toml", manifest.as_str()),
+                ("src/lib.rs", root),
+                ("src/tools.rs", tools),
+                ("src/m.rs", m.as_str()),
+            ];
+            let reported = import_reported(
+                &files,
+                &[],
+                &[("src/tools.rs", "pub use std::io::Write;\n")],
+                &["written"],
+            );
+            assert_eq!(reported, ["written"], "{imports}");
+        }
     }
 
     /// Issue #697: 経路を先頭の名前だけにするのは、edition が 2018 以降の版で、先頭の名前が外の crate だけに解け、

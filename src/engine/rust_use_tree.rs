@@ -82,6 +82,7 @@ pub(crate) fn expand_rust_use_tree_edges_ast(
         alias_override,
         out,
         None,
+        false,
     )
 }
 
@@ -108,6 +109,28 @@ pub(crate) fn expand_rust_use_tree_edges_marking_self(
         alias_override,
         out,
         Some(self_edges),
+        false,
+    )
+}
+
+/// メソッド解決の依存を調べるため、名前を公開しない `as _` の経路も Named の `_` として返す。
+pub(crate) fn expand_rust_use_bindings(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    module: &[String],
+    out: &mut Vec<RustPubUseEdge>,
+    self_edges: &mut Vec<usize>,
+) -> Option<()> {
+    expand_edges(
+        node,
+        source,
+        &[],
+        module,
+        module,
+        None,
+        out,
+        Some(self_edges),
+        true,
     )
 }
 
@@ -121,6 +144,7 @@ fn expand_edges(
     alias_override: Option<&str>,
     out: &mut Vec<RustPubUseEdge>,
     mut self_edges: Option<&mut Vec<usize>>,
+    include_unnamed: bool,
 ) -> Option<()> {
     let mut pending = vec![UseTreeFrame {
         node,
@@ -183,7 +207,7 @@ fn expand_edges(
                 );
             }
             "use_as_clause" => {
-                // [path, alias] 順。alias=`_` は外部非公開なので edge を作らない。
+                // [path, alias] 順。公開名を集める呼び出し側では匿名の取り込みを除く。
                 let mut named: Vec<tree_sitter::Node<'_>> = Vec::new();
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
@@ -197,7 +221,7 @@ fn expand_edges(
                     continue;
                 }
                 let alias_text = named[1].utf8_text(source).ok()?.trim();
-                if alias_text == "_" {
+                if alias_text == "_" && !include_unnamed {
                     continue;
                 }
                 // use_as_clause の内側 path には alias がさらに適用されるケースは無いので alias_override
