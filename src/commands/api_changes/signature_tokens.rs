@@ -20,15 +20,27 @@ pub(super) fn signature_tokens_in_range(
     start: usize,
     end: usize,
 ) -> Option<SigTokens> {
-    collect_signature_tokens(node, source, start, end, |_| false)
+    collect_signature_tokens(node, source, start, end, TokenMode::Default)
+}
+
+pub(super) fn ts_type_signature_tokens(
+    node: Node<'_>,
+    source: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<SigTokens> {
+    collect_signature_tokens(node, source, start, end, TokenMode::TypeScriptType)
 }
 
 /// 分割代入の署名では、既定値に含まれる関数・クラスの本体の改行（自動セミコロン挿入）も残す。
 pub(super) fn destructured_pattern_text(node: Node<'_>, source: &[u8]) -> String {
-    let tokens =
-        collect_signature_tokens(node, source, node.start_byte(), node.end_byte(), |kind| {
-            matches!(kind, "statement_block" | "class_body")
-        });
+    let tokens = collect_signature_tokens(
+        node,
+        source,
+        node.start_byte(),
+        node.end_byte(),
+        TokenMode::DestructuredPattern,
+    );
     let Some(SigTokens(tokens)) = tokens else {
         return node.utf8_text(source).unwrap_or_default().to_owned();
     };
@@ -40,12 +52,19 @@ pub(super) fn destructured_pattern_text(node: Node<'_>, source: &[u8]) -> String
         .join(" ")
 }
 
+#[derive(PartialEq)]
+enum TokenMode {
+    Default,
+    DestructuredPattern,
+    TypeScriptType,
+}
+
 fn collect_signature_tokens(
     node: Node<'_>,
     source: &[u8],
     start: usize,
     end: usize,
-    keep_subtree: impl Fn(&str) -> bool,
+    mode: TokenMode,
 ) -> Option<SigTokens> {
     if node.has_error() || start < node.start_byte() || end > node.end_byte() {
         return None;
@@ -53,8 +72,8 @@ fn collect_signature_tokens(
     source.get(start..end)?;
     let mut tokens = Vec::new();
     let mut covered = start;
-    let mut stack = vec![node];
-    while let Some(current) = stack.pop() {
+    let mut stack = vec![(node, false)];
+    while let Some((current, omit)) = stack.pop() {
         if current.end_byte() <= start || current.start_byte() >= end {
             continue;
         }
@@ -65,7 +84,8 @@ fn collect_signature_tokens(
             || js_literal_text(current.kind())
             || matches!(current.kind(), "template_string" | "comment")
             || current.kind().starts_with("jsx_")
-            || keep_subtree(current.kind())
+            || (mode == TokenMode::DestructuredPattern
+                && matches!(current.kind(), "statement_block" | "class_body"))
         {
             if current.start_byte() < start || current.end_byte() > end {
                 return None;
@@ -75,19 +95,26 @@ fn collect_signature_tokens(
                 return None;
             }
             covered = current.end_byte();
+            if omit && current.utf8_text(source).ok()? == current.kind() {
+                continue;
+            }
             tokens.push((
                 current.kind().to_string(),
                 current.utf8_text(source).ok()?.to_string(),
             ));
         } else {
             let mut cursor = current.walk();
-            stack.extend(
-                current
-                    .children(&mut cursor)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev(),
-            );
+            let children = current.children(&mut cursor).collect::<Vec<_>>();
+            for (index, child) in children.into_iter().enumerate().rev() {
+                // 先頭の記号だけが省略可能。要素間の区切りは残す。
+                let optional = mode == TokenMode::TypeScriptType
+                    && index == 0
+                    && matches!(
+                        (current.kind(), child.kind()),
+                        ("union_type", "|") | ("intersection_type", "&")
+                    );
+                stack.push((child, optional));
+            }
         }
     }
     let gap = std::str::from_utf8(source.get(covered..end)?).ok()?;

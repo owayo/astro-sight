@@ -1026,6 +1026,86 @@ fn review_hook_direct_const_callables_accept_compatible_parameter_extensions() {
 }
 
 #[test]
+fn review_hook_ts_alias_leading_operators_only_change_formatting() {
+    let before = "\
+export type Result<T> =
+  | { ok: true; data: T }
+  | { ok: false; reason: string };
+export type Options = | Map<string, number> | null;
+export type Colors = | 'red' | 'blue';
+export type List<T> = Array<| T | null>;
+export type Rows<T> = (| T | null)[];
+export type Both<T> = & T & { id: number };
+export type RecordOf<T> = { values: | T | null };
+export type Single = | { id: number; };
+";
+    let without_leading = "\
+export type Result<T> =
+  { ok: true; data: T }
+  | { ok: false; reason: string };
+export type Options = Map<string, number> | null;
+export type Colors = 'red' | 'blue';
+export type List<T> = Array<T | null>;
+export type Rows<T> = (T | null)[];
+export type Both<T> = T & { id: number };
+export type RecordOf<T> = { values: T | null };
+export type Single = { id: number; };
+";
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write("types.ts", before);
+    repo.write(
+        "use.ts",
+        "import type { Result, Options, Colors, List, Rows, Both, RecordOf, Single } from './types';\n\
+         export type Used = [Result<number>, Options, Colors, List<string>, Rows<string>, Both<{}>, RecordOf<number>, Single];\n",
+    );
+    repo.commit_all("base");
+    for source in [
+        before.replace("  |", "    |"),
+        without_leading.to_owned(),
+        without_leading.replace("\n  ", " "),
+    ] {
+        repo.write("types.ts", source);
+        let output = cargo_bin()
+            .args(["review", "--git", "--hook", "--dir"])
+            .arg(repo.root())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+    }
+}
+
+#[test]
+fn review_hook_ts_alias_leading_operators_preserve_type_changes() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write("types.ts", "export type Choice<T = string> = | T | null;\n");
+    repo.write(
+        "use.ts",
+        "import type { Choice } from './types';\nexport type Used = Choice;\n",
+    );
+    repo.commit_all("base");
+    for alias in [
+        "Choice<T = string> = T | null | number",
+        "Choice<T = string> = T",
+        "Choice<T = number> = T | null",
+        "Choice<T = string> = T & null",
+    ] {
+        repo.write("types.ts", format!("export type {alias};\n"));
+        let output = cargo_bin()
+            .args(["review", "--git", "--hook", "--dir"])
+            .arg(repo.root())
+            .output()
+            .unwrap();
+        let hook: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{alias}: {hook}");
+        assert_eq!(hook["api"]["mod"][0]["n"], "Choice", "{alias}: {hook}");
+    }
+}
+
+#[test]
 fn review_hook_optional_union_object_props_keep_reason_exit_and_caller_classification() {
     for (old_param, new_param, compatible) in [
         (

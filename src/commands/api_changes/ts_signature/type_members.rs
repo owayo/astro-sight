@@ -1,5 +1,6 @@
 //! TypeScript の型宣言メンバーを、宣言の改行位置に依らず比較する。
 
+use super::super::signature_tokens::ts_type_signature_tokens;
 use super::*;
 use crate::engine::tree_walk::{Children, any_node};
 use crate::models::symbol::Symbol;
@@ -352,9 +353,19 @@ fn root_has_object_type(root: Node<'_>, name: &str, source: &[u8]) -> bool {
 
 fn type_member_body(decl: Node<'_>) -> Option<Node<'_>> {
     match decl.kind() {
-        "type_alias_declaration" => decl
-            .child_by_field_name("value")
-            .filter(|body| body.kind() == "object_type"),
+        "type_alias_declaration" => {
+            let mut body = decl.child_by_field_name("value")?;
+            // 単独のオブジェクト型も、先頭の | や & を外した側と同じくメンバー単位で比較する。
+            if matches!(body.kind(), "union_type" | "intersection_type") {
+                let mut cursor = body.walk();
+                let mut types = body.named_children(&mut cursor).filter(|n| !n.is_extra());
+                body = types.next()?;
+                if types.next().is_some() {
+                    return None;
+                }
+            }
+            (body.kind() == "object_type").then_some(body)
+        }
         "interface_declaration" => decl.child_by_field_name("body"),
         _ => None,
     }
@@ -371,12 +382,12 @@ fn normalized_suffix(outer: Node<'_>, inner: Node<'_>, source: &[u8]) -> Option<
 }
 
 fn normalized_range(node: Node<'_>, source: &[u8], start: usize, end: usize) -> Option<String> {
-    let tokens = signature_tokens_in_range(node, source, start, end)?;
+    let tokens = ts_type_signature_tokens(node, source, start, end)?;
     Some(render_tokens(tokens))
 }
 
 fn normalized_node(node: Node<'_>, source: &[u8]) -> Option<String> {
-    Some(render_tokens(node_signature_tokens(node, source)?))
+    normalized_range(node, source, node.start_byte(), node.end_byte())
 }
 
 fn render_tokens(tokens: SigTokens) -> String {
@@ -394,7 +405,8 @@ fn normalized_members<'a>(body: Node<'a>, source: &[u8]) -> Option<Vec<(String, 
     body.named_children(&mut cursor)
         .filter(|member| member.kind() != "comment")
         .map(|member| {
-            let mut tokens = node_signature_tokens(member, source)?;
+            let mut tokens =
+                ts_type_signature_tokens(member, source, member.start_byte(), member.end_byte())?;
             tokens.0.retain(|(kind, _)| kind != "comment");
             while tokens
                 .0
