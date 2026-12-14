@@ -6,6 +6,77 @@ use super::support::*;
 use std::process::{Command, Stdio};
 
 #[test]
+fn review_cochange_resolves_tsconfig_imports_in_the_reviewed_tree() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.create_dir_all("lib");
+    repo.create_dir_all("app");
+    repo.write(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./*"]}}}"#,
+    );
+    let imports = [
+        ("app/alias.ts", "@/lib/price"),
+        ("app/relative.ts", "../lib/price"),
+        ("app/bare.ts", "lib/price"),
+        ("app/other.ts", "unknown/price"),
+    ];
+    for value in 1..=6 {
+        repo.write(
+            "lib/price.ts",
+            format!("export function total(n: number) {{ return n * {value}; }}\n"),
+        );
+        for (path, spec) in imports {
+            repo.write(
+                path,
+                format!("import {{ total }} from '{spec}';\nexport const sum = total({value});\n"),
+            );
+        }
+        repo.commit_all("update prices");
+    }
+    repo.write(
+        "lib/price.ts",
+        "export function total(n: number, fee: number) { return n * 6 + fee; }\n",
+    );
+    repo.stage_all();
+    repo.write("tsconfig.json", "{}");
+    for staged in [true, false] {
+        let mut cmd = cargo_bin();
+        cmd.args(["review", "--git", "--hook", "--dir"])
+            .arg(repo.root());
+        if staged {
+            cmd.arg("--staged");
+        }
+        let output = cmd.output().unwrap();
+        let hook: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{hook}");
+        for (path, spec) in imports {
+            let entry = hook["cochange"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["w"] == "lib/price.ts" && entry["f"] == path)
+                .unwrap_or_else(|| panic!("missing {path}: {hook}"));
+            let info = &entry["i"];
+            if spec.starts_with('.') || (staged && spec != "unknown/price") {
+                assert_eq!(info["actionability"], "verification_target", "{entry}");
+                assert_eq!(
+                    info["current_dependency"]["kind"], "static_import_candidate",
+                    "{entry}"
+                );
+                assert_eq!(
+                    info["current_dependency"]["direction"], "related_to_changed",
+                    "{entry}"
+                );
+            } else {
+                assert_eq!(info["actionability"], "history_only", "{entry}");
+                assert!(info["current_dependency"].is_null(), "{entry}");
+            }
+        }
+    }
+}
+
+#[test]
 fn sha256_cochange_matches_sha1_history_blame_and_review() {
     let mut reports = Vec::new();
     for object_format in ["sha1", "sha256"] {

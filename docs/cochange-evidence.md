@@ -17,8 +17,14 @@ within each group. The raw frequency remains unchanged.
 `actionability: verification_target` accompanies `current_dependency`, whose
 `kind` distinguishes `static_import_candidate` from `path_mention`. Its
 `direction` is `changed_to_related`, `related_to_changed`, or `bidirectional`.
-An import candidate uses a unique relative JS/TS source path or a supported
-Python module path. It requires verification with the project's actual resolver.
+An import candidate uses a unique local JS/TS source path or a supported
+Python module path. For non-relative JS/TS imports, review looks for the nearest
+`tsconfig.json` or `jsconfig.json` within the analysis directory. It follows
+`extends`, applies the most specific `paths` mapping, and tries `baseUrl` when
+no mapping matches. For example, with `"paths": {"@/*": ["./*"]}` at the root,
+`@/lib/price` identifies `lib/price.ts` if it is the only matching file.
+An ambiguous target provides no import evidence. Verify candidates with the
+project's actual resolver.
 Path mentions can occur in comments and documents. Neither fact establishes a
 required edit or a semantic dependency. Without these observations, the result
 remains `history_only`; that does not prove that the files are independent.
@@ -31,11 +37,15 @@ Review applies explicit `--exclude-dir` and `--exclude-glob` settings to both
 sources and candidates, and skips gitlinks. For a deleted source, a readable
 candidate in the same supported language family is omitted from historical
 suggestions only after successful parsing and import resolution find no observed
-reference. Unresolved aliases, relative Python imports, other languages, dynamic
-loaders, parse errors, and unavailable probes remain unassessed. Import and text
-probes read the captured tree for staged input, including documents that are not
-materialized as AST sources. Probe limits are 256 files, 1 MiB per file, and
-32 MiB total; `cochange_diagnostics.review_filters` reports exclusions and limits.
+reference. Configured aliases can establish a candidate but cannot rule out a
+reference to a deleted file. Unresolved aliases, relative Python imports, other
+languages, dynamic loaders, parse errors, and unavailable probes remain unassessed.
+Import and text probes read the captured tree for staged input, including
+documents that are not materialized as AST sources. Probe limits are 256 files,
+1 MiB per file, and 32 MiB total. Project configuration has a separate budget
+of 1 MiB per file and 8 MiB total. If review cannot finish probing an alias,
+for example because an inherited config is unreadable, it sets
+`cochange_diagnostics.review_filters.dependency_probes_truncated`.
 
 ## Changes in preceding commits
 

@@ -7,6 +7,7 @@ use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
 use super::recent_cochange::git;
+use crate::commands::api_changes::TsImportConfigs;
 use crate::language::LangId;
 use crate::models::cochange::{
     CochangeDependencyDirection as Direction, CochangeDependencyEvidence as Evidence,
@@ -35,6 +36,7 @@ pub(super) struct Scope<'a> {
     blobs: Option<crate::commands::git_input::GitBlobBatch>,
     old_paths: HashSet<String>,
     deleted: HashSet<String>,
+    ts_configs: Option<TsImportConfigs>,
     cache: HashMap<String, Option<FileFacts>>,
     bytes: usize,
     pub filters: Filters,
@@ -321,6 +323,7 @@ impl<'a> Scope<'a> {
             blobs,
             old_paths,
             deleted,
+            ts_configs: TsImportConfigs::new(dir),
             cache: HashMap::new(),
             bytes: 0,
             filters: Filters {
@@ -443,6 +446,10 @@ impl<'a> Scope<'a> {
                     LangId::Javascript | LangId::Typescript | LangId::Tsx | LangId::Python
                 ) && !dynamic_loader(tree.root_node(), &source);
                 for edge in imports {
+                    // 別名は確認候補の根拠にだけ使い、削除したファイルへの参照が無いとは断定しない。
+                    if is_js(lang) && !edge.source.starts_with('.') {
+                        complete = false;
+                    }
                     if let Some(target) = self.resolve_import(path, lang, &edge.source) {
                         targets.push(target);
                     } else {
@@ -462,7 +469,7 @@ impl<'a> Scope<'a> {
         self.cache.insert(path.to_owned(), facts);
     }
 
-    fn resolve_import(&self, from: &str, lang: LangId, specifier: &str) -> Option<String> {
+    fn resolve_import(&mut self, from: &str, lang: LangId, specifier: &str) -> Option<String> {
         if specifier.contains(['\\', '\0', '\n', '\r']) {
             return None;
         }
@@ -483,6 +490,15 @@ impl<'a> Scope<'a> {
                         paths.push(format!("{path}/index.{ext}"));
                     }
                 }
+                paths
+            }
+            LangId::Javascript | LangId::Typescript | LangId::Tsx => {
+                python_fallback = false;
+                let Some(paths) = self.ts_configs.as_mut()?.candidates(from, lang, specifier)
+                else {
+                    self.filters.dependency_probes_truncated = true;
+                    return None;
+                };
                 paths
             }
             LangId::Python => {
@@ -651,6 +667,77 @@ mod tests {
             scope.evidence("src/a.ts", "src/b.ts").unwrap().direction,
             Direction::Bidirectional
         );
+    }
+
+    #[test]
+    fn cochange_inherits_aliases_and_requires_one_local_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let name = root.to_str().unwrap();
+        write(root, "lib/price.ts", "export const rate = 1;\n");
+        write(root, "app/use.tsx", "import { rate } from '@/price';\n");
+        write(root, "app/tsconfig.json", r#"{"extends":"../shared/base"}"#);
+        write(
+            root,
+            "shared/base.json",
+            r#"{
+            // 置換先はこの設定を基準にする。
+            "compilerOptions": { "paths": { "@/*": ["../lib/*"] } },
+        }"#,
+        );
+        write(
+            root,
+            "js/jsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":".."}}"#,
+        );
+        write(root, "js/use.js", "import { rate } from 'lib/price';\n");
+        write(root, "other/use.ts", "import { rate } from '@/price';\n");
+        let mut scope = Scope::new(name, None, &[], &[], &[]).unwrap();
+        for source in ["app/use.tsx", "js/use.js"] {
+            assert_eq!(
+                scope.evidence(source, "lib/price.ts"),
+                Some(Evidence {
+                    kind: Kind::StaticImportCandidate,
+                    direction: Direction::ChangedToRelated,
+                }),
+                "{source}"
+            );
+        }
+        assert_eq!(scope.evidence("other/use.ts", "lib/price.ts"), None);
+
+        write(root, "lib/price.js", "export const rate = 2;\n");
+        let mut scope = Scope::new(name, None, &[], &[], &[]).unwrap();
+        assert_eq!(scope.evidence("app/use.tsx", "lib/price.ts"), None);
+        assert_eq!(scope.evidence("app/use.tsx", "lib/price.js"), None);
+    }
+
+    #[test]
+    fn cochange_aliases_do_not_rule_out_deleted_sources_or_bypass_broken_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let name = root.to_str().unwrap();
+        write(
+            root,
+            "tsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":"."}}"#,
+        );
+        write(root, "live.ts", "export const x = 1;\n");
+        write(root, "app/use.ts", "import { x } from 'live';\n");
+        let diff = [DiffFile {
+            old_path: "gone.ts".into(),
+            new_path: "/dev/null".into(),
+            hunks: vec![],
+            deleted_old_source: None,
+        }];
+        let mut scope = Scope::new(name, None, &diff, &[], &[]).unwrap();
+        assert!(scope.evidence("live.ts", "app/use.ts").is_some());
+        assert!(!scope.deleted_without_reference("gone.ts", "app/use.ts", None));
+        assert!(!scope.filters.dependency_probes_truncated);
+
+        write(root, "app/tsconfig.json", r#"{"extends":"./missing"}"#);
+        let mut scope = Scope::new(name, None, &diff, &[], &[]).unwrap();
+        assert_eq!(scope.evidence("live.ts", "app/use.ts"), None);
+        assert!(scope.filters.dependency_probes_truncated);
     }
 
     #[test]

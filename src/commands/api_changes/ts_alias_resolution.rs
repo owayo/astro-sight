@@ -43,8 +43,10 @@ use crate::engine::bounded_read::read_utf8_file_limited;
 use crate::git_support::{is_link, normalize_workspace_separators};
 
 mod config_fs;
+mod import_configs;
 mod strip_internal;
 pub(crate) use config_fs::{BaseTree, ConfigFs};
+pub(in crate::commands) use import_configs::TsImportConfigs;
 pub(crate) use strip_internal::{StripInternalConfigs, StripState, imports_differ};
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -233,59 +235,33 @@ impl TsAliasResolver {
 
     /// 設定 1 つで `spec` を解く。native の解決へ進み得るなら、それも残す。決められなければ None。
     fn project_reach(&self, effective: &Effective, spec: &str) -> Option<Reach> {
-        let interpretations = match effective
-            .paths
-            .as_ref()
-            .map(|paths| paths.substitutions(spec))
-        {
-            Some(Some(Some(substitutions))) => vec![substitutions],
-            Some(None) => return None,
-            // paths に当たらなければ baseUrl の下を探す (paths に当たったら baseUrl は見ない)。
-            Some(Some(None)) | None => match &effective.base_url {
-                Some(base) => vec![vec![Substitution {
-                    path: base.join(spec),
-                    directory_only: spec.ends_with('/'),
-                    extension: None,
-                }]],
-                None => {
-                    return Some(Reach {
-                        native: true,
-                        classic_native: effective.mode == Mode::MaybeClassic,
-                        ..Reach::default()
-                    });
-                }
-            },
-        };
-        let mut reach = Reach::default();
-        for substitutions in interpretations {
-            let mut total = Probe::default();
-            for substitution in &substitutions {
-                total.absorb(self.probe(substitution)?);
-            }
-            let (local, native) = match effective.mode {
-                // ESM では拡張子の無い置換先を補わず、CJS では補う。参照ファイルの形式で解決先が
-                // 変わる。
-                Mode::Node16 if total.any_hit => return None,
-                // classic は置換先をファイルとしてしか解かない (index・package.json を経ない)。
-                Mode::MaybeClassic if total.file_ts_hit => (true, false),
-                Mode::MaybeClassic if total.any_hit => return None,
-                Mode::Standard if total.ts_hit => (true, false),
-                // JS のファイルにしか当たらなければ、node10 の TS の探索は先に native の解決を見る。
-                Mode::Standard if total.any_hit => (true, true),
-                Mode::Node16 | Mode::MaybeClassic | Mode::Standard => (false, true),
-            };
-            // native の解決へ進む前に試した候補に削除したファイルがあれば、削除前はそこへ
-            // 解かれていた。
-            if !local && self.removes_any(&total.candidates) {
-                return None;
-            }
-            if local {
-                reach.locals.extend(total.candidates);
-            }
-            reach.native |= native;
-            reach.classic_native |= native && effective.mode == Mode::MaybeClassic;
+        let mut total = Probe::default();
+        for substitution in effective.substitutions(spec)? {
+            total.absorb(self.probe(&substitution)?);
         }
-        Some(reach)
+        let (local, native) = match effective.mode {
+            // ESM では拡張子の無い置換先を補わず、CJS では補う。
+            Mode::Node16 if total.any_hit => return None,
+            // classic はファイルとしてしか解かない (index・package.json を経ない)。
+            Mode::MaybeClassic if total.file_ts_hit => (true, false),
+            Mode::MaybeClassic if total.any_hit => return None,
+            Mode::Standard if total.ts_hit => (true, false),
+            // JS だけに当たるとき、node10 の TS の探索は先に native の解決を見る。
+            Mode::Standard if total.any_hit => (true, true),
+            Mode::Node16 | Mode::MaybeClassic | Mode::Standard => (false, true),
+        };
+        if !local && self.removes_any(&total.candidates) {
+            return None;
+        }
+        Some(Reach {
+            locals: if local {
+                total.candidates
+            } else {
+                HashSet::new()
+            },
+            native,
+            classic_native: native && effective.mode == Mode::MaybeClassic,
+        })
     }
 
     /// 置換先 1 つをモジュールとして解く候補と、当たったか。
@@ -611,6 +587,27 @@ struct Effective {
     mode: Mode,
     /// `typeRoots` (書いたときだけ。既定の node_modules/@types は registry の型)。
     type_roots: Vec<PathBuf>,
+}
+
+impl Effective {
+    /// paths に一致しないときだけ baseUrl の下を探す。どちらも無ければ置換先は空。
+    fn substitutions(&self, spec: &str) -> Option<Vec<Substitution>> {
+        if let Some(paths) = &self.paths
+            && let Some(targets) = paths.substitutions(spec)?
+        {
+            return Some(targets);
+        }
+        Some(
+            self.base_url
+                .iter()
+                .map(|base| Substitution {
+                    path: base.join(spec),
+                    directory_only: spec.ends_with('/'),
+                    extension: None,
+                })
+                .collect(),
+        )
+    }
 }
 
 /// 置換先 1 つ。
