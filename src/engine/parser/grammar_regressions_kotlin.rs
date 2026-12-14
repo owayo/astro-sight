@@ -37,6 +37,41 @@ fn texts<'a>(tree: &Tree, source: &'a str, kind: &str) -> Vec<&'a str> {
 }
 
 #[test]
+fn kotlin_assignment_to_property_of_call_result() {
+    for (lhs, call, operator) in [
+        ("rows.firstOrNull()?.score", "rows.firstOrNull()", "="),
+        ("rows.first().score", "rows.first()", "+="),
+        ("find()?.child?.score", "find()", "="),
+    ] {
+        let statement = format!("{lhs} {operator} 5");
+        let source = format!("fun update() {{\n    {statement}\n}}\n");
+        let tree = clean(&source);
+        assert_eq!(texts(&tree, &source, "assignment"), [statement.as_str()]);
+        assert_eq!(
+            texts(&tree, &source, "directly_assignable_expression"),
+            [lhs]
+        );
+        assert_eq!(texts(&tree, &source, "call_expression"), [call]);
+    }
+    let read = "fun read() {\n    val n = rows.firstOrNull()?.score\n}\n";
+    let tree = clean(read);
+    assert!(texts(&tree, read, "assignment").is_empty());
+    assert_eq!(
+        texts(&tree, read, "call_expression"),
+        ["rows.firstOrNull()"]
+    );
+    let chain = "fun show() {\n    find()?.next()?.show()\n    find()?.score\n}\n";
+    let tree = clean(chain);
+    assert!(texts(&tree, chain, "assignment").is_empty());
+    assert!(texts(&tree, chain, "call_expression").contains(&"find()?.next()?.show()"));
+    for invalid in ["find() = 5", "find()?.score =", "a + b.score = 5"] {
+        let source = format!("fun update() {{\n    {invalid}\n}}\n");
+        let tree = parse_source(source.as_bytes(), LangId::Kotlin).unwrap();
+        assert!(tree.root_node().has_error(), "{source}");
+    }
+}
+
+#[test]
 fn kotlin_when_return_entries_and_byte_ranges() {
     for source in [SOURCE.to_string(), SOURCE.replace('\n', "\r\n")] {
         let tree = clean(&source);

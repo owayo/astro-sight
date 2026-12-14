@@ -2283,6 +2283,10 @@
           "named": true
         },
         {
+          "type": "navigation_expression",
+          "named": true
+        },
+        {
           "type": "navigation_suffix",
           "named": true
         },
