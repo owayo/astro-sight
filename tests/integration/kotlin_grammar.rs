@@ -40,6 +40,53 @@ fn semantic(mut value: Value) -> Value {
 }
 
 #[test]
+fn kotlin_safe_call_assignment_preserves_annotated_class_signature() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    let before = r#"package demo
+class Row(var score: Int)
+
+@Suppress("unused")
+class Board {
+    private fun update(rows: List<Row>) {
+        val row = rows.firstOrNull()
+        row?.score = 5
+    }
+}
+"#;
+    repo.write("Board.kt", before);
+    repo.commit_all("base");
+    let after = before.replace(
+        "val row = rows.firstOrNull()\n        row?",
+        "rows.firstOrNull()?",
+    );
+    repo.write("Board.kt", &after);
+    let review = repo.run_json("review", &["--git"]);
+    assert_eq!(
+        review["api_changes"]["modified"],
+        serde_json::json!([]),
+        "{review}"
+    );
+    let hook = cargo_bin()
+        .args(["review", "--git", "--hook", "--dir"])
+        .arg(repo.root())
+        .output()
+        .unwrap();
+    assert!(
+        hook.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hook.stderr)
+    );
+
+    repo.write("Board.kt", after.replace("unused", "DEPRECATION"));
+    let changed = repo.run_json("review", &["--git"]);
+    assert_eq!(
+        changed["api_changes"]["modified"][0]["name"], "Board",
+        "{changed}"
+    );
+}
+
+#[test]
 fn kotlin_when_return_cli_matches_braced_symbols_refs_calls_and_imports() {
     let bare = TestRepo::new();
     let braced = TestRepo::new();

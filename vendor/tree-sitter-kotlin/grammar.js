@@ -958,6 +958,7 @@ module.exports = grammar({
       PREC.ASSIGNMENT,
       choice(
         $._postfix_unary_expression,
+        $.navigation_expression,
         $.simple_identifier
         // TODO
       )

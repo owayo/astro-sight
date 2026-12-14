@@ -9,9 +9,10 @@ license is retained from that upstream commit. Packaging is limited to Rust
 build inputs and grammar regeneration metadata.
 
 Upstream: <https://github.com/fwcd/tree-sitter-kotlin>.
-Local regression: <https://github.com/owayo/astro-sight/issues/102>.
+Local regressions [#102](https://github.com/owayo/astro-sight/issues/102)
+and [#782](https://github.com/owayo/astro-sight/issues/782).
 
-## Change
+## Separating when entries
 
 A brace-free `when` body ending in `return offset + 1` absorbs the next
 parenthesized condition as call arguments, then absorbs `else` as an infix
@@ -45,12 +46,20 @@ comparison (`value-->0`) cannot provide a spurious branch arrow.
 Raw string closing quote runs are consumed completely, matching the existing
 scanner for three, four or five quotes.
 
-ABI **14**, the legacy Rust binding and astro-sight's existing FFI bridge are
-retained. No named node kinds or fields change. CLI 0.26.6 adds root/extra
-metadata and the unnamed `?` entry compared with the published generated
-node metadata; regeneration of the unmodified grammar with the same CLI
-produces a byte-identical `node-types.json` (SHA-256
-`9f34960613341d7ee3d60eedf20599445caf987d262a1d69beee99984cc7154c`).
+## Assigning a property on a call result
+
+The original assignment rule can follow a primary expression with property
+or indexing suffixes, but it cannot consume a call as the receiver. This
+left the assignment operator in `rows.firstOrNull()?.score = 5` inside an
+error node. Error recovery could then detach an annotation from the enclosing
+class and change the signature reported by `review`.
+
+Allow the existing `navigation_expression` as a child of
+`directly_assignable_expression`. The receiver retains its `call_expression`
+node. A bare call remains invalid as an assignment target. The grammar keeps
+ABI **14**, the existing node kinds and fields, and the Rust FFI bridge.
+The additional child is the only change to `node-types.json` from the
+previous local patch.
 
 ## Regenerate and validate
 
@@ -71,6 +80,8 @@ and byte ranges, LF/CRLF, comments and quoted delimiters/arrows, nested
 expressions, ordinary multiline calls/infix/if-else continuations and malformed
 diagnostics. CLI regression compares symbols, references, calls and imports
 against the equivalent braced form and checks the AST structure.
+The assignment tests cover safe and ordinary property access, chained calls,
+compound assignment, malformed targets and the review of an annotated class.
 
 ```sh
 cargo test --locked --lib kotlin
