@@ -413,6 +413,23 @@ struct OldSide {
 pub(super) struct LazyOldSide(std::cell::OnceCell<Option<OldSide>>);
 
 impl LazyOldSide {
+    pub(super) fn changed_constructors(
+        &self,
+        input: &DeclarationChangeInput<'_>,
+    ) -> Vec<(String, super::java_constructors::Arity)> {
+        if input.lang_id == LangId::Java
+            && let Some(old) = self.get(input)
+        {
+            return super::java_constructors::changes(
+                old.tree.root_node(),
+                &old.source,
+                input.root,
+                input.source,
+            );
+        }
+        Vec::new()
+    }
+
     /// 型名が変更行に現れない場合も、旧新の宣言が一意ならヘッダ全体で伝播を判定する。
     pub(super) fn java_type_changes(
         &self,

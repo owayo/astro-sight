@@ -324,6 +324,12 @@ For top-level Java types, impact analysis excludes references that a fully quali
 
 When a different top-level class declares a method of the same name, review can exclude that declaration and unqualified calls inside that class from the remaining references. It keeps uncertain matches, including calls involving explicit inheritance, implemented interfaces, static imports, or nested types. `refs` still lists all occurrences.
 
+### Java constructors
+
+An explicit constructor appears as a `method` of its class in `symbols` and as a qualified name such as `ReportScreen.ReportScreen` in API changes. When a constructor disappears or its parameters change, impact lists `new`, `this(...)`, and `super(...)` calls matching the old argument count. This includes implicit `super()` calls from subclasses. For varargs, the fixed parameters set the minimum count.
+
+If no calls match the old declaration, review can report a deletion under `api.rm_dead`. For a parameter change, `api.mod_closed` also requires a call with the new argument count in the diff. Review keeps possible matches when overloads have the same argument count or a reference such as `ReportScreen::new` leaves the argument count unknown.
+
 ### TypeScript Required Property Additions
 
 Adding a required property or a zero-parameter void callback to an exported TS / TSX interface or object type alias can appear in `modified_closed_in_diff` (`api.mod_closed`) when every site that produces a value of the type, and every function that receives one, is followed in the same diff. Each reference to the type must be one of these:

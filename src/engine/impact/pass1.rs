@@ -26,6 +26,7 @@ use crate::models::symbol::Symbol;
 
 /// Pass 1 の結果。
 pub(super) struct AffectedSymbolCollection {
+    pub(super) java_constructors: super::java_constructors::Changes,
     pub(super) file_contexts: Vec<FileContext>,
     /// cross-file 参照検索で探す名前 (`ci_key` 正規化済み)。初出の順で、method の親型は
     /// その名前より先に並ぶ。
@@ -80,6 +81,7 @@ impl Pass1Inputs<'_> {
 
 /// 変更ファイル 1 つの Pass 1 の結果。
 struct AnalyzedChangedFile {
+    constructors: Vec<(String, super::java_constructors::Arity)>,
     context: FileContext,
     /// 全体の検索名へ登録する (名前, ファイルの中で合意した method の親型)。affected の順。
     registrations: Vec<(String, Option<String>)>,
@@ -143,12 +145,20 @@ pub(super) fn collect<'a>(
         receiver_project: OnceCell::new(),
     };
     let mut file_contexts = Vec::new();
+    let mut java_constructors = super::java_constructors::Changes::new();
     let mut registry = CrossFileSymbolRegistry::default();
     let mut const_exports = crate::commands::ts_const_rebinding::AddedExports::default();
     for df in diff_files {
         let Some(analyzed) = analyze_changed_file(&inputs, df, &mut const_exports) else {
             continue;
         };
+        for (name, arity) in analyzed.constructors {
+            registry.push_name(name.clone());
+            java_constructors
+                .entry(name)
+                .or_default()
+                .push((file_contexts.len(), arity));
+        }
         registry.register(analyzed.registrations);
         file_contexts.push(analyzed.context);
     }
@@ -176,6 +186,7 @@ pub(super) fn collect<'a>(
     }
     AffectedSymbolCollection {
         file_contexts,
+        java_constructors,
         search_names: registry.names,
         method_parent_types: registry.method_parent_types,
         included_count: registry.included.len(),
@@ -931,6 +942,9 @@ fn analyze_changed_file(
         .iter()
         .zip(&originals)
         .map(|(sym, original)| {
+            if lang_id == LangId::Java && sym.kind == "method" {
+                return None;
+            }
             (derived_declarations.contains(&declaration_key(original))
                 || java_types
                     .get(&start(original))
@@ -1049,6 +1063,7 @@ fn analyze_changed_file(
         }
     }
     Some(AnalyzedChangedFile {
+        constructors: old_side.changed_constructors(&declaration_input),
         context: FileContext {
             rebound_const_callers: HashMap::new(),
             new_path: df.new_path.clone(),

@@ -218,3 +218,134 @@ fn java_type_impact_resolves_each_use_against_its_package() {
         "{result}"
     );
 }
+
+#[test]
+fn java_constructor_removal_only_reaches_matching_calls() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    let launch = |args: &str| {
+        repo.write("Launcher.java",format!("package ui;\nclass Launcher {{\n    ReportScreen open() {{\n        return new ReportScreen({args});\n    }}\n}}\n"));
+    };
+    launch("5L");
+    repo.write("ReportScreen.java", "package ui;\npublic class ReportScreen {\n    private final Long id;\n    public ReportScreen() {\n        this(null);\n    }\n    public ReportScreen(Long id) {\n        this.id = id;\n    }\n}\n");
+    repo.commit_all("base");
+    repo.write("ReportScreen.java", "package ui;\npublic class ReportScreen {\n    private final Long id;\n    public ReportScreen() {\n        this.id = null;\n    }\n}\n");
+    let result = hook(&repo, 1);
+    assert_eq!(
+        result["api"]["rm"][0]["n"], "ReportScreen.ReportScreen",
+        "{result}"
+    );
+    assert_eq!(
+        result["impacts"][0]["refs"][0]["p"], "Launcher.java",
+        "{result}"
+    );
+    assert_eq!(result["impacts"][0]["refs"][0]["ln"], 3, "{result}");
+    launch("");
+    hook(&repo, 0);
+}
+
+#[test]
+fn java_constructor_change_reaches_delegation_and_subclass() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    let card = |param: &str, args: &str| {
+        repo.write("Card.java",format!("public class Card {{\n    public Card() {{\n        this({args});\n    }}\n    public Card({param}) {{}}\n}}\n"));
+    };
+    let sub = |args: &str| {
+        repo.write(
+            "Sub.java",
+            format!(
+                "class Sub extends Card {{\n    Sub() {{\n        super({args});\n    }}\n}}\n"
+            ),
+        );
+    };
+    card("long id", "1");
+    sub("2");
+    repo.commit_all("base");
+    card("long id, int rank", "1");
+    let result = hook(&repo, 1);
+    assert_eq!(result["api"]["mod"][0]["n"], "Card.Card", "{result}");
+    for path in ["Card.java", "Sub.java"] {
+        assert!(
+            result["impacts"][0]["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|site| site["p"] == path && site["ln"] == 2),
+            "{result}"
+        );
+    }
+    card("long id, int rank", "1, 0");
+    sub("2, 0");
+    hook(&repo, 0);
+}
+
+#[test]
+fn java_constructor_private_and_body_changes_do_not_reach_callers() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write(
+        "Card.java",
+        "public class Card {\n    private Card(int n) {}\n    public Card() {}\n}\n",
+    );
+    repo.write(
+        "User.java",
+        "class User {\n    Card card = new Card();\n}\n",
+    );
+    repo.commit_all("base");
+    repo.write(
+        "Card.java",
+        "public class Card {\n    public Card() { System.out.println(1); }\n}\n",
+    );
+    hook(&repo, 0);
+}
+
+#[test]
+fn java_constructor_varargs_and_method_references_are_not_proven_safe() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write(
+        "Card.java",
+        "public class Card {\n    public Card() {}\n    public Card(int n, String... tags) {}\n}\n",
+    );
+    repo.write("User.java","class User {\n    Card card = new Card(1, \"a\", \"b\");\n    java.util.function.IntFunction<Card> make = Card::new;\n}\n");
+    repo.commit_all("base");
+    repo.write(
+        "Card.java",
+        "public class Card {\n    public Card() {}\n}\n",
+    );
+    let result = hook(&repo, 1);
+    assert_eq!(result["api"]["rm"][0]["n"], "Card.Card", "{result}");
+    assert_eq!(
+        result["impacts"][0]["refs"].as_array().unwrap().len(),
+        2,
+        "{result}"
+    );
+}
+
+#[test]
+fn java_constructor_removal_keeps_implicit_super_calls() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write(
+        "Card.java",
+        "public class Card {\n    public Card() {}\n    public Card(int n) {}\n}\n",
+    );
+    repo.write("Sub.java","class Sub extends Card {}\nclass Other extends Card {\n    Other() {}\n}\nclass Fixed extends Card {\n    Fixed() { super(1); }\n}\n");
+    repo.commit_all("base");
+    repo.write(
+        "Card.java",
+        "public class Card {\n    public Card(int n) {}\n}\n",
+    );
+    let result = hook(&repo, 1);
+    assert_eq!(result["api"]["rm"][0]["n"], "Card.Card", "{result}");
+    let sites = result["impacts"][0]["refs"].as_array().unwrap();
+    assert_eq!(
+        sites
+            .iter()
+            .map(|s| s["ln"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [0, 2],
+        "{result}"
+    );
+}

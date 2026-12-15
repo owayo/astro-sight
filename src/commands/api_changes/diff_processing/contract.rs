@@ -55,6 +55,28 @@ pub(super) fn decide_signature_change(
         new_sig,
         lang_id: lang_id_for_file,
     };
+    if site.lang_id == Some(crate::language::LangId::Java) && site.kind == "method" {
+        let owner = bare_name(site.name);
+        return if moved_from.is_none()
+            && inputs
+                .ref_index
+                .complete_refs_for(owner)
+                .is_some_and(|refs| {
+                    super::ref_index::java_constructor_closed(
+                        inputs.dir,
+                        owner,
+                        site.old_sig,
+                        refs,
+                        Some((site.new_sig, inputs.base, inputs.diff_files)),
+                        caches,
+                    )
+                })
+        {
+            SignatureDecision::ClosedInDiff
+        } else {
+            SignatureDecision::Blocking(None)
+        };
+    }
     let sources = &mut SignatureSourceCache::with_base_blobs(base_blobs, inputs.strip_internal);
     if let Some(decision) = type_annotation_decision(&site, sources) {
         return decision;

@@ -244,6 +244,7 @@ fn partition_identifier_references(
     // 削除前のファイルで宣言名と違う公開名 (default export / 別名 export) だった JS/TS の宣言名。
     let mut published_names: HashMap<String, Option<super::js_public_name::PublishedNames>> =
         HashMap::new();
+    let mut java_cache = ApiClosureCaches::default();
     let mut removed_kept = Vec::new();
     let mut removed_dead = Vec::new();
     let mut removed_unresolved = Vec::new();
@@ -253,6 +254,27 @@ fn partition_identifier_references(
         .collect();
     for c in candidates {
         let bare = bare_name(&c.name).to_string();
+        if c.kind == "method"
+            && super::removed_attribution::path_lang(&c.file) == Some(crate::language::LangId::Java)
+        {
+            if input_complete
+                && references_by_name.get(bare.as_str()).is_some_and(|refs| {
+                    super::ref_index::java_constructor_closed(
+                        dir,
+                        &bare,
+                        &c.signature,
+                        refs,
+                        None,
+                        &mut java_cache,
+                    )
+                })
+            {
+                removed_dead.push(c);
+            } else {
+                removed_kept.push(c);
+            }
+            continue;
+        }
         // `export default function formatPrice` / `export { formatPrice as price }` の利用者は
         // `import fmt from` / `import { price } from` と公開名で書くので、宣言名の参照集合は
         // 利用者を表さない。参照 0 件・全参照の帰属証明のどちらも「利用者がいない」根拠に

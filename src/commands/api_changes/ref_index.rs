@@ -747,6 +747,75 @@ fn record_unresolved_call(
         });
 }
 
+/// 型名を含むファイルごとに、型だけの利用とコンストラクタ呼び出しを区別する。
+pub(super) fn java_constructor_closed(
+    dir: &str,
+    owner: &str,
+    old_signature: &str,
+    refs: &[crate::models::reference::SymbolReference],
+    modification: Option<(&str, &str, &[crate::models::impact::DiffFile])>,
+    caches: &mut ApiClosureCaches,
+) -> bool {
+    use crate::engine::impact::java_constructors::{Arity, visit_calls};
+    use crate::language::LangId;
+    let arity = |signature: &str| {
+        let source = format!("class {owner} {{ {signature} {{}} }}");
+        let tree = parser::parse_source(source.as_bytes(), LangId::Java).ok()?;
+        let root = tree.root_node();
+        if root.has_error() {
+            return None;
+        }
+        let body = root.named_child(0)?.child_by_field_name("body")?;
+        let ctor = body
+            .named_children(&mut body.walk())
+            .find(|n| n.kind() == "constructor_declaration")?;
+        Arity::from_declaration(ctor)
+    };
+    let Some(old) = arity(old_signature) else {
+        return false;
+    };
+    let new = modification.and_then(|(sig, _, _)| arity(sig));
+    let mut lookup = DiffFileLookup::new(modification.map_or(&[], |(_, _, files)| files), dir);
+    let mut seen = HashSet::new();
+    let mut updated = false;
+    for r in refs {
+        if !seen.insert(&r.path) {
+            continue;
+        }
+        if !r.path.ends_with(".java") {
+            return false;
+        }
+        let Some(file) =
+            parsed_ref_file_shared(dir, &r.path, caches).filter(|f| f.lang_id == LangId::Java)
+        else {
+            return false;
+        };
+        let mut unresolved = false;
+        let complete = visit_calls(file.tree.root_node(), &file.source, |call| {
+            if call.owner != owner {
+                return;
+            }
+            let Some(count) = call.count else {
+                unresolved = true;
+                return;
+            };
+            if old.accepts(count) {
+                unresolved = true;
+            } else if new.is_some_and(|n| n.accepts(count))
+                && let Some((_, base, _)) = modification
+                && changed_lines_for_ref_path(dir, base, &r.path, &mut lookup, caches)
+                    .is_some_and(|lines| lines.contains(&call.line))
+            {
+                updated = true;
+            }
+        });
+        if !complete || unresolved {
+            return false;
+        }
+    }
+    modification.is_none() || updated
+}
+
 /// 閉包判定の対象。変更対象ファイル内の定義が 1 つに特定でき、他ファイルの同名定義の
 /// 扱いも決まったときだけ作る。
 struct ClosureTarget<'a> {

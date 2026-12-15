@@ -486,6 +486,39 @@ pub(super) fn collect_modified_symbols(
     let mut seen_modified: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
     for (name, kind, new_sig) in new_syms {
+        // Java のコンストラクタは一致する宣言を除いてから残った組だけを比較する。
+        if files.lang_id == Some(crate::language::LangId::Java) && kind == "method" {
+            if !seen_modified.insert((df.new_path.clone(), name.clone())) {
+                continue;
+            }
+            let mut removed = facts
+                .old_syms
+                .iter()
+                .filter(|s| &s.0 == name && !new_syms.contains(s));
+            let mut added = new_syms
+                .iter()
+                .filter(|s| &s.0 == name && !facts.old_syms.contains(s));
+            if let (Some(old), Some(new)) = (removed.next(), added.next()) {
+                if removed.next().is_none() && added.next().is_none() {
+                    files.classify(inputs, state, name, kind, &old.2, &new.2);
+                } else {
+                    let change = ApiSymbolChange::new(
+                        name.clone(),
+                        kind.clone(),
+                        df.new_path.clone(),
+                        None,
+                        None,
+                    );
+                    record_signature_decision(
+                        inputs,
+                        state,
+                        change,
+                        SignatureDecision::Blocking(None),
+                    );
+                }
+            }
+            continue;
+        }
         if let Some(root) = recovered.get(name) {
             if seen_modified.insert((df.new_path.clone(), name.clone())) {
                 files.classify(

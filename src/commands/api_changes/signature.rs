@@ -147,6 +147,7 @@ pub(crate) fn extract_api_signature_with_original(
                     | "generator_function_declaration"
                     | "function_definition"
                     | "method_declaration"
+                    | "constructor_declaration"
                     | "method_definition"
                     | "function_signature_item"
                     // Swift protocol requirement (body なしの宣言)。複数行 requirement でも

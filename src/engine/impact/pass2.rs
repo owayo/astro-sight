@@ -102,6 +102,7 @@ pub(super) struct Pass2Evidence<'a> {
     pub(super) options: &'a crate::models::impact::ContextAnalysisOptions,
     pub(super) reexport_moves: &'a super::reexport_move::ReexportMoveIndex,
     pub(super) cargo_graph_enabled: bool,
+    pub(super) java_constructors: &'a super::java_constructors::Changes,
     pub(super) rust_project: super::rust_path_owner::RustPathOwnerProjectProof,
     pub(super) rust_diff_files: &'a [crate::models::impact::DiffFile],
     pub(super) rust_diff_input: &'a str,
@@ -345,6 +346,7 @@ pub(super) fn stream_caller_maps(
         options,
         reexport_moves,
         cargo_graph_enabled,
+        java_constructors,
         rust_project: mut rust_path_owner_project,
         rust_diff_files,
         rust_diff_input,
@@ -584,6 +586,7 @@ pub(super) fn stream_caller_maps(
                         let mut collector = ImpactCollector {
                             new_side_is_worktree: options.new_side
                                 == crate::models::impact::DiffNewSide::WorkingTree,
+                            java_constructors,
                             java_types: &java_types,
                             java_sites: Default::default(),
                             jsx_shapes: Vec::new(),

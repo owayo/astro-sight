@@ -429,6 +429,7 @@ impl RouteDecisionContext<'_> {
 /// `local_maps` / `local_def_paths` へ流す。`SymbolReference` の Vec は生成しない。
 pub(super) struct ImpactCollector<'a> {
     pub(super) new_side_is_worktree: bool,
+    pub(super) java_constructors: &'a super::java_constructors::Changes,
     pub(super) java_types: &'a super::java_types::Project,
     pub(super) java_sites: super::java_types::Sites,
     pub(super) jsx_shapes: Vec<super::jsx_props::JsxShape>,
@@ -550,6 +551,24 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
     }
 
     fn finish_tree(&mut self, root: tree_sitter::Node<'_>, source: &[u8], lang: LangId) {
+        if lang == LangId::Java && !self.java_constructors.is_empty() {
+            let changes = self.java_constructors;
+            super::java_constructors::visit_calls(root, source, |call| {
+                if let Some(targets) = changes.get(call.owner) {
+                    for &(fc, arity) in targets {
+                        if call.count.is_none_or(|count| arity.accepts(count)) {
+                            self.record_caller(
+                                self.changed_names[call.owner] as u32,
+                                call.line,
+                                u32::MAX,
+                                fc,
+                                CallerRoute::Normal,
+                            );
+                        }
+                    }
+                }
+            });
+        }
         if lang == LangId::Java && !self.ref_events.is_empty() {
             self.java_sites = self.java_types.resolve(root, source);
         }
@@ -2260,7 +2279,13 @@ impl<'a> ImpactCollector<'a> {
                 if let CandidateDecision::Keep(route) =
                     collector.candidate_decision(&e, &facts, fc_ix, &mut evidence)
                 {
-                    collector.record_caller(&e, fc_ix, route);
+                    collector.record_caller(
+                        e.sym_ix,
+                        e.line as usize,
+                        e.caller_name_id,
+                        fc_ix,
+                        route,
+                    );
                     if e.alias_owner.is_some() && collector.ref_lang.is_some_and(lang_is_ts_family)
                     {
                         aliases.insert((fc_ix, e.sym_ix));
@@ -2932,11 +2957,18 @@ impl<'a> ImpactCollector<'a> {
 
     /// 残した候補を振り分け先の map へ足す。同じ行では最初の caller 名を保ち、
     /// 同じ (シンボル, 表示名) の組は 1 回だけ足す。
-    fn record_caller(&mut self, e: &RefEventMini, fc_ix: usize, route: CallerRoute) {
+    fn record_caller(
+        &mut self,
+        ix_u32: u32,
+        line: usize,
+        caller_id: u32,
+        fc_ix: usize,
+        route: CallerRoute,
+    ) {
         let file_contexts = self.file_contexts;
         let ctx = &file_contexts[fc_ix];
         let all_symbol_names = self.all_symbol_names;
-        let sym_key_canonical = &all_symbol_names[e.sym_ix as usize];
+        let sym_key_canonical = &all_symbol_names[ix_u32 as usize];
         // 事前 index (ci_key→元名) で O(1) 参照。per-ref の線形 find + ci_key String 割当を排除。
         let affected_sym_name = ctx
             .affected_name_by_cikey
@@ -2946,10 +2978,10 @@ impl<'a> ImpactCollector<'a> {
 
         let (path_id, sym_name_id, caller_name_id) = {
             let mut p = self.pool.lock().expect("string pool mutex poisoned");
-            let caller = if e.caller_name_id == u32::MAX {
+            let caller = if caller_id == u32::MAX {
                 p.intern(sym_key_canonical)
             } else {
-                e.caller_name_id
+                caller_id
             };
             (
                 p.intern(self.path_str),
@@ -2958,8 +2990,7 @@ impl<'a> ImpactCollector<'a> {
             )
         };
 
-        let ix_u32 = e.sym_ix;
-        let key = (path_id, e.line as usize);
+        let key = (path_id, line);
         let target_map = match route {
             CallerRoute::Normal => &mut self.local_maps[fc_ix],
             CallerRoute::Low => &mut self.local_low_maps[fc_ix],
