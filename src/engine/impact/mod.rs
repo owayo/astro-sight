@@ -230,6 +230,8 @@ struct FileContext {
     rust_private_root_names: HashSet<String>,
     /// 旧新ともクレート内に可視性が限られ、名前を束縛し直さない属性だけを持つファイル直下の関数。
     rust_private_root_functions: HashSet<String>,
+    /// 上記のうち、旧新とも pub(crate) の関数。可視性の変更は含めない。
+    rust_crate_functions: HashSet<String>,
     /// Private inherent method candidates; a value proves the same owner on both sides.
     rust_private_method_owners: HashMap<String, declaration::PrivateMethodOwner>,
     /// 新旧とも定義モジュールの外に公開していない型。
