@@ -9,6 +9,7 @@ use crate::service::AppService;
 use super::super::git_input::{git_show_blob, validate_git_revision};
 use super::{PreparedDiffFile, bare_name};
 
+mod java_receivers;
 mod ts_import_alias;
 pub(super) use ts_import_alias::{inventory, resolved_relative_source, unique_relative_file};
 
@@ -821,6 +822,7 @@ pub(super) fn java_constructor_closed(
 struct ClosureTarget<'a> {
     bare: &'a str,
     target_lang: Option<crate::language::LangId>,
+    java: Option<java_receivers::Receivers>,
     /// Python のクラス直下のメソッド (`Class.method`)。
     python_method: bool,
     rust_module_function: Option<super::rust_ref_sites::ModuleFunctionProof>,
@@ -951,6 +953,15 @@ fn prepare_closure_target<'a>(
     if target_def_count != 1 {
         return None;
     }
+    let java = if target_lang == Some(crate::language::LangId::Java)
+        && kind == "function"
+        && let Some((owner, _)) = name.split_once('.')
+    {
+        index.complete_refs_for(bare)?;
+        java_receivers::Receivers::resolve(dir, owner, target_defs[0], &defs, caches)
+    } else {
+        None
+    };
     // 他ファイルの同名定義がある場合、Python メソッドでは全定義の名前位置がこの
     // diff の追加行にあることを証明できれば、呼び出し側の追随判定へ進む。
     // 定義の帰属は曖昧でも、全候補が更新済みならどの定義へ束縛されてもよい。
@@ -987,6 +998,7 @@ fn prepare_closure_target<'a>(
                     .contains(&r.line)
             });
     if has_foreign_defs
+        && java.is_none()
         && !python_foreign_defs_updated
         && !python_method
         && (name.contains('.')
@@ -1005,6 +1017,7 @@ fn prepare_closure_target<'a>(
     // 元名の索引に現れない別名の利用も全件監査する。未対応の輸送は従来どおり閉じない。
     let aliased_calls = ts_import_alias::collect(input, refs, caches)?;
     Some(ClosureTarget {
+        java,
         bare,
         target_lang,
         python_method,
@@ -1029,6 +1042,15 @@ fn classify_reference_owner(
         target_new_path,
         ..
     } = input;
+    if let Some(java) = &target.java {
+        return java
+            .classify(dir, r, caches)
+            .unwrap_or(if target.has_foreign_defs {
+                ReferenceOwner::Unknown
+            } else {
+                ReferenceOwner::Target
+            });
+    }
     if target.rust_module_function.is_some()
         && rust_member_site(dir, r, target.bare, caches)
             == Some(super::rust_ref_sites::MemberSite::DirectMethodCall)
@@ -1710,6 +1732,7 @@ fn closed_via_local_const_argument(
 /// unique file 単位の F 回に圧縮する。
 #[derive(Default)]
 pub(crate) struct ApiClosureCaches {
+    java_calls: HashMap<String, HashMap<(usize, usize), String>>,
     pub(super) type_member_unproven_sites:
         std::collections::HashMap<(String, String), crate::models::review::ApiUnprovenSite>,
     pub(super) unproven_symbol_sites:

@@ -324,6 +324,10 @@ For top-level Java types, impact analysis excludes references that a fully quali
 
 When a different top-level class declares a method of the same name, review can exclude that declaration and unqualified calls inside that class from the remaining references. It keeps uncertain matches, including calls involving explicit inheritance, implemented interfaces, static imports, or nested types. `refs` still lists all occurrences.
 
+### Java method parameter changes
+
+After a diff updates the callers of `Cache.put`, an unchanged `Map.put` elsewhere can still allow `api.mod_closed` when the declaration and import identify `java.util.Map`. Review checks direct method locals, parameters, fields and class-qualified calls. For another project type it looks for the same method on a separate top-level class with no explicit inheritance or implemented interfaces. It keeps calls with uncertain type relationships, including calls on `var` bindings or return values.
+
 ### Java constructors
 
 An explicit constructor appears as a `method` of its class in `symbols` and as a qualified name such as `ReportScreen.ReportScreen` in API changes. When a constructor disappears or its parameters change, impact lists `new`, `this(...)`, and `super(...)` calls matching the old argument count. This includes implicit `super()` calls from subclasses. For varargs, the fixed parameters set the minimum count.
