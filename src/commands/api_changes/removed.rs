@@ -133,7 +133,7 @@ fn partition_identifier_references(
             return (candidates, Vec::new(), Vec::new());
         }
     };
-    let python_input_complete = batch_result.iter().all(|result| result.input_is_complete());
+    let input_complete = batch_result.iter().all(|result| result.input_is_complete());
 
     // Initialized submodules belong to another repository. Keep refs occurrence
     // output unchanged; omit those files only from this repository's API proof.
@@ -153,7 +153,9 @@ fn partition_identifier_references(
             matches!(c.kind.as_str(), "method" | "function")
                 && super::removed_attribution::path_lang(&c.file).is_some_and(|lang| {
                     super::removed_attribution::is_js_ts_family(lang)
-                        || (lang == crate::language::LangId::Rust && c.name.contains('.'))
+                        || ((lang == crate::language::LangId::Rust
+                            || (lang == crate::language::LangId::Java && input_complete))
+                            && c.name.contains('.'))
                 })
         })
         .map(|c| bare_name(&c.name).to_string())
@@ -327,7 +329,7 @@ fn partition_identifier_references(
                     .as_ref()
                     .is_some_and(|names| !names.contains(c.name.as_str())),
         };
-        if python_input_complete
+        if input_complete
             && private_owners.proves_closed_removal(
                 dir,
                 base_blobs,
@@ -338,7 +340,7 @@ fn partition_identifier_references(
             removed_dead.push(c);
             continue;
         }
-        if python_input_complete
+        if input_complete
             && references_by_name
                 .get(bare.as_str())
                 .is_some_and(|references| {
@@ -359,7 +361,7 @@ fn partition_identifier_references(
             continue;
         }
         // 対応付けが曖昧な move は、この低確信度の分類に含めない。
-        if python_input_complete
+        if input_complete
             && !ambiguous_relation_keys.contains(&api_relation_key(&c))
             && let Some(evidence) = references_by_name
                 .get(bare.as_str())
@@ -516,6 +518,7 @@ fn has_no_live_reference(
                 | RefOrigin::LocalValue
                 | RefOrigin::RustAssociatedMember
                 | RefOrigin::RustInherentMember { .. }
+                | RefOrigin::JavaOwnMethod { .. }
         )
     });
     if !references.is_empty()
@@ -536,6 +539,9 @@ fn has_no_live_reference(
     if definitions.len() > 1
         && !(definitions_proven
             && (definitions_foreign
+                || definitions
+                    .iter()
+                    .all(|a| matches!(a.origin, RefOrigin::JavaOwnMethod { .. }))
                 || (candidate.kind == "function" && !candidate.name.contains('.'))))
     {
         return false;
