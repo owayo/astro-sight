@@ -318,6 +318,10 @@ For a type alias such as `Pick<Entry, "name"> & { pending?: boolean }`, review c
 
 For a Java `class`, `interface`, `enum`, or `record`, the API diff compares the declaration up to the body. It ignores annotations and comments, so adding `@SuppressWarnings` alone produces no `api.mod`. When declarations match uniquely across revisions, impact analysis compares the same headers. It reports callers when you remove `public` below an annotation or change an `extends` or `implements` clause on a separate line.
 
+### Java method removals
+
+When a different top-level class declares a method of the same name, review can exclude that declaration and unqualified calls inside that class from the remaining references. It keeps uncertain matches, including calls involving explicit inheritance, implemented interfaces, static imports, or nested types. `refs` still lists all occurrences.
+
 ### TypeScript Required Property Additions
 
 Adding a required property or a zero-parameter void callback to an exported TS / TSX interface or object type alias can appear in `modified_closed_in_diff` (`api.mod_closed`) when every site that produces a value of the type, and every function that receives one, is followed in the same diff. Each reference to the type must be one of these:

@@ -44,6 +44,8 @@ pub(crate) enum RefOrigin {
     RustAssociatedMember,
     /// 同じファイル直下の一意な型の、残存する inherent メソッドの定義か呼び出し。
     RustInherentMember { owner: String },
+    /// 親型を指定していない Java クラス自身のメソッド定義と無修飾の呼び出し。
+    JavaOwnMethod { owner: String },
     /// 参照ファイル自身に同名定義が残存している (bash)。静的な依存先に削除ファイルが
     /// 含まれる場合は証明しない。
     SelfDefined {
@@ -159,6 +161,14 @@ pub(crate) fn proves_survivor_origin_with_ffi(
         RefOrigin::RustAssociatedMember => {
             attr.ref_lang == Some(LangId::Rust) && candidate.rust_module_function.is_some()
         }
+        RefOrigin::JavaOwnMethod { owner } => {
+            path_lang(candidate.old_path) == Some(LangId::Java)
+                && matches!(candidate.kind, "method" | "function")
+                && candidate
+                    .name
+                    .rsplit_once('.')
+                    .is_some_and(|(removed, _)| removed != owner)
+        }
         RefOrigin::RustInherentMember { owner } => {
             attr.ref_lang == Some(LangId::Rust)
                 && (candidate.rust_module_function.is_some()
@@ -246,6 +256,7 @@ pub(crate) fn proves_independent_definition_with_ffi(
                 | RefOrigin::LocalValue
                 | RefOrigin::RustAssociatedMember
                 | RefOrigin::RustInherentMember { .. }
+                | RefOrigin::JavaOwnMethod { .. }
         ))
         && proves_survivor_origin_with_ffi(attr, candidate, foreign_bindable)
 }
@@ -284,6 +295,7 @@ pub(crate) struct RefAttributionFacts {
     rust_sites: HashMap<(usize, usize), super::rust_ref_sites::MemberSite>,
     rust_paths: HashMap<(usize, usize), super::removed_rust_paths::PathSite>,
     rust_members: HashMap<(usize, usize), String>,
+    java_methods: HashMap<(usize, usize), String>,
     /// JS/TS: 出現の位置 (0 始まりの行・byte 列) ごとの分類。外部パッケージの束縛
     /// (`JsRefSite::External`) の出現は参照に数えない。
     js_sites: HashMap<(usize, usize), super::js_ref_sites::JsRefSite>,
@@ -314,6 +326,7 @@ impl RefAttributionFacts {
             rust_sites: HashMap::new(),
             rust_paths: HashMap::new(),
             rust_members: HashMap::new(),
+            java_methods: HashMap::new(),
             js_sites: HashMap::new(),
             js_member_evidence: HashMap::new(),
             bash_sourced_candidates: None,
@@ -358,6 +371,11 @@ fn ref_origin_for(
     residual_def_paths: &HashSet<String>,
     position: (usize, usize),
 ) -> RefOrigin {
+    if let Some(owner) = facts.java_methods.get(&position) {
+        return RefOrigin::JavaOwnMethod {
+            owner: owner.clone(),
+        };
+    }
     if let Some(owner) = facts.rust_members.get(&position) {
         return RefOrigin::RustInherentMember {
             owner: owner.clone(),
@@ -462,6 +480,9 @@ pub(crate) fn analyze_ref_attribution_facts(
             dir,
             export_cache,
         ),
+        LangId::Java if member_proof => {
+            java_method_facts(utf8, symbol).unwrap_or_else(RefAttributionFacts::opaque)
+        }
         LangId::Bash => analyze_bash_facts(utf8, ref_path),
         LangId::Python => analyze_python_facts(utf8, symbol, dir),
         LangId::Rust => analyze_rust_facts(utf8, ref_path, symbol, member_proof, rust_paths),
@@ -469,6 +490,75 @@ pub(crate) fn analyze_ref_attribution_facts(
     };
     facts.ref_lang = Some(lang);
     facts
+}
+
+/// クラスの内側に別の型があれば、その本体は別のスコープなので入らない。
+fn java_method_facts(path: &camino::Utf8Path, symbol: &str) -> Option<RefAttributionFacts> {
+    use crate::engine::tree_walk::{Children, Walk, walk_preorder};
+    use std::ops::ControlFlow;
+
+    let source = parser::read_file(path).ok()?;
+    let tree = parser::parse_source(&source, LangId::Java).ok()?;
+    let root = tree.root_node();
+    if root.has_error() || source.windows(2).any(|w| w == br"\u") {
+        return None;
+    }
+    let mut facts = RefAttributionFacts::opaque();
+    for decl in root.named_children(&mut root.walk()) {
+        if decl.kind() == "import_declaration"
+            && decl
+                .children(&mut decl.walk())
+                .any(|c| c.kind() == "static")
+        {
+            return None;
+        }
+        if decl.kind() != "class_declaration"
+            || decl.child_by_field_name("superclass").is_some()
+            || decl.child_by_field_name("interfaces").is_some()
+        {
+            continue;
+        }
+        let owner = decl.child_by_field_name("name")?.utf8_text(&source).ok()?;
+        let body = decl.child_by_field_name("body")?;
+        let record = |name: tree_sitter::Node<'_>, facts: &mut RefAttributionFacts| {
+            let pos = name.start_position();
+            facts
+                .java_methods
+                .insert((pos.row, pos.column), owner.to_owned());
+        };
+        let mut declared = false;
+        for member in body.named_children(&mut body.walk()) {
+            if member.kind() == "method_declaration"
+                && let Some(name) = member.child_by_field_name("name")
+                && name.utf8_text(&source).ok() == Some(symbol)
+            {
+                declared = true;
+                record(name, &mut facts);
+            }
+        }
+        if !declared {
+            continue;
+        }
+        let _: ControlFlow<()> = walk_preorder(body, Children::Named, |node, depth| {
+            if depth > 0
+                && matches!(
+                    node.kind(),
+                    "class_body" | "enum_body" | "interface_body" | "annotation_type_body"
+                )
+            {
+                return ControlFlow::Continue(Walk::Skip);
+            }
+            if node.kind() == "method_invocation"
+                && node.child_by_field_name("object").is_none()
+                && let Some(name) = node.child_by_field_name("name")
+                && name.utf8_text(&source).ok() == Some(symbol)
+            {
+                record(name, &mut facts);
+            }
+            ControlFlow::Continue(Walk::Descend)
+        });
+    }
+    Some(facts)
 }
 
 /// 参照ファイルの言語。拡張子で決まらない場合は shebang まで見る

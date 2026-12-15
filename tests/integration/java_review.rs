@@ -109,3 +109,54 @@ fn java_type_change_after_annotation_reaches_clients() {
         );
     }
 }
+
+#[test]
+fn java_removed_method_distinguishes_unrelated_calls_and_definitions() {
+    let unrelated = "void go() { rename(1); }\n    private void rename(int id) {}";
+    let definition = "private void rename(int id) {}";
+    for (first, second, exit) in [
+        (unrelated, "class Second {}", 0),
+        (
+            unrelated,
+            "class Second { void go() { rename(2); } private void rename(int id) {} }",
+            0,
+        ),
+        (
+            definition,
+            "class Second { private void rename(int id) {} }",
+            0,
+        ),
+        (
+            unrelated,
+            "class Second { void go() { new api.Service().rename(1, \"x\"); } private void rename(int id) {} }",
+            1,
+        ),
+        (
+            unrelated,
+            "class Second extends api.Service { void go() { rename(1, \"x\"); } private void rename(int id) {} }",
+            1,
+        ),
+    ] {
+        let repo = TestRepo::new();
+        repo.init_git();
+        repo.write("Service.java", "package api;\npublic class Service {\n    public void rename(int id, String name) {}\n    public void save(int id) {}\n}\n");
+        let client = |call: &str| {
+            repo.write("Client.java", format!("package api;\nclass Client {{\n    void go(Service s) {{\n        s.{call};\n    }}\n}}\n"));
+        };
+        client("rename(1, \"x\")");
+        repo.write(
+            "First.java",
+            format!("package jobs;\nclass First {{\n    {first}\n}}\n"),
+        );
+        repo.write("Second.java", format!("package jobs;\n{second}\n"));
+        repo.commit_all("initial");
+        repo.write(
+            "Service.java",
+            "package api;\npublic class Service {\n    public void save(int id) {}\n}\n",
+        );
+        client("save(1)");
+        let result = hook(&repo, exit);
+        let key = if exit == 0 { "rm_dead" } else { "rm" };
+        assert_eq!(result["api"][key][0]["n"], "Service.rename", "{result}");
+    }
+}
