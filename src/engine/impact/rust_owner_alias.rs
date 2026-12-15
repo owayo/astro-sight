@@ -28,27 +28,37 @@ fn plain_name<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
         .then(|| name.strip_prefix("r#").unwrap_or(name))
 }
 
-/// cfg_attr の属性が lint 水準だけなら、名前の束縛には影響しない。
+/// cfg_attr が指定するのが lint 水準か再帰上限だけなら、名前の束縛には影響しない。
 fn ordinary_attribute(item: Node<'_>, source: &[u8]) -> Option<Vec<String>> {
     if let Some(names) = super::rust_std_origin::safe_attribute(item, source) {
         return Some(names);
     }
     let attribute = item.named_child(0)?;
-    if attribute.named_child(0).and_then(|n| plain_name(n, source)) != Some("cfg_attr") {
+    if item.has_error() || plain_name(attribute.named_child(0)?, source)? != "cfg_attr" {
         return None;
     }
     let arguments = attribute.child_by_field_name("arguments")?;
     let mut cursor = arguments.walk();
     let mut tokens = arguments
         .children(&mut cursor)
+        .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
         .skip_while(|n| n.kind() != ",")
-        .skip(1);
-    (matches!(
-        tokens.next().and_then(|n| plain_name(n, source)),
-        Some("allow" | "warn" | "deny" | "expect" | "forbid")
-    ) && tokens.next().is_some_and(|n| n.kind() == "token_tree")
-        && tokens.next().is_some_and(|n| n.kind() == ")"))
-    .then(Vec::new)
+        .skip(1)
+        .peekable();
+    match (plain_name(tokens.next()?, source)?, tokens.next()?.kind()) {
+        ("allow" | "warn" | "deny" | "expect" | "forbid", "token_tree") => {}
+        ("recursion_limit", "=") if item.kind() == "inner_attribute_item" => {
+            let value = tokens.next()?;
+            if value.kind() != "string_literal" {
+                return None;
+            }
+            let digits = only_child(value)?.utf8_text(source).ok()?;
+            digits.parse::<u64>().ok()?;
+        }
+        _ => return None,
+    }
+    tokens.next_if(|n| n.kind() == ",");
+    (tokens.next()?.kind() == ")" && tokens.next().is_none()).then(Vec::new)
 }
 
 fn identifier(name: &str) -> String {

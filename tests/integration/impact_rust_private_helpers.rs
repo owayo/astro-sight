@@ -363,6 +363,78 @@ fn rust_binary_sibling_keeps_only_constructors_of_the_changed_type() {
 }
 
 #[test]
+fn rust_cfg_attr_recursion_limit_preserves_collection_owners() {
+    let limit = r#"#![cfg_attr(unix, recursion_limit = "128")]"#;
+    let nested = r#"#![cfg_attr(any(unix, windows), /* depth */ recursion_limit = "256",)]"#;
+    let mixed = r#"#![cfg_attr(unix, recursion_limit = "128", no_implicit_prelude)]"#;
+    let computed = r#"#![cfg_attr(unix, recursion_limit = depth!())]"#;
+    for (attr, stale, expected_line) in [
+        ("", false, None),
+        (limit, false, None),
+        (nested, false, None),
+        (limit, true, Some(4)),
+        (mixed, false, Some(3)),
+        (computed, false, Some(3)),
+    ] {
+        let repo = TestRepo::new();
+        repo.create_dir_all("src");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname='tiles'\nversion='0.1.0'\nedition='2024'\n",
+        );
+        let main = format!(
+            "{attr}\nmod tiles;\nmod art;\nfn main() {{ let _ = art::paint(tiles::Tile::new(3)); }}\n"
+        );
+        let tiles =
+            "pub struct Tile(pub u8);\nimpl Tile {\n    pub fn new(x: u8) -> Self { Self(x) }\n}\n";
+        let mut art = String::from(
+            "use crate::tiles::Tile;\npub fn paint(t: Tile) -> Vec<u8> {\n    let mut row = Vec::new();\n",
+        );
+        if stale {
+            art.push_str("    row.push(Tile::new(3).0);\n");
+        }
+        art.push_str("    row.push(t.0);\n    row\n}\n");
+        repo.write("src/main.rs", &main);
+        repo.write("src/tiles.rs", tiles);
+        repo.write("src/art.rs", art);
+        repo.init_git();
+        repo.commit_all("initial");
+        repo.write("src/main.rs", main.replace("new(3)", "new(3, 1)"));
+        repo.write("src/tiles.rs", tiles.replace("x: u8", "x: u8, _: u8"));
+
+        let run = |args: &[&str]| {
+            let output = cargo_bin()
+                .current_dir(repo.root())
+                .args(args)
+                .args(["--dir", ".", "--git"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(expected_line.is_some())),
+                "{attr} {args:?} stale={stale}: {stderr}"
+            );
+            stderr
+        };
+        let impact = run(&["impact"]);
+        let hook = run(&["review", "--hook"]);
+        if let Some(line) = expected_line {
+            assert!(
+                impact.contains(&format!("src/art.rs:{line} [new]")),
+                "{impact}"
+            );
+            let hook: serde_json::Value = serde_json::from_str(&hook).unwrap();
+            assert_eq!(
+                hook["impacts"][0]["refs"],
+                serde_json::json!([{"p": "src/art.rs", "ln": line - 1, "s": ["new"]}]),
+                "{hook}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rust_associated_function_changes_distinguish_dot_calls_from_paths() {
     let repo = TestRepo::new();
     repo.create_dir_all("src");
