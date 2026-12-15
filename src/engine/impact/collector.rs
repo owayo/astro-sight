@@ -429,6 +429,8 @@ impl RouteDecisionContext<'_> {
 /// `local_maps` / `local_def_paths` へ流す。`SymbolReference` の Vec は生成しない。
 pub(super) struct ImpactCollector<'a> {
     pub(super) new_side_is_worktree: bool,
+    pub(super) java_types: &'a super::java_types::Project,
+    pub(super) java_sites: super::java_types::Sites,
     pub(super) jsx_shapes: Vec<super::jsx_props::JsxShape>,
     pub(super) jsx_parse_clean: std::cell::OnceCell<bool>,
     pub(super) import_spans: std::cell::OnceCell<filters::ImportSpans>,
@@ -548,6 +550,9 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
     }
 
     fn finish_tree(&mut self, root: tree_sitter::Node<'_>, source: &[u8], lang: LangId) {
+        if lang == LangId::Java && !self.ref_events.is_empty() {
+            self.java_sites = self.java_types.resolve(root, source);
+        }
         if lang == LangId::Python && !self.ref_events.is_empty() {
             let contexts = self.file_contexts;
             let names = self.changed_names;
@@ -2792,6 +2797,16 @@ impl<'a> ImpactCollector<'a> {
         // ホットループ内で `LangId::from_path` を都度再導出しない。
         if let Some(ref_lang) = self.ref_lang
             && lang_compat_group(ref_lang) != source_lang_group
+        {
+            return true;
+        }
+        if ctx.lang_id == LangId::Java
+            && self.java_types.excludes(
+                &self.java_sites,
+                fc_ix,
+                &self.all_symbol_names[e.sym_ix as usize],
+                (e.line, e.column),
+            )
         {
             return true;
         }
