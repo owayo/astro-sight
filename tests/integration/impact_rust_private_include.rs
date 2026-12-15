@@ -328,3 +328,184 @@ fn rust_private_function_keeps_callers_from_macro_module_and_include_tokens() {
         );
     }
 }
+
+#[test]
+fn rust_private_module_function_separates_workspace_paths() {
+    let beam = "pub(crate) fn decode(data: u8) -> u8 { data }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn empty() { assert_eq!(decode(0), 0); }\n}\n";
+    let parent = "mod beam;\npub(crate) fn decode(data: u8) -> u8 {\n    beam::decode(data)\n}\n";
+    let repo = changed_repo(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"ocr\", \"errors\", \"codec\", \"app\"]\nresolver = \"2\"\n",
+            ),
+            (
+                "ocr/Cargo.toml",
+                "[package]\nname = \"ocr\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nerrors = { path = \"../errors\" }\n",
+            ),
+            (
+                "ocr/src/lib.rs",
+                "mod decode;\nmod engine;\nmod dictionary;\n",
+            ),
+            ("ocr/src/decode/mod.rs", parent),
+            ("ocr/src/decode/beam.rs", beam),
+            (
+                "ocr/src/engine.rs",
+                "use crate::decode;\npub fn run() -> u8 {\n    decode::decode(1)\n}\n",
+            ),
+            (
+                "ocr/src/dictionary.rs",
+                "use errors::Error;\npub fn fail() -> Error {\n    Error::decode(1)\n}\n",
+            ),
+            (
+                "errors/Cargo.toml",
+                "[package]\nname = \"errors\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "errors/src/lib.rs",
+                "pub struct Error;\nimpl Error { pub fn decode(_n: u8) -> Self { Self } }\n",
+            ),
+            (
+                "codec/Cargo.toml",
+                "[package]\nname = \"codec\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nerrors = { path = \"../errors\" }\n",
+            ),
+            (
+                "codec/src/lib.rs",
+                "use errors::Error;\nmod png;\npub fn decode(n: u8) -> Error {\n    let _ = png::decode(n);\n    Error::decode(n)\n}\n",
+            ),
+            ("codec/src/png.rs", "pub fn decode(n: u8) -> u8 { n }\n"),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncodec = { path = \"../codec\" }\nocr = { path = \"../ocr\" }\npyo3 = \"0.23\"\n",
+            ),
+            (
+                "app/src/lib.rs",
+                "pub fn run() {\n    let _ = codec::decode(1);\n}\n#[pyfunction]\nfn decode(n: u8) -> u8 { n }\npub fn local() -> u8 { decode(1) }\nuse pyo3::{prelude::*, wrap_pyfunction};\npub fn bind(m: &Bound<PyModule>) -> PyResult<()> {\n    m.add_function(wrap_pyfunction!(decode, m)?)\n}\n",
+            ),
+        ],
+        &[(
+            "ocr/src/decode/beam.rs",
+            &beam
+                .replace("decode(data:", "decode(_extra: bool, data:")
+                .replace("decode(0)", "decode(false, 0)"),
+        )],
+    );
+    let impact = || {
+        let out = cargo_bin()
+            .current_dir(repo.root())
+            .env(
+                "__CARGO_TEST_ROOT",
+                std::fs::canonicalize(repo.root()).unwrap(),
+            )
+            .args(["impact", "--git", "--dir", "."])
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let (code, text) = impact();
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("ocr/src/decode/mod.rs:3"), "{text}");
+    repo.write(
+        "ocr/src/decode/mod.rs",
+        parent.replace("beam::decode(data)", "beam::decode(false, data)"),
+    );
+    let (code, text) = impact();
+    assert_eq!(code, 0, "{text}");
+}
+
+#[test]
+fn rust_private_module_function_retains_accessible_paths() {
+    for (parent, reader, call) in [
+        (
+            "pub(crate) mod beam;\n",
+            "src/reader.rs",
+            "crate::decode::beam::decode(1)",
+        ),
+        (
+            "mod beam;\npub(crate) use beam::decode;\n",
+            "src/reader.rs",
+            "crate::decode::decode(1)",
+        ),
+        (
+            "mod beam;\nmod sibling;\n",
+            "src/decode/sibling.rs",
+            "super::beam::decode(1)",
+        ),
+    ] {
+        let repo = changed_repo(
+            &[
+                ("Cargo.toml", ENGINE),
+                (
+                    "src/lib.rs",
+                    if reader == "src/reader.rs" {
+                        "mod decode;\nmod reader;\n"
+                    } else {
+                        "mod decode;\n"
+                    },
+                ),
+                ("src/decode/mod.rs", parent),
+                (
+                    "src/decode/beam.rs",
+                    "pub(crate) fn decode(n: u8) -> u8 { n }\n",
+                ),
+                (reader, &format!("pub fn run() -> u8 {{\n    {call}\n}}\n")),
+            ],
+            &[(
+                "src/decode/beam.rs",
+                "pub(crate) fn decode(_flag: bool, n: u8) -> u8 { n }\n",
+            )],
+        );
+        let (code, sites) = hook(&repo);
+        assert_eq!(code, 1, "{parent} {sites:?}");
+        assert!(
+            sites.contains(&(reader.to_owned(), 1)),
+            "{parent} {sites:?}"
+        );
+    }
+}
+
+#[test]
+fn rust_private_module_function_retains_exported_macro_argument() {
+    let repo = changed_repo(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"engine\", \"macros\"]\nresolver = \"2\"\n",
+            ),
+            (
+                "engine/Cargo.toml",
+                "[package]\nname = \"engine\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmacros = { path = \"../macros\" }\n",
+            ),
+            ("engine/src/lib.rs", "mod decode;\n"),
+            (
+                "engine/src/decode/mod.rs",
+                "mod beam;\nuse beam::decode;\npub fn run() -> u8 { macros::invoke!() }\n",
+            ),
+            (
+                "engine/src/decode/beam.rs",
+                "pub(crate) fn decode(n: u8) -> u8 { n }\n",
+            ),
+            (
+                "macros/Cargo.toml",
+                "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "macros/src/lib.rs",
+                "macro_rules! emit { ($f:ident) => { #[macro_export] macro_rules! invoke { () => { $f(1) } } }; }\nemit!(decode);\n",
+            ),
+        ],
+        &[(
+            "engine/src/decode/beam.rs",
+            "pub(crate) fn decode(_flag: bool, n: u8) -> u8 { n }\n",
+        )],
+    );
+    let (code, sites) = hook(&repo);
+    assert_eq!(code, 1, "{sites:?}");
+    assert!(
+        sites.contains(&("macros/src/lib.rs".to_owned(), 1)),
+        "{sites:?}"
+    );
+}

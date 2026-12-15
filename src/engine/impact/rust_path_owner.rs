@@ -260,6 +260,7 @@ pub(super) enum ImportNamespace {
 pub(super) type OwnerSource = OnceLock<Option<Arc<PrivateModule>>>;
 
 pub(super) struct PrivateModule {
+    private_parent: OnceLock<Option<PathBuf>>,
     pub(super) src: PathBuf,
     pub(super) path: Vec<String>,
     pub(super) library_only: bool,
@@ -577,6 +578,7 @@ impl RustPathOwnerProjectProof {
             }
             let library_only = self.module_roots(file, &src, &modules)?;
             Some(Arc::new(PrivateModule {
+                private_parent: OnceLock::new(),
                 src,
                 path: modules,
                 library_only,
@@ -734,6 +736,68 @@ impl RustPathOwnerProjectProof {
 
     pub(super) fn macro_tokens_stay_in_module(&self) -> bool {
         self.static_layout(true).is_some() && self.macros_may_export_tokens.get() == Some(&false)
+    }
+
+    /// 非公開の子モジュールから親の外に名前を出す経路が、旧新どちらにもないことを確かめる。
+    pub(super) fn outside_private_parent(
+        &self,
+        file: &Path,
+        reader: &Path,
+        module_scope: bool,
+    ) -> bool {
+        let Some(module) = self.ordinary_private_module(file) else {
+            return false;
+        };
+        let Some(directory) = module.private_parent.get_or_init(|| {
+            let (child, parent) = module.path.split_last()?;
+            if parent.is_empty()
+                || !self.callable_layout_stable()
+                || !self.private_scope_wiring_unchanged
+                || self
+                    .declared_module_file(&module.src, &module.path)?
+                    .as_path()
+                    != file
+                || !self.unrelocated(file)
+            {
+                return None;
+            }
+            let path = self.declared_module_file(&module.src, parent)?;
+            if !self.unrelocated(&path) {
+                return None;
+            }
+            let source = read_input_file(&self.root.join(&path))?;
+            if !private_child_only(&source, child) {
+                return None;
+            }
+            if let Some(old) = self.reexport_old_sources.get(&path)
+                && !private_child_only(old.as_ref()?, child)
+            {
+                return None;
+            }
+            Some(module.src.join(parent.iter().collect::<PathBuf>()))
+        }) else {
+            return false;
+        };
+        if reader.starts_with(directory)
+            || reader == directory.with_extension("rs")
+            || !self.unrelocated(reader)
+        {
+            return false;
+        }
+        if module_scope {
+            return true;
+        }
+        // 別クレートのマクロ引数も、変更元がそのクレートに依存すれば親の中で展開され得る。
+        let Some(reference) = self.ordinary_private_module(reader) else {
+            return false;
+        };
+        module
+            .src
+            .parent()
+            .zip(reference.src.parent())
+            .is_some_and(|(owner, other)| {
+                owner != other && self.package_reaches(owner, other) == Some(false)
+            })
     }
 
     pub(super) fn outside_parent(&self, file: &Path, reader: &Path) -> bool {
@@ -1980,6 +2044,45 @@ fn wiring_unchanged(
 
 fn module_wiring(source: &[u8]) -> Option<Vec<Vec<u8>>> {
     collect_module_wiring(source, false)
+}
+
+/// 親からの呼び出しは許すが、再公開・関数ポインタ・マクロによる別名の可能性は残す。
+fn private_child_only(source: &[u8], child: &str) -> bool {
+    let Ok(tree) = parser::parse_source(source, LangId::Rust) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return false;
+    }
+    let mut found = false;
+    for item in root.named_children(&mut root.walk()) {
+        let visible = item
+            .named_child(0)
+            .is_some_and(|n| n.kind() == "visibility_modifier");
+        match item.kind() {
+            "mod_item" if !visible => {
+                if item
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok())
+                    .is_some_and(|name| name.trim_start_matches("r#") == child)
+                {
+                    if found || item.child_by_field_name("body").is_some() {
+                        return false;
+                    }
+                    found = true;
+                }
+            }
+            "use_declaration" if !visible => {}
+            "attribute_item" | "inner_attribute_item"
+                if super::rust_std_origin::safe_attribute(item, source).is_some() => {}
+            "function_item" | "line_comment" | "block_comment" | "struct_item" | "enum_item"
+            | "type_item" => {}
+            "const_item" | "static_item" if !visible => {}
+            _ => return false,
+        }
+    }
+    found
 }
 
 fn private_module_wiring(source: &[u8]) -> Option<Vec<Vec<u8>>> {

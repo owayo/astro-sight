@@ -878,7 +878,7 @@ fn analyze_changed_file(
                 .extend(old_side.changed_receivers(&declaration_input, &candidates));
         }
     }
-    let rust_private_root_functions = old
+    let (rust_private_root_functions, rust_crate_functions) = old
         .as_ref()
         .filter(|_| in_place)
         .map(|old| private_root_functions(old, &affected, root, &source, &syms))
@@ -1083,6 +1083,7 @@ fn analyze_changed_file(
             rust_kind_changes: declaration_proof.rust_kind_changes,
             rust_private_root_names,
             rust_private_root_functions,
+            rust_crate_functions,
             rust_private_method_owners,
             rust_inherent_method_owners,
             rust_private_types,
@@ -1183,8 +1184,8 @@ struct OldRustPrivateSymbols {
     variant_names: HashSet<String>,
     root_names: HashSet<String>,
     /// `root_names` のうち、名前を束縛し直さない組み込みの属性だけの関数と、その属性の綴り
-    /// ([`plain_root_function_attributes`])。
-    plain_functions: HashMap<String, Vec<String>>,
+    /// ([`plain_root_function`])。
+    plain_functions: HashMap<String, PlainRootFunction>,
     method_owners: HashMap<String, declaration::PrivateMethodOwner>,
     /// 旧い版の名前ごとの inherent メソッドの所有型 ([`rust_inherent_owners_by_name`])。
     inherent_owners: HashMap<String, Option<BTreeSet<String>>>,
@@ -1304,14 +1305,14 @@ fn collect_old_rust_private_symbols(
             ) {
                 root_names.insert(symbol.name.clone());
             }
-            if let Some(attributes) = super::descendant_for_range(old_root, &symbol.range)
-                .and_then(|node| plain_root_function_attributes(old_root, &old.source, node))
+            if let Some(function) = super::descendant_for_range(old_root, &symbol.range)
+                .and_then(|node| plain_root_function(old_root, &old.source, node))
                 && old_declarations
                     .get_or_init(|| NamedDeclarations::count(old_root, &old.source))
                     .get(&ci_key(LangId::Rust, &symbol.name))
                     == 1
             {
-                plain_functions.insert(symbol.name.clone(), attributes);
+                plain_functions.insert(symbol.name.clone(), function);
             }
         }
     }
@@ -1469,34 +1470,39 @@ fn private_root_functions(
     root: tree_sitter::Node<'_>,
     source: &[u8],
     syms: &[Symbol],
-) -> HashSet<String> {
+) -> (HashSet<String>, HashSet<String>) {
     let declarations = std::cell::OnceCell::<NamedDeclarations>::new();
-    affected
+    let mut crate_functions = HashSet::new();
+    let private = affected
         .iter()
-        .map(|change| change.name.as_str())
-        .filter(|name| {
-            let Some(old_attributes) = old.plain_functions.get(*name) else {
-                return false;
-            };
+        .filter_map(|change| {
+            let name = change.name.as_str();
+            let previous = old.plain_functions.get(name)?;
             let key = ci_key(LangId::Rust, name);
             let mut named = syms.iter().filter(|symbol| {
                 ci_key(LangId::Rust, &symbol.name) == key
                     && !rust_impl_owner::is_impl_owner(root, symbol)
             });
-            named
+            let current = named
                 .next()
                 .filter(|_| named.next().is_none())
                 .and_then(|symbol| super::descendant_for_range(root, &symbol.range))
-                .and_then(|node| plain_root_function_attributes(root, source, node))
-                .is_some_and(|attributes| attributes == *old_attributes)
-                && declarations
+                .and_then(|node| plain_root_function(root, source, node))?;
+            if current.attributes != previous.attributes
+                || declarations
                     .get_or_init(|| NamedDeclarations::count(root, source))
                     .get(&key)
-                    == 1
+                    != 1
+            {
+                return None;
+            }
+            if previous.crate_visible && current.crate_visible {
+                crate_functions.insert(key.clone());
+            }
+            Some(key)
         })
-        // 参照は `r#` を外した名前で引く。
-        .map(|name| ci_key(LangId::Rust, name))
-        .collect()
+        .collect();
+    (private, crate_functions)
 }
 
 /// ファイルの中の、正規化した名前ごとの宣言の数 (入れ子・本体の中を含む)。シンボルの抽出が
@@ -1614,6 +1620,11 @@ fn module_item_position(invocation: tree_sitter::Node<'_>) -> bool {
     }
 }
 
+struct PlainRootFunction {
+    attributes: Vec<String>,
+    crate_visible: bool,
+}
+
 /// ファイル直下の関数で、宣言の前の属性と本体の直下の内側の属性が、名前も可視性も変えない組み込みの
 /// 属性 (`cfg`・`allow`・`inline`・`doc` など) だけのとき、その属性の綴り (空白を詰めて、書いた順)。
 /// `test` と derive (別名の import で属性マクロに差し替え得る)、`no_mangle`・`export_name`
@@ -1622,11 +1633,11 @@ fn module_item_position(invocation: tree_sitter::Node<'_>) -> bool {
 /// 呼び出し側は旧新の綴りが同じことも求める。`#[cfg(any())]` を `#[cfg(all())]` に変えると、
 /// 無かった非公開の関数が現れて、同じ名前の公開の glob の再輸出 (`pub use api::*;`) を隠し、
 /// 別のクレートの `a::translate` が非公開の関数を指して壊れる。
-fn plain_root_function_attributes(
+fn plain_root_function(
     root: tree_sitter::Node<'_>,
     source: &[u8],
     node: tree_sitter::Node<'_>,
-) -> Option<Vec<String>> {
+) -> Option<PlainRootFunction> {
     let plain = |item: tree_sitter::Node<'_>| {
         super::rust_std_origin::safe_attribute(item, source).is_some_and(|names| names.is_empty())
     };
@@ -1658,10 +1669,10 @@ fn plain_root_function_attributes(
         return None;
     }
     // 無修飾の pub だけがクレート外から名指せる。pub(crate) や pub(in ...) は範囲内に限る。
-    if node.named_child(0).is_some_and(|child| {
-        child.kind() == "visibility_modifier"
-            && !child.child(1).is_some_and(|part| part.kind() == "(")
-    }) {
+    let visibility = node
+        .named_child(0)
+        .filter(|child| child.kind() == "visibility_modifier");
+    if visibility.is_some_and(|child| !child.child(1).is_some_and(|part| part.kind() == "(")) {
         return None;
     }
     let mut attributes = Vec::new();
@@ -1686,7 +1697,10 @@ fn plain_root_function_attributes(
             attributes.push(spelling(child)?);
         }
     }
-    Some(attributes)
+    Some(PlainRootFunction {
+        attributes,
+        crate_visible: visibility.is_some_and(|v| v.utf8_text(source) == Ok("pub(crate)")),
+    })
 }
 
 /// 変更したシンボルのうち、旧新とも非公開のファイル直下の宣言 (名前が新しい版で 1 つだけ) の

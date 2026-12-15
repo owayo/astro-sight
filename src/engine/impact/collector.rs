@@ -736,7 +736,14 @@ impl ImpactCollector<'_> {
                     .rust_super_functions
                     .contains(&self.all_symbol_names[ix])
             });
-        if scoped_function {
+        let check_module_scope = scoped_function
+            || self.ref_lang == Some(LangId::Rust)
+                && self.sym_to_fc[ix].iter().any(|&fc| {
+                    self.file_contexts[fc as usize]
+                        .rust_crate_functions
+                        .contains(&self.all_symbol_names[ix])
+                });
+        if check_module_scope {
             self.binding_view(source);
         }
         let rust_owner_index = (self.ref_lang == Some(LangId::Rust)
@@ -1416,7 +1423,7 @@ impl ImpactCollector<'_> {
                     })
             });
         let scoped_node = node.filter(|n| {
-            scoped_function
+            check_module_scope
                 && !self
                     .rust_opaque_attributes
                     .get_or_init(|| {
@@ -1425,7 +1432,7 @@ impl ImpactCollector<'_> {
                     .contains(*n)
         });
         let scoped_view = self.rust_binding_view.get().copied().flatten();
-        let rust_module_scope_site = scoped_function
+        let rust_module_scope_site = check_module_scope
             && (copied_site.is_some()
                 || scoped_node.is_some_and(|node| {
                     !node
@@ -1459,6 +1466,7 @@ impl ImpactCollector<'_> {
                 .then_some(view)
         });
         let known_owner = scoped_node
+            .filter(|_| scoped_function)
             .filter(|node| node.kind() == "identifier")
             .zip(name_view)
             .and_then(|(node, view)| {
@@ -2100,6 +2108,7 @@ struct RefFileEvidence<'a> {
     /// 参照ファイルの `define_class!` が objc2 0.6 のものか ([`ImpactCollector::define_class_verified`])。
     rust_define_class: std::cell::OnceCell<bool>,
     outside_parent: HashMap<usize, bool>,
+    outside_private_parent: HashMap<(usize, bool), bool>,
     rust_ref_source: std::cell::OnceCell<Option<Vec<u8>>>,
 }
 
@@ -2379,6 +2388,7 @@ impl<'a> ImpactCollector<'a> {
             rust_private_constant_unreachable: HashMap::new(),
             rust_define_class: std::cell::OnceCell::new(),
             outside_parent: Default::default(),
+            outside_private_parent: Default::default(),
             rust_ref_source: std::cell::OnceCell::new(),
         }
     }
@@ -2488,6 +2498,31 @@ impl<'a> ImpactCollector<'a> {
                         view.outside_parent(Path::new(&ctx.new_path), Path::new(self.path_str))
                     })
             })
+        {
+            return true;
+        }
+        if !filter_disabled
+            && (e.rust_module_scope_site
+                || e.rust_name_site == super::rust_macro_site::MacroSite::Unknown)
+            && e.rust_name_site != super::rust_macro_site::MacroSite::RuleBody
+            && ctx.rust_crate_functions.contains(name)
+            && ctx.rust_free_function_names.contains(name)
+            && *evidence
+                .outside_private_parent
+                .entry((fc_ix, e.rust_module_scope_site))
+                .or_insert_with(|| {
+                    self.rust_binding_view
+                        .get()
+                        .copied()
+                        .flatten()
+                        .is_some_and(|view| {
+                            view.outside_private_parent(
+                                Path::new(&ctx.new_path),
+                                Path::new(self.path_str),
+                                e.rust_module_scope_site,
+                            )
+                        })
+                })
         {
             return true;
         }
@@ -3448,6 +3483,7 @@ mod tests {
             rust_kind_changes: Default::default(),
             rust_private_root_names: Default::default(),
             rust_private_root_functions: Default::default(),
+            rust_crate_functions: Default::default(),
             rust_private_method_owners: Default::default(),
             rust_inherent_method_owners: Default::default(),
             rust_private_types: Default::default(),
