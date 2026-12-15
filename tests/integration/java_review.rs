@@ -349,3 +349,81 @@ fn java_constructor_removal_keeps_implicit_super_calls() {
         "{result}"
     );
 }
+
+#[test]
+fn java_modified_method_distinguishes_declared_receivers() {
+    for (instance, extra, exit) in [
+        (false, "", 0),
+        (true, "", 0),
+        (false, "Cache.put(\"x\");", 1),
+        (true, "Cache c = new Cache(); c.put(\"x\");", 1),
+        (true, "Cache jobs = new Cache(); jobs.put(\"x\");", 1),
+        (
+            true,
+            "Object o = params.get(\"key\"); if (!(o instanceof Cache jobs)) return; jobs.put(\"x\");",
+            1,
+        ),
+        (
+            false,
+            "var other = new HashMap<String, String>(); other.put(\"k\", \"v\");",
+            1,
+        ),
+        (false, "getMap().put(\"k\", \"v\");", 1),
+    ] {
+        let repo = TestRepo::new();
+        repo.init_git();
+        let change = |more: &str, ttl: &str| {
+            let modifier = if instance { "" } else { "static " };
+            let recv = if instance {
+                "Cache c = new Cache(); c"
+            } else {
+                "Cache"
+            };
+            repo.write("Cache.java",format!("package demo;\npublic class Cache {{\n    public {modifier}boolean put(String key{more}) {{ return !key.isEmpty(); }}\n}}\n"));
+            repo.write("App.java",format!("package demo;\nclass App {{\n    void go() {{\n        {recv}.put(\"user\"{ttl});\n    }}\n}}\n"));
+        };
+        change("", "");
+        repo.write("Worker.java",format!("package demo;\nimport java.util.HashMap;\nimport java.util.Map;\nclass Worker {{\n    Map<String, String> jobs = new HashMap<>();\n    Map<String,String> getMap() {{return jobs;}}\n    void run(Map<String, String> params) {{\n        Map<String, String> map = new HashMap<>();\n        map.put(\"job\", \"done\");\n        params.put(\"job\", \"done\");\n        jobs.put(\"job\", \"done\");\n        this.jobs.put(\"job\", \"done\");\n        {extra}\n    }}\n}}\n"));
+        repo.commit_all("base");
+        change(", int ttl", ", 60");
+        let result = hook(&repo, exit);
+        let key = if exit == 0 { "mod_closed" } else { "mod" };
+        assert_eq!(result["api"][key][0]["n"], "Cache.put", "{result}");
+    }
+}
+
+#[test]
+fn java_modified_static_method_keeps_possible_inherited_calls() {
+    for (parent, decl, exit) in [
+        ("", "static void put(String key) {}", 0),
+        (" extends Cache", "", 1),
+    ] {
+        let repo = TestRepo::new();
+        repo.init_git();
+        repo.write(
+            "Other.java",
+            format!("package demo;\nclass Other{parent} {{\n    {decl}\n}}\n"),
+        );
+        repo.write(
+            "Worker.java",
+            "package demo;\nclass Worker {\n    void run() { Other.put(\"job\"); }\n}\n",
+        );
+        repo.write(
+            "Cache.java",
+            "package demo;\npublic class Cache {\n    public static void put(String key) {}\n}\n",
+        );
+        repo.write(
+            "App.java",
+            "package demo;\nclass App {\n    public static void main(String[] args) { Cache.put(\"user\"); }\n}\n",
+        );
+        repo.commit_all("base");
+        repo.write("Cache.java","package demo;\npublic class Cache {\n    public static void put(String key, int ttl) {}\n}\n");
+        repo.write(
+            "App.java",
+            "package demo;\nclass App {\n    public static void main(String[] args) { Cache.put(\"user\", 60); }\n}\n",
+        );
+        let result = hook(&repo, exit);
+        let key = if exit == 0 { "mod_closed" } else { "mod" };
+        assert_eq!(result["api"][key][0]["n"], "Cache.put", "{result}");
+    }
+}
