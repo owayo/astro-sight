@@ -79,6 +79,46 @@ fn node_for_symbol_range<'a>(root: Node<'a>, symbol_range: &Range) -> Option<Nod
     root.descendant_for_point_range(start, end)
 }
 
+pub(crate) fn is_java_type(kind: SymbolKind) -> bool {
+    // interface.name は Trait として取り込まれる。
+    matches!(
+        kind,
+        SymbolKind::Class | SymbolKind::Enum | SymbolKind::Trait | SymbolKind::Interface
+    )
+}
+
+/// Java の型宣言は注釈と本体を除いて比べる。注釈の引数内の括弧や文字列は分割しない。
+pub(crate) fn java_type_header(root: Node<'_>, source: &[u8], symbol: &Symbol) -> Option<String> {
+    use super::tree_walk::{Children, Walk, walk_preorder};
+
+    if !is_java_type(symbol.kind) {
+        return None;
+    }
+    let decl = node_for_symbol_range(root, &symbol.range)?;
+    let end = decl.child_by_field_name("body")?.start_byte();
+    let offset = decl.start_byte();
+    let header = std::str::from_utf8(source.get(offset..end)?).ok()?;
+    let mut start = 0;
+    let mut text = String::new();
+    let _ = walk_preorder(decl, Children::Named, |node, _| {
+        if node.start_byte() >= end {
+            return ControlFlow::Break(());
+        }
+        if matches!(
+            node.kind(),
+            "annotation" | "marker_annotation" | "line_comment" | "block_comment"
+        ) {
+            text.push_str(&header[start..node.start_byte() - offset]);
+            text.push(' ');
+            start = node.end_byte() - offset;
+            return ControlFlow::Continue(Walk::Skip);
+        }
+        ControlFlow::Continue(Walk::Descend)
+    });
+    text.push_str(&header[start..]);
+    Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 /// `node` 自身から祖先方向へ走査し、`kinds` のいずれかの kind を持つ最初のノードを返す。
 /// method_definition や class_declaration など「囲む特定種別ノード」を辿る用途。
 fn enclosing_of_kind<'a>(node: Node<'a>, kinds: &[&str]) -> Option<Node<'a>> {

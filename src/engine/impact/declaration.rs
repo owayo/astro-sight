@@ -413,6 +413,58 @@ struct OldSide {
 pub(super) struct LazyOldSide(std::cell::OnceCell<Option<OldSide>>);
 
 impl LazyOldSide {
+    /// 型名が変更行に現れない場合も、旧新の宣言が一意ならヘッダ全体で伝播を判定する。
+    pub(super) fn java_type_changes(
+        &self,
+        input: &DeclarationChangeInput<'_>,
+    ) -> HashMap<tree_sitter::Point, bool> {
+        let mut changes = HashMap::new();
+        if input.lang_id != LangId::Java || input.root.has_error() {
+            return changes;
+        }
+        let Some(old) = self
+            .get(input)
+            .filter(|old| !old.tree.root_node().has_error())
+        else {
+            return changes;
+        };
+        type Types<'a> = HashMap<(&'a str, Option<&'a str>), Option<&'a Symbol>>;
+        fn types(symbols: &[Symbol]) -> Types<'_> {
+            let mut index = HashMap::new();
+            for s in symbols {
+                if symbols::is_java_type(s.kind) {
+                    index
+                        .entry((s.name.as_str(), s.container.as_deref()))
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(s));
+                }
+            }
+            index
+        }
+        let previous = types(&old.symbols);
+        let old_root = old.tree.root_node();
+        for (key, current) in types(input.syms) {
+            let (Some(new), Some(Some(before))) = (current, previous.get(&key)) else {
+                continue;
+            };
+            if let Some(a) = symbols::java_type_header(old_root, &old.source, before)
+                && let Some(b) = symbols::java_type_header(input.root, input.source, new)
+            {
+                let pos = tree_sitter::Point::new(new.range.start.line, new.range.start.column);
+                let exported = |root, source, s: &Symbol| {
+                    symbols::is_symbol_exported(root, source, LangId::Java, s.identity_range())
+                };
+                changes.insert(
+                    pos,
+                    a != b
+                        && (exported(old_root, &old.source, before)
+                            || exported(input.root, input.source, new)),
+                );
+            }
+        }
+        changes
+    }
+
     /// 同名メソッドの旧新の変更行が指す所有型を照合する。別の型の呼び出しを
     /// 除けるのは、両側でその型自身に無条件の &self メソッドがある場合だけ。
     pub(super) fn changed_receivers(

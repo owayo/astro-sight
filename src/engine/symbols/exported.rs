@@ -26,7 +26,7 @@ pub fn is_symbol_exported(
         }
         LangId::Rust => is_exported_rust(node, source),
         LangId::Go => is_exported_go(node, source),
-        LangId::Java | LangId::Kotlin => is_exported_jvm(node, source),
+        LangId::Java | LangId::Kotlin => is_exported_jvm(node, source, lang_id),
         LangId::Zig => is_exported_zig(node, source),
         LangId::Python => is_exported_python(node, source, root),
         LangId::Php => is_exported_php(node, source),
@@ -156,20 +156,25 @@ fn swift_is_extension(class_decl: Node) -> bool {
 
 /// Java/Kotlin: `private` 修飾子があれば非公開と判定。
 /// デフォルト（修飾子なし）は公開扱い（Java の package-private も cross-file 参照可能）。
-fn is_exported_jvm(node: Node, source: &[u8]) -> bool {
+fn is_exported_jvm(node: Node, source: &[u8], lang_id: LangId) -> bool {
     let decl = find_enclosing_declaration(node);
     let Some(decl) = decl else {
         return true;
     };
 
-    // modifiers 子ノードのテキストに "private" が含まれるかチェック
+    // Java の注釈の引数やコメントにある private は修飾子ではない。
     let mut cursor = decl.walk();
     for child in decl.children(&mut cursor) {
-        if child.kind() == "modifiers"
-            && let Ok(text) = child.utf8_text(source)
-            && text.contains("private")
-        {
-            return false;
+        if child.kind() == "modifiers" {
+            return if lang_id == LangId::Java {
+                !child
+                    .children(&mut child.walk())
+                    .any(|m| m.kind() == "private")
+            } else {
+                !child
+                    .utf8_text(source)
+                    .is_ok_and(|text| text.contains("private"))
+            };
         }
     }
     true

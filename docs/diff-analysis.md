@@ -314,6 +314,10 @@ These proofs assume the build defined by the `tsconfig*.json` and `jsconfig*.jso
 
 For a type alias such as `Pick<Entry, "name"> & { pending?: boolean }`, review checks that the original `Pick` and its type dependencies are unchanged. It accepts a new optional scalar property when its name is outside the selected string keys and the existing uses can be verified, including a top-level `const` arrow function that returns `entry.name`. Package dependencies can supply a different `Pick` through a replacement TypeScript library. Review keeps the change blocking when the default library or the package’s consumers cannot be established. The check also looks for installed `@types` and `@typescript` packages in the checkout and its ancestors, including nested `node_modules` directories. A property initializer that receives its type from the surrounding object can observe the added key through `this`. Object producers used by this proof must supply scalar literals.
 
+### Java type declarations
+
+For a Java `class`, `interface`, `enum`, or `record`, the API diff compares the declaration up to the body. It ignores annotations and comments, so adding `@SuppressWarnings` alone produces no `api.mod`. When declarations match uniquely across revisions, impact analysis compares the same headers. It reports callers when you remove `public` below an annotation or change an `extends` or `implements` clause on a separate line.
+
 ### TypeScript Required Property Additions
 
 Adding a required property or a zero-parameter void callback to an exported TS / TSX interface or object type alias can appear in `modified_closed_in_diff` (`api.mod_closed`) when every site that produces a value of the type, and every function that receives one, is followed in the same diff. Each reference to the type must be one of these:

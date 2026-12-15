@@ -64,6 +64,11 @@ pub(crate) fn extract_api_signature_with_original(
         lang_id,
         crate::language::LangId::Typescript | crate::language::LangId::Tsx
     );
+    if lang_id == crate::language::LangId::Java
+        && let Some(signature) = crate::engine::symbols::java_type_header(root, source, sym)
+    {
+        return signature;
+    }
     // TypeScript のクラスと enum は、宣言ファイルに出る公開の形 (クラスのフィールド・アクセサ・
     // コンストラクタなど、enum のメンバーと値) を signature にする (Issue #286)。
     if typescript
