@@ -2,6 +2,7 @@ mod collector;
 mod declaration;
 mod filters;
 mod import_facts;
+pub(crate) mod java_constructors;
 mod java_types;
 mod jsx_props;
 mod object_members;
@@ -391,6 +392,7 @@ where
     let pass1::AffectedSymbolCollection {
         mut file_contexts,
         search_names: all_symbol_names,
+        java_constructors,
         method_parent_types,
         included_count,
     } = pass1::collect(
@@ -448,6 +450,7 @@ where
         dir,
         Pass2Evidence {
             options,
+            java_constructors: &java_constructors,
             reexport_moves: &reexport_moves,
             cargo_graph_enabled: *cargo_graph_enabled,
             rust_project: rust_project.into_inner().unwrap_or_else(build_project),

@@ -687,6 +687,7 @@ fn symbol_query(lang_id: LangId) -> &'static str {
         LangId::Java => {
             r#"
             (method_declaration name: (identifier) @function.name)
+            (constructor_declaration name: (identifier) @method.name)
             (class_declaration name: (identifier) @class.name)
             (record_declaration name: (identifier) @class.name)
             (interface_declaration name: (identifier) @interface.name)

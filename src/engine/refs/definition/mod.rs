@@ -432,6 +432,7 @@ pub(crate) fn definition_node_kinds(lang_id: LangId) -> &'static [&'static str] 
             "trait_declaration",
         ],
         LangId::Java => &[
+            "constructor_declaration",
             "method_declaration",
             "class_declaration",
             "record_declaration",

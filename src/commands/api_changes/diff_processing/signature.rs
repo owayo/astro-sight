@@ -217,7 +217,9 @@ impl<'a> ChangedSignatureFiles<'a> {
         // 落とすと契約変更の 3 値判定に到達できず、「キーが必須化する破壊的変更」が
         // api.mod にすら出なくなる。判定が `NotApplicable` なら
         // `decide_signature_change` 側で従来どおり捨てる。
-        let internally_closed = self.is_internally_closed(inputs, state, &candidate);
+        let internally_closed = !(self.lang_id == Some(crate::language::LangId::Java)
+            && candidate.kind == "method")
+            && self.is_internally_closed(inputs, state, &candidate);
         if self.lang_id == Some(crate::language::LangId::Cpp) {
             // C++ は受け手・契約・流出を証明した場合だけ省く。名前だけの後段判定へ戻さない。
             return (

@@ -944,9 +944,24 @@ fn build_review_hook_json_with_compatibility(
     // 呼び出し側が diff 内で解決済みかは `impact --hook` と同じ判定 (`DiffCallerResolution`) にする。
     // 影響分析の結果 (`impact.changes`) だけで判定すると、トップレベルの呼び出しだけを更新した
     // ファイルが diff 外扱いになり誤ってブロックする。
+    // コンストラクタを変えたファイル内にも未修正の this(...) が残る。行単位で確認する。
+    let api = &result.api_changes;
+    let constructor_files: HashSet<_> = api
+        .removed
+        .iter()
+        .map(|s| (&s.file, &s.kind))
+        .chain(api.modified.iter().map(|s| (&s.file, &s.kind)))
+        .filter(|(file, kind)| file.ends_with(".java") && *kind == "method")
+        .map(|(file, _)| file.as_str())
+        .collect();
     let resolution = DiffCallerResolution::build(
         dir,
-        result.impact.changes.iter().map(|c| c.path.as_str()),
+        result
+            .impact
+            .changes
+            .iter()
+            .map(|c| c.path.as_str())
+            .filter(|p| !constructor_files.contains(p)),
         diff_input,
         diff_files,
     );

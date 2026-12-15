@@ -187,6 +187,7 @@ fn find_enclosing_declaration(node: Node) -> Option<Node> {
         // PHP ではトップレベル関数は `function_definition`
         "function_definition",
         "method_declaration",
+        "constructor_declaration",
         "class_declaration",
         // Java / C# の record。無いとクラス内の `private record` が外側クラスの
         // 修飾子で判定される。
