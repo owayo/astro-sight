@@ -926,12 +926,18 @@ fn analyze_changed_file(
     // 収録判定と親型は affected の元のシンボルごとに求める (affected と同じ並び)。
     // 外側の `None` は cross-file 検索に載せないシンボル、`Some(親型)` は載せるシンボル
     // (親型の無いシンボルは `Some(None)`)。
+    let java_types = old_side.java_type_changes(&declaration_input);
     let included_parents: Vec<Option<Option<String>>> = affected
         .iter()
         .zip(&originals)
         .map(|(sym, original)| {
             (derived_declarations.contains(&declaration_key(original))
-                || cross_file_filter.should_include_for_cross_file(sym, original))
+                || java_types
+                    .get(&start(original))
+                    .copied()
+                    .unwrap_or_else(|| {
+                        cross_file_filter.should_include_for_cross_file(sym, original)
+                    }))
             .then(|| {
                 find_parent_type_name(root, &source, &original.range, lang_id)
                     .map(|parent| ci_key(lang_id, &parent))
