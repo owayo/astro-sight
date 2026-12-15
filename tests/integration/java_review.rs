@@ -160,3 +160,61 @@ fn java_removed_method_distinguishes_unrelated_calls_and_definitions() {
         assert_eq!(result["api"][key][0]["n"], "Service.rename", "{result}");
     }
 }
+
+#[test]
+fn java_type_impact_resolves_each_use_against_its_package() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    for app in ["blog", "shop"] {
+        repo.create_dir_all(app);
+        repo.write(
+            format!("{app}/Card.java"),
+            format!("package {app}.model;\npublic class Card {{}}\n"),
+        );
+        repo.write(format!("{app}/View.java"), format!("package {app}.ui;\nimport {app}.model.Card;\nclass View {{\n    Object card = new Card();\n}}\n"));
+        repo.write(
+            format!("{app}/Local.java"),
+            format!("package {app}.model;\nclass Local {{\n    Object card = new Card();\n}}\n"),
+        );
+        repo.write(format!("{app}/Star.java"), format!("package {app}.ui;\nimport {app}.model.*;\nclass Star {{\n    Object card = new Card();\n}}\n"));
+    }
+    repo.write("blog/Cross.java", "package blog.ui;\nimport shop.model.Card;\nclass Cross {\n    Object card = new Card();\n}\n");
+    repo.write("Mixed.java", "package ui;\nimport blog.model.Card;\nclass Mixed {\n    Object a = new Card();\n    Object b = new shop.model.Card();\n    Object c = new blog.model.Card();\n}\n");
+    repo.write(
+        "Unknown.java",
+        "package ui;\nimport blog.model.*;\nimport shop.model.*;\nclass Unknown { Card value; }\n",
+    );
+    repo.commit_all("base");
+    repo.write(
+        "shop/Card.java",
+        "package shop.model;\npublic class Card implements java.io.Serializable {}\n",
+    );
+    let result = hook(&repo, 1);
+    let sites = |key: &str| {
+        let mut hits = result[key][0]["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["p"].as_str().unwrap(), r["ln"].as_u64().unwrap()))
+            .collect::<Vec<_>>();
+        hits.sort_unstable();
+        hits
+    };
+    assert_eq!(
+        sites("impacts"),
+        [
+            ("Mixed.java", 4),
+            ("Unknown.java", 3),
+            ("blog/Cross.java", 3),
+            ("shop/Local.java", 2),
+            ("shop/Star.java", 3),
+            ("shop/View.java", 3)
+        ],
+        "{result}"
+    );
+    assert_eq!(
+        sites("impact_info"),
+        [("blog/Cross.java", 1), ("shop/View.java", 1)],
+        "{result}"
+    );
+}

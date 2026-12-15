@@ -2,6 +2,7 @@ mod collector;
 mod declaration;
 mod filters;
 mod import_facts;
+mod java_types;
 mod jsx_props;
 mod object_members;
 mod pass1;

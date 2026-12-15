@@ -531,6 +531,11 @@ pub(super) fn stream_caller_maps(
         .collect::<Vec<_>>();
     let rust_cargo_reachability =
         super::rust_cargo_reachability::RustCargoReachability::new(dir, cargo_graph_enabled);
+    let java_types = if options.new_side == crate::models::impact::DiffNewSide::WorkingTree {
+        super::java_types::Project::build(dir, &files, file_contexts, rust_diff_input)
+    } else {
+        Default::default()
+    };
     let init_state = || new_worker_state(n_fc, n_sym);
 
     let mut global_maps: Vec<TypedCallerMap> = (0..n_fc).map(|_| new_typed_caller_map()).collect();
@@ -579,6 +584,8 @@ pub(super) fn stream_caller_maps(
                         let mut collector = ImpactCollector {
                             new_side_is_worktree: options.new_side
                                 == crate::models::impact::DiffNewSide::WorkingTree,
+                            java_types: &java_types,
+                            java_sites: Default::default(),
                             jsx_shapes: Vec::new(),
                             jsx_parse_clean: std::cell::OnceCell::new(),
                             import_spans: std::cell::OnceCell::new(),
