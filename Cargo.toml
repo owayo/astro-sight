@@ -30,14 +30,14 @@ hashbrown = "0.17.2"
 ignore = "0.4.35"
 logroller = "0.1.12"
 lru = "0.19.2"
-memchr = "2.8.3"
+memchr = "2.8.4"
 memmap2 = "0.9.12"
 mimalloc = "0.1.52"
 rayon = "1.12.0"
-rmcp = { version = "3.12.1", features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3.13.0", features = ["server", "macros", "transport-io"] }
 schemars = "1.2.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_yaml = "0.9.34"
 sha2 = "0.11.3"
 smallvec = "1.16.6"
