@@ -39,6 +39,7 @@ pub mod rust_type_evidence;
 pub(crate) mod rust_use_tree;
 pub mod sequence;
 pub mod snippet;
+pub(crate) mod swift_signature;
 pub mod symbols;
 pub(crate) mod tree_walk;
 pub mod xml_refs;

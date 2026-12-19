@@ -227,7 +227,7 @@ threads-required = 2
 
 # 複数ファイルの宣言を review・context・hook の通常と staged で比較する。
 [[profile.default.overrides]]
-filter = 'binary_id(astro-sight::integration) & test(=integration::change_evidence::change_evidence_added_typescript_bindings_across_changed_files)'
+filter = 'binary_id(astro-sight::integration) & (test(=integration::change_evidence::change_evidence_added_typescript_bindings_across_changed_files) | test(=integration::change_evidence::swift_function_header_changes_preserve_only_compatible_calls))'
 priority = 50
 threads-required = 2
 
