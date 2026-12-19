@@ -476,6 +476,7 @@ impl CollectionBindings {
         mut root: Node<'_>,
         source: &[u8],
         known: Option<&RustStdOriginIndex>,
+        parent_glob_preserves_collections: impl FnOnce(Node<'_>) -> bool,
     ) -> Option<Self> {
         if ![b"Vec".as_slice(), b"String"]
             .iter()
@@ -493,6 +494,9 @@ impl CollectionBindings {
             owned = RustStdOriginIndex::from_source(root, source)?;
             &owned
         };
+        let safe_glob = (names.scopes[&root.id()].has_glob
+            && parent_glob_preserves_collections(root))
+        .then_some(root.id());
         use crate::engine::tree_walk::{Children, Walk, walk_preorder};
         use std::ops::ControlFlow;
         let mut members = HashSet::new();
@@ -539,7 +543,7 @@ impl CollectionBindings {
                 }
                 if let Some(parts) = path_segments(ty, source)
                     && !(parts.len() == 1 && ty.kind() == "scoped_identifier")
-                    && names.collection_type(scope, &parts) == Some(Collection::Sequence)
+                    && names.collection_type(scope, &parts, safe_glob) == Some(Collection::Sequence)
                 {
                     members.insert(member.id());
                     if candidates.remove(&node.id()) {
@@ -579,14 +583,19 @@ impl CollectionBindings {
 }
 
 impl RustStdOriginIndex {
-    fn collection_type(&self, scope: usize, path: &[String]) -> Option<Collection> {
+    fn collection_type(
+        &self,
+        scope: usize,
+        path: &[String],
+        safe_glob: Option<usize>,
+    ) -> Option<Collection> {
         if let Some(collection) = collection_path(path) {
             return self.root_unbound(scope, &path[0]).then_some(collection);
         }
         let [name] = path else { return None };
         for id in self.scope_chain(scope) {
             let facts = &self.scopes[&id];
-            if facts.has_glob
+            if (facts.has_glob && safe_glob != Some(id))
                 || facts.has_macro_or_attribute
                 || facts.conditional_use
                 || self.has_shadowed_attribute(id)
@@ -620,7 +629,8 @@ impl RustStdOriginIndex {
     }
 
     pub(super) fn collection_receiver(&self, scope: usize, ty: Node<'_>, source: &[u8]) -> bool {
-        path_segments(ty, source).is_some_and(|parts| self.collection_type(scope, &parts).is_some())
+        path_segments(ty, source)
+            .is_some_and(|parts| self.collection_type(scope, &parts, None).is_some())
     }
 
     pub(super) fn file_type(&self, scope: usize, root: usize, name: &str) -> bool {
