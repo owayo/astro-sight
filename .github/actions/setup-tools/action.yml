@@ -29,8 +29,7 @@ runs:
         printf 'RUSTUP_HOME=%s\n' "${RUNNER_TEMP}${sep}rust${sep}rustup" >> "$GITHUB_ENV"
         printf 'CARGO_HOME=%s\n' "${RUNNER_TEMP}${sep}rust${sep}cargo" >> "$GITHUB_ENV"
 
-    # ツールの版は mise.toml が正。mise 本体は公開から 14 日以上たった版を固定し、署名付きの checksum で
-    # 確かめて入れる (release.yml も同じ版を固定しているので、上げるときは両方)。cache は切る。mise-action の
+    # ツールの版は mise.toml が正。mise 本体は公開から 14 日以上たった版を使う。cache は切る。mise-action の
     # キャッシュは mise の導入済みの印だけを戻し、rustup が持つツールチェーンと components (clippy / rustfmt) を
     # 戻さないため、復元した回だけ 'cargo-clippy' is not installed で落ちる (jdx/mise-action#215)。
     # 専用の home には rustup が無いので、mise が rustup-init で入れてからツールチェーンを入れる。macOS の
@@ -43,7 +42,7 @@ runs:
       env:
         RUSTUP_INIT_SKIP_PATH_CHECK: "yes"
       with:
-        version: 2026.10.4 # 2026-10-07 公開。14 日以上経過した版を固定する
+        minimum_release_age: 14d
         cache: false
         install_args: ${{ inputs.install_args }}
 

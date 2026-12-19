@@ -14,6 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  MISE_LOCKED: "1"
   CARGO_TERM_COLOR: always
 
 # 全ジョブが独立して始まり、壁時計は最も長いジョブで決まる。テストは nextest の slice で OS ごとに複数のランナーへ
@@ -52,7 +53,7 @@ jobs:
   # テストを OS ごとに複数のランナーへ分ける (nextest の slice。件数で均等に分ける)。シャードはどれも同じ
   # テストバイナリをビルドするので、キャッシュは OS ごとに 1 つを共有して 1 番目だけが保存する。
   # doctest は分けられないので 1 番目だけが回す (doc: 0 で残りは飛ばす)
-  test:
+  quality:
     name: Test (${{ matrix.os }}, ${{ matrix.partition }}/2)
     runs-on: ${{ matrix.os }}
     # macOS はキャッシュなしでテスト開始までに15〜17分かかることがある。テストと終了処理の時間も確保する。
@@ -85,7 +86,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.partition == 1 }}
 
       - run: make setup
-      - run: make ${{ matrix.target }} TEST_PARTITION=slice:${{ matrix.partition }}/2 TEST_DOC=${{ matrix.doc }}
+      - if: matrix.target == 'ci'
+        run: make ci TEST_PARTITION=slice:${{ matrix.partition }}/2 TEST_DOC=${{ matrix.doc }}
+      - if: matrix.target == 'test'
+        run: make test TEST_PARTITION=slice:${{ matrix.partition }}/2 TEST_DOC=${{ matrix.doc }}
 
   # Makefile の test と同じことを cargo で直接呼ぶ。Windows は 4 コアのランナーでテストが最も遅いので、
   # Linux / macOS より多くのランナーへ分ける
@@ -156,10 +160,10 @@ jobs:
             target: x86_64-unknown-linux-musl
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
           - os: macos-latest
             target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     steps:
@@ -191,7 +195,7 @@ jobs:
         run: rustup target add ${{ matrix.target }}
 
       - name: Install musl tools
-        if: matrix.target == 'x86_64-unknown-linux-musl'
+        if: endsWith(matrix.target, '-linux-musl')
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
