@@ -1200,6 +1200,7 @@ Ruby では `Builder.new`・`Demo::Builder.new`・`::Demo::Builder.new` のよ�
 - **Angular**: `@Component` / `@Directive` 装飾クラスのライフサイクルフック（`ngOnInit` / `ngOnDestroy` / `ngOnChanges` / `ngDoCheck` / `ngAfterContentInit` / `ngAfterContentChecked` / `ngAfterViewInit` / `ngAfterViewChecked`）は Angular ランタイムが change detection サイクルで自動呼び出しするため除外。`@Pipe` 装飾クラスの `transform`（テンプレートの `| name` から呼ばれる）と、`@Injectable` / `@Pipe` 装飾クラスの `ngOnDestroy`（service / pipe の破棄時に呼ばれる）も除外する。service / pipe の他のフック（`ngOnInit` など）は Angular が呼ばないので除外しない
 - **PHP のアノテーションと属性**: docblock に大文字で始まるアノテーション（`@Route` / `@Entity` など）か PHPUnit の `@test` / `@dataProvider` などを書いたメソッド・クラスと、同じ名前の PHP 8 の属性（`#[Route]` / `#[Test]` など）を付けたもの
 - **構文から呼ばれるメソッド**: Kotlin の `operator fun` と Swift の `callAsFunction`。演算子や関数呼び出しの構文から呼ばれ、名前では参照されない。API 差分には残す
+- **Swift の外部プロトコルの要件を満たすメソッド**は、型の準拠とメソッドのシグネチャが確認できたときに除く。たとえば `NSWindowDelegate` の `windowShouldClose(_:)` が該当する。補助メソッドや型自体は候補に残す。対象のプロトコルと要件の追加方法は[設定](configuration.ja.md#swift-のプロトコル要件)を参照。API 差分と `refs` の出力は変わらない
 - **プログラムのエントリポイント**: 次を除外する。API 差分には残す
   - C / C++: グローバルスコープの `main`、Windows CRT の入口 `wmain`・`WinMain`・`wWinMain`・`DllMain`、`<tchar.h>` のマクロ `_tmain`・`_tWinMain`
   - Kotlin: トップレベルの `fun main`、`object` / `companion object` 直下の `@JvmStatic fun main`

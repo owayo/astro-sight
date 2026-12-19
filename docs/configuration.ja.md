@@ -18,6 +18,32 @@ skip_generated = true
 
 `log_path` を省略した場合は、読み込んだ config ファイルと同じディレクトリの `logs/` を使う。`--config /path/to/config.toml` でカスタム config を使う場合も同じ。`log_path` を明示した場合は、その値が既定のパスと同じでも明示指定として尊重する。
 
+## Swift のプロトコル要件
+
+`dead-code` と `review` は、外部プロトコルの要件を満たすメソッドを `dead_symbols`、`test_only_symbols`、hook の `test_only` から除く。組み込みの表には 5 つのプロトコルの 59 件の要件がある。
+
+| プロトコル | 件数 | メソッドの例 |
+| --- | ---: | --- |
+| `NSWindowDelegate` | 30 | `windowShouldClose(_:)`、`windowWillClose(_:)`、`windowDidResize(_:)` |
+| `NSApplicationDelegate` | 22 | `applicationDidFinishLaunching(_:)`、`applicationShouldTerminateAfterLastWindowClosed(_:)` |
+| `NSMenuDelegate` | 4 | `menuWillOpen(_:)`、`menuDidClose(_:)`、`menuNeedsUpdate(_:)`、`numberOfItems(in:)` |
+| `Hashable` | 1 | `hash(into:)` |
+| `NSViewRepresentable` | 2 | `makeNSView(context:)`、`updateNSView(_:context:)` |
+
+たとえば `windowShouldClose(_ sender: NSWindow) -> Bool` を除くには、宣言した型が `NSWindowDelegate` に準拠している必要がある。型自体や要件に含まれないメソッドは候補に残る。API 差分と `refs` の出力は変わらない。
+
+表にない要件は `[[swift_protocol_methods]]` で追加できる。プロトコル名はモジュール名を付けて書く。メソッド名、引数ラベルと型、戻り値の型、インスタンスメソッドかどうかを照合する。複数の import や同名の型宣言で短い型名の意味が曖昧になる場合は、型名にもモジュール名を付ける。
+
+```toml
+[[swift_protocol_methods]]
+protocol = "Acme.RefreshDelegate"
+method = "refresh"
+labels = ["_"]
+parameter_types = ["Swift.String"]
+return_type = "Swift.Void"
+static = false
+```
+
 ## キャッシュ
 
 単一ファイル `ast` / `symbols` の compact 出力を BLAKE3 ベースで保存するキャッシュ。ファイル内容または astro-sight のバージョンが変わるとハッシュが変わり、キャッシュは自動的に無効になる。キーにバージョンを含めるのは、内容が同じでも解析ロジックや出力スキーマの変更で結果が変わる場合に、古い結果を返さないため。

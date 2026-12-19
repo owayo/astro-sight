@@ -52,8 +52,16 @@ pub(super) struct SwiftProtocolLiveness {
 
 impl SwiftProtocolLiveness {
     pub(super) fn build(root: &Path, files: &[PathBuf], custom: &SwiftProtocolMethods) -> Self {
-        let mut requirements = builtin_methods();
-        requirements.extend(custom.iter().cloned());
+        let builtins = builtin_methods();
+        let mut known_protocols = HashSet::new();
+        let mut by_method: HashMap<&str, Vec<&SwiftProtocolMethod>> = HashMap::new();
+        for requirement in builtins.iter().chain(custom.iter()) {
+            known_protocols.insert(requirement.protocol.as_str());
+            by_method
+                .entry(&requirement.method)
+                .or_default()
+                .push(requirement);
+        }
         let mut facts = Vec::new();
         let mut manifests = HashMap::new();
         for path in files {
@@ -99,11 +107,11 @@ impl SwiftProtocolLiveness {
                 if nominal.get(&(file.module.as_str(), owner.name.as_str())) != Some(&1) {
                     continue;
                 }
-                for requirement in &requirements {
+                for &expected in &known_protocols {
                     if owner.protocols.iter().any(|protocol| {
                         name_matches(
                             protocol,
-                            &requirement.protocol,
+                            expected,
                             &file.environment,
                             &bindings[&file.module.as_str()],
                         )
@@ -111,7 +119,7 @@ impl SwiftProtocolLiveness {
                         conformances
                             .entry((&file.module, &owner.name))
                             .or_default()
-                            .insert(&requirement.protocol);
+                            .insert(expected);
                     }
                 }
             }
@@ -135,6 +143,9 @@ impl SwiftProtocolLiveness {
                 let Some(protocols) =
                     conformances.get(&(file.module.as_str(), method.owner.as_str()))
                 else {
+                    continue;
+                };
+                let Some(requirements) = by_method.get(method.name.as_str()) else {
                     continue;
                 };
                 if requirements.iter().any(|requirement| {
@@ -168,62 +179,131 @@ impl SwiftProtocolLiveness {
 }
 
 fn builtin_methods() -> Vec<SwiftProtocolMethod> {
-    [
-        (
-            "AppKit.NSApplicationDelegate",
-            "applicationShouldTerminateAfterLastWindowClosed",
-            vec!["_"],
-            vec!["AppKit.NSApplication"],
-            "Swift.Bool",
-        ),
-        (
-            "AppKit.NSMenuDelegate",
-            "menuNeedsUpdate",
-            vec!["_"],
-            vec!["AppKit.NSMenu"],
-            "Swift.Void",
-        ),
-        (
-            "AppKit.NSWindowDelegate",
+    let mut methods = Vec::new();
+    let mut add = |protocol: &str, names: &[&str], parameters: &[(&str, &str)], returns: &str| {
+        for &method in names {
+            methods.push(SwiftProtocolMethod {
+                protocol: protocol.to_owned(),
+                method: method.to_owned(),
+                labels: parameters
+                    .iter()
+                    .map(|&(label, _)| label.to_owned())
+                    .collect(),
+                parameter_types: parameters.iter().map(|&(_, ty)| ty.to_owned()).collect(),
+                return_type: returns.to_owned(),
+                is_static: false,
+            });
+        }
+    };
+    add(
+        "AppKit.NSWindowDelegate",
+        &["windowShouldClose"],
+        &[("_", "AppKit.NSWindow")],
+        "Swift.Bool",
+    );
+    add(
+        "AppKit.NSWindowDelegate",
+        &[
+            "windowWillBeginSheet",
+            "windowDidEndSheet",
+            "windowDidResize",
+            "windowWillStartLiveResize",
+            "windowDidEndLiveResize",
+            "windowWillMiniaturize",
+            "windowDidMiniaturize",
+            "windowDidDeminiaturize",
+            "windowWillEnterFullScreen",
+            "windowDidEnterFullScreen",
+            "windowWillExitFullScreen",
+            "windowDidExitFullScreen",
+            "windowWillMove",
+            "windowDidMove",
+            "windowDidChangeScreen",
+            "windowDidChangeScreenProfile",
+            "windowDidChangeBackingProperties",
             "windowWillClose",
-            vec!["_"],
-            vec!["Foundation.Notification"],
-            "Swift.Void",
-        ),
-        (
-            "Swift.Hashable",
-            "hash",
-            vec!["into"],
-            vec!["inout Swift.Hasher"],
-            "Swift.Void",
-        ),
-        (
-            "SwiftUI.NSViewRepresentable",
-            "makeNSView",
-            vec!["context"],
-            vec!["Context"],
-            "AppKit.NSView",
-        ),
-        (
-            "SwiftUI.NSViewRepresentable",
-            "updateNSView",
-            vec!["_", "context"],
-            vec!["AppKit.NSView", "Context"],
-            "Swift.Void",
-        ),
-    ]
-    .into_iter()
-    .map(
-        |(protocol, method, labels, types, returns)| SwiftProtocolMethod {
-            protocol: protocol.to_owned(),
-            method: method.to_owned(),
-            labels: labels.into_iter().map(str::to_owned).collect(),
-            parameter_types: types.into_iter().map(str::to_owned).collect(),
-            return_type: returns.to_owned(),
-            is_static: false,
-        },
-    )
-    .collect()
+            "windowDidBecomeKey",
+            "windowDidResignKey",
+            "windowDidBecomeMain",
+            "windowDidResignMain",
+            "windowDidUpdate",
+            "windowDidExpose",
+            "windowDidChangeOcclusionState",
+            "windowWillEnterVersionBrowser",
+            "windowDidEnterVersionBrowser",
+            "windowWillExitVersionBrowser",
+            "windowDidExitVersionBrowser",
+        ],
+        &[("_", "Foundation.Notification")],
+        "Swift.Void",
+    );
+    add(
+        "AppKit.NSApplicationDelegate",
+        &[
+            "applicationWillFinishLaunching",
+            "applicationDidFinishLaunching",
+            "applicationWillBecomeActive",
+            "applicationDidBecomeActive",
+            "applicationWillResignActive",
+            "applicationDidResignActive",
+            "applicationWillTerminate",
+            "applicationWillHide",
+            "applicationDidHide",
+            "applicationWillUnhide",
+            "applicationDidUnhide",
+            "applicationWillUpdate",
+            "applicationDidUpdate",
+            "applicationDidChangeScreenParameters",
+            "applicationProtectedDataDidBecomeAvailable",
+            "applicationProtectedDataWillBecomeUnavailable",
+            "applicationDidChangeOcclusionState",
+        ],
+        &[("_", "Foundation.Notification")],
+        "Swift.Void",
+    );
+    add(
+        "AppKit.NSApplicationDelegate",
+        &[
+            "applicationShouldTerminateAfterLastWindowClosed",
+            "applicationShouldAutomaticallyLocalizeKeyEquivalents",
+            "applicationShouldOpenUntitledFile",
+            "applicationOpenUntitledFile",
+            "applicationSupportsSecureRestorableState",
+        ],
+        &[("_", "AppKit.NSApplication")],
+        "Swift.Bool",
+    );
+    add(
+        "AppKit.NSMenuDelegate",
+        &["menuWillOpen", "menuDidClose", "menuNeedsUpdate"],
+        &[("_", "AppKit.NSMenu")],
+        "Swift.Void",
+    );
+    add(
+        "AppKit.NSMenuDelegate",
+        &["numberOfItems"],
+        &[("in", "AppKit.NSMenu")],
+        "Swift.Int",
+    );
+    add(
+        "Swift.Hashable",
+        &["hash"],
+        &[("into", "inout Swift.Hasher")],
+        "Swift.Void",
+    );
+    add(
+        "SwiftUI.NSViewRepresentable",
+        &["makeNSView"],
+        &[("context", "Context")],
+        "AppKit.NSView",
+    );
+    add(
+        "SwiftUI.NSViewRepresentable",
+        &["updateNSView"],
+        &[("_", "AppKit.NSView"), ("context", "Context")],
+        "Swift.Void",
+    );
+    methods
 }
 
 fn nodes(root: Node<'_>) -> Vec<Node<'_>> {
@@ -570,9 +650,7 @@ fn name_matches(
     if actual == expected {
         return true;
     }
-    // The built-in table also fixes the owners of these SDK names. For custom
-    // names, another import can export the same short name, so require spelling
-    // out its module in that case.
+    // 組み込み以外の名前は他の import と衝突し得るため、複数の import があれば修飾を求める。
     let known_sdk_name = matches!(
         expected,
         "Swift.Hashable"
@@ -586,6 +664,7 @@ fn name_matches(
             | "AppKit.NSMenuDelegate"
             | "AppKit.NSMenu"
             | "AppKit.NSWindowDelegate"
+            | "AppKit.NSWindow"
             | "AppKit.NSView"
             | "Foundation.Notification"
             | "SwiftUI.NSViewRepresentable"
@@ -751,4 +830,30 @@ fn call_arguments(node: Node<'_>) -> Option<Vec<Node<'_>>> {
     }
     let mut cursor = arguments.walk();
     Some(arguments.named_children(&mut cursor).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swift_builtin_methods_are_unique_and_match_documented_counts() {
+        let methods = builtin_methods();
+        let mut unique = HashSet::new();
+        let mut counts = HashMap::new();
+        for method in &methods {
+            assert!(unique.insert(method), "{method:?}");
+            *counts.entry(method.protocol.as_str()).or_insert(0) += 1;
+        }
+        assert_eq!(
+            counts,
+            HashMap::from([
+                ("AppKit.NSWindowDelegate", 30),
+                ("AppKit.NSApplicationDelegate", 22),
+                ("AppKit.NSMenuDelegate", 4),
+                ("Swift.Hashable", 1),
+                ("SwiftUI.NSViewRepresentable", 2),
+            ])
+        );
+    }
 }
