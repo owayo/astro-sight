@@ -428,6 +428,126 @@ public final class ExamplePanel: NSPanel, NSWindowDelegate {
 }
 
 #[test]
+fn dead_code_swift_appkit_delegate_requirements_keep_only_test_helpers_in_the_hook() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("Sources/WinKit");
+    repo.create_dir_all("Sources/App");
+    repo.create_dir_all("Tests/WinKitTests");
+    repo.write(
+        "Sources/App/main.swift",
+        r#"import AppKit
+import WinKit
+let window = NSWindow()
+let guardian = CloseGuard()
+guardian.attach(to: window)
+"#,
+    );
+    repo.init_git();
+    repo.commit_all("base");
+    repo.write(
+        "Sources/WinKit/CloseGuard.swift",
+        r#"import AppKit
+@MainActor
+public final class CloseGuard: NSObject, NSWindowDelegate {
+    public func attach(to window: NSWindow) { window.delegate = self }
+    public func windowShouldClose(_ sender: NSWindow) -> Bool { false }
+    public func testHelper() {}
+}
+"#,
+    );
+    repo.write(
+        "Tests/WinKitTests/CloseGuardTests.swift",
+        r#"import AppKit
+import Testing
+@testable import WinKit
+@MainActor @Test func keepsWindowOpen() {
+    let guardObject = CloseGuard()
+    #expect(!guardObject.windowShouldClose(NSWindow()))
+    guardObject.testHelper()
+}
+"#,
+    );
+    let value = repo.run_json("dead-code", &[]);
+    let output = cargo_bin()
+        .current_dir(repo.root())
+        .args(["review", "--dir", ".", "--git", "--hook"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let hook: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    for (symbols, key) in [
+        (&hook["test_only"], "n"),
+        (&value["test_only_symbols"], "name"),
+    ] {
+        let entries = symbols.as_array().unwrap();
+        assert!(
+            entries.iter().any(|s| s[key] == "CloseGuard.testHelper"),
+            "{symbols}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|s| s[key] == "CloseGuard.windowShouldClose"),
+            "{symbols}"
+        );
+    }
+}
+
+#[test]
+fn dead_code_swift_appkit_delegate_requirements_check_owner_and_signature() {
+    let repo = TestRepo::new();
+    let source = r#"import AppKit
+import Foundation
+public final class CloseGuard: NSObject, NSWindowDelegate {
+    public func windowShouldClose(_ sender: NSWindow) -> Bool { false }
+    public func windowDidResize(_ note: Notification) {}
+    public func unusedHelper() {}
+}
+public final class App: NSObject, NSApplicationDelegate {
+    public func applicationDidFinishLaunching(_ note: Notification) {}
+    public func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
+}
+public final class Menu: NSObject, NSMenuDelegate {
+    public func menuWillOpen(_ menu: NSMenu) {}
+    public func numberOfItems(in menu: NSMenu) -> Int { 1 }
+}
+"#;
+    repo.write("Delegates.swift", source);
+    let value = repo.run_json("dead-code", &[]);
+    let dead = value["dead_symbols"].as_array().unwrap();
+    assert!(
+        dead.iter().any(|s| s["name"] == "CloseGuard.unusedHelper"),
+        "{value}"
+    );
+    for name in [
+        "CloseGuard.windowShouldClose",
+        "CloseGuard.windowDidResize",
+        "App.applicationDidFinishLaunching",
+        "App.applicationSupportsSecureRestorableState",
+        "Menu.menuWillOpen",
+        "Menu.numberOfItems",
+    ] {
+        assert!(!dead.iter().any(|s| s["name"] == name), "{name}: {value}");
+    }
+    for (changed, name) in [
+        (
+            source.replace(", NSWindowDelegate", ""),
+            "CloseGuard.windowShouldClose",
+        ),
+        (
+            source.replace("sender: NSWindow", "sender: String"),
+            "CloseGuard.windowShouldClose",
+        ),
+        (source.replace("in menu:", "_ menu:"), "Menu.numberOfItems"),
+    ] {
+        repo.write("Delegates.swift", changed);
+        let value = repo.run_json("dead-code", &[]);
+        let dead = value["dead_symbols"].as_array().unwrap();
+        assert!(dead.iter().any(|s| s["name"] == name), "{name}: {value}");
+    }
+}
+
+#[test]
 fn dead_code_swift_window_delegate_keeps_non_witnesses_dead() {
     for (prefix, owner, method) in [
         (

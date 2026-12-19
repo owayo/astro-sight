@@ -20,7 +20,17 @@ When `log_path` is omitted, astro-sight uses `logs/` in the directory of the con
 
 ## Swift protocol methods
 
-`dead-code` and `review` omit the five known witnesses for `NSApplicationDelegate`, `NSMenuDelegate`, `Hashable`, and `NSViewRepresentable` from both `dead_symbols` and `test_only_symbols`. Other public methods in the conforming type or extension remain candidates. The owning type can still be dead. API changes and `refs` output are unaffected.
+`dead-code` and `review` omit methods that implement a known external protocol requirement from `dead_symbols`, `test_only_symbols`, and the hook's `test_only`. The built-in table covers 59 requirements across five protocols.
+
+| Protocol | Requirements | Examples |
+| --- | ---: | --- |
+| `NSWindowDelegate` | 30 | `windowShouldClose(_:)`, `windowWillClose(_:)`, `windowDidResize(_:)` |
+| `NSApplicationDelegate` | 22 | `applicationDidFinishLaunching(_:)`, `applicationShouldTerminateAfterLastWindowClosed(_:)` |
+| `NSMenuDelegate` | 4 | `menuWillOpen(_:)`, `menuDidClose(_:)`, `menuNeedsUpdate(_:)`, `numberOfItems(in:)` |
+| `Hashable` | 1 | `hash(into:)` |
+| `NSViewRepresentable` | 2 | `makeNSView(context:)`, `updateNSView(_:context:)` |
+
+For example, `windowShouldClose(_ sender: NSWindow) -> Bool` qualifies only when the type conforms to `NSWindowDelegate`. Other public methods in the conforming type or extension remain candidates. The owning type can still be dead. API changes and `refs` output are unaffected.
 
 Add external requirements with `[[swift_protocol_methods]]`:
 
