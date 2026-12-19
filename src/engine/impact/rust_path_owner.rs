@@ -614,6 +614,39 @@ impl RustPathOwnerProjectProof {
         result
     }
 
+    /// ファイル直下の use が super::* だけで、親から Vec / String が入らない場合に限る。
+    pub(super) fn parent_glob_preserves_collections(
+        &self,
+        file: &Path,
+        root: Node<'_>,
+    ) -> Option<()> {
+        let mut cursor = root.walk();
+        if !format_owner::has_parent_glob(root)
+            || root
+                .named_children(&mut cursor)
+                .any(|item| item.kind() == "use_declaration" && !format_owner::is_parent_glob(item))
+        {
+            return None;
+        }
+        let module = self.ordinary_private_module(file)?;
+        let (_, parent) = module.path.split_last()?;
+        if self.declared_module_file(&module.src, &module.path)? != file {
+            return None;
+        }
+        let path = self.declared_module_file(&module.src, parent)?;
+        if self.reexport_old_sources.contains_key(&path) || !self.unrelocated(&path) {
+            return None;
+        }
+        let source = read_input_file(&self.root.join(path))?;
+        let tree = parser::parse_source(&source, LangId::Rust).ok()?;
+        let names = super::rust_owner_alias::Names::collect(tree.root_node(), &source, parent)?;
+        (names.globs.is_empty()
+            && ["Vec", "String"]
+                .iter()
+                .all(|&name| !names.items.contains(name) && !names.imports.contains_key(name)))
+        .then_some(())
+    }
+
     pub(super) fn allows_collection_constructors(&self, file: &Path) -> bool {
         self.callable_layout_stable()
             && !self.reexport_old_sources.contains_key(file)

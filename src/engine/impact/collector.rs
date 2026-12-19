@@ -1254,6 +1254,15 @@ impl ImpactCollector<'_> {
                             node,
                             source,
                             self.rust_std_origin.get()?.as_ref(),
+                            |root| {
+                                self.binding_view(source).is_some_and(|view| {
+                                    view.parent_glob_preserves_collections(
+                                        Path::new(self.path_str),
+                                        root,
+                                    )
+                                    .is_some()
+                                })
+                            },
                         )?;
                         self.binding_view(source)?
                             .allows_collection_constructors(Path::new(self.path_str))

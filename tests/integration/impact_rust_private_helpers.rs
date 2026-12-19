@@ -363,6 +363,79 @@ fn rust_binary_sibling_keeps_only_constructors_of_the_changed_type() {
 }
 
 #[test]
+fn rust_variant_does_not_shadow_prelude_through_parent_glob() {
+    for (reexport, direct_call, expected_line) in [
+        ("", false, None),
+        ("", true, Some(6)),
+        ("pub use color::Tint as Vec;", false, Some(4)),
+    ] {
+        let repo = TestRepo::new();
+        repo.create_dir_all("src");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname='palette'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        repo.write(
+            "src/lib.rs",
+            format!("pub mod color;\npub mod printing;\n{reexport}\n"),
+        );
+        let color = "pub struct Tint;\nimpl Tint {\n    pub fn new() -> Self { Self }\n}\npub fn light() -> Tint { Tint::new() }\n";
+        repo.write("src/color.rs", color);
+        let mut printing = String::from(
+            "use super::*;\npub enum Ink { Tint, Clear }\npub fn labels() {\n    let _ = Vec::new();\n    if let Ink::Tint = Ink::Clear { let _ = color::light(); }\n",
+        );
+        if reexport.is_empty() {
+            printing = printing.replace("let _ = Vec", "let _: Vec<u8> = Vec");
+        }
+        if direct_call {
+            printing.push_str("    let _ = color::Tint::new();\n");
+        }
+        printing.push_str("}\n");
+        repo.write("src/printing.rs", printing);
+        repo.init_git();
+        repo.commit_all("initial");
+        repo.write("src/color.rs", color.replace("pub fn new", "fn new"));
+
+        let impact = cargo_bin()
+            .current_dir(repo.root())
+            .args(["impact", "--dir", ".", "--git"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(impact.stderr).unwrap();
+        assert_eq!(
+            impact.status.code(),
+            Some(i32::from(expected_line.is_some())),
+            "{stderr}"
+        );
+        for line in [4, 6] {
+            assert_eq!(
+                stderr.contains(&format!("src/printing.rs:{line} [new]")),
+                expected_line == Some(line),
+                "{stderr}"
+            );
+        }
+
+        let review = cargo_bin()
+            .current_dir(repo.root())
+            .args(["review", "--dir", ".", "--git", "--hook"])
+            .output()
+            .unwrap();
+        let hook: serde_json::Value = serde_json::from_slice(&review.stderr).unwrap();
+        assert_eq!(review.status.code(), Some(1), "{hook}");
+        assert_eq!(hook["api"]["rm"][0]["n"], "Tint.new", "{hook}");
+        if let Some(line) = expected_line {
+            assert_eq!(
+                hook["impacts"][0]["refs"],
+                serde_json::json!([{"p": "src/printing.rs", "ln": line - 1, "s": ["new"]}]),
+                "{hook}"
+            );
+        } else {
+            assert!(hook.get("impacts").is_none(), "{hook}");
+        }
+    }
+}
+
+#[test]
 fn rust_cfg_attr_recursion_limit_preserves_collection_owners() {
     let limit = r#"#![cfg_attr(unix, recursion_limit = "128")]"#;
     let nested = r#"#![cfg_attr(any(unix, windows), /* depth */ recursion_limit = "256",)]"#;
