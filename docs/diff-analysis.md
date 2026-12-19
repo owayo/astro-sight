@@ -179,14 +179,14 @@ A method call such as `task.run()` can change when a same-name free function cha
 
 For an individual binary and target, prepare evidence from the base commit and the worktree, then pass it to the analysis. Run the preparation script from the astro-sight source checkout. Both Cargo builds run the selected project’s build scripts and procedural macros. The toolchain and Cargo dependencies must already be installed.
 
-```sh
+```bash
 python tools/rust-type-evidence/prepare.py --dir /work/example --base HEAD --package app --bin app --target x86_64-unknown-linux-gnu --toolchain nightly --out /tmp/app-methods.json
 astro-sight impact --dir /work/example --git --rust-type-evidence /tmp/app-methods.json
 ```
 
 For a reference in a library, select the Cargo package with `--package` and its library with `--lib`. The compiler driver records the library name from Cargo metadata, including custom `[lib] name` targets. When the snapshots have no lockfile, Cargo resolves dependencies from its offline cache in each isolated snapshot. The report includes the resolved lockfile hash. A lockfile present in the worktree must match that hash.
 
-```sh
+```bash
 python tools/rust-type-evidence/prepare.py --dir /work/example --base HEAD --package model --lib --target x86_64-unknown-linux-gnu --toolchain 1.100.0 --bootstrap --compiler-driver /opt/tools/astro-sight-rustc --out /tmp/model-library.json
 astro-sight impact --dir /work/example --git --rust-type-evidence /tmp/model-library.json
 ```
@@ -205,13 +205,13 @@ In `let run = engine.run(input);`, the two occurrences of `run` are checked sepa
 
 The CLI uses the Rust version in `mise.toml`. The optional driver targets the compiler ABI of Rust 1.100.0. Build it from the astro-sight checkout with the official 1.100.0 toolchain and install the matching compiler libraries once.
 
-```sh
+```bash
 rustup component add --toolchain 1.100.0 rustc-dev llvm-tools
 ```
 
 On Linux or macOS, the runtime search paths below let the driver load that toolchain’s shared libraries. The example analyzes a binary built for the host.
 
-```sh
+```bash
 driver="$(mktemp -d)/astro-sight-driver"
 syslib="$(rustup run 1.100.0 rustc --print sysroot)/lib"
 hostlib="$(rustup run 1.100.0 rustc --print target-libdir)"

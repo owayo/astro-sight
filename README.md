@@ -93,16 +93,16 @@ cargo install --git https://github.com/owayo/astro-sight --locked
 
 ### From GitHub Releases
 
-Download the archive for your platform from [Releases](https://github.com/owayo/astro-sight/releases/latest), extract it, and put `astro-sight` on your `PATH`. Each release also includes `SHA256SUMS` for checking the downloads.
+Download the archive for your platform from [Releases](https://github.com/owayo/astro-sight/releases/latest), extract it, and put `astro-sight` on your `PATH`. Each release also includes `SHA256SUMS-<version>.txt` for checking the downloads.
 
 | Platform | Archive |
 |---|---|
-| Linux (x86_64) | `astro-sight-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (x86_64, musl) | `astro-sight-x86_64-unknown-linux-musl.tar.gz` |
-| Linux (ARM64) | `astro-sight-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS (Intel) | `astro-sight-x86_64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `astro-sight-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `astro-sight-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64, GNU) | `astro-sight-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64, musl) | `astro-sight-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (ARM64, GNU) | `astro-sight-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM64, musl) | `astro-sight-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS (Apple Silicon) | `astro-sight-<version>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `astro-sight-<version>-x86_64-pc-windows-msvc.zip` |
 
 On macOS, if you downloaded the archive with a browser, remove the quarantine attribute before running it: `xattr -d com.apple.quarantine astro-sight`.
 
@@ -117,8 +117,6 @@ make install
 ```
 
 `make install` installs to `/usr/local/bin`. Set `INSTALL_PATH` to change it (for example `make install INSTALL_PATH="$HOME/.local/bin"`).
-
-Check `astro-sight --version` after installing. If `command -v astro-sight` shows a mise shim, `mise which astro-sight` identifies the executable to update; see [installation checks](docs/development.md#same-checks-as-ci).
 <!-- standard:install:end -->
 
 After `winget install`, open a new terminal: the portable package reaches `PATH` by rewriting it, which terminals that were already open do not pick up. The musl archive is a statically linked build for Linux without glibc (Alpine) or with an old glibc (some Docker images).
@@ -221,7 +219,23 @@ make setup   # Install the toolchain (mise) and dependencies
 make ci      # Run the same checks as CI (no changes)
 ```
 
-Run `make help` to list all development commands.
+| Command | Description |
+|---|---|
+| `make setup` | Install the toolchain (mise) and dependencies |
+| `make build` | Build a debug binary |
+| `make release` | Build a release binary |
+| `make run` | Run the debug binary (arguments via ARGS="...") |
+| `make test` | Run the tests |
+| `make lint` | Run clippy with warnings as errors |
+| `make fmt` | Format the code (rewrites files) |
+| `make fmt-check` | Check the formatting (no changes) |
+| `make check` | Run fmt-check and lint (no changes) |
+| `make ci` | Run the same checks as CI (no changes) |
+| `make install` | Install the release binary to INSTALL_PATH (default /usr/local/bin) |
+| `make uninstall` | Remove the binary from INSTALL_PATH |
+| `make clean` | Remove build artifacts |
+
+Run `make` to list every target. Releases are published from GitHub Actions (**Actions → Release → Run workflow**).
 <!-- standard:dev:end -->
 
 Besides mise, the build needs a C compiler for the tree-sitter parsers, and the tests need `git`. The tests run with [cargo-nextest](https://nexte.st/), which `make setup` installs at the version in `mise.toml`. Without mise, add `SYSTEM_TOOLS=1` to use the tools on `PATH` (`make test` then needs `cargo-nextest` on `PATH` as well). When a `[patch]` in `.cargo/config.toml` swaps in local tree-sitter crates, `Cargo.lock` changes only on your machine and `--locked` stops the build; run `make ci CARGO_FLAGS=` in that case.

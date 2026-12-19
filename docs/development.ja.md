@@ -67,7 +67,7 @@ mise exec -- cargo run --release --locked --features dhat-heap -- symbols --dir 
 GitHub Actions の **Actions > Release > Run workflow** から実行する。1 回の実行で次の順に進む。
 
 1. `Cargo.toml` と `Cargo.lock` の版を書き換えてコミットし、`v<版>` のタグを付けて push する
-2. 6 つのターゲット（Linux の x86_64 / x86_64 musl / ARM64、macOS の Intel / Apple Silicon、Windows の x86_64）をビルドし、添付と `SHA256SUMS` を載せた GitHub Release を作る
+2. 6 つのターゲット（Linux x86_64 と ARM64 の各 GNU 版と musl 版、macOS Apple Silicon、Windows の x86_64）をビルドし、添付と `SHA256SUMS-<版>.txt` を載せた GitHub Release を作る
 3. Homebrew tap（`owayo/homebrew-astro-sight`）の formula を、この版の添付を直接指す形に書き直し、winget-pkgs に更新のマニフェストを提出する
 
 版の形式は `yy.m.counter`（例: `26.9.103`）。年月は日本時間で決め、counter は年月が変わると 100 に戻り、同じ年月の中ではリリースのたびに 1 ずつ増える。同じ版のタグが既にあれば、何もせずに止まる。

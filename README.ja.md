@@ -93,16 +93,16 @@ cargo install --git https://github.com/owayo/astro-sight --locked
 
 ### GitHub Releases から
 
-[Releases](https://github.com/owayo/astro-sight/releases/latest) から自分の環境のアーカイブを取得して展開し、`astro-sight` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS` も添付しています。
+[Releases](https://github.com/owayo/astro-sight/releases/latest) から自分の環境のアーカイブを取得して展開し、`astro-sight` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| Linux (x86_64) | `astro-sight-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (x86_64, musl) | `astro-sight-x86_64-unknown-linux-musl.tar.gz` |
-| Linux (ARM64) | `astro-sight-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS (Intel) | `astro-sight-x86_64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `astro-sight-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `astro-sight-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64, GNU) | `astro-sight-<版>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64, musl) | `astro-sight-<版>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (ARM64, GNU) | `astro-sight-<版>-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM64, musl) | `astro-sight-<版>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS (Apple Silicon) | `astro-sight-<版>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `astro-sight-<版>-x86_64-pc-windows-msvc.zip` |
 
 macOS でブラウザから取得した場合は、実行の前に隔離属性を外します: `xattr -d com.apple.quarantine astro-sight`。
 
@@ -117,8 +117,6 @@ make install
 ```
 
 `make install` は `/usr/local/bin` に入れます。場所を変えるときは `INSTALL_PATH` を指定します (例: `make install INSTALL_PATH="$HOME/.local/bin"`)。
-
-インストール後は `astro-sight --version` を確認します。`command -v astro-sight` が mise の shim を指す場合は、`mise which astro-sight` で更新対象の実体を確認できます。詳しくは [インストール後の確認](docs/development.ja.md#ci-と同じ検査) を参照してください。
 <!-- standard:install:end -->
 
 `winget install` の後は新しいターミナルを開いてください。portable パッケージは PATH を書き換えて `astro-sight` を通すので、開いていたターミナルには反映されません。musl 版は glibc を使わない静的リンクのバイナリで、Alpine のように glibc が無い環境や、glibc が古い Docker イメージで使えます。
@@ -221,7 +219,23 @@ make setup   # ツールチェーン (mise) と依存を取得する
 make ci      # CI と同じ検査 (書き換えない)
 ```
 
-`make help` で全コマンドを確認できます。
+| コマンド | 説明 |
+|---|---|
+| `make setup` | ツールチェーン (mise) と依存を取得する |
+| `make build` | デバッグ版をビルドする |
+| `make release` | リリース版をビルドする |
+| `make run` | デバッグ版を実行する (引数は ARGS="...") |
+| `make test` | テストを実行する |
+| `make lint` | clippy を警告ゼロで通す |
+| `make fmt` | コードを整形する (書き換える) |
+| `make fmt-check` | 整形済みかを確かめる (書き換えない) |
+| `make check` | 整形と静的検査 (書き換えない) |
+| `make ci` | CI と同じ検査 (書き換えない) |
+| `make install` | リリース版を INSTALL_PATH (既定 /usr/local/bin) に入れる |
+| `make uninstall` | INSTALL_PATH から取り除く |
+| `make clean` | ビルド成果物を消す |
+
+`make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
 <!-- standard:dev:end -->
 
 mise のほかに、tree-sitter のパーサをビルドする C コンパイラと、テストが呼ぶ `git` が要ります。テストは [cargo-nextest](https://nexte.st/) で走らせ、`make setup` が `mise.toml` の版を入れます。mise を使わないときは `SYSTEM_TOOLS=1` を付けると、PATH 上のツールで動きます（`make test` には PATH 上の `cargo-nextest` も要ります）。`.cargo/config.toml` の `[patch]` でローカルの tree-sitter 系を差し込むと `Cargo.lock` が手元でだけ変わり、`--locked` で止まります。そのときは `make ci CARGO_FLAGS=` で外してください。

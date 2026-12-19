@@ -67,7 +67,7 @@ mise exec -- cargo run --release --locked --features dhat-heap -- symbols --dir 
 Run **Actions > Release > Run workflow** on GitHub Actions. One run goes through the following steps in order.
 
 1. Rewrite the version in `Cargo.toml` and `Cargo.lock`, commit it, tag it `v<version>`, and push
-2. Build 6 targets (Linux x86_64 / x86_64 musl / ARM64, macOS Intel / Apple Silicon, Windows x86_64) and create a GitHub Release with the archives and `SHA256SUMS`
+2. Build 6 targets (Linux x86_64 and ARM64 with both GNU and musl, macOS Apple Silicon, Windows x86_64) and create a GitHub Release with the archives and `SHA256SUMS-<version>.txt`
 3. Rewrite the formula in the Homebrew tap (`owayo/homebrew-astro-sight`) to point directly at this version's archives, and submit an update manifest to winget-pkgs
 
 The version format is `yy.m.counter` (for example `26.9.103`). The year and month follow Japan Standard Time; the counter goes back to 100 when the month changes and increases by 1 with every release within the same month. If a tag for the same version already exists, the run stops without doing anything.

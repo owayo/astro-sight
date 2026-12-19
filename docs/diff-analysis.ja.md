@@ -178,14 +178,14 @@ Rust では、`#[cfg(test)]` のインラインモジュール直下にある非
 
 特定のバイナリとターゲットを調べる場合は、基準コミットと作業ツリーをコンパイルして型情報を作り、解析時に指定できます。以下のスクリプトは astro-sight のソースから実行します。旧新のビルドでは対象プロジェクトのビルドスクリプトと手続きマクロが実行されます。使用するツールチェーンと Cargo 依存はあらかじめ用意してください。
 
-```sh
+```bash
 python tools/rust-type-evidence/prepare.py --dir /work/example --base HEAD --package app --bin app --target x86_64-unknown-linux-gnu --toolchain nightly --out /tmp/app-methods.json
 astro-sight impact --dir /work/example --git --rust-type-evidence /tmp/app-methods.json
 ```
 
 ライブラリ内の参照を検証するときは、Cargo パッケージを `--package`、そのライブラリを `--lib` で選びます。コンパイラドライバーは `[lib] name` の独自名も Cargo メタデータから取得します。スナップショットに Cargo.lock がなければ、Cargo は隔離した旧新版の中でオフラインキャッシュから依存を解決します。結果には解決した lockfile のハッシュが入ります。作業ツリーに Cargo.lock がある場合はハッシュの一致が必要です。
 
-```sh
+```bash
 python tools/rust-type-evidence/prepare.py --dir /work/example --base HEAD --package model --lib --target x86_64-unknown-linux-gnu --toolchain 1.100.0 --bootstrap --compiler-driver /opt/tools/astro-sight-rustc --out /tmp/model-library.json
 astro-sight impact --dir /work/example --git --rust-type-evidence /tmp/model-library.json
 ```
@@ -204,13 +204,13 @@ astro-sight impact --dir /work/example --git --rust-type-evidence /tmp/model-lib
 
 CLI のビルドには `mise.toml` で指定した Rust を使います。任意のドライバーは Rust 1.100.0 のコンパイラ ABI を使うため、公式の 1.100.0 ツールチェーンで astro-sight のソースからビルドします。最初に、その版のコンパイラライブラリを追加します。
 
-```sh
+```bash
 rustup component add --toolchain 1.100.0 rustc-dev llvm-tools
 ```
 
 Linux・macOS では、ドライバーがツールチェーンの共有ライブラリを読み込めるよう、ビルド時に検索パスを指定します。次の例はホスト向けのバイナリを解析します。
 
-```sh
+```bash
 driver="$(mktemp -d)/astro-sight-driver"
 syslib="$(rustup run 1.100.0 rustc --print sysroot)/lib"
 hostlib="$(rustup run 1.100.0 rustc --print target-libdir)"
