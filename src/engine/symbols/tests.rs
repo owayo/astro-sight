@@ -3033,6 +3033,45 @@ fn c_function_doc_comment_extracted_from_definition() {
     assert_eq!(add.doc.as_deref(), Some("/* adds two numbers */"));
 }
 
+#[test]
+fn symbol_comments_keep_order_and_stop_at_named_siblings() {
+    let lines: Vec<_> = (0..1024).map(|n| format!("/// 説明 {n}\n")).collect();
+    let source = format!(
+        "/// 別の項目\nuse std::fmt;\n{}fn first() {{}}\n\
+         fn bare() {{}}\n/* 別の説明 */\n\n/// 二行目\nfn last() {{}}\n",
+        lines.concat(),
+    );
+    let syms = syms_of(&source, LangId::Rust);
+    let doc = |name| syms.iter().find(|s| s.name == name).unwrap().doc.as_deref();
+    assert_eq!(doc("first"), Some(lines.join("\n").as_str()));
+    assert_eq!(doc("bare"), None);
+    assert_eq!(doc("last"), Some("/* 別の説明 */\n/// 二行目\n"));
+}
+
+#[test]
+fn symbol_comments_keep_nested_groups_and_repeated_captures_separate() {
+    let src = "// 外側\nclass W {\n// 内側\nvoid m() {}\n};\n// 後続\nint next() {return 1;}\n";
+    let syms = syms_of(src, LangId::Cpp);
+    for (name, doc) in [("W", "// 外側"), ("m", "// 内側"), ("next", "// 後続")] {
+        let sym = syms.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(sym.doc.as_deref(), Some(doc), "{name}");
+    }
+
+    let source = b"// first\n// second\nfn twice() {}";
+    let tree = crate::engine::parser::parse_source(source, LangId::Rust).unwrap();
+    let syms = extract_symbols_with_custom_query(
+        tree.root_node(),
+        source,
+        LangId::Rust,
+        "(function_item name: (identifier) @function.name @function.name)",
+    )
+    .unwrap();
+    assert_eq!(syms.len(), 2);
+    for sym in syms {
+        assert_eq!(sym.doc.as_deref(), Some("// first\n// second"));
+    }
+}
+
 /// C++ メソッド (ポインタ返り含む) でも定義直前の連続コメントを doc として拾う。
 #[test]
 fn cpp_method_doc_comment_extracted() {

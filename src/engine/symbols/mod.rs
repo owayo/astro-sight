@@ -248,130 +248,106 @@ fn run_symbol_query(
     let mut matches = cursor.matches(&query, root, source);
 
     let mut symbols = Vec::new();
+    let mut comments = DocComments::default();
     while let Some(m) = matches.next() {
         for capture in m.captures() {
             let node = capture.node;
             let capture_name = &query.capture_names()[capture.index as usize];
             if *capture_name == DESTRUCTURING_PATTERN_CAPTURE {
-                push_destructured_binding_symbols(node, source, lang_id, &mut symbols);
+                push_destructured_binding_symbols(
+                    node,
+                    source,
+                    lang_id,
+                    &mut comments,
+                    &mut symbols,
+                );
                 continue;
             }
-            let kind = capture_name_to_kind(capture_name);
-
-            if let Some(kind) = kind {
-                let name = node.utf8_text(source).unwrap_or("");
-                if !name.is_empty() {
-                    // Rust の `const _: () = ...;` は名前を導入しない項目で、`_` という名前では
-                    // 参照できない (`_` は識別子になり得ない予約語)。シンボルとして登録すると、
-                    // 型推論の `_` (`collect::<Vec<_>>()` 等) をその参照と取り違え、
-                    // 匿名定数を 1 つ足すだけで無関係なファイルが impact の呼び出し元に出て
-                    // 終了コードが 1 になる。`symbols` にも実体のない定数が並ぶ。
-                    // `_` が通常の識別子になり得る他言語 (JS の lodash、Python、Go の空白識別子)
-                    // には当てないので、言語を Rust に限る。
-                    if lang_id == LangId::Rust && name == "_" {
-                        continue;
-                    }
-                    let mut parent_node = node.parent().unwrap_or(node);
-                    // 代入から関数を作れるのは lambda を束縛した場合だけ。関数以外の capture
-                    // (`--query` の `@constant.name` / `@variable.name` 等) には当てない。
-                    // 種別を見ずに当てていたため、Python の定数を拾う独自クエリが lambda 以外の
-                    // 代入を黙って捨て、空の結果を返していた。
-                    if lang_id == LangId::Python
-                        && kind == SymbolKind::Function
-                        && parent_node.kind() == "assignment"
-                        && crate::engine::python_callable::lambda_binding_name(parent_node)
-                            .is_none()
-                    {
-                        continue;
-                    }
-                    // C/C++ は関数名を `function_declarator` 配下でキャプチャするため、
-                    // 本体を持つ function_definition まで繰り上げる。pointer_declarator /
-                    // reference_declarator / qualified_identifier を経由しても辿れる。
-                    // 繰り上げないと range が宣言子（シグネチャ行）だけに潰れ、複雑度が
-                    // 常に 1 になり、impact 分析が関数本体のみの変更を取りこぼす。
-                    // function_definition に到達しない宣言（プロトタイプ・関数ポインタ）は
-                    // 本体が無いためシンボルとして採用しない。
-                    let mut promoted_to_definition = false;
-                    if matches!(lang_id, LangId::C | LangId::Cpp)
-                        && matches!(kind, SymbolKind::Function | SymbolKind::Method)
-                    {
-                        match cpp_enclosing_function_definition(node) {
-                            Some(def) => {
-                                parent_node = def;
-                                promoted_to_definition = true;
-                            }
-                            None => continue,
-                        }
-                    }
-                    // Ruby の `class A::B` / `module A::B` は name capture が scope_resolution
-                    // 内の末尾 constant で、parent が scope_resolution 止まりだと range が
-                    // 名前部分に潰れ、配下メソッドの container 帰属・impact の class 帰属が
-                    // 壊れる。class / module ノードまで昇格して本体全体を range にする。
-                    if lang_id == LangId::Ruby
-                        && parent_node.kind() == "scope_resolution"
-                        && let Some(scoped_decl) = parent_node.parent()
-                        && matches!(scoped_decl.kind(), "class" | "module")
-                    {
-                        parent_node = scoped_decl;
-                        promoted_to_definition = true;
-                    }
-                    // Rust の generic inherent impl (`impl<T> Holder<T>`) は型名の parent が
-                    // `generic_type` 止まりで range が型名部分に潰れ、配下メソッドの
-                    // container 帰属 (`assign_enclosing_containers` の range 内包) が
-                    // 成立しない。qualname が bare 名になると同名メソッドの取り違えと、
-                    // レシーバ型の可視性を使った公開 API 判定の失敗を招く。
-                    // 非 generic の `impl Plain` は parent が既に impl_item なので対象外。
-                    if lang_id == LangId::Rust
-                        && parent_node.kind() == "generic_type"
-                        && let Some(impl_item) = parent_node.parent()
-                        && impl_item.kind() == "impl_item"
-                    {
-                        parent_node = impl_item;
-                    }
-                    // C/C++ の関数は name の親が function_declarator で、その prev sibling は
-                    // 戻り型になり doc comment に到達しない (Ruby の scoped class も同様に
-                    // scope_resolution の prev sibling は comment でない)。昇格した定義ノード
-                    // 自身の直前コメントを doc として拾う。
-                    let doc = if promoted_to_definition {
-                        collect_preceding_comments(parent_node, source)
-                    } else {
-                        extract_doc_comment(node, source)
-                    };
-                    // 関数/メソッドの場合のみ循環的複雑度を算出
-                    let complexity = if with_complexity
-                        && matches!(kind, SymbolKind::Function | SymbolKind::Method)
-                    {
-                        Some(calculate_complexity(parent_node, lang_id))
-                    } else {
-                        None
-                    };
-                    // Go のメソッドはレシーバ型が container だが、宣言はトップレベルに
-                    // 並ぶため range 内包ベースの `assign_enclosing_containers` では
-                    // 引き当てられない。ここでレシーバから直接解決しておく
-                    // (未設定のままだと `Alpha.Value` / `Beta.Value` が両方 bare `Value` に
-                    // なり、dead-code の同名スキップで両方とも判定対象から外れる)。
-                    let container = if lang_id == LangId::Go && kind == SymbolKind::Method {
-                        go_receiver_type_name(parent_node, source)
-                    } else {
-                        None
-                    };
-                    symbols.push(Symbol {
-                        name: name.to_string(),
-                        kind,
-                        range: Range::from(parent_node.range()),
-                        doc,
-                        complexity,
-                        container,
-                        children: Vec::new(),
-                        name_range: None,
-                    });
-                }
+            let Some(kind) = capture_name_to_kind(capture_name) else {
+                continue;
+            };
+            let name = node.utf8_text(source).unwrap_or("");
+            // Rust の匿名定数は名前を導入しない。ほかの言語では `_` も識別子になり得る。
+            if name.is_empty() || (lang_id == LangId::Rust && name == "_") {
+                continue;
             }
+            let Some(declaration) = symbol_declaration(node, lang_id, kind) else {
+                continue;
+            };
+            let range_node = declaration.range_node;
+            let complexity = (with_complexity
+                && matches!(kind, SymbolKind::Function | SymbolKind::Method))
+            .then(|| calculate_complexity(range_node, lang_id));
+            // Go のメソッドはトップレベルに並ぶので、範囲の包含関係ではなくレシーバから所属を決める。
+            let container = if lang_id == LangId::Go && kind == SymbolKind::Method {
+                go_receiver_type_name(range_node, source)
+            } else {
+                None
+            };
+            symbols.push(Symbol {
+                name: name.to_owned(),
+                kind,
+                range: Range::from(range_node.range()),
+                doc: comments.preceding(declaration.doc_anchor, source),
+                complexity,
+                container,
+                children: Vec::new(),
+                name_range: None,
+            });
         }
     }
 
     assign_enclosing_containers(&mut symbols);
     Ok(symbols)
+}
+
+struct SymbolDeclaration<'tree> {
+    range_node: Node<'tree>,
+    doc_anchor: Node<'tree>,
+}
+
+/// 名前を捕捉した位置から、宣言の範囲と直前コメントの基準を決める。
+fn symbol_declaration<'tree>(
+    node: Node<'tree>,
+    lang: LangId,
+    kind: SymbolKind,
+) -> Option<SymbolDeclaration<'tree>> {
+    let function = matches!(kind, SymbolKind::Function | SymbolKind::Method);
+    let mut anchor = if matches!(lang, LangId::C | LangId::Cpp) && function {
+        // プロトタイプや関数ポインタには本体がない。戻り型の前のコメントも定義から拾う。
+        cpp_enclosing_function_definition(node)?
+    } else {
+        node.parent().unwrap_or(node)
+    };
+    // Python で代入を関数とみなせるのは lambda を束縛した場合だけ。
+    if lang == LangId::Python
+        && kind == SymbolKind::Function
+        && anchor.kind() == "assignment"
+        && crate::engine::python_callable::lambda_binding_name(anchor).is_none()
+    {
+        return None;
+    }
+    // Ruby の class A::B では名前の親が scope_resolution なので宣言まで上がる。
+    if lang == LangId::Ruby
+        && anchor.kind() == "scope_resolution"
+        && let Some(decl) = anchor.parent()
+        && matches!(decl.kind(), "class" | "module")
+    {
+        anchor = decl;
+    }
+    // Rust の impl<T> Holder<T> はメソッドを含む範囲だけを impl 全体に広げる。
+    let range_node = if lang == LangId::Rust && anchor.kind() == "generic_type" {
+        anchor
+            .parent()
+            .filter(|p| p.kind() == "impl_item")
+            .unwrap_or(anchor)
+    } else {
+        anchor
+    };
+    Some(SymbolDeclaration {
+        range_node,
+        doc_anchor: anchor,
+    })
 }
 
 /// 分割代入パターン全体を捕捉する capture 名。`capture_name_to_kind` の語彙とは別に、
@@ -395,10 +371,11 @@ fn is_supported_capture(lang_id: LangId, capture: &str) -> bool {
 /// なるのは通常の `const x = init` と同じ扱いにするため。一方で range からは名前を
 /// 区別できないので、束縛識別子の位置を `name_range` に持たせ、名前単位の判定
 /// (export 判定・束縛ごとの signature・宣言行) はそちらを使う。
-fn push_destructured_binding_symbols(
-    pattern: Node<'_>,
+fn push_destructured_binding_symbols<'tree>(
+    pattern: Node<'tree>,
     source: &[u8],
     lang_id: LangId,
+    comments: &mut DocComments<'tree>,
     symbols: &mut Vec<Symbol>,
 ) {
     if !matches!(
@@ -413,7 +390,7 @@ fn push_destructured_binding_symbols(
     else {
         return;
     };
-    let doc = extract_doc_comment(pattern, source);
+    let doc = comments.preceding(declarator, source);
     let _ = crate::engine::js_binding_pattern::visit_pattern_bindings(pattern, &mut |binding| {
         if let Ok(name) = binding.utf8_text(source)
             && !name.is_empty()
@@ -485,31 +462,43 @@ fn capture_name_to_kind(name: &str) -> Option<SymbolKind> {
     }
 }
 
-fn extract_doc_comment(node: Node<'_>, source: &[u8]) -> Option<String> {
-    let parent = node.parent()?;
-    collect_preceding_comments(parent, source)
+/// 直前の名前付き兄弟がコメントのときだけ、その対応を構文木ごとに記録する。
+#[derive(Default)]
+struct DocComments<'tree> {
+    previous: std::collections::HashMap<usize, Node<'tree>>,
 }
 
-/// node 自身の直前に連続する comment ノードを集めて doc として返す。
-fn collect_preceding_comments(node: Node<'_>, source: &[u8]) -> Option<String> {
-    let mut prev = node.prev_named_sibling();
-
-    let mut comments = Vec::new();
-    while let Some(p) = prev {
-        if p.kind().contains("comment") {
-            let text = p.utf8_text(source).ok()?;
-            comments.push(text.to_string());
-            prev = p.prev_named_sibling();
+impl<'tree> DocComments<'tree> {
+    fn preceding(&mut self, node: Node<'tree>, source: &[u8]) -> Option<String> {
+        let is_comment = |n: &Node<'_>| n.kind().contains("comment");
+        let mut current = if let Some(&previous) = self.previous.get(&node.id()) {
+            previous
         } else {
-            break;
+            let previous = node.prev_named_sibling().filter(is_comment)?;
+            // コメントが一つなら索引も結合用の配列も要らない。
+            if previous.prev_named_sibling().filter(is_comment).is_none() {
+                return previous.utf8_text(source).ok().map(str::to_owned);
+            }
+            // 兄弟を一つずつ逆にたどると、コメントの行ごとに親を探し直す。
+            // 同じ親の下にあるコメント列をまとめて、前から一度だけたどる。
+            let parent = node.parent()?;
+            let mut cursor = parent.walk();
+            let mut comment = None;
+            for sibling in parent.named_children(&mut cursor) {
+                if let Some(prev) = comment {
+                    self.previous.insert(sibling.id(), prev);
+                }
+                comment = is_comment(&sibling).then_some(sibling);
+            }
+            previous
+        };
+        let mut lines = vec![current.utf8_text(source).ok()?];
+        while let Some(&before) = self.previous.get(&current.id()) {
+            lines.push(before.utf8_text(source).ok()?);
+            current = before;
         }
-    }
-
-    if comments.is_empty() {
-        None
-    } else {
-        comments.reverse();
-        Some(comments.join("\n"))
+        lines.reverse();
+        Some(lines.join("\n"))
     }
 }
 

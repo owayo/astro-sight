@@ -141,6 +141,8 @@ astro-sight impact --dir . --git
 
 # 3. 構造把握は symbols、識別子参照は refs
 astro-sight symbols --path src/main.rs
+# 宣言の直前にあるコメントも compact 出力に含める
+astro-sight symbols --path src/engine/diff.rs --doc
 astro-sight refs --name "AppService" --dir src/
 
 # 4. 構文ノードを正確に特定したいときだけ ast を使う

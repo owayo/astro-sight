@@ -107,6 +107,8 @@ python tools/bench-refs.py --suite symbols --mode session --repeats 9 `
 
 所属索引は従来の行数差による選択、同順位の抽出順、列境界、確定済みの Go receiver 等を維持します。コンテナ数 C・未確定の関数数 F に対し、大きい入力の所属判定は O((C+F) log(C+F))、追加領域は O(C+F) です。小さい入力は直接比較します。これは所属判定の計算量であり、パースや `symbols` 全体の計算量ではありません。[点検時の測定記録](benchmarks/2026-10-30-symbols/README.md)も参照してください。
 
+`tools/bench-refs.py --suite comments` は、長いコメント列、短いコメント付きの関数群、入れ子のモジュール、実際の Rust ソースで比較します。CLI では `symbols --doc --no-cache` を使い、毎回の出力を変更前とバイト単位で照合します。[測定結果と再現手順](benchmarks/2026-12-19-symbol-comments/README.md)を参照してください。
+
 ## 省略した参照のサマリ集計の性能
 
 `build_rollup` は種類別・パス別の件数を数え、パス別件数から言語別件数を求めます。パスの索引を二重に持たず、種類名・言語名の文字列を参照ごとに確保しません。出力順、トークン予算による選択、拡張子不明のパスの件数は維持します。

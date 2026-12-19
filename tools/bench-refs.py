@@ -283,6 +283,32 @@ def symbol_cases(input_root):
     return result
 
 
+def comment_cases(input_root):
+    """宣言の直前にあるコメントの長さと、同じ親に並ぶ宣言の数を変える。"""
+    result = []
+
+    def add(name, path):
+        args = ["symbols", "--path", path, "--no-cache", "--doc", "--format", "json"]
+        result.append((name, args))
+
+    def generate(name, source):
+        path = input_root / f"{name}.rs"
+        path.write_bytes(source.encode("utf-8"))
+        add(name, path)
+
+    definition = "pub fn end() {}\n"
+    comment = "/// 説明\n"
+    for count in (64, 2048, 8192):
+        generate(f"doc-{count}", comment * count + definition)
+    generate("detached", definition + comment * 8192 + "use std::fmt;\n")
+    functions = [f"pub fn f{i}() {{}}\n" for i in range(4096)]
+    generate("short-docs", "".join(comment + f for f in functions))
+    generate("no-docs", "".join(functions))
+    generate("nested", "mod inner {\n" * 256 + "".join(functions) + "}\n" * 256)
+    add("real-rust", Path(__file__).resolve().parents[1] / "src/engine/cochange.rs")
+    return result
+
+
 @contextmanager
 def session_measurements(executable):
     """起動をウォームアップへ含め、同じ session 内の要求時間を測る。"""
@@ -365,7 +391,9 @@ def main():
     parser.add_argument("--repeats", type=int, default=9)
     parser.add_argument("--mode", choices=("cli", "session"), default="cli")
     parser.add_argument(
-        "--suite", choices=("refs", "symbols", "escapes", "lines"), default="refs"
+        "--suite",
+        choices=("refs", "symbols", "escapes", "lines", "comments"),
+        default="refs",
     )
     options = parser.parse_args()
     if options.repeats < 3:
@@ -381,6 +409,7 @@ def main():
     suites = {
         "refs": cases,
         "symbols": symbol_cases,
+        "comments": comment_cases,
         "escapes": escape_cases,
         "lines": line_context_cases,
     }
@@ -451,7 +480,9 @@ def main():
         "repeats": options.repeats,
         "mode": options.mode,
         "suite": options.suite,
-        "symbols_result_cache": "disabled" if options.suite == "symbols" else None,
+        "symbols_result_cache": "disabled"
+        if options.suite in ("symbols", "comments")
+        else None,
         "os": platform.platform(),
         "processors": os.cpu_count(),
         "python": platform.python_version(),

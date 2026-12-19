@@ -107,6 +107,8 @@ python tools/bench-refs.py --suite symbols --mode session --repeats 9 `
 
 The ownership index preserves the existing smallest-line-span rule, including extraction-order ties, exact column boundaries, and known Go receivers. Large inputs use O((C+F) log(C+F)) time and O(C+F) auxiliary space for C containers and F unassigned functions. Small inputs use direct comparison. This bound describes ownership assignment, not parsing or the entire `symbols` command. Results and limits from the maintenance run are in [the measurement record](benchmarks/2026-10-30-symbols/README.md).
 
+`tools/bench-refs.py --suite comments` compares long comment blocks, short comments on many functions, nested modules, and a Rust source file. In CLI mode it uses `symbols --doc --no-cache` and checks every output byte against the baseline. See the [measurements and reproduction steps](benchmarks/2026-12-19-symbol-comments/README.md).
+
 ## Omitted Reference Summary Performance
 
 `build_rollup` counts records by kind and path, then derives language totals from the path counts. This avoids a second path index and allocating kind/language strings for every omitted reference. Ordering, token-budget selection, and counts for unknown extensions are preserved.

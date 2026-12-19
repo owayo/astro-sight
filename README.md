@@ -141,6 +141,8 @@ astro-sight impact --dir . --git
 
 # 3. Read structure with symbols, and look up identifiers with refs
 astro-sight symbols --path src/main.rs
+# Include comments immediately before declarations in compact output
+astro-sight symbols --path src/engine/diff.rs --doc
 astro-sight refs --name "AppService" --dir src/
 
 # 4. Use ast only to pin down an exact syntax node
