@@ -123,7 +123,7 @@ impl ChangeEvidenceIndex {
                 _ if !supported_declaration_kind(&key.1) => {
                     ChangeEvidence::unknown(ChangeUnknownReason::UnsupportedDeclarationKind)
                 }
-                ([Some(old)], [Some(new)]) => compare(old, new),
+                ([Some(old)], [Some(new)]) => compare(old, new, lang),
                 ([_], [_]) => ChangeEvidence::unknown(ChangeUnknownReason::UnsupportedSyntax),
                 _ => ChangeEvidence::unknown(ChangeUnknownReason::DeclarationPairingUnavailable),
             };
@@ -342,16 +342,18 @@ fn python_static_names(root: Node<'_>, source: &[u8]) -> Option<BTreeSet<String>
 
 fn supported(lang: LangId) -> bool {
     match lang {
-        LangId::Python | LangId::Javascript | LangId::Typescript | LangId::Tsx | LangId::Rust => {
-            true
-        }
+        LangId::Python
+        | LangId::Javascript
+        | LangId::Typescript
+        | LangId::Tsx
+        | LangId::Rust
+        | LangId::Swift => true,
         LangId::C
         | LangId::Cpp
         | LangId::Go
         | LangId::Php
         | LangId::Java
         | LangId::Kotlin
-        | LangId::Swift
         | LangId::CSharp
         | LangId::Bash
         | LangId::Ruby
@@ -401,6 +403,7 @@ fn supported_declaration_kind(kind: &str) -> bool {
 
 fn declaration_kinds(lang: LangId) -> &'static [&'static str] {
     match lang {
+        LangId::Swift => &["function_declaration"],
         LangId::Python => &["function_definition", "assignment"],
         LangId::Javascript | LangId::Typescript | LangId::Tsx => &[
             "function_declaration",
@@ -419,7 +422,6 @@ fn declaration_kinds(lang: LangId) -> &'static [&'static str] {
         | LangId::Php
         | LangId::Java
         | LangId::Kotlin
-        | LangId::Swift
         | LangId::CSharp
         | LangId::Bash
         | LangId::Ruby
@@ -444,6 +446,31 @@ fn partition(root: Node<'_>, source: &[u8], symbol: &Symbol, lang: LangId) -> Op
     }
     if !declaration_kinds(lang).contains(&declaration.kind()) {
         return None;
+    }
+    if lang == LangId::Swift {
+        let header = super::swift_signature::header(declaration, source)?;
+        let mut parts = Parts::new();
+        for (part, kind, text) in header.tokens {
+            parts
+                .entry(part)
+                .or_default()
+                .push((kind.to_owned(), text.to_owned()));
+        }
+        for value in header.defaults {
+            parts
+                .entry(ChangedPart::DefaultValue)
+                .or_default()
+                .push(("default_value".to_owned(), value.to_owned()));
+        }
+        let body = declaration.child_by_field_name("body")?;
+        append_tokens(
+            body,
+            source,
+            &[(body.start_byte(), body.end_byte(), ChangedPart::Body)],
+            false,
+            &mut parts,
+        );
+        return Some(parts);
     }
     let mut span = declaration;
     if let Some(parent) = declaration.parent() {
@@ -727,7 +754,7 @@ fn append_tokens(
     }
 }
 
-fn compare(old: &Parts, new: &Parts) -> ChangeEvidence {
+fn compare(old: &Parts, new: &Parts, lang: LangId) -> ChangeEvidence {
     let changed_parts: Vec<_> = old
         .keys()
         .chain(new.keys())
@@ -753,10 +780,10 @@ fn compare(old: &Parts, new: &Parts) -> ChangeEvidence {
     {
         None
     } else {
+        // Swift は既定値の有無と位置を Params の = で比較済み。
         Some(
-            !changed_parts
-                .iter()
-                .any(|part| matches!(part, ChangedPart::Params | ChangedPart::DefaultValue)),
+            !changed_parts.contains(&ChangedPart::Params)
+                && (lang == LangId::Swift || !changed_parts.contains(&ChangedPart::DefaultValue)),
         )
     };
     ChangeEvidence {

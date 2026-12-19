@@ -1518,6 +1518,7 @@ pub(super) fn reconcile_declaration_changes(
     let mut rust_const_additions = HashSet::new();
     // `const` を足しただけの候補があるときだけ、旧新のファイルの宣言を 1 度ずつ索引にする。
     let mut rust_file_items: Option<Option<(RustFileItems, RustFileItems)>> = None;
+    let swift_changes = std::cell::OnceCell::new();
 
     for symbol_change in affected.iter_mut() {
         // variable は JS/TS の `const f = (a) => ...` のように関数を束縛するものだけが
@@ -1533,6 +1534,23 @@ pub(super) fn reconcile_declaration_changes(
             continue;
         }
         let has_text_sig_change = sig_changes.iter().any(|sc| sc.name == symbol_change.name);
+        if !is_added
+            && input.lang_id == LangId::Swift
+            && input.old_file_path == input.file_path
+            && swift_changes
+                .get_or_init(|| {
+                    let old = old_side.get(input)?;
+                    crate::engine::swift_signature::compatible_changes(
+                        (old.tree.root_node(), &old.source),
+                        (input.root, input.source),
+                    )
+                })
+                .as_ref()
+                .is_some_and(|changes| changes.contains_key(&symbol_change.name))
+        {
+            sig_changes.retain(|sc| sc.name != symbol_change.name);
+            continue;
+        }
         // 新旧の宣言を 1 つずつ確認できる場合の宣言比較。Python は同じ組を正本の判定にも
         // 使う。他の言語では表示の補正だけに使うため、行ベースの検出が何も出していない
         // ときは従来どおり組を作らない (旧側の走査を増やさない)。

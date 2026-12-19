@@ -2,6 +2,89 @@ use super::support::{TestRepo, cargo_bin};
 use serde_json::{Value, json};
 
 #[test]
+fn swift_function_header_changes_preserve_only_compatible_calls() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("Sources/Kit");
+    repo.create_dir_all("Sources/App");
+    let path = "Sources/Kit/Format.swift";
+    let original = r#"public enum Format {
+    public static func label(_ value: Int, unit: String = "pt") -> String {
+        unit
+    }
+}
+"#;
+    repo.write(path, original);
+    repo.write(
+        "Sources/App/main.swift",
+        "import Kit\nprint(Format.label(1))\n",
+    );
+    repo.init_git();
+    repo.commit_all("initial");
+    for new in [
+        original
+            .replace("(_", "(\n        _")
+            .replace(") ->", "\n    ) ->"),
+        original
+            .replace(", unit", ",\n        unit")
+            .replace(") ->", ",\n    ) ->"),
+    ] {
+        repo.write(path, &new);
+        let (output, code) = hook(&repo, false);
+        assert_eq!(code, 0, "{new}\n{output}");
+        assert!(output["api"]["mod"].is_null(), "{output}");
+        assert!(output["impacts"].is_null(), "{output}");
+        let review = repo.run_json("review", &["--git"]);
+        assert_eq!(
+            impact_evidence(&review, path, "label")["changed_parts"],
+            json!([]),
+            "{review}"
+        );
+    }
+    for (from, to) in [
+        ("unit:", "suffix unit:"),
+        ("value: Int", "value: Double"),
+        ("-> String", "-> String?"),
+        (" = \"pt\"", ""),
+        ("unit: String = \"pt\"", "suffix unit: String = \"px\""),
+    ] {
+        repo.write(path, original.replace(from, to));
+        let (output, code) = hook(&repo, false);
+        assert_eq!(code, 1, "{to}: {output}");
+        assert_eq!(
+            output["api"]["mod"][0]["n"], "Format.label",
+            "{to}: {output}"
+        );
+        assert_eq!(
+            output["impacts"][0]["refs"][0]["p"], "Sources/App/main.swift",
+            "{to}: {output}"
+        );
+    }
+    repo.write(path, original.replace("\"pt\"", "\"px\""));
+    let review = repo.run_json("review", &["--git"]);
+    let evidence = impact_evidence(&review, path, "label");
+    assert_eq!(
+        evidence["changed_parts"],
+        json!(["default_value"]),
+        "{review}"
+    );
+    assert_eq!(evidence["call_shape_unchanged"], true, "{review}");
+    assert_eq!(
+        review["api_changes"]["compatible_modified"][0]["change_evidence"], *evidence,
+        "{review}"
+    );
+    for staged in [false, true] {
+        if staged {
+            repo.stage_all();
+            repo.write(path, original.replace("unit:", "suffix unit:"));
+        }
+        let (output, code) = hook(&repo, staged);
+        assert_eq!(code, 0, "{output}");
+        assert!(output["api"]["mod"].is_null(), "{output}");
+        assert!(output["impacts"].is_null(), "{output}");
+    }
+}
+
+#[test]
 fn typescript_same_function_export_clause_preserves_caller_compatibility() {
     let direct = "export function f(): number { return 1; }\n";
     let clause = "function f(): number { return 1; }\nexport { f };\n";
@@ -184,6 +267,9 @@ fn hook(repo: &TestRepo, staged: bool) -> (Value, i32) {
         command.arg("--staged");
     }
     let output = command.output().unwrap();
+    if output.status.success() && output.stderr.is_empty() {
+        return (Value::Null, 0);
+    }
     let value = serde_json::from_slice(&output.stderr)
         .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
     (value, output.status.code().unwrap())

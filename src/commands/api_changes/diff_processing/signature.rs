@@ -1,6 +1,7 @@
 //! シグネチャの変わった宣言の判定: ファイルの組の文脈・宣言ごとの材料・順序付きの規則。
 
 use super::*;
+use crate::engine::swift_signature;
 
 /// シグネチャの変わったシンボルを判定する、旧新のファイルの組ごとの文脈。
 ///
@@ -31,6 +32,8 @@ pub(super) struct ChangedSignatureFiles<'a> {
     pub(super) rust_const_additions: Option<&'a std::collections::HashSet<String>>,
     /// 自由関数の移動で、const 追加と別ファイルの型所有元まで証明した名前。
     pub(super) rust_moved_const_additions: std::collections::HashSet<String>,
+    swift_changes:
+        std::cell::OnceCell<Option<std::collections::HashMap<String, swift_signature::Change>>>,
 }
 
 /// シグネチャの変わった宣言 1 件の判定材料。
@@ -95,6 +98,7 @@ impl<'a> ChangedSignatureFiles<'a> {
             rust_type_aliases: None,
             rust_const_additions: None,
             rust_moved_const_additions: std::collections::HashSet::new(),
+            swift_changes: std::cell::OnceCell::new(),
         }
     }
 
@@ -187,6 +191,35 @@ impl<'a> ChangedSignatureFiles<'a> {
         }
         if let Some(decision) = self.ts_shape_decision(inputs, state, &candidate) {
             return (change, decision);
+        }
+        if self.lang_id == Some(crate::language::LangId::Swift)
+            && self.old_path == self.new_path
+            && self.moved_from.is_none()
+            && matches!(candidate.kind, "function" | "method")
+        {
+            let site = self.compatible_site(inputs, &candidate);
+            let changes = self.swift_changes.get_or_init(|| {
+                let mut sources =
+                    SignatureSourceCache::with_base_blobs(inputs.base_blobs, inputs.strip_internal);
+                let pair = sources.get(&site)?;
+                let (old, new) = pair.parse_pair(crate::language::LangId::Swift)?;
+                swift_signature::compatible_changes(
+                    (old.root_node(), &pair.old),
+                    (new.root_node(), &pair.new),
+                )
+            });
+            if let Some(proof) = changes
+                .as_ref()
+                .and_then(|map| map.get(bare_name(candidate.name)))
+            {
+                let decision = match proof {
+                    swift_signature::Change::Formatting => SignatureDecision::Omit,
+                    swift_signature::Change::DefaultValue => SignatureDecision::Compatible(
+                        site.compatible("swift_default_value_changed"),
+                    ),
+                };
+                return (change, decision);
+            }
         }
         // 移動先への全参照と const 追加を証明した組は、同一ファイル内だけの caller でも記録する。
         if self.lang_id == Some(crate::language::LangId::Rust)
