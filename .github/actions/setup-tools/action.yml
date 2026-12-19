@@ -39,7 +39,7 @@ runs:
     # 誤解を招く error の行を出さないよう確認を飛ばす (このステップだけの環境変数なので鍵には入らない)
     # Windows のイメージによっては mise の zip を展開する unzip が無いので、先に用意する (#737)
     - uses: ./.github/actions/windows-unzip
-    - uses: jdx/mise-action@v4
+    - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
       env:
         RUSTUP_INIT_SKIP_PATH_CHECK: "yes"
       with:
