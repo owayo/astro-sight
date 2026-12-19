@@ -2,6 +2,87 @@
 
 use super::support::*;
 
+const PACKAGE_A: &str = "[package]\nname = 'a'\nversion = '0.1.0'\nedition = '2024'\n";
+const DESCRIPTION: &str = "description = 'Colors'\n";
+
+fn changed_color_repo(child: &str) -> TestRepo {
+    let repo = TestRepo::new();
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = ['a', 'b']\nresolver = '3'\n",
+    );
+    repo.create_dir_all("a/src/color");
+    repo.write("a/Cargo.toml", PACKAGE_A);
+    repo.write("a/src/lib.rs", "mod color;\n");
+    repo.write(
+        "a/src/color.rs",
+        "mod child;\nfn hue(n: u8) -> u8 { n.min(7) }\n",
+    );
+    repo.write("a/src/color/child.rs", child);
+    repo.create_dir_all("b/src");
+    repo.write(
+        "b/Cargo.toml",
+        "[package]\nname = 'b'\nversion = '0.1.0'\nedition = '2024'\n",
+    );
+    repo.write("b/src/lib.rs", "mod paint;\nmod brush;\n");
+    repo.write("b/src/paint.rs", "pub fn hue(wet: bool) -> bool { !wet }\n");
+    repo.write(
+        "b/src/brush.rs",
+        "use crate::paint::hue;\npub fn tint() -> bool { hue(true) }\n",
+    );
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write(
+        "a/src/color.rs",
+        "mod child;\nfn hue(n: u16) -> u16 { n.min(11) }\n",
+    );
+    repo
+}
+
+fn run_git_check(repo: &TestRepo, args: &[&str]) -> std::process::Output {
+    cargo_bin()
+        .current_dir(repo.root())
+        .args(args)
+        .args(["--dir", ".", "--git"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn package_description_keeps_unrelated_rust_calls_out_of_impact() {
+    let repo = changed_color_repo("");
+    for extra in ["", DESCRIPTION] {
+        repo.write("a/Cargo.toml", format!("{PACKAGE_A}{extra}"));
+        for args in [&["impact"][..], &["review", "--hook"]] {
+            let output = run_git_check(&repo, args);
+            assert!(output.status.success(), "{extra:?} {args:?}: {output:?}");
+        }
+    }
+
+    // 依存先も変わる場合は、変更後の構成だけで呼び出しを除外しない。
+    repo.write(
+        "a/Cargo.toml",
+        format!("{PACKAGE_A}{DESCRIPTION}[dependencies]\nb = {{ path = '../b' }}\n"),
+    );
+    let output = run_git_check(&repo, &["impact"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("b/src/brush.rs:2 [hue]"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn package_description_retains_calls_to_the_changed_rust_function() {
+    let repo = changed_color_repo("pub fn tint(n: u8) -> u8 { super::hue(n) }\n");
+    repo.write("a/Cargo.toml", format!("{PACKAGE_A}{DESCRIPTION}"));
+    let output = run_git_check(&repo, &["impact"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("a/src/color/child.rs:1 [hue]"), "{stderr}");
+    assert!(!stderr.contains("b/src/brush.rs"), "{stderr}");
+}
+
 /// a の `Result` を変えたときの、b と c の呼び出し元の扱い (impacted か informational に出るか)。
 /// c は a に依存し、b は依存しない。
 fn callers_after_change(b_source: &str, dependencies: &str) -> (bool, bool, serde_json::Value) {

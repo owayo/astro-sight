@@ -68,16 +68,56 @@ fn rust_cargo_inputs_unchanged(
     allow_rs_add_remove: bool,
 ) -> bool {
     scan.complete
-        && scan
-            .blocks
-            .iter()
-            .all(|block| block_keeps_rust_cargo_inputs(block, diff_files, allow_rs_add_remove))
+        && scan.blocks.iter().all(|block| {
+            block_keeps_rust_cargo_inputs(block, diff_files, allow_rs_add_remove, |_| false)
+        })
+}
+
+/// 説明文だけの変更を許すのはパッケージ間の到達性の判定に限る。
+fn rust_cargo_graph_unchanged(
+    scan: &diff::BlockScan,
+    diff_files: &[DiffFile],
+    dir: &Path,
+    input: &str,
+) -> bool {
+    let sections = std::cell::LazyCell::new(|| diff::FileSections::split(input));
+    scan.complete
+        && scan.blocks.iter().all(|block| {
+            block_keeps_rust_cargo_inputs(block, diff_files, false, |path| {
+                only_package_description_changed(dir, path, &sections.get(path)) == Some(true)
+            })
+        })
+}
+
+fn only_package_description_changed(dir: &Path, path: &str, section: &str) -> Option<bool> {
+    use crate::engine::change_evidence::MAX_EVIDENCE_SOURCE_BYTES;
+
+    fn split_description(source: &[u8]) -> Option<(toml::Table, Option<String>)> {
+        let mut manifest: toml::Table = toml::from_str(std::str::from_utf8(source).ok()?).ok()?;
+        let package = manifest.get_mut("package")?.as_table_mut()?;
+        let description = match package.remove("description") {
+            Some(toml::Value::String(text)) => Some(text),
+            None => None,
+            _ => return None,
+        };
+        Some((manifest, description))
+    }
+
+    let new = NewSideSource::WorkingTree.read_checked(dir, path)?;
+    if new.len() > MAX_EVIDENCE_SOURCE_BYTES || section.len() > MAX_EVIDENCE_SOURCE_BYTES {
+        return None;
+    }
+    let old = diff::reconstruct_old_source(section, path, &new)?;
+    let (before, old_description) = split_description(&old.source)?;
+    let (after, new_description) = split_description(&new)?;
+    Some(old_description != new_description && before == after)
 }
 
 fn block_keeps_rust_cargo_inputs(
     block: &diff::DiffBlock,
     diff_files: &[DiffFile],
     allow_rs_add_remove: bool,
+    manifest_keeps_graph: impl FnOnce(&str) -> bool,
 ) -> bool {
     use diff::{BlockContent, BlockMode, BlockPath};
     const FILE_TYPE_MASK: u32 = 0o170000;
@@ -124,7 +164,24 @@ fn block_keeps_rust_cargo_inputs(
     if rust_source && !compared {
         return false;
     }
+    if old_path == new_path
+        && Path::new(new_path)
+            .file_name()
+            .is_some_and(|name| name == "Cargo.toml")
+        && !in_cargo_config_dir(Path::new(new_path))
+        && matches!(block.old_mode, BlockMode::Known(_))
+        && block.old_mode == block.new_mode
+        && block.content == BlockContent::Hunks
+        && compared
+    {
+        return manifest_keeps_graph(new_path);
+    }
     !paths_change_rust_cargo_inputs(old_path, new_path, allow_rs_add_remove)
+}
+
+fn in_cargo_config_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str().eq_ignore_ascii_case(".cargo"))
 }
 
 /// 拡張子が `rs` (大文字小文字を問わない) か、ASCII でない (`.rs` に折り畳まれうる) パス。
@@ -169,12 +226,7 @@ fn paths_change_rust_cargo_inputs(
                     name.eq_ignore_ascii_case("Cargo.toml")
                         || name.eq_ignore_ascii_case("Cargo.lock")
                 })
-            || path.components().any(|component| {
-                component
-                    .as_os_str()
-                    .to_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(".cargo"))
-            })
+            || in_cargo_config_dir(path)
     });
     changed_rs_path || changed_cargo_path
 }
@@ -356,7 +408,7 @@ where
     // 「純粋な移動」の証拠として、移動元の旧宣言と移動先の新宣言の全体を AST で照合する。
     reexport_moves.verify_declarations(diff_input, |path| new_side_source.read_checked(dir, path));
     let diff_blocks = std::cell::LazyCell::new(|| diff::scan_blocks(diff_input));
-    let cargo_graph_enabled = std::cell::LazyCell::new(|| {
+    let cargo_layout_unchanged = std::cell::LazyCell::new(|| {
         options.new_side == crate::models::impact::DiffNewSide::WorkingTree
             && rust_cargo_inputs_unchanged(&diff_blocks, &diff_files, false)
     });
@@ -366,9 +418,9 @@ where
     let build_project = || {
         let mut project = rust_path_owner::RustPathOwnerProjectProof::new(
             dir,
-            *cargo_graph_enabled
+            *cargo_layout_unchanged
                 && rust_path_owner::module_wiring_unchanged(dir, &diff_files, diff_input),
-            *cargo_graph_enabled
+            *cargo_layout_unchanged
                 && rust_path_owner::private_scope_wiring_unchanged(dir, &diff_files, diff_input),
             options.new_side == crate::models::impact::DiffNewSide::WorkingTree
                 && *cargo_inputs_known,
@@ -444,6 +496,10 @@ where
     // (`typed_low_caller_maps`) へ振り分けて強い impact 信号を汚染しない。
     let t = std::time::Instant::now();
     log_phase("context.pass2", "start", 0);
+    let cargo_graph_enabled = *cargo_layout_unchanged
+        || (matches!(new_side_source, NewSideSource::WorkingTree)
+            && file_contexts.iter().any(|ctx| ctx.lang_id == LangId::Rust)
+            && rust_cargo_graph_unchanged(&diff_blocks, &diff_files, dir, diff_input));
     let pass2_maps = stream_caller_maps(
         &mut file_contexts,
         &all_symbol_names,
@@ -454,7 +510,7 @@ where
             options,
             java_constructors: &java_constructors,
             reexport_moves: &reexport_moves,
-            cargo_graph_enabled: *cargo_graph_enabled,
+            cargo_graph_enabled,
             rust_project: rust_project.into_inner().unwrap_or_else(build_project),
             rust_diff_files: &diff_files,
             rust_diff_input: diff_input,
@@ -1047,6 +1103,52 @@ mod tests {
             rust_cargo_inputs_unchanged(&scan, &files, false),
             rust_cargo_inputs_unchanged(&scan, &files, true),
         )
+    }
+
+    #[test]
+    fn cargo_graph_requires_a_verified_package_description_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = "diff --git a/Cargo.toml b/Cargo.toml\nindex aaa..bbb 100644\n--- a/Cargo.toml\n+++ b/Cargo.toml\n";
+        let graph_unchanged = |manifest: &str, hunk: &str| {
+            std::fs::write(dir.path().join("Cargo.toml"), manifest).unwrap();
+            let input = format!("{header}{hunk}");
+            assert_eq!(cargo_inputs_unchanged(&input), (false, false));
+            rust_cargo_graph_unchanged(
+                &diff::scan_blocks(&input),
+                &diff::parse_unified_diff(&input),
+                dir.path(),
+                &input,
+            )
+        };
+        let package = "[package]\nname = 'a'\n";
+        let described = format!("{package}description = 'new'\n");
+        let edit = "@@ -3 +3 @@\n-description = 'old'\n+description = 'new'\n";
+        assert!(graph_unchanged(&described, edit));
+        assert!(graph_unchanged(
+            package,
+            "@@ -3 +2,0 @@\n-description = 'old'\n"
+        ));
+        // ハンクだけでは、同名の依存や変更前の TOML の破損を区別できない。
+        assert!(!graph_unchanged(
+            "[package]\n[dependencies]\ndescription = 'new'\n",
+            edit
+        ));
+        assert!(!graph_unchanged(
+            &described,
+            "@@ -3 +3 @@\n-description = [\n+description = 'new'\n"
+        ));
+        assert!(!graph_unchanged(
+            &described,
+            "@@ -3 +3 @@\n-description = 'old'\n+description = 'other'\n"
+        ));
+        assert!(!graph_unchanged(
+            &described,
+            "@@ -3 +3,2 @@\n-description = 'old'\n+description = 'new'\n"
+        ));
+        assert!(!graph_unchanged(
+            &format!("{described}[lib]\npath = 'other.rs'\n"),
+            "@@ -3 +3,3 @@\n-description = 'old'\n+description = 'new'\n+[lib]\n+path = 'other.rs'\n",
+        ));
     }
 
     #[test]
