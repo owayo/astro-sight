@@ -360,6 +360,72 @@ fn impact_rust_private_type_needs_an_unshadowed_derive() {
 }
 
 #[test]
+fn impact_rust_private_type_distinguishes_sibling_with_item_macro() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("src");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = 'palette'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    repo.write(
+        "src/lib.rs",
+        "mod left;\nmod right;\npub fn mix() -> u8 { left::shade() + right::shade() }\n",
+    );
+    let old = r#"macro_rules! stamp { () => { const _: u16 = 12; }; }
+stamp!();
+use std::fmt::*;
+const _: Option<Error> = None;
+struct Pixel { tone: u8 }
+impl Pixel {
+    fn gray() -> Self { Self { tone: 8 } }
+}
+pub fn shade() -> u8 { let _ = Pixel::gray(); 8 }
+"#;
+    let new = old
+        .replace("Pixel { tone: u8", "Pixel<'a> { tone: &'a u8")
+        .replace("impl Pixel", "impl<'a> Pixel<'a>")
+        .replace("tone: 8", "tone: &8");
+    repo.write("src/left.rs", old);
+    repo.write("src/right.rs", &new);
+    repo.init_git();
+    repo.commit_all("independent types");
+    repo.write("src/left.rs", &new);
+    for args in [&["impact", "--git"][..], &["review", "--git", "--hook"]] {
+        let output = cargo_bin()
+            .args(args)
+            .arg("--dir")
+            .arg(repo.root())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    repo.create_dir_all("src/left");
+    repo.write("src/left.rs", format!("{old}mod child;\n"));
+    repo.write(
+        "src/left/child.rs",
+        "use super::*;\nfn read(p: Pixel) -> u8 { p.tone }\n",
+    );
+    repo.commit_all("child uses the original type");
+    repo.write("src/left.rs", format!("{new}mod child;\n"));
+    let context = repo.run_json("context", &["--git"]);
+    let readers: Vec<_> = context["changes"][0]["impacted_callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|caller| {
+            caller["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == "Pixel")
+        })
+        .map(|caller| caller["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(readers, ["src/left/child.rs"], "{context}");
+}
+
+#[test]
 fn impact_rust_private_type_keeps_a_glob_imported_variant() {
     let choice = "pub(super) enum Choice {\n    Settings,\n    Direct,\n}\n";
     let repo = workspace(&format!("{choice}{ADMIN_OLD}"), BAR);

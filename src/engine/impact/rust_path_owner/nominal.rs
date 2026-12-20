@@ -19,6 +19,7 @@ struct Scope {
     parent: Option<usize>,
     bindings: HashMap<String, Binding>,
     glob: bool,
+    item_macro: bool,
     opaque: bool,
     shadowable_attribute: bool,
     attribute_binding: bool,
@@ -174,7 +175,7 @@ impl<'tree> LexicalSites<'tree> {
                 }
             }
             if kind == "macro_invocation" {
-                scopes[enclosing].opaque |= matches!(
+                scopes[enclosing].item_macro |= matches!(
                     parent.kind(),
                     "source_file" | "block" | "expression_statement" | "declaration_list"
                 );
@@ -222,6 +223,7 @@ impl<'tree> LexicalSites<'tree> {
             let parent = scopes[id].parent;
             let inherited = parent.is_some_and(|p| scopes[p].attribute_binding);
             scopes[id].attribute_binding = inherited
+                || scopes[id].item_macro
                 || !external && scopes[id].glob
                 || scopes[id].bindings.contains_key("derive")
                 || scopes[id].bindings.contains_key("test")
@@ -230,7 +232,10 @@ impl<'tree> LexicalSites<'tree> {
                         .bindings
                         .keys()
                         .any(|name| super::super::rust_std_origin::builtin_derive(name));
-            scopes[id].opaque |= scopes[id].attribute_binding && scopes[id].shadowable_attribute
+            // 同じモジュールの展開で無条件の型宣言を隠すことはできない。
+            // 内側のブロックでは展開が新たな束縛を作り得る。
+            scopes[id].opaque |= scopes[id].item_macro && (id != 0 || external)
+                || scopes[id].attribute_binding && scopes[id].shadowable_attribute
                 || parent.is_some_and(|p| scopes[p].opaque);
         }
         Self { scopes, candidates }
@@ -349,6 +354,9 @@ fn local_inherent_calls(
     }
     let LexicalSites { scopes, candidates } =
         LexicalSites::collect(root, source, module, wanted, false);
+    if scopes[0].item_macro {
+        return HashSet::new();
+    }
     candidates
         .into_iter()
         .filter_map(|(node, parent, scope)| {
@@ -502,7 +510,11 @@ impl RustPathOwnerIndex {
                 owners.insert(node.id(), file.to_owned());
                 continue;
             }
-            if !qualified || parent.child_by_field_name("name") != Some(node) {
+            // 展開が持ち込む import や関連項目については何も仮定しない。
+            if scopes[0].item_macro
+                || !qualified
+                || parent.child_by_field_name("name") != Some(node)
+            {
                 continue;
             }
             let Some(parts) = path_segments(parent, source) else {
