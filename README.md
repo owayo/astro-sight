@@ -207,7 +207,7 @@ To use it as an MCP server over stdio, start `astro-sight mcp` from the reposito
 }
 ```
 
-With only the skill, an agent can still fall back to grep. Rules for `CLAUDE.md` / `AGENTS.md` that make it prefer astro-sight, and a Stop hook that keeps it working while `impact` reports unresolved callers, are in [docs/integrations.md](docs/integrations.md).
+With only the skill, an agent can still fall back to grep. Rules for `AGENTS.md` that make it prefer astro-sight, and a Stop hook that keeps it working while `impact` reports unresolved callers, are in [docs/integrations.md](docs/integrations.md).
 
 ## Development
 

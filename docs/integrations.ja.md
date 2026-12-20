@@ -1,6 +1,6 @@
 # AI エージェントとの連携
 
-Claude Code や Codex のような AI エージェントに astro-sight を使わせる方法をまとめる。スキルとして登録する、`CLAUDE.md` / `AGENTS.md` に規則を書く、Stop hook で未解決の影響を止める、MCP サーバーとして登録する、の 4 通りがあり、組み合わせて使える。
+Claude Code や Codex のような AI エージェントに astro-sight を使わせる方法をまとめる。スキルとして登録する、`AGENTS.md` に規則を書く、Stop hook で未解決の影響を止める、MCP サーバーとして登録する、の 4 通りがあり、組み合わせて使える。
 
 ## スキルインストール
 
@@ -14,7 +14,7 @@ astro-sight skill-install claude
 astro-sight skill-install codex
 ```
 
-登録後は、「コールグラフを調べて」「この関数の呼び出し元は？」「diff の影響範囲は？」などの質問でスキルが起動する。ただし必ず起動するとは限らないので、確実に使わせたい場合は後述の「CLAUDE.md / AGENTS.md に追記して確実に使わせる」を参照。使い分けの目安は次のとおり。
+登録後は、「コールグラフを調べて」「この関数の呼び出し元は？」「diff の影響範囲は？」などの質問でスキルが起動する。ただし必ず起動するとは限らないので、確実に使わせたい場合は後述の「AGENTS.md に追記して確実に使わせる」を参照。使い分けの目安は次のとおり。
 
 - PR や patch 全体をまとめて見たい場合は、`astro-sight review --dir . --git` まで含めて指示すると一括レビューに入りやすい
 - `grep` / `rg` を呼ぶ直前に、検索パターン自体が関数名・型名・定数名などの識別子を 1 つでも含むかを確かめる。含むなら `astro-sight refs --name <symbol> --dir .` か `refs --names` に置き換え、コメントや文字列への偶然の一致を避ける。判断はファイル種別や周辺のタスクではなく、パターンそのもので行う
@@ -22,9 +22,9 @@ astro-sight skill-install codex
 - 呼び出し順序が重要な場合や、caller / callee の連鎖が 3 段以上になる場合は、`calls` の一覧に加えて `sequence --path <file> --function <name>` で分岐と受け渡しの順序を確認する
 - 同じレビュー観点を繰り返し使うなら、`lint` で AST / text のルールにする。関連ファイルの変更漏れは、`review` の `missing_cochanges` または `cochange --paths <file>` で先に確認する
 
-## CLAUDE.md / AGENTS.md に追記して確実に使わせる
+## AGENTS.md に追記して確実に使わせる
 
-スキルだけでは、Claude Code / Codex が Grep / Read にフォールバックすることがある。プロジェクトの `CLAUDE.md` / `AGENTS.md`、またはグローバルの `~/.claude/CLAUDE.md` に以下を追記すると、構造分析では astro-sight を優先して使うようになる:
+スキルだけでは、Claude Code / Codex が Grep / Read にフォールバックすることがある。プロジェクトの `AGENTS.md`、またはグローバルの `~/.claude/CLAUDE.md` に以下を追記すると、構造分析では astro-sight を優先して使うようになる:
 
 ````markdown
 # Code Structure Analysis — astro-sight MANDATORY Rules

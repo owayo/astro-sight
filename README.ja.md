@@ -207,7 +207,7 @@ MCP サーバーとして stdio で動かすときは、解析したいリポジ
 }
 ```
 
-スキルを入れただけでは、エージェントが grep に戻ることがあります。astro-sight を優先させる `CLAUDE.md` / `AGENTS.md` の規則は [docs/integrations.ja.md](docs/integrations.ja.md) にあります。`impact` が未解決の呼び出し元を報告している間は作業を終えさせない Stop hook の設定も、同じ文書で説明しています。
+スキルを入れただけでは、エージェントが grep に戻ることがあります。astro-sight を優先させる `AGENTS.md` の規則は [docs/integrations.ja.md](docs/integrations.ja.md) にあります。`impact` が未解決の呼び出し元を報告している間は作業を終えさせない Stop hook の設定も、同じ文書で説明しています。
 
 ## 開発
 

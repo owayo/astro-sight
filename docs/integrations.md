@@ -1,6 +1,6 @@
 # AI Agent Integration
 
-There are 4 ways to have an AI agent such as Claude Code or Codex use astro-sight: register it as a skill, write rules in `CLAUDE.md` / `AGENTS.md`, stop the agent on unresolved impacts with a Stop hook, and register it as an MCP server. They can be combined.
+There are 4 ways to have an AI agent such as Claude Code or Codex use astro-sight: register it as a skill, write rules in `AGENTS.md`, stop the agent on unresolved impacts with a Stop hook, and register it as an MCP server. They can be combined.
 
 ## Installing the Skill
 
@@ -14,7 +14,7 @@ astro-sight skill-install claude
 astro-sight skill-install codex
 ```
 
-Once registered, the skill starts on questions such as "trace the call graph", "who calls this function?", or "what does this diff affect?". It does not always start, though; to make sure the agent uses it, see "Making Agents Use It Through CLAUDE.md / AGENTS.md" below. Rules of thumb:
+Once registered, the skill starts on questions such as "trace the call graph", "who calls this function?", or "what does this diff affect?". It does not always start, though; to make sure the agent uses it, see "Making Agents Use It Through AGENTS.md" below. Rules of thumb:
 
 - To look at a whole PR or patch at once, mention `astro-sight review --dir . --git` in the instruction; the agent then tends to start with a single review
 - Right before calling `grep` / `rg`, check whether the search pattern contains even one identifier such as a function, type, or constant name. If it does, use `astro-sight refs --name <symbol> --dir .` or `refs --names` instead, to avoid accidental matches in comments and strings. Decide by the pattern itself, not by the file type or the task around it
@@ -22,9 +22,9 @@ Once registered, the skill starts on questions such as "trace the call graph", "
 - When call order matters, or the chain of callers and callees goes 3 or more levels deep, check the branches and hand-offs with `sequence --path <file> --function <name>` in addition to the `calls` list
 - Turn review points you use repeatedly into AST / text rules for `lint`. Check related files that were not changed with `missing_cochanges` in `review` or with `cochange --paths <file>` first
 
-## Making Agents Use It Through CLAUDE.md / AGENTS.md
+## Making Agents Use It Through AGENTS.md
 
-With only the skill, Claude Code / Codex can still fall back to Grep / Read. Adding the following to a project's `CLAUDE.md` / `AGENTS.md`, or to the global `~/.claude/CLAUDE.md`, makes the agent prefer astro-sight for structure analysis:
+With only the skill, Claude Code / Codex can still fall back to Grep / Read. Adding the following to a project's `AGENTS.md`, or to the global `~/.claude/CLAUDE.md`, makes the agent prefer astro-sight for structure analysis:
 
 ````markdown
 # Code Structure Analysis — astro-sight MANDATORY Rules
