@@ -68,6 +68,12 @@ Supported languages (extensions and parser versions are in [docs/languages.md](d
   <img src="https://img.shields.io/badge/Zig-F7A41D?logo=zig&amp;logoColor=white" alt="Zig">
 </p>
 
+## Requirements
+
+Release binaries are available for macOS 11+ (Apple Silicon), Linux (x86_64, ARM64), and Windows (x64).
+
+See the [development guide](docs/development.md) for build and test instructions.
+
 ## Installation
 
 <!-- standard:install:start -->
@@ -208,39 +214,6 @@ To use it as an MCP server over stdio, start `astro-sight mcp` from the reposito
 ```
 
 With only the skill, an agent can still fall back to grep. Rules for `AGENTS.md` that make it prefer astro-sight, and a Stop hook that keeps it working while `impact` reports unresolved callers, are in [docs/integrations.md](docs/integrations.md).
-
-## Development
-
-<!-- standard:dev:start -->
-Requires [mise](https://mise.jdx.dev/). Tool versions are pinned in `mise.toml`.
-
-```bash
-make setup   # Install the toolchain (mise) and dependencies
-make ci      # Run the same checks as CI (no changes)
-```
-
-| Command | Description |
-|---|---|
-| `make setup` | Install the toolchain (mise) and dependencies |
-| `make build` | Build a debug binary |
-| `make release` | Build a release binary |
-| `make run` | Run the debug binary (arguments via ARGS="...") |
-| `make test` | Run the tests |
-| `make lint` | Run clippy with warnings as errors |
-| `make fmt` | Format the code (rewrites files) |
-| `make fmt-check` | Check the formatting (no changes) |
-| `make check` | Run fmt-check and lint (no changes) |
-| `make ci` | Run the same checks as CI (no changes) |
-| `make install` | Install the release binary to INSTALL_PATH (default /usr/local/bin) |
-| `make uninstall` | Remove the binary from INSTALL_PATH |
-| `make clean` | Remove build artifacts |
-
-Run `make` to list every target. Releases are published from GitHub Actions (**Actions → Release → Run workflow**).
-<!-- standard:dev:end -->
-
-Besides mise, the build needs a C compiler for the tree-sitter parsers, and the tests need `git`. The tests run with [cargo-nextest](https://nexte.st/), which `make setup` installs at the version in `mise.toml`. Without mise, add `SYSTEM_TOOLS=1` to use the tools on `PATH` (`make test` then needs `cargo-nextest` on `PATH` as well). When a `[patch]` in `.cargo/config.toml` swaps in local tree-sitter crates, `Cargo.lock` changes only on your machine and `--locked` stops the build; run `make ci CARGO_FLAGS=` in that case.
-
-Choosing the skills that `make install` writes, heap profiling, the usage statistics tool, and how a release is built are covered in [docs/development.md](docs/development.md).
 
 ## License
 

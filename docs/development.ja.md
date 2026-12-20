@@ -1,6 +1,37 @@
 # 開発
 
-README の [開発](../README.ja.md#開発) の補足。`make setup` と `make ci` の流れはそちらにある。
+[README](../README.ja.md)
+
+## 準備と検査
+
+<!-- standard:dev:start -->
+[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
+
+```bash
+make setup   # ツールチェーン (mise) と依存を取得する
+make ci      # CI と同じ検査 (書き換えない)
+```
+
+| コマンド | 説明 |
+|---|---|
+| `make setup` | ツールチェーン (mise) と依存を取得する |
+| `make build` | デバッグ版をビルドする |
+| `make release` | リリース版をビルドする |
+| `make run` | デバッグ版を実行する (引数は ARGS="...") |
+| `make test` | テストを実行する |
+| `make lint` | clippy を警告ゼロで通す |
+| `make fmt` | コードを整形する (書き換える) |
+| `make fmt-check` | 整形済みかを確かめる (書き換えない) |
+| `make check` | 整形と静的検査 (書き換えない) |
+| `make ci` | CI と同じ検査 (書き換えない) |
+| `make install` | リリース版を INSTALL_PATH (既定 /usr/local/bin) に入れる |
+| `make uninstall` | INSTALL_PATH から取り除く |
+| `make clean` | ビルド成果物を消す |
+
+`make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
+<!-- standard:dev:end -->
+
+`.cargo/config.toml` の `[patch]` でローカルの tree-sitter 系を差し込むと `Cargo.lock` が手元でだけ変わり、`--locked` で止まります。その変更を試すときは `make ci CARGO_FLAGS=` で外してください。
 
 ## 前提
 
@@ -66,8 +97,8 @@ mise exec -- cargo run --release --locked --features dhat-heap -- symbols --dir 
 
 GitHub Actions の **Actions > Release > Run workflow** から実行する。1 回の実行で次の順に進む。
 
-1. `Cargo.toml` と `Cargo.lock` の版を書き換えてコミットし、`v<版>` のタグを付けて push する
-2. 6 つのターゲット（Linux x86_64 と ARM64 の各 GNU 版と musl 版、macOS Apple Silicon、Windows の x86_64）をビルドし、添付と `SHA256SUMS-<版>.txt` を載せた GitHub Release を作る
+1. `Cargo.toml` と `Cargo.lock` の版を書き換えてコミットし、`v<バージョン>` のタグを付けて push する
+2. 6 つのターゲット（Linux x86_64 と ARM64 の各 GNU 版と musl 版、macOS Apple Silicon、Windows の x86_64）をビルドし、添付と `SHA256SUMS-<バージョン>.txt` を載せた GitHub Release を作る
 3. Homebrew tap（`owayo/homebrew-astro-sight`）の formula を、この版の添付を直接指す形に書き直し、winget-pkgs に更新のマニフェストを提出する
 
 版の形式は `yy.m.counter`（例: `26.9.103`）。年月は日本時間で決め、counter は年月が変わると 100 に戻り、同じ年月の中ではリリースのたびに 1 ずつ増える。同じ版のタグが既にあれば、何もせずに止まる。
@@ -132,3 +163,8 @@ python tools/bench-result-summary.py --repeats 9 `
 ## 依存グラフの性能
 
 `metrics` の依存先数・依存元数を、astro-sight 自身のソースファイルの依存関係を含む6種類のグラフで測定しました。[実行時間・ピークメモリ・全試行の記録](benchmarks/2026-11-28-metrics-reachability/README.md)
+
+## 関連資料
+
+- [同時変更の根拠の読み方（英語）](cochange-evidence.md)
+- [Rust の参照検索の計測](benchmarks/2026-10-29-refs/README.md)

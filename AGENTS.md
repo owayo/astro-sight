@@ -79,3 +79,7 @@ make ci       # check + test (CI と同じ検査)
 - tree-sitter-kotlin は `=0.3.5` に固定し、`src/language.rs` の `ffi_kotlin` (extern C ブリッジ) で繋ぐ。0.3.8 以降は tree-sitter `>=0.21,<0.23` を要求し、今の tree-sitter 0.27 と組み合わせられない。後継の `tree-sitter-kotlin-ng` への移行は、ノード名が大きく変わるため保留している
 - Windows のメインスレッドのスタックは、`build.rs` でリンカに渡して 8MB にしている。既定の 1MB では、debug ビルドが起動直後に stack overflow で落ちる。rayon のプールと MCP の tokio ランタイムのスタックも `engine::WORKER_STACK_SIZE` (8 MiB) にそろえている
 - lexer-only 言語 (Xojo) に `LangId::ts_language()` を呼ぶと panic する。先に `is_lexer_only()` で振り分ける。lexer-only 言語では `ast` / `calls` / `imports` / `lint` / `sequence` が `UNSUPPORTED_LANGUAGE` を返し、`context` / `impact` / `review` は lexer-only のファイルだけを変えた diff を解析しない (デバッグ用に `ASTRO_SIGHT_FORCE_CI_LANG_IMPACT=1` で解除できる)
+
+## 開発文書
+
+ビルドとテストの手順を変えたら[開発ガイド](docs/development.ja.md)も更新する。重要な設計判断は理由と見送った案を添えて `docs/adr/` に連番で記録し、`docs/adr/README.md` に番号、題名、状態、本文へのリンクを追加する。

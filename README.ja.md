@@ -68,6 +68,12 @@ tree-sitter の構文木を使って識別子の参照を検索します。通�
   <img src="https://img.shields.io/badge/Zig-F7A41D?logo=zig&amp;logoColor=white" alt="Zig">
 </p>
 
+## 動作環境
+
+配布対象は macOS 11+ (Apple Silicon)、Linux (x86_64, ARM64)、Windows (x64) です。
+
+ビルドとテストの手順は[開発ガイド](docs/development.ja.md)にあります。
+
 ## インストール
 
 <!-- standard:install:start -->
@@ -93,16 +99,16 @@ cargo install --git https://github.com/owayo/astro-sight --locked
 
 ### GitHub Releases から
 
-[Releases](https://github.com/owayo/astro-sight/releases/latest) から自分の環境のアーカイブを取得して展開し、`astro-sight` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
+[Releases](https://github.com/owayo/astro-sight/releases/latest) から自分の環境のアーカイブを取得して展開し、`astro-sight` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<バージョン>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| Linux (x86_64, GNU) | `astro-sight-<版>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (x86_64, musl) | `astro-sight-<版>-x86_64-unknown-linux-musl.tar.gz` |
-| Linux (ARM64, GNU) | `astro-sight-<版>-aarch64-unknown-linux-gnu.tar.gz` |
-| Linux (ARM64, musl) | `astro-sight-<版>-aarch64-unknown-linux-musl.tar.gz` |
-| macOS (Apple Silicon) | `astro-sight-<版>-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `astro-sight-<版>-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64, GNU) | `astro-sight-<バージョン>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64, musl) | `astro-sight-<バージョン>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (ARM64, GNU) | `astro-sight-<バージョン>-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM64, musl) | `astro-sight-<バージョン>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS (Apple Silicon) | `astro-sight-<バージョン>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `astro-sight-<バージョン>-x86_64-pc-windows-msvc.zip` |
 
 macOS でブラウザから取得した場合は、実行の前に隔離属性を外します: `xattr -d com.apple.quarantine astro-sight`。
 
@@ -208,39 +214,6 @@ MCP サーバーとして stdio で動かすときは、解析したいリポジ
 ```
 
 スキルを入れただけでは、エージェントが grep に戻ることがあります。astro-sight を優先させる `AGENTS.md` の規則は [docs/integrations.ja.md](docs/integrations.ja.md) にあります。`impact` が未解決の呼び出し元を報告している間は作業を終えさせない Stop hook の設定も、同じ文書で説明しています。
-
-## 開発
-
-<!-- standard:dev:start -->
-[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
-
-```bash
-make setup   # ツールチェーン (mise) と依存を取得する
-make ci      # CI と同じ検査 (書き換えない)
-```
-
-| コマンド | 説明 |
-|---|---|
-| `make setup` | ツールチェーン (mise) と依存を取得する |
-| `make build` | デバッグ版をビルドする |
-| `make release` | リリース版をビルドする |
-| `make run` | デバッグ版を実行する (引数は ARGS="...") |
-| `make test` | テストを実行する |
-| `make lint` | clippy を警告ゼロで通す |
-| `make fmt` | コードを整形する (書き換える) |
-| `make fmt-check` | 整形済みかを確かめる (書き換えない) |
-| `make check` | 整形と静的検査 (書き換えない) |
-| `make ci` | CI と同じ検査 (書き換えない) |
-| `make install` | リリース版を INSTALL_PATH (既定 /usr/local/bin) に入れる |
-| `make uninstall` | INSTALL_PATH から取り除く |
-| `make clean` | ビルド成果物を消す |
-
-`make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
-<!-- standard:dev:end -->
-
-mise のほかに、tree-sitter のパーサをビルドする C コンパイラと、テストが呼ぶ `git` が要ります。テストは [cargo-nextest](https://nexte.st/) で走らせ、`make setup` が `mise.toml` の版を入れます。mise を使わないときは `SYSTEM_TOOLS=1` を付けると、PATH 上のツールで動きます（`make test` には PATH 上の `cargo-nextest` も要ります）。`.cargo/config.toml` の `[patch]` でローカルの tree-sitter 系を差し込むと `Cargo.lock` が手元でだけ変わり、`--locked` で止まります。そのときは `make ci CARGO_FLAGS=` で外してください。
-
-`make install` で入れるスキルの選び方、ヒーププロファイル、利用状況の集計ツール、リリースの流れは [docs/development.ja.md](docs/development.ja.md) で説明しています。
 
 ## ライセンス
 

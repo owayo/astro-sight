@@ -1,6 +1,37 @@
 # Development
 
-Notes that supplement [Development](../README.md#development) in the README, which covers the `make setup` and `make ci` flow.
+[README](../README.md)
+
+## Setup and checks
+
+<!-- standard:dev:start -->
+Requires [mise](https://mise.jdx.dev/). Tool versions are pinned in `mise.toml`.
+
+```bash
+make setup   # Install the toolchain (mise) and dependencies
+make ci      # Run the same checks as CI (no changes)
+```
+
+| Command | Description |
+|---|---|
+| `make setup` | Install the toolchain (mise) and dependencies |
+| `make build` | Build a debug binary |
+| `make release` | Build a release binary |
+| `make run` | Run the debug binary (arguments via ARGS="...") |
+| `make test` | Run the tests |
+| `make lint` | Run clippy with warnings as errors |
+| `make fmt` | Format the code (rewrites files) |
+| `make fmt-check` | Check the formatting (no changes) |
+| `make check` | Run fmt-check and lint (no changes) |
+| `make ci` | Run the same checks as CI (no changes) |
+| `make install` | Install the release binary to INSTALL_PATH (default /usr/local/bin) |
+| `make uninstall` | Remove the binary from INSTALL_PATH |
+| `make clean` | Remove build artifacts |
+
+Run `make` to list every target. Releases are published from GitHub Actions (**Actions → Release → Run workflow**).
+<!-- standard:dev:end -->
+
+When a `[patch]` in `.cargo/config.toml` swaps in local tree-sitter crates, `Cargo.lock` changes only on your machine and `--locked` stops the build. Run `make ci CARGO_FLAGS=` to test that local change.
 
 ## Prerequisites
 
@@ -132,3 +163,8 @@ Results, the empty-input tradeoff, and raw samples are in [the measurement recor
 ## Dependency Graph Performance
 
 The `metrics` benchmark measures reachability in both directions on six graphs, including the dependencies between this project's source files. [Timings, peak memory and raw samples](benchmarks/2026-11-28-metrics-reachability/README.md).
+
+## Further reading
+
+- [How to interpret cochange evidence](cochange-evidence.md)
+- [Rust reference search benchmarks (Japanese)](benchmarks/2026-10-29-refs/README.md)
