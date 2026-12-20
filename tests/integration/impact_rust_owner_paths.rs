@@ -17,6 +17,92 @@ const ADMIN_CALL: &str =
     "let admin = Arc::new(admin::Administration::new(config::Config::default()));";
 
 #[test]
+fn rust_cfg_function_distinguishes_child_calls_beside_standard_macros() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("src");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname='garden'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    let lib = r#"mod press;
+mod berry;
+pub fn prepare() {
+    let _ = berry::slice(5);
+    let slice = String::from("red");
+    println!("{}", slice.len());
+}
+"#;
+    repo.write("src/lib.rs", lib);
+    repo.write(
+        "src/berry.rs",
+        "pub fn slice(n: usize) -> usize { n + 1 }\n",
+    );
+    let old = "#[cfg(windows)]\nfn slice() -> usize { 1 }\n#[cfg(not(windows))]\nfn slice() -> usize { 2 }\n";
+    repo.write("src/press.rs", old);
+    repo.init_git();
+    repo.commit_all("two platform definitions");
+    let change = |source: &str| {
+        repo.write(
+            "src/press.rs",
+            source.replacen("slice()", "slice(_size: u8)", 1),
+        );
+    };
+    let impact = || {
+        cargo_bin()
+            .args(["impact", "--git", "--dir"])
+            .arg(repo.root())
+            .env("__CARGO_TEST_ROOT", repo.root().canonicalize().unwrap())
+            .output()
+            .unwrap()
+    };
+    change(old);
+    let output = impact();
+    assert!(output.status.success(), "{output:?}");
+
+    let caller =
+        format!("{old}#[cfg(windows)]\npub fn count() -> usize {{ slice() }}\nmod child;\n");
+    repo.create_dir_all("src/press");
+    repo.write(
+        "src/press/child.rs",
+        "#[cfg(windows)]\npub fn size() -> usize { super::slice() }\n",
+    );
+    repo.write("src/press.rs", &caller);
+    repo.commit_all("local and child callers");
+    change(&caller);
+    let context = repo.run_json("context", &["--git"]);
+    let callers = context["changes"][0]["impacted_callers"]
+        .as_array()
+        .unwrap();
+    assert!(
+        callers
+            .iter()
+            .any(|c| c["path"] == "src/press.rs" && c["line"] == 5),
+        "{context}"
+    );
+    let output = impact();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("src/press/child.rs:2 [slice]"), "{stderr}");
+    assert!(!stderr.contains("src/lib.rs:"), "{stderr}");
+
+    // 文の位置にある独自マクロが、手前の呼び出しのモジュール名を隠す。
+    let shadow =
+        "macro_rules! println { ($fmt:literal, $expr:expr) => { use crate::press as berry; }; }";
+    repo.write(
+        "src/lib.rs",
+        format!("{shadow}\n{}", lib.replace("slice(5)", "slice()")),
+    );
+    let visible = old.replace("fn slice", "pub(crate) fn slice");
+    repo.write("src/press.rs", &visible);
+    repo.commit_all("macro introduces a module alias");
+    change(&visible);
+    let output = impact();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("src/lib.rs:5 [slice]"), "{stderr}");
+}
+
+#[test]
 fn rust_free_function_distinguishes_direct_child_module_calls() {
     let lib = "mod canvas;\nmod sketch;\npub fn total() -> u32 {\n    sketch::render(2) + canvas::fill()\n}\n";
     let sketch = "pub fn render(scale: u32) -> u32 { scale * 10 }\n";

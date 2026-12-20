@@ -763,45 +763,50 @@ impl ImpactCollector<'_> {
         let macro_argument = self.ref_lang == Some(LangId::Rust)
             && !rust_macro_callee
             && node.is_some_and(|node| super::rust_path_owner::MacroCopy::candidate(node, source));
+        let changed_free_function = || {
+            self.sym_to_fc[ix].iter().any(|&fc| {
+                self.file_contexts[fc as usize]
+                    .rust_free_function_names
+                    .contains(&self.all_symbol_names[ix])
+            })
+        };
+        let macro_copy_site = || {
+            let node = node?;
+            let copy = self
+                .rust_macro_copy
+                .get_or_init(|| {
+                    memchr::memchr(b'!', source)?;
+                    let project = self.binding_view(source)?;
+                    let index = self.rust_path_owner.get_or_init(|| {
+                        super::rust_path_owner::RustPathOwnerIndex::build(node, source)
+                    });
+                    super::rust_path_owner::MacroCopy::build(
+                        node,
+                        source,
+                        index,
+                        &project.root,
+                        self.path_str,
+                        project,
+                    )
+                })
+                .as_ref()?;
+            let (site, in_use) = copy.site(node)?;
+            Some((copy, site, in_use))
+        };
         // 文の位置の標準のマクロの後の束縛も、写しでマクロを普通の式にして確かめ直す。字句スコープで
         // だけ確かめられる束縛 (クロージャの中の捕捉など。Issue #700) は、この写しでだけ値の束縛にする。
         // 写しは、本体を書き換え得る属性の付いた項目の中の参照を対応させない。
-        let copied_site = node
-            .filter(|_| {
-                (macro_argument
-                    || matches!(
-                        lexical_binding,
-                        LexicalBinding::RustMacroValueBinding
-                            | LexicalBinding::RustScopedMacroValue
-                    ))
-                    && (self.rust_path_owner_enabled
-                        || self.sym_to_fc[ix].iter().any(|&fc| {
-                            self.file_contexts[fc as usize]
-                                .rust_free_function_names
-                                .contains(&self.all_symbol_names[ix])
-                        }))
-            })
-            .and_then(|node| {
-                let copy = self
-                    .rust_macro_copy
-                    .get_or_init(|| {
-                        let project = self.binding_view(source)?;
-                        let index = self.rust_path_owner.get_or_init(|| {
-                            super::rust_path_owner::RustPathOwnerIndex::build(node, source)
-                        });
-                        super::rust_path_owner::MacroCopy::build(
-                            node,
-                            source,
-                            index,
-                            &project.root,
-                            self.path_str,
-                            project,
-                        )
-                    })
-                    .as_ref()?;
-                let (site, in_use) = copy.site(node)?;
-                Some((copy, site, in_use))
-            });
+        let copied_site = if (macro_argument
+            || matches!(
+                lexical_binding,
+                LexicalBinding::RustMacroValueBinding | LexicalBinding::RustScopedMacroValue
+            ))
+            && (self.rust_path_owner_enabled || changed_free_function())
+        {
+            macro_copy_site()
+        } else {
+            None
+        };
         let rust_macro_site =
             copied_site.filter(|_| self.rust_path_owner_enabled && macro_argument);
         let copied_binding = copied_site.is_some_and(|(copy, site, _)| {
@@ -1357,6 +1362,27 @@ impl ImpactCollector<'_> {
                             })
                             .flatten()
                     })
+                    .or_else(|| {
+                        // 同じブロックの標準マクロを式に戻し、子モジュールへの呼び出しを再確認する。
+                        let callee = node.parent()?;
+                        if !original_site
+                            || callee.kind() != "scoped_identifier"
+                            || callee.child_by_field_name("name") != Some(node)
+                            || callee.child_by_field_name("path")?.kind() != "identifier"
+                            || !rust_expression_is_called(callee)
+                            || !changed_free_function()
+                        {
+                            return None;
+                        }
+                        let (copy, site, _) = macro_copy_site()?;
+                        copy.index().free_function_owner(
+                            site,
+                            copy.source(),
+                            path,
+                            self.path_str,
+                            self.rust_path_owner_project,
+                        )
+                    })
                     .map(|owner| (owner, true))
             };
             let owner = if is_import && self.ref_lang == Some(LangId::Rust) {
@@ -1548,11 +1574,7 @@ impl ImpactCollector<'_> {
             && node.is_some_and(|n| {
                 n.kind() == "identifier" && n.parent().is_some_and(|p| p.kind() == "token_tree")
             })
-            && self.sym_to_fc[ix].iter().any(|&fc| {
-                self.file_contexts[fc as usize]
-                    .rust_free_function_names
-                    .contains(&self.all_symbol_names[ix])
-            })
+            && changed_free_function()
             && node.is_some_and(|node| {
                 self.rust_path_owner
                     .get_or_init(|| super::rust_path_owner::RustPathOwnerIndex::build(node, source))
