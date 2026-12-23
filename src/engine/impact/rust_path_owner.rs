@@ -2005,6 +2005,18 @@ impl RustPathOwnerProjectProof {
                 return None;
             }
             let source = read_input_file(&file)?;
+            // 先頭の内側ドキュメントコメントは include! の展開先では許されない (E0753)。
+            // #[path] で複数の場所に置いても、それぞれ独立したモジュールになる。
+            if !self.multiple_changed_files
+                && source.starts_with(b"//!")
+                && let Some(Some(old)) = self.reexport_old_sources.get(Path::new(source_path))
+                && old.starts_with(b"//!")
+                && documented_leaf(&source)
+                && documented_leaf(old)
+                && scan_project_sources(&self.root, true, shadows_leaf_macros)
+            {
+                return Some(true);
+            }
             if source_has_external_child_module(&source) {
                 return Some(false);
             }
@@ -4705,6 +4717,113 @@ fn token_tree_declares_module(node: Node<'_>) -> bool {
 }
 
 pub(super) fn tree_has_external_child_module(root: Node<'_>, source: &[u8]) -> bool {
+    has_external_child(root, source, |_, _| false)
+}
+
+fn shadows_leaf_macros(source: &[u8]) -> bool {
+    if [b"macro_rules".as_slice(), b"macro_use", b"proc_macro"]
+        .iter()
+        .any(|word| memchr::memmem::find(source, word).is_some())
+    {
+        return true;
+    }
+    // 別ファイルの再公開で include! に別名を付けている場合も保留する。
+    if memchr::memmem::find(source, b"include").is_none() {
+        return false;
+    }
+    let Ok(tree) = parser::parse_source(source, LangId::Rust) else {
+        return true;
+    };
+    use crate::engine::tree_walk::{Children, any_node};
+    tree.root_node().has_error()
+        || any_node(tree.root_node(), Children::Named, |node| {
+            node.kind() == "use_declaration"
+                && crate::engine::rust_dynamic_source::node_includes_external_source(node, source)
+        })
+}
+
+fn documented_leaf(source: &[u8]) -> bool {
+    use crate::engine::rust_use_tree::{RustPubUseEdge, expand_rust_use_tree_edges_ast};
+
+    let Ok(tree) = parser::parse_source(source, LangId::Rust) else {
+        return false;
+    };
+    let root = tree.root_node();
+    let mut wide_string = false;
+    for item in root.named_children(&mut root.walk()) {
+        if item.kind() == "extern_crate_declaration"
+            || item.kind() == "mod_item"
+                && item.child_by_field_name("name").is_some_and(|n| {
+                    matches!(n.utf8_text(source), Ok("windows_sys" | "r#windows_sys"))
+                })
+        {
+            return false;
+        }
+        if item.kind() != "use_declaration" {
+            continue;
+        }
+        let Some(argument) = item.child_by_field_name("argument") else {
+            return false;
+        };
+        let mut edges = Vec::new();
+        if expand_rust_use_tree_edges_ast(argument, source, &[], &[], &[], None, &mut edges)
+            .is_none()
+        {
+            return false;
+        }
+        for edge in edges {
+            if let RustPubUseEdge::Named {
+                exported_name,
+                target_module,
+                target_item,
+                ..
+            } = edge
+            {
+                match exported_name.as_str() {
+                    "thread_local" | "windows_sys" => return false,
+                    "w" if !wide_string
+                        && target_module == ["windows_sys", "core"]
+                        && target_item == "w" =>
+                    {
+                        wide_string = true
+                    }
+                    "w" => return false,
+                    _ => {}
+                }
+            }
+        }
+    }
+    // 静的なスレッドローカルの宣言と、文字列リテラルを変換する windows_sys::core::w! に限る。
+    !has_external_child(root, source, |node, in_function| {
+        let Some(tokens) = node.named_child(1).filter(|n| n.kind() == "token_tree") else {
+            return false;
+        };
+        let name = node
+            .child_by_field_name("macro")
+            .and_then(|n| n.utf8_text(source).ok());
+        match name {
+            Some("thread_local") if !in_function => {
+                tokens.child(1).is_some_and(|n| n.kind() == "static")
+                    && tokens
+                        .utf8_text(source)
+                        .is_ok_and(|s| !s.contains(['!', '#']))
+            }
+            Some("w") if in_function && wide_string => {
+                tokens.named_child_count() == 1
+                    && tokens
+                        .named_child(0)
+                        .is_some_and(|n| n.kind() == "string_literal")
+            }
+            _ => false,
+        }
+    })
+}
+
+fn has_external_child(
+    root: Node<'_>,
+    source: &[u8],
+    allowed: impl Fn(Node<'_>, bool) -> bool,
+) -> bool {
     if root.has_error() {
         return true;
     }
@@ -4721,6 +4840,7 @@ pub(super) fn tree_has_external_child_module(root: Node<'_>, source: &[u8]) -> b
             return true;
         }
         if node.kind() == "macro_invocation"
+            && !allowed(node, in_function)
             && (!in_function
                 || !node
                     .child_by_field_name("macro")
@@ -4738,6 +4858,24 @@ pub(super) fn tree_has_external_child_module(root: Node<'_>, source: &[u8]) -> b
         );
     }
     false
+}
+
+#[test]
+fn documented_leaf_checks_macro_bindings_and_external_children() {
+    let plain =
+        "//! text\nuse windows_sys::{core::w, Win32::*};\nfn label() { let _ = w!(\"abc\"); }\n";
+    assert!(documented_leaf(plain.as_bytes()));
+    for uncertain in [
+        plain.replace("windows_sys", "another"),
+        plain.replace("w!(\"abc\")", "w!(include!(\"more.rs\"))"),
+        format!("{plain}mod other;"),
+        format!("{plain}include!(\"other.rs\");"),
+        format!("{plain}use custom::thread_local;"),
+    ] {
+        assert!(!documented_leaf(uncertain.as_bytes()), "{uncertain}");
+    }
+    assert!(shadows_leaf_macros(b"macro_rules! w { () => {} }"));
+    assert!(shadows_leaf_macros(b"pub use std::include as w;"));
 }
 
 /// Ignore ordinary imports here: a glob in a test module cannot relocate a
