@@ -1,7 +1,8 @@
-use super::{Index, ProviderKind, opaque_entry, provider_entry};
+use super::{Index, ProviderKind, glob_entry, opaque_entry, provider_entry};
 use crate::commands::api_changes::cargo_files::{Files, external_settings_known};
 use crate::commands::api_changes::rust_dependencies::Opened;
 use crate::commands::api_changes::rust_dependencies::crates::{CratePair, join_path};
+use crate::commands::api_changes::rust_dependencies::exports::ScopeExports;
 use crate::commands::api_changes::signature_tokens::node_signature_tokens;
 use crate::commands::git_input::GitBlobBatch;
 use crate::engine::impact::rust_cargo_config::config_keeps_sources;
@@ -80,8 +81,10 @@ impl<'a> Project<'a> {
         let [previous] = old.exports.opaque.as_slice() else {
             return None;
         };
-        let [head] = call.paths.as_slice() else {
-            return None;
+        let head = match call.paths.as_slice() {
+            [head] => head,
+            [] if module.is_empty() => glob_macro_crate(&old.exports, &new.exports)?,
+            _ => return None,
         };
         let name = call.macro_name.as_ref()?;
         if !head.is_ascii()
@@ -126,11 +129,10 @@ impl<'a> Project<'a> {
         };
         if !versions[0].scopes(&path).is_empty()
             || versions[1].module_uncertain(&path)
-            || leaf
-                .exports
-                .providers
-                .iter()
-                .any(|p| !matches!(p.kind, ProviderKind::Declared("function")) || p.scope.is_none())
+            || leaf.exports.providers.iter().any(|p| {
+                !matches!(p.kind, ProviderKind::Declared("function" | "constant"))
+                    || p.scope.is_none()
+            })
             || !leaf.exports.opaque.is_empty()
             || !leaf.exports.macro_order.is_empty()
             || !leaf.exports.globs.is_empty()
@@ -163,8 +165,9 @@ impl<'a> Project<'a> {
                     || (len != module.len() && !scope.exports.opaque.is_empty())
                     || scope.exports.globs.iter().any(|g| {
                         g.origin == crate::engine::rust_use_tree::UsePathOrigin::Anchored
-                            || g.module.len() != 2
-                            || g.module[0] != *head
+                            || !(g.module.len() == 2
+                                || (call.paths.is_empty() && g.module.len() == 1))
+                            || g.module.first() != Some(head)
                     })
                     || scope
                         .exports
@@ -209,6 +212,32 @@ impl<'a> Project<'a> {
         let new_files = Files::Current(root, &view);
         Some([read(&old_files)?, read(&new_files)?])
     }
+}
+
+/// 無修飾の呼び出しでは、依存先のルートを取り込む glob が一つで、他の glob も
+/// 同じ crate を指す場合だけ定義を調べる。親の他の宣言はマクロを持ち込めないものに限る。
+fn glob_macro_crate<'a>(old: &ScopeExports, new: &'a ScopeExports) -> Option<&'a String> {
+    if !old.macro_bodies.is_empty()
+        || !new.macro_bodies.is_empty()
+        || old
+            .providers
+            .iter()
+            .any(|p| !matches!(p.kind, ProviderKind::Declared("function" | "constant")))
+        || !old
+            .globs
+            .iter()
+            .map(glob_entry)
+            .eq(new.globs.iter().map(glob_entry))
+        || new
+            .globs
+            .iter()
+            .any(|g| g.scope.as_deref() != Some(&[]) || !g.availability_raw.is_empty())
+    {
+        return None;
+    }
+    let mut roots = new.globs.iter().filter(|g| g.module.len() == 1);
+    let head = roots.next()?.module.first()?;
+    roots.next().is_none().then_some(head)
 }
 
 /// 通常の workspace member への直接の path 依存。名前の読み替えは Cargo の package キーで確かめる。

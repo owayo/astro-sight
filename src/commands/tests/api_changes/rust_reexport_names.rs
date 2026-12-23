@@ -3038,6 +3038,55 @@ macro_rules! lazy_static {
 }
 
 #[test]
+fn private_module_beside_glob_imported_macro_preserves_only_unchanged_names() {
+    let workspace = "[workspace]\nmembers=['shapes','canvas']\nresolver='3'\n";
+    let shapes = "#[macro_export]
+macro_rules! shape { ($name:ident) => { pub struct $name; } }
+pub mod colors { pub const RED: u8 = 4; }
+pub const GREEN: u8 = 5;
+";
+    let canvas = "use shapes::{colors::*, *};
+shape!(Square);
+pub fn total() -> u8 { RED + GREEN }
+pub const SCORE: fn() -> u8 = total;
+";
+    let changed = format!(
+        "mod shade;\n{}",
+        canvas.replace("GREEN }", "GREEN + shade::BLUE }")
+    );
+    let compare = |before: &str, after: &str| {
+        api_changes_with(
+            workspace,
+            &[
+                (
+                    "shapes/Cargo.toml",
+                    "[package]\nname='shapes'\nversion='0.1.0'\nedition='2024'\n",
+                ),
+                ("shapes/src/lib.rs", shapes),
+                (
+                    "canvas/Cargo.toml",
+                    "[package]\nname='canvas'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nshapes={path='../shapes'}\n",
+                ),
+                ("canvas/src/lib.rs", before),
+            ],
+            &[
+                ("canvas/src/lib.rs", after),
+                ("canvas/src/shade.rs", "pub(super) const BLUE: u8 = 1;\n"),
+            ],
+        )
+    };
+    let renamed = compare(canvas, &changed.replace("Square", "Circle"));
+    assert_ne!(classify(&renamed, "Square").0, "none", "{renamed:?}");
+    let gated = compare(canvas, &changed.replace("shape!", "#[cfg(unix)]\nshape!"));
+    assert!(unverified(&gated, "Square"), "{gated:?}");
+    let extra = "use std::fmt::*;\n";
+    let other = compare(&format!("{extra}{canvas}"), &format!("{extra}{changed}"));
+    assert!(unverified(&other, "Square"), "{other:?}");
+    let api = compare(canvas, &changed);
+    assert!(api.modified.is_empty(), "{api:?}");
+}
+
+#[test]
 fn private_module_beside_unchanged_external_macro_preserves_generated_names() {
     let workspace = "[workspace]\nmembers=['commands','viewer']\nresolver='3'\n";
     let commands = "#[macro_export]\nmacro_rules! register { ($name:ident, [$($command:ident),*]) => { pub mod $name { $(pub struct $command;)* } pub use $name::*; }; }\npub mod prelude { pub const PALETTE_SIZE: u8 = 3; }\n";
