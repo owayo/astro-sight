@@ -94,6 +94,80 @@ const PROBE: &str =
 const PROBE_CHANGED: &str = "pub(crate) fn start() -> usize {\n    run(1, 2)\n}\n\nfn run(a: usize, _b: usize) -> usize {\n    a\n}\n";
 const MAIN: &str = "fn run(code: u32) -> u32 {\n    code\n}\n\nfn main() {\n    println!(\"{}\", run(engine::go() as u32));\n}\n";
 
+#[test]
+fn private_function_in_a_documented_module_stays_local_with_generated_data() {
+    let module = r#"//! Platform handlers.
+thread_local! { static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+fn key(n: u16) -> bool { n > 0 }
+
+pub fn dispatch() -> bool {
+    COUNT.with(|c| c.set(c.get() + 1));
+    key(1)
+}
+"#;
+    let readers = r#"use std::collections::*;
+struct Event;
+impl Event { fn key(&self) -> bool { true } }
+fn put(_: &str) {}
+fn write(doc: &HashMap<String, bool>, event: &Event) {
+    for (key, _) in doc {
+        put(key);
+        let _ = doc[key];
+    }
+    let _ = vec![event.key()];
+}
+"#;
+    let root = r#"#[path = "platform.rs"]
+mod ui;
+const TABLE: &[u8] = include!(concat!(env!("OUT_DIR"), "/table.rs"));
+"#;
+    let path = "engine/src/platform.rs";
+    let files = [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers=['engine','other']\nresolver='3'\n",
+        ),
+        ("engine/Cargo.toml", ENGINE),
+        ("engine/src/lib.rs", root),
+        (path, module),
+        (
+            "other/Cargo.toml",
+            "[package]\nname='other'\nversion='0.1.0'\nedition='2024'\n",
+        ),
+        ("other/src/lib.rs", readers),
+    ];
+    let stale = module.replace("n: u16", "n: u16, _extended: bool");
+    let repo = changed_repo(&files, &[(path, &stale)]);
+    let impact = || {
+        let output = cargo_bin()
+            .current_dir(repo.root())
+            .args(["impact", "--dir", ".", "--git"])
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    // 変更ファイル内の呼び出しは impact の出力前に解決済みとなるので、context で確かめる。
+    assert!(callers(&repo).contains(&(path.to_owned(), line_of(module, "key(1)"))));
+    repo.write(path, stale.replace("key(1)", "key(1, false)"));
+    assert_eq!(impact(), (Some(0), String::new()));
+    repo.write(path, format!("{module}\nmod child;\n"));
+    repo.write(
+        "engine/src/child.rs",
+        "pub fn old() -> bool { super::key(1) }\n",
+    );
+    repo.commit_all("add child");
+    repo.write(
+        path,
+        format!("{}\nmod child;\n", stale.replace("key(1)", "key(1, false)")),
+    );
+    let (code, report) = impact();
+    assert_eq!(code, Some(1), "{report}");
+    assert!(report.contains("child.rs:1 [key]"), "{report}");
+}
+
 /// Issue #744 の workspace。`engine/src/probe.rs` の非公開の `run` に引数を足す。
 fn probe_workspace(extra: &[(&str, &str)]) -> TestRepo {
     let mut files = vec![
