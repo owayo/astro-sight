@@ -208,6 +208,102 @@ fn rust_free_function_distinguishes_direct_child_module_calls() {
     }
 }
 
+#[track_caller]
+fn assert_child_call_impacts(repo: &TestRepo, sites: [(&str, bool); 2]) {
+    let expected: BTreeSet<_> = sites
+        .iter()
+        .filter_map(|&(path, blocked)| blocked.then_some(path))
+        .collect();
+    let run = |args: &[&str]| {
+        cargo_bin()
+            .args(args)
+            .args(["--git", "--dir"])
+            .arg(repo.root())
+            .env("__CARGO_TEST_ROOT", repo.root().canonicalize().unwrap())
+            .output()
+            .unwrap()
+    };
+    let impact = run(&["impact"]);
+    let stderr = String::from_utf8(impact.stderr).unwrap();
+    let hook = run(&["review", "--hook"]);
+    let json: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
+    let status = Some(i32::from(!expected.is_empty()));
+    assert_eq!(
+        impact.status.code(),
+        status,
+        "{expected:?}: {stderr} {json}"
+    );
+    assert_eq!(hook.status.code(), status, "{expected:?}: {json}");
+    let paths: BTreeSet<_> = json["impacts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|impact| impact["refs"].as_array().unwrap())
+        .map(|site| site["p"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, expected, "{json}");
+    for (path, blocked) in sites {
+        assert_eq!(stderr.contains(&format!("{path}:")), blocked, "{stderr}");
+    }
+}
+
+#[test]
+fn rust_child_function_keeps_its_owner_when_another_module_imports_a_return_type() {
+    let root = "mod table;\nmod report;\npub fn totals() -> (u32, u32) {
+    (table::Row(1).count(), report::count(1).unwrap())
+}\n";
+    let updated = root.replace("count(1)", "count(1u32)");
+    let direct = "pub(super) fn count(n: u32) -> u32 { n + 1 }\n";
+    let imported = "use std::io::Result;\npub fn count(n: u32) -> Result<u32> { Ok(n) }\n";
+    let extra_arg = imported.replace("n: u32", "n: u32, _extra: u32");
+    for (child, call, lib, report, stale, reexported) in [
+        (
+            direct,
+            "entries::count(self.0)",
+            updated.as_str(),
+            imported,
+            false,
+            false,
+        ),
+        (
+            direct,
+            "entries::count(self.0)",
+            root,
+            extra_arg.as_str(),
+            true,
+            false,
+        ),
+        (
+            "pub(super) use crate::report::count;\n",
+            "entries::count(self.0).unwrap()",
+            updated.as_str(),
+            imported,
+            false,
+            true,
+        ),
+    ] {
+        let repo = TestRepo::new();
+        repo.create_dir_all("src/table");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname='totals'\nversion='0.1.0'\nedition='2024'\n",
+        );
+        repo.write("src/lib.rs", root);
+        repo.write(
+            "src/report.rs",
+            "pub fn count(n: u32) -> std::io::Result<u32> { Ok(n) }\n",
+        );
+        repo.write("src/table/entries.rs", child);
+        repo.write("src/table.rs", format!("mod entries;\npub struct Row(pub u32);\nimpl Row {{\n    pub fn count(&self) -> u32 {{\n        {call}\n    }}\n}}\n"));
+        repo.init_git();
+        repo.commit_all("base");
+        repo.write("src/report.rs", report);
+        repo.write("src/lib.rs", lib);
+
+        assert_child_call_impacts(&repo, [("src/lib.rs", stale), ("src/table.rs", reexported)]);
+    }
+}
+
 #[test]
 fn rust_child_function_in_method_with_real_caller_in_println() {
     let main = "mod garden;\nmod harvest;\nfn main() {\n    println!(\"{}\", garden::Row(3).yield_count());\n    println!(\"{}\", harvest::yield_count(4));\n}\n";
@@ -261,15 +357,6 @@ fn rust_child_function_in_method_with_real_caller_in_println() {
             "pub fn yield_count(x: u32, loose: u32) -> u32 { x * 5 + loose }\n",
         );
 
-        let run = |args: &[&str]| {
-            cargo_bin()
-                .args(args)
-                .args(["--git", "--dir"])
-                .arg(repo.root())
-                .env("__CARGO_TEST_ROOT", repo.root().canonicalize().unwrap())
-                .output()
-                .unwrap()
-        };
         for updated in [false, true] {
             if updated {
                 repo.write(
@@ -277,33 +364,10 @@ fn rust_child_function_in_method_with_real_caller_in_println() {
                     main.replace("yield_count(4)", "yield_count(4, 2)"),
                 );
             }
-            let expected = i32::from(!independent || !updated);
-            let impact = run(&["impact"]);
-            let stderr = String::from_utf8(impact.stderr).unwrap();
-            assert_eq!(
-                impact.status.code(),
-                Some(expected),
-                "{declaration} / {expression}: {stderr}"
+            assert_child_call_impacts(
+                &repo,
+                [("src/main.rs", !updated), ("src/garden.rs", !independent)],
             );
-            assert_eq!(stderr.contains("src/main.rs:"), !updated, "{stderr}");
-            assert_eq!(stderr.contains("src/garden.rs:"), !independent, "{stderr}");
-
-            let hook = run(&["review", "--hook"]);
-            let report: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
-            assert_eq!(
-                hook.status.code(),
-                Some(expected),
-                "{declaration} / {expression}: {report}"
-            );
-            let paths: BTreeSet<_> = report["impacts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|impact| impact["refs"].as_array().unwrap())
-                .map(|site| site["p"].as_str().unwrap())
-                .collect();
-            assert_eq!(paths.contains("src/main.rs"), !updated, "{report}");
-            assert_eq!(paths.contains("src/garden.rs"), !independent, "{report}");
         }
     }
 }

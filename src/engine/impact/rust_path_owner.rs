@@ -2858,8 +2858,7 @@ impl RustPathOwnerIndex {
         function: &str,
         project: &RustPathOwnerProjectProof,
     ) -> Option<PathBuf> {
-        // 標準マクロの引数だけを変えた親でも、旧新の mod 宣言と子の直接定義を照合できる。
-        if !project.private_scope_wiring_unchanged || !project.allows_reexport_paths() {
+        if !project.allows_reexport_paths() {
             return None;
         }
         let (_, src, modules) = self
@@ -2874,6 +2873,17 @@ impl RustPathOwnerIndex {
         let owner = project.declared_module_file(src, &target)?;
         if project.reexport_old_sources.contains_key(&owner) {
             return None;
+        }
+        // 別ファイルで use が変わっても、呼び出し元から子の直接定義までの配置を
+        // 旧新で確かめられる。呼び出し元と子自身はどちらも差分に含まれない。
+        if !project.private_scope_wiring_unchanged {
+            if !project.callable_layout_stable()
+                || !project.unrelocated(ref_file)
+                || !project.unrelocated(&owner)
+            {
+                return None;
+            }
+            super::rust_reexport_owner::stable_module_chain(dir, src, &target, project)?;
         }
         self.evidence(ref_file, &owner, project)?
             .free_functions
