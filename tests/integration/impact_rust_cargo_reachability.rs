@@ -48,6 +48,90 @@ fn run_git_check(repo: &TestRepo, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+fn changed_constructor_repo(prefix: &str, module: &str, dependent: bool) -> TestRepo {
+    let repo = TestRepo::new();
+    for name in ["gauge", "probe"] {
+        repo.create_dir_all(format!("{prefix}{name}/src"));
+        let dependencies = if dependent && name == "probe" {
+            "[dependencies]\ngauge = { path = '../gauge' }\n"
+        } else {
+            ""
+        };
+        repo.write(
+            format!("{prefix}{name}/Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n{dependencies}"),
+        );
+    }
+    repo.write(
+        format!("{prefix}Cargo.toml"),
+        "[workspace]\nmembers=['gauge','probe']\nresolver='3'\n",
+    );
+    let meter = format!("{prefix}gauge/src/meter.rs");
+    let main = format!("{prefix}gauge/src/main.rs");
+    let old = format!(
+        "{module}pub struct Meter;\nimpl Meter {{\n    pub fn new(_n: u8) -> Self {{ Self }}\n}}\n"
+    );
+    repo.write(&meter, &old);
+    if !module.is_empty() {
+        repo.write(format!("{prefix}gauge/src/platform.rs"), "");
+    }
+    let caller = "mod meter;\nfn main() { meter::Meter::new(1); }\n";
+    repo.write(&main, caller);
+    let probe = if dependent {
+        repo.write(
+            format!("{prefix}gauge/src/lib.rs"),
+            "mod meter;\npub use meter::Meter;\n",
+        );
+        "pub trait Meter {}\n\
+         pub fn direct() { gauge::Meter::new(1); }\n\
+         pub fn imported() { use gauge::Meter as Fixed; Fixed::new(1); }\n\
+         pub fn aliased() { type Fixed = gauge::Meter; Fixed::new(1); }\n"
+    } else {
+        "pub trait Meter {}\n\
+         pub struct Fixed(Vec<u32>);\n\
+         impl Fixed {\n    pub fn new() -> Self { Self(Vec::new()) }\n}\n\
+         pub fn open() -> Fixed { Fixed::new() }\n"
+    };
+    repo.write(format!("{prefix}probe/src/lib.rs"), probe);
+    repo.init_git();
+    repo.commit_all("constructor with one parameter");
+    repo.write(meter, old.replace("_n: u8", "_n: u8, _unit: u8"));
+    repo.write(main, caller.replace("new(1)", "new(1, 2)"));
+    repo
+}
+
+const SIBLING_MODULE: &str = "#[path = \"platform.rs\"] mod platform;\n";
+
+#[test]
+fn unrelated_constructor_in_nested_workspace() {
+    let repo = changed_constructor_repo("ws/", "", false);
+    let impact = run_git_check(&repo, &["impact"]);
+    assert!(impact.status.success(), "{impact:?}");
+}
+
+#[test]
+fn unrelated_constructor_with_sibling_module() {
+    let repo = changed_constructor_repo("", SIBLING_MODULE, false);
+    let impact = run_git_check(&repo, &["impact"]);
+    assert!(impact.status.success(), "{impact:?}");
+}
+
+#[test]
+fn dependent_constructor_calls_remain_blocking() {
+    for (prefix, module) in [("ws/", ""), ("", SIBLING_MODULE)] {
+        let repo = changed_constructor_repo(prefix, module, true);
+        let output = run_git_check(&repo, &["impact"]);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        for line in 2..=4 {
+            assert!(
+                stderr.contains(&format!("{prefix}probe/src/lib.rs:{line} [new]")),
+                "{stderr}"
+            );
+        }
+    }
+}
+
 #[test]
 fn package_description_keeps_unrelated_rust_calls_out_of_impact() {
     let repo = changed_color_repo("");
