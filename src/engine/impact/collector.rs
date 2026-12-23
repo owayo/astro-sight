@@ -1310,7 +1310,6 @@ impl ImpactCollector<'_> {
             u32::MAX
         };
 
-        // 再公開の先の証明は元のソースの import を読むので、写しのノードでは使わない。
         let original_site = rust_macro_site.is_none();
         let rust_owner = if let (Some(index), Some(node)) = (owner_index, owner_node) {
             let path = Path::new(self.dir);
@@ -1340,6 +1339,16 @@ impl ImpactCollector<'_> {
                     .map(|owner| (owner, false))
             };
             let function_owner = || {
+                let imported = |site, text: &[u8]| {
+                    super::rust_reexport_owner::owner(
+                        site,
+                        text,
+                        path,
+                        self.path_str,
+                        self.rust_path_owner_project,
+                        super::rust_reexport_owner::Namespace::Function,
+                    )
+                };
                 index
                     .free_function_owner(
                         node,
@@ -1350,17 +1359,20 @@ impl ImpactCollector<'_> {
                     )
                     .or_else(|| {
                         original_site
-                            .then(|| {
-                                super::rust_reexport_owner::owner(
-                                    node,
-                                    owner_source,
-                                    path,
-                                    self.path_str,
-                                    self.rust_path_owner_project,
-                                    super::rust_reexport_owner::Namespace::Function,
-                                )
-                            })
+                            .then(|| imported(node, owner_source))
                             .flatten()
+                    })
+                    .or_else(|| {
+                        // 標準マクロの引数内や同じブロックの呼び出しは、写しで
+                        // 内側の use を確かめてから元のファイル直下の import を辿る。
+                        if node.kind() != "identifier"
+                            || !rust_expression_is_called(node)
+                            || !changed_free_function()
+                        {
+                            return None;
+                        }
+                        let (copy, site, _) = rust_macro_site.or_else(macro_copy_site)?;
+                        imported(site, copy.source())
                     })
                     .or_else(|| {
                         // 同じブロックの標準マクロを式に戻し、子モジュールへの呼び出しを再確認する。
