@@ -552,7 +552,11 @@ Cargo の依存で変更元の package に届かない別 package の同名参�
 
 `include_str!` で読んだ Rust ソースは、別の package の doctest としてコンパイルされることがある。字面のパスを解析対象のツリーで解決できた場合、impact はそのファイルの呼び出しを候補に残す。動的なパスではワークスペース全体で package の帰属を保留する。Markdown のガイドを字面のパスで読む場合は、従来どおり Cargo の到達性を判定する。
 
-未知のマクロ・独自の derive・属性マクロ・修飾したマクロ呼び出し（`std::println!` も含む）は保留する。未知マクロの定義元クレートと依存の解決は行わない。`include!`・`path` 属性、package の外や走査していないファイルを指す target・build script のパス、ソースの読み取り・解析失敗、LFS のポインタなどの既存の障壁も維持する。`[[bin]]` の `path = "src/main.rs"` のように、target・build script に明示したパスが、manifest のディレクトリからの `..` を含まない相対パスで自分の package の中の Rust ソースを指すだけなら、証明を止めない。
+作業ツリーの `impact` は、`--dir` 直下に `Cargo.toml` がなくても、走査したすべての Cargo マニフェストと Rust ソースがサブディレクトリの単一のワークスペースに収まれば、その依存関係を調べる。メンバーと `[workspace.dependencies]` の相対パスはワークスペースを基準に解決する。
+
+ファイル直下の `#[path = "platform.rs"] mod platform;` のように、`path` 属性が同じディレクトリの走査済みの Rust ファイルを指定する場合も、`impact` はパッケージ間の依存関係を調べる。対象は拡張子 `.rs` の前が英数字（ASCII）・ハイフン・アンダースコアだけのファイル名に限る。たとえば、あるパッケージで `Meter::new` の引数を変えても、そのパッケージに依存しない別のパッケージの `Fixed::new()` は影響先から外れる。削除した関数の API 差分には、この属性とサブディレクトリの例外を適用しない。
+
+未知のマクロ・独自の derive・属性マクロ・修飾したマクロ呼び出し（`std::println!` も含む）は保留する。未知マクロの定義元クレートと依存の解決は行わない。`include!`・上記以外の `path` 属性、package の外や走査していないファイルを指す target・build script のパス、ソースの読み取り・解析失敗、LFS のポインタなどがあれば、到達性を判定しない。`[[bin]]` の `path = "src/main.rs"` のように、target・build script に明示したパスが、manifest のディレクトリからの `..` を含まない相対パスで自分の package の中の Rust ソースを指すだけなら、証明を止めない。
 
 作業ツリーの `Cargo.toml` で `[package]` の `description` だけを追加・変更・削除した場合、`impact` は引き続きパッケージ間の依存関係を調べる。差分から変更前のファイルを復元し、新旧の TOML を比較して、説明文以外の設定が一致することを確かめる。依存先やビルド対象なども変わった場合、比較できない場合、Rust ソースの置き場所が変わった場合は、作業ツリーの依存グラフを使って候補を除外しない。binary と扱われる manifest の変更、submodule (gitlink) の更新や submodule の中だけの変更、symlink・directory など通常ファイル以外の mode の変更、内容が同じ rename・copy (Rust でないファイルも含む。diff に mode が出ず gitlink と区別できない)、読み切れない diff も同じく扱う。staged の解析（`impact --staged`・`review --staged`）でも使わない。index を展開した解析用のディレクトリは symlink を書き出さないので、package をまたぐソースの取り込みを確かめられない。この到達性の検査は削除した Rust 自由関数の API 判定と共有し、`refs` と dead-code の出現一覧を変えない。
 

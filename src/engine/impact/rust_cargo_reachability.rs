@@ -32,6 +32,7 @@ pub(crate) struct CargoIndex {
     packages: Vec<Package>,
     rust_files: Vec<PathBuf>,
     doctest_sources: HashSet<PathBuf>,
+    ordinary_layout: bool,
 }
 
 impl CargoIndex {
@@ -59,7 +60,46 @@ impl CargoIndex {
         list: impl FnOnce() -> Option<WorkspaceFiles>,
         minimum_packages: usize,
     ) -> Option<Self> {
-        let root_value = read_manifest(tree, Path::new("Cargo.toml"))?;
+        let index = Self::scan_workspace(tree, list, minimum_packages, Path::new(""))?;
+        index.ordinary_layout.then_some(index)
+    }
+
+    /// 依存の到達性だけなら、解析範囲全体が 1 つのワークスペースに収まる場合も扱える。
+    /// 外側のソースからの取り込みや別の manifest を見落とさないよう、列挙は --dir から行う。
+    fn scan_for_impact(root: &Path) -> Option<Self> {
+        if crate::git_support::is_inside_index_snapshot(root) {
+            return None;
+        }
+        let tree = DirectoryTree(root);
+        if root.join("Cargo.toml").try_exists().ok()? {
+            return Self::scan_workspace(&tree, || walk_directory(root), 2, Path::new(""));
+        }
+        let mut files = walk_directory(root)?;
+        let (ix, _) = files
+            .manifests
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, path)| path.components().count())?;
+        let manifest = files.manifests.swap_remove(ix);
+        let workspace = manifest.parent()?;
+        if files
+            .manifests
+            .iter()
+            .chain(&files.rust_files)
+            .any(|p| !p.starts_with(workspace))
+        {
+            return None;
+        }
+        Self::scan_workspace(&tree, || Some(files), 2, workspace)
+    }
+
+    fn scan_workspace(
+        tree: &dyn WorkspaceTree,
+        list: impl FnOnce() -> Option<WorkspaceFiles>,
+        minimum_packages: usize,
+        workspace: &Path,
+    ) -> Option<Self> {
+        let root_value = read_manifest(tree, &workspace.join("Cargo.toml"))?;
         let root_manifest = root_value.get("workspace")?.as_table()?.clone();
         if root_manifest.get("exclude").is_some() {
             return None;
@@ -71,12 +111,12 @@ impl CargoIndex {
             if member.contains(['*', '?', '[', ']']) {
                 return None;
             }
-            member_directories.insert(tree.resolve(Path::new(""), member)?);
+            member_directories.insert(tree.resolve(workspace, member)?);
         }
 
         let files = list()?;
         let sources: HashSet<&Path> = files.rust_files.iter().map(PathBuf::as_path).collect();
-        let mut manifests = vec![(PathBuf::new(), root_value)];
+        let mut manifests = vec![(workspace.to_owned(), root_value)];
         for path in &files.manifests {
             manifests.push((path.parent()?.to_owned(), read_manifest(tree, path)?));
         }
@@ -106,7 +146,7 @@ impl CargoIndex {
             {
                 return None;
             }
-            if directory.as_os_str().is_empty() {
+            if directory == workspace {
                 if manifest.get("package").is_none() {
                     continue;
                 }
@@ -176,7 +216,8 @@ impl CargoIndex {
 
         let workspace_dependencies = root_manifest
             .get("dependencies")
-            .and_then(toml::Value::as_table);
+            .and_then(toml::Value::as_table)
+            .map(|table| (workspace, table));
         for package in &mut packages {
             let dependencies = package_dependencies(
                 tree,
@@ -201,9 +242,17 @@ impl CargoIndex {
         let mut expansions = ExpansionFacts::default();
         let mut doctest_sources = HashSet::new();
         let mut rustfmt_sources = Vec::new();
+        let mut has_path_modules = false;
         for path in &files.rust_files {
             let source = tree.read(path)?;
             let facts = expansions.add(&source)?;
+            for sibling in facts.sibling_modules {
+                // 同じディレクトリに実在する走査済みの .rs だけなら package をまたがない。
+                if !sources.contains(path.parent()?.join(sibling).as_path()) {
+                    return None;
+                }
+                has_path_modules = true;
+            }
             if facts.uses_rustfmt {
                 rustfmt_sources.push(path);
             }
@@ -227,6 +276,7 @@ impl CargoIndex {
             packages,
             rust_files: files.rust_files,
             doctest_sources,
+            ordinary_layout: workspace.as_os_str().is_empty() && !has_path_modules,
         })
     }
 
@@ -518,7 +568,7 @@ impl RustCargoReachability {
         // package が 1 つなら別 package からの参照は無いので、ソースを読まずに諦める。
         let Some(index) = self
             .index
-            .get_or_init(|| CargoIndex::scan_directory(&self.root, 2))
+            .get_or_init(|| CargoIndex::scan_for_impact(&self.root))
         else {
             return false;
         };
@@ -537,8 +587,12 @@ impl RustCargoReachability {
         }
         let index = self
             .index
-            .get_or_init(|| CargoIndex::scan_directory(&self.root, 2))
+            .get_or_init(|| CargoIndex::scan_for_impact(&self.root))
             .as_ref()?;
+        // モジュールの名前解決には従来どおり通常の配置を要求する。
+        if !index.ordinary_layout {
+            return None;
+        }
         let owner = index.owner(reference)?;
         let package = &index.packages[owner];
         let src = package.directory.join("src");
@@ -648,7 +702,7 @@ struct Dependencies {
 fn package_dependencies(
     tree: &dyn WorkspaceTree,
     package: &Package,
-    workspace_dependencies: Option<&toml::map::Map<String, toml::Value>>,
+    workspace_dependencies: Option<(&Path, &toml::Table)>,
     by_name: &HashMap<String, usize>,
     by_directory: &HashMap<PathBuf, usize>,
 ) -> Option<Dependencies> {
@@ -705,7 +759,7 @@ fn collect_dependencies(
     table: &toml::Value,
     tree: &dyn WorkspaceTree,
     package_directory: &Path,
-    workspace_dependencies: Option<&toml::map::Map<String, toml::Value>>,
+    workspace_dependencies: Option<(&Path, &toml::Table)>,
     by_name: &HashMap<String, usize>,
     by_directory: &HashMap<PathBuf, usize>,
     dependencies: &mut Dependencies,
@@ -716,7 +770,8 @@ fn collect_dependencies(
                 if value.get("package").is_some() || value.get("path").is_some() {
                     return None;
                 }
-                (workspace_dependencies?.get(key)?, Path::new(""))
+                let (workspace, dependencies) = workspace_dependencies?;
+                (dependencies.get(key)?, workspace)
             }
             Some(_) => return None,
             None => (value, package_directory),
@@ -795,7 +850,28 @@ fn rustfmt_is_tool(packages: &[Package], path: &Path) -> bool {
 #[derive(Default)]
 struct SourceFacts<'a> {
     doctests: Vec<&'a str>,
+    sibling_modules: Vec<&'a str>,
     uses_rustfmt: bool,
+}
+
+/// 外部モジュールの単純なファイル名だけを受け付ける。エスケープやディレクトリは解釈しない。
+fn sibling_module_path<'a>(item: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
+    let attribute = item.named_child(0)?;
+    if attribute.named_child(0)?.utf8_text(source).ok()? != "path" {
+        return None;
+    }
+    let value = attribute.child_by_field_name("value")?;
+    let literal = value
+        .utf8_text(source)
+        .ok()?
+        .strip_prefix('"')?
+        .strip_suffix('"')?;
+    let stem = literal.strip_suffix(".rs")?;
+    (!stem.is_empty()
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    .then_some(literal)
 }
 
 /// ワークスペースの Rust ソースの、展開と標準の名前の上書きに関わる要約。標準の式マクロと組み込みの
@@ -846,7 +922,23 @@ impl ExpansionFacts {
         // macro_rules! の本体は呼び出されない限り展開されず、標準でないマクロの呼び出しは許さない
         // ので、本体では取り込みの構文だけを見る。
         let mut pending = vec![(root, false, "")];
+        // スタックで兄弟を後ろから読むので、直後の mod を覚えておく。
+        let mut next_is_module = false;
         while let Some((node, in_definition, parent_kind)) = pending.pop() {
+            if parent_kind == "source_file"
+                && !matches!(node.kind(), "line_comment" | "block_comment")
+            {
+                let before_module = next_is_module;
+                next_is_module =
+                    node.kind() == "mod_item" && node.child_by_field_name("body").is_none();
+                if before_module
+                    && node.kind() == "attribute_item"
+                    && let Some(path) = sibling_module_path(node, source)
+                {
+                    facts.sibling_modules.push(path);
+                    continue;
+                }
+            }
             if crate::engine::rust_dynamic_source::node_includes_external_source(node, source) {
                 return None;
             }
@@ -1194,6 +1286,65 @@ mod tests {
         );
         RustCargoReachability::new(directory.path(), enabled)
             .proves_unreachable("b/src/lib.rs", "a/src/lib.rs")
+    }
+
+    #[test]
+    fn cargo_nested_workspace_resolves_inherited_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = root.join("project/ws");
+        for name in ["a", "b", "c"] {
+            let package = ws.join(name);
+            std::fs::create_dir_all(package.join("src")).unwrap();
+            let inherited = if name == "b" {
+                "[dependencies]\nshared.workspace=true\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                package.join("Cargo.toml"),
+                format!("[package]\nname='{name}'\nversion='0.1.0'\n{inherited}"),
+            )
+            .unwrap();
+            std::fs::write(package.join("src/lib.rs"), "").unwrap();
+        }
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers=['a','b','c']\n[workspace.dependencies]\nshared={package='a',path='a'}\n",
+        )
+        .unwrap();
+        let cargo = RustCargoReachability::new(root, true);
+        let reader = "project/ws/b/src/lib.rs";
+        assert!(!cargo.proves_unreachable(reader, "project/ws/a/src/lib.rs"));
+        assert!(cargo.proves_unreachable(reader, "project/ws/c/src/lib.rs"));
+
+        // ワークスペースの外で両方のソースを取り込む可能性が残る。
+        std::fs::write(
+            root.join("other.rs"),
+            "include!(\"project/ws/b/src/lib.rs\");",
+        )
+        .unwrap();
+        assert!(
+            !RustCargoReachability::new(root, true)
+                .proves_unreachable(reader, "project/ws/c/src/lib.rs")
+        );
+    }
+
+    #[test]
+    fn sibling_modules_require_scanned_sources() {
+        let dir = workspace("", "", "", "#[path = \"local.rs\"] mod local;\n");
+        let root = dir.path();
+        let independent = || {
+            RustCargoReachability::new(root, true)
+                .proves_unreachable("b/src/lib.rs", "a/src/lib.rs")
+        };
+        assert!(!independent());
+        let sibling = root.join("b/src/local.rs");
+        std::fs::write(&sibling, "").unwrap();
+        assert!(independent());
+        assert!(CargoIndex::scan_directory(root, 2).is_none());
+        std::fs::write(&sibling, "#[path = \"../../a/src/lib.rs\"] mod shared;\n").unwrap();
+        assert!(!independent());
     }
 
     #[test]
