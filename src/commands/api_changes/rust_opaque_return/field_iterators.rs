@@ -5,7 +5,52 @@ use tree_sitter::Node;
 type Position = (usize, usize);
 
 #[derive(Default)]
-pub(super) struct Methods {
+pub(super) struct Candidates {
+    target: Vec<String>,
+    by_module: HashMap<Vec<String>, (String, Methods)>,
+}
+
+impl Candidates {
+    pub(super) fn scan(
+        &mut self,
+        root: Node<'_>,
+        source: &[u8],
+        path: &str,
+        file: &FilePlacement<'_, '_, '_>,
+    ) {
+        let Some([module]) = file.modules.as_deref() else {
+            return;
+        };
+        // lib.rs が外部 mod を一つ宣言するだけなら、子の外に impl やマクロはない。
+        // ファイルの読み取り順に依存しないよう、候補と照合する経路を別々に持つ。
+        if module.is_empty() {
+            let mut cursor = root.walk();
+            let mut items = root
+                .named_children(&mut cursor)
+                .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"));
+            if let Some(item) = items.next()
+                && item.kind() == "mod_item"
+                && item.child_by_field_name("body").is_none()
+                && items.next().is_none()
+                && let Some(name) = item
+                    .child_by_field_name("name")
+                    .and_then(|n| text(n, source))
+            {
+                self.target.push(name.trim_start_matches("r#").to_owned());
+                return;
+            }
+        } else if module.len() != 1 || file.index.is_none() {
+            return;
+        }
+        if let Some(methods) = Methods::read(root, source) {
+            self.by_module
+                .insert(module.clone(), (path.to_owned(), methods));
+        }
+    }
+}
+
+#[derive(Default)]
+struct Methods {
     fields: HashMap<String, (blake3::Hash, Vec<blake3::Hash>)>,
     iterators: HashMap<String, (String, Position)>,
 }
@@ -158,8 +203,53 @@ fn simple_predicate(closure: Node<'_>, source: &[u8]) -> Option<()> {
     Some(())
 }
 
-// &self だけを受け、既存の Vec フィールドの反復子を filter して返すメソッド。
-// 隠れた型はスライスの反復子とクロージャで、外から捕捉できる局所の値は &self のみ。
+fn self_field<'s>(field: Node<'_>, source: &'s [u8]) -> Option<&'s str> {
+    if field.kind() != "field_expression" || field.child_by_field_name("value")?.kind() != "self" {
+        return None;
+    }
+    text(field.child_by_field_name("field")?, source)
+}
+
+// (0..self.flags.len()).filter(|&i| !self.flags[i]) で同じ Vec<bool> と添字を使う。
+fn range_field<'s>(iter: Node<'_>, closure: Node<'_>, source: &'s [u8]) -> Option<&'s str> {
+    let range = iter.named_child(0)?;
+    if iter.kind() != "parenthesized_expression"
+        || iter.named_child_count() != 1
+        || range.kind() != "range_expression"
+        || range.child_count() != 3
+        || text(range.child(0)?, source)? != "0"
+        || range.child(1)?.kind() != ".."
+    {
+        return None;
+    }
+    let (receiver, args) = call(range.child(2)?, "len", source)?;
+    let field = self_field(receiver, source)?;
+    if args.named_child_count() != 0 || closure.kind() != "closure_expression" {
+        return None;
+    }
+    let params = closure.child_by_field_name("parameters")?;
+    let pattern = params.named_child(0)?;
+    let index = pattern.named_child(0)?;
+    let body = closure.child_by_field_name("body")?;
+    let access = body.named_child(0)?;
+    if params.named_child_count() != 1
+        || pattern.kind() != "reference_pattern"
+        || pattern.named_child_count() != 1
+        || index.kind() != "identifier"
+        || body.kind() != "unary_expression"
+        || body.child(0)?.kind() != "!"
+        || access.kind() != "index_expression"
+        || access.named_child_count() != 2
+        || self_field(access.named_child(0)?, source)? != field
+        || access.named_child(1)?.kind() != "identifier"
+        || text(access.named_child(1)?, source)? != text(index, source)?
+    {
+        return None;
+    }
+    Some(field)
+}
+
+// &self だけを受け、既存の Vec の要素か添字を filter して返すメソッド。
 fn iterator_field<'s>(item: Node<'_>, source: &'s [u8]) -> Option<(&'s str, &'s str)> {
     if item.kind() != "function_item"
         || item.child_by_field_name("type_parameters").is_some()
@@ -181,6 +271,14 @@ fn iterator_field<'s>(item: Node<'_>, source: &'s [u8]) -> Option<(&'s str, &'s 
         return None;
     }
     let result = item.child_by_field_name("return_type")?;
+    let result = if result.kind() == "bounded_type"
+        && result.named_child_count() == 2
+        && text(result.named_child(1)?, source)? == "'_"
+    {
+        result.named_child(0)?
+    } else {
+        result
+    };
     if result.kind() != "abstract_type" {
         return None;
     }
@@ -190,14 +288,7 @@ fn iterator_field<'s>(item: Node<'_>, source: &'s [u8]) -> Option<(&'s str, &'s 
     {
         return None;
     }
-    let borrowed = binding.child_by_field_name("type")?;
-    if borrowed.kind() != "reference_type" || borrowed.named_child_count() != 1 {
-        return None;
-    }
-    let element = text(borrowed.child_by_field_name("type")?, source)?;
-    if !scalar(element) && element != "String" {
-        return None;
-    }
+    let yielded = binding.child_by_field_name("type")?;
     let body = item.child_by_field_name("body")?;
     let mut cursor = body.walk();
     let mut expressions = body
@@ -210,19 +301,27 @@ fn iterator_field<'s>(item: Node<'_>, source: &'s [u8]) -> Option<(&'s str, &'s 
     if arguments.named_child_count() != 1 {
         return None;
     }
-    simple_predicate(arguments.named_child(0)?, source)?;
-    let (field, empty) = call(iter, "iter", source)?;
-    if empty.named_child_count() != 0
-        || field.kind() != "field_expression"
-        || field.child_by_field_name("value")?.kind() != "self"
-    {
+    let closure = arguments.named_child(0)?;
+    if text(yielded, source)? == "usize" {
+        return Some((range_field(iter, closure, source)?, "bool"));
+    }
+    if yielded.kind() != "reference_type" || yielded.named_child_count() != 1 {
         return None;
     }
-    Some((text(field.child_by_field_name("field")?, source)?, element))
+    let element = text(yielded.child_by_field_name("type")?, source)?;
+    if !scalar(element) && element != "String" {
+        return None;
+    }
+    simple_predicate(closure, source)?;
+    let (field, empty) = call(iter, "iter", source)?;
+    if empty.named_child_count() != 0 {
+        return None;
+    }
+    Some((self_field(field, source)?, element))
 }
 
 impl Methods {
-    pub(super) fn read(root: Node<'_>, source: &[u8]) -> Option<Self> {
+    fn read(root: Node<'_>, source: &[u8]) -> Option<Self> {
         let mut methods = Vec::new();
         let mut records = HashMap::new();
         for item in root.named_children(&mut root.walk()) {
@@ -351,17 +450,24 @@ pub(super) fn compare(
     library: Option<&LibraryVersions<'_>>,
     dependencies: Option<&HashSet<String>>,
 ) {
-    let (Some(library), Some(deps), Some(previous), Some(current)) = (
+    let (Some(library), Some(deps), Some((old_path, previous)), Some((new_path, current))) = (
         library,
         dependencies,
-        &old.field_iterators,
-        &new.field_iterators,
+        old.field_iterators
+            .by_module
+            .get(&old.field_iterators.target),
+        new.field_iterators
+            .by_module
+            .get(&new.field_iterators.target),
     ) else {
         return;
     };
-    if deps.iter().any(|name| {
-        PRELUDE_TYPES.contains(&name.as_str()) || matches!(name.as_str(), "std" | "core")
-    }) || library.old.root_path() != library.new.root_path()
+    if old_path != new_path
+        || old.field_iterators.target != new.field_iterators.target
+        || deps.iter().any(|name| {
+            PRELUDE_TYPES.contains(&name.as_str()) || matches!(name.as_str(), "std" | "core")
+        })
+        || library.old.root_path() != library.new.root_path()
         || !old.confinable(Some(library.old.placements()))
         || !new.confinable(Some(library.new.placements()))
     {
@@ -371,9 +477,12 @@ pub(super) fn compare(
     if methods.is_empty() {
         return;
     }
-    for (version, snapshot) in [old, new].into_iter().enumerate() {
-        for ((path, ..), declarations) in &mut snapshot.declarations {
-            if path != library.new.root_path() {
+    for (version, entries) in [&mut old.declarations, &mut new.declarations]
+        .into_iter()
+        .enumerate()
+    {
+        for ((path, ..), declarations) in entries {
+            if path != new_path {
                 continue;
             }
             let [declaration] = declarations.as_mut_slice() else {

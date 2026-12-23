@@ -433,7 +433,7 @@ const AUTO_TRAITS: [&str; 5] = ["Send", "Sync", "Unpin", "UnwindSafe", "RefUnwin
 
 #[derive(Default)]
 struct Snapshot {
-    field_iterators: Option<field_iterators::Methods>,
+    field_iterators: field_iterators::Candidates,
     declarations: BTreeMap<Key, Vec<Declaration>>,
     /// 同名の関連項目のうち、ローカルな構造体の inherent 項目に限れないもの。
     other_members: BTreeSet<String>,
@@ -2436,9 +2436,7 @@ impl Snapshot {
         if root.has_error() {
             return None;
         }
-        if matches!(file.modules.as_deref(), Some([module]) if module.is_empty()) {
-            self.field_iterators = field_iterators::Methods::read(root, source);
-        }
+        self.field_iterators.scan(root, source, path, file);
         self.sources.scan(root, source, path);
         let (symbols, contexts) = extract_deleted_exported_facts(path, source, strip)?;
         let mut exported: BTreeMap<_, _> = symbols
@@ -5364,6 +5362,45 @@ impl Shelf {
 
     fn filter_changes(old: &str, new: &str) -> ApiChanges {
         changes(&[("src/lib.rs", old)], &[("src/lib.rs", new)])
+    }
+
+    #[test]
+    fn borrowed_filter_over_indices_preserves_only_proven_field_additions() {
+        let source = "#[derive(Default)]
+pub struct Board { taken: Vec<bool> }
+impl Board {
+    pub fn free(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.taken.len()).filter(|&slot| !self.taken[slot])
+    }
+}
+";
+        let added = source.replace(
+            "taken: Vec<bool>",
+            "taken: Vec<bool>, pub(crate) counts: [u16; 2]",
+        );
+        let root = "pub mod board;\n";
+        let reported = |lib: &str, before: &str, after: &str| {
+            let api = changes(
+                &[("src/lib.rs", lib), ("src/board.rs", before)],
+                &[("src/board.rs", after)],
+            );
+            modified(&api, "Board.free")
+        };
+        assert!(reported(
+            root,
+            source,
+            &added.replace("[u16; 2]", "std::cell::Cell<u16>")
+        ));
+        assert!(reported(root, source, &added.replace("!self", "self")));
+        let other = "pub mod board;\nunsafe impl Sync for board::Board {}\n";
+        assert!(reported(other, source, &added));
+        for body in ["!self.taken[0]", "std::mem::size_of::<Self>() > slot"] {
+            let before = source.replace("!self.taken[slot]", body);
+            let after = added.replace("!self.taken[slot]", body);
+            assert!(reported(root, &before, &after), "{body}");
+        }
+        assert!(!reported(root, source, &added));
+        assert!(!modified(&filter_changes(source, &added), "Board.free"));
     }
 
     #[test]
