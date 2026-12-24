@@ -1,0 +1,491 @@
+//! Python の絶対 import と、モジュールの属性として呼ぶ関数の帰属。
+
+use super::support::*;
+
+const INVOICE: &str = "def total(prices):\n    return sum(prices)\n";
+const CHANGED_INVOICE: &str = "def total(prices, tax):\n    return sum(prices) + tax\n";
+const RECEIPT: &str = "def total(lines):\n    return len(lines)\n";
+
+/// `import` の行と呼び出しだけのファイル。呼び出しは 5 行目 (0 始まりで 4)。
+///
+/// 置くファイルの名前は `test_*.py` にしない。その参照は、定義元によらずテストのコードとして影響から外れる。
+fn caller(import: &str, call: &str) -> String {
+    format!("{import}\n\n\ndef summary(lines):\n    return {call}\n")
+}
+
+fn repo_with<P: AsRef<str>, T: AsRef<str>>(files: &[(P, T)]) -> TestRepo {
+    let repo = TestRepo::new();
+    write_all(&repo, files);
+    repo.init_git();
+    repo.commit_all("base");
+    repo
+}
+
+fn write_all<P: AsRef<str>, T: AsRef<str>>(repo: &TestRepo, files: &[(P, T)]) {
+    for (path, text) in files {
+        if let Some((directory, _)) = path.as_ref().rsplit_once('/') {
+            repo.create_dir_all(directory);
+        }
+        repo.write(path.as_ref(), text.as_ref());
+    }
+}
+
+/// `impact` の終了コードと、未解決に挙がった行 (`report.py:5 [total]` の形)。
+fn unresolved(repo: &TestRepo, args: &[&str]) -> (Option<i32>, Vec<String>) {
+    let output = cargo_bin()
+        .args(["impact", "--dir"])
+        .arg(repo.root())
+        .arg("--git")
+        .args(args)
+        .output()
+        .unwrap();
+    let mut rows: Vec<_> = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("→ ").map(str::to_owned))
+        .collect();
+    rows.sort();
+    (output.status.code(), rows)
+}
+
+/// `review --hook` の `impacts` に挙がった行 (`report.py:5 [total]` の形)。
+fn hook_impacts(repo: &TestRepo, args: &[&str]) -> Vec<String> {
+    let output = cargo_bin()
+        .args(["review", "--hook", "--dir"])
+        .arg(repo.root())
+        .arg("--git")
+        .args(args)
+        .output()
+        .unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    let result: serde_json::Value = serde_json::from_slice(&text)
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&text)));
+    let mut rows: Vec<_> = result["impacts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|impact| impact["refs"].as_array().unwrap())
+        .map(|row| {
+            format!(
+                "{}:{} [{}]",
+                row["p"].as_str().unwrap(),
+                row["ln"].as_u64().unwrap() + 1,
+                row["s"][0].as_str().unwrap()
+            )
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// `refs --name total` の出現一覧。
+fn occurrences(repo: &TestRepo) -> Vec<String> {
+    let refs = repo.run_json(
+        "refs",
+        &[
+            "--name",
+            "total",
+            "--max-results",
+            "unlimited",
+            "--token-budget",
+            "unlimited",
+        ],
+    );
+    refs["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            format!(
+                "{}:{}:{} {}",
+                row["path"], row["ln"], row["col"], row["kind"]
+            )
+        })
+        .collect()
+}
+
+fn row(path: &str) -> String {
+    format!("{path}:5 [total]")
+}
+
+#[test]
+fn impact_python_resolves_module_attributes_and_absolute_imports() {
+    let forms = [
+        ("from . import receipt", "receipt.total(lines)"),
+        ("from . import receipt as r", "r.total(lines)"),
+        ("from shop import receipt", "receipt.total(lines)"),
+        ("from shop import receipt as r", "r.total(lines)"),
+        ("import shop.receipt", "shop.receipt.total(lines)"),
+        ("import shop.receipt as r", "r.total(lines)"),
+        ("from shop.receipt import total", "total(lines)"),
+    ];
+    let mut files = vec![
+        ("tools/invoice.py".to_owned(), INVOICE.to_owned()),
+        ("shop/__init__.py".to_owned(), String::new()),
+        ("shop/receipt.py".to_owned(), RECEIPT.to_owned()),
+        // パッケージを使わない、同じフォルダのスクリプト (下の階層と root)。
+        ("tools/ledger.py".to_owned(), RECEIPT.to_owned()),
+        (
+            "tools/report.py".to_owned(),
+            caller("import ledger", "ledger.total(lines)"),
+        ),
+        ("notes.py".to_owned(), RECEIPT.to_owned()),
+        (
+            "report.py".to_owned(),
+            caller("import notes", "notes.total(lines)"),
+        ),
+        // `src` 配置。
+        (
+            "src/bank/__init__.py".to_owned(),
+            "\"\"\"Bank.\"\"\"\n".to_owned(),
+        ),
+        ("src/bank/entry.py".to_owned(), RECEIPT.to_owned()),
+        (
+            "web/entry_module.py".to_owned(),
+            caller("from bank import entry", "entry.total(lines)"),
+        ),
+        (
+            "web/entry_name.py".to_owned(),
+            caller("from bank.entry import total", "total(lines)"),
+        ),
+    ];
+    for (index, (import, call)) in forms.iter().enumerate() {
+        files.push((format!("shop/form{index}.py"), caller(import, call)));
+    }
+    let repo = repo_with(&files);
+    let before = occurrences(&repo);
+    repo.write("tools/invoice.py", CHANGED_INVOICE);
+    assert_eq!(unresolved(&repo, &[]), (Some(0), vec![]));
+    assert_eq!(hook_impacts(&repo, &[]), Vec::<String>::new());
+    assert_eq!(occurrences(&repo), before);
+    repo.stage_all();
+    assert_eq!(hook_impacts(&repo, &["--staged"]), Vec::<String>::new());
+    // 直接の staged 解析は参照を作業ツリーから読むので、index の新しい証拠にしない。上で外れた参照が
+    // どれも残ることで、別の理由で外れていないことも分かる。
+    let mut callers: Vec<_> = files
+        .iter()
+        .filter(|(_, text)| text.contains("def summary"))
+        .map(|(path, _)| row(path))
+        .collect();
+    callers.sort();
+    assert_eq!(callers.len(), forms.len() + 4);
+    assert_eq!(unresolved(&repo, &["--staged"]), (Some(1), callers));
+
+    // 変更した関数そのものを import して呼ぶ行は残る。
+    repo.write("tools/invoice.py", INVOICE);
+    let real = [
+        ("tools/real0.py", "import invoice", "invoice.total(lines)"),
+        ("tools/real1.py", "import invoice as r", "r.total(lines)"),
+        (
+            "tools/real2.py",
+            "from invoice import total",
+            "total(lines)",
+        ),
+    ];
+    write_all(
+        &repo,
+        &real.map(|(path, import, call)| (path, caller(import, call))),
+    );
+    repo.commit_all("import the changed function");
+    repo.write("tools/invoice.py", CHANGED_INVOICE);
+    let expected: Vec<_> = real.iter().map(|(path, ..)| row(path)).collect();
+    assert_eq!(unresolved(&repo, &[]), (Some(1), expected.clone()));
+    assert_eq!(hook_impacts(&repo, &[]), expected);
+    repo.stage_all();
+    assert_eq!(hook_impacts(&repo, &["--staged"]), expected);
+}
+
+#[test]
+fn impact_python_module_proof_covers_every_scope_that_reads_the_module_binding() {
+    let shared = "\n\n\ndef summary(lines):\n";
+    let bodies = [
+        ("class_method", "from shop import receipt\n\n\nclass Report:\n    def summary(self, lines):\n        return receipt.total(lines)\n".to_owned()),
+        ("lambda_body", "from shop import receipt\n\nsummary = lambda lines: receipt.total(lines)\n".to_owned()),
+        ("comprehension", format!("from shop import receipt{shared}    return [receipt.total(line) for line in lines]\n")),
+        ("nested", format!("from shop import receipt{shared}    def inner():\n        return receipt.total(lines)\n\n    return inner()\n")),
+        ("default_value", "from shop import receipt\n\n\ndef summary(size=receipt.total([1])):\n    return size\n".to_owned()),
+        ("same_name_local", format!("from shop import receipt{shared}    total = receipt.total(lines)\n    return total\n")),
+        ("attribute_target", "from shop import receipt\n\n\nclass Report:\n    def __init__(self, lines):\n        self.total = receipt.total(lines)\n".to_owned()),
+        ("named_method", "from shop.receipt import total\n\n\nclass Report:\n    def summary(self, lines):\n        return [total(line) for line in lines]\n".to_owned()),
+        ("relative_method", "from .receipt import total\n\n\nclass Report:\n    def summary(self, lines):\n        return (lambda: total(lines))()\n".to_owned()),
+        ("script", format!("import sys\n\nimport shop.receipt{shared}    return shop.receipt.total(sys.argv[1:]) or sys.exit(1)\n")),
+        ("sibling_modules", format!("import shop.ledger\nimport shop.receipt{shared}    return shop.receipt.total(lines) + shop.ledger.count(lines)\n")),
+        ("renamed_import", format!("from invoice import total as invoice_total\nfrom shop.receipt import total{shared}    return total(lines)\n")),
+    ];
+    let mut files = vec![
+        ("invoice.py".to_owned(), INVOICE.to_owned()),
+        ("shop/__init__.py".to_owned(), String::new()),
+        ("shop/receipt.py".to_owned(), RECEIPT.to_owned()),
+        (
+            "shop/ledger.py".to_owned(),
+            "def count(lines):\n    return 0\n".to_owned(),
+        ),
+        // 作用を持たない初期化子や、名前を付け替えない配布の設定は証明を妨げない。
+        ("tests/shop/__init__.py".to_owned(), String::new()),
+        ("tests/shop/test_receipt.py".to_owned(), String::new()),
+        (
+            "pyproject.toml".to_owned(),
+            "[project]\nname = \"shop\"\n".to_owned(),
+        ),
+    ];
+    let paths = bodies.each_ref().map(|(name, _)| format!("shop/{name}.py"));
+    for ((_, text), path) in bodies.into_iter().zip(&paths) {
+        files.push((path.clone(), text));
+    }
+    let repo = repo_with(&files);
+    repo.write("invoice.py", CHANGED_INVOICE);
+    assert_eq!(unresolved(&repo, &[]), (Some(0), vec![]));
+    // 相対 import で取り込んだ関数の証明しか使わない直接の staged 解析では、ほかはどれも残る。
+    repo.stage_all();
+    let (_, rows) = unresolved(&repo, &["--staged"]);
+    for path in &paths {
+        let reported = rows.iter().any(|row| row.starts_with(&format!("{path}:")));
+        assert_eq!(
+            reported,
+            path != "shop/relative_method.py",
+            "{path}: {rows:?}"
+        );
+    }
+}
+
+/// 束縛し直せる書き方や、証明しない位置。どれも `invoice.total` を呼びうるか、確かめられない。
+#[test]
+fn impact_python_module_proof_keeps_callers_with_unproven_bindings() {
+    let calls = "\n\n\ndef summary(lines):\n    return receipt.total(lines)\n";
+    let bodies = [
+        ("in_function", "def summary(lines):\n    from shop import receipt\n\n    return receipt.total(lines)\n".to_owned()),
+        ("in_try", format!("try:\n    from shop import receipt\nexcept ImportError:\n    receipt = None{calls}")),
+        ("in_if", format!("if FLAG:\n    from shop import receipt{calls}")),
+        ("rebound", format!("from shop import receipt\n\nreceipt = invoice{calls}")),
+        ("reimported", format!("from shop import receipt\nimport invoice as receipt{calls}")),
+        ("parameter", "from shop import receipt\n\n\ndef summary(receipt, lines):\n    return receipt.total(lines)\n".to_owned()),
+        ("passed", format!("from shop import receipt\n\nconfigure(receipt){calls}")),
+        ("aliased_value", format!("from shop import receipt\n\nmodule = receipt\nmodule.total = invoice.total{calls}")),
+        ("attribute_write", format!("from shop import receipt\n\nreceipt.total = invoice.total{calls}")),
+        ("other_name_write", format!("from shop import receipt\nimport shop.receipt as other\n\nother.total = invoice.total{calls}")),
+        ("package_write", "import shop\nimport shop.receipt as r\n\nshop.receipt.total = invoice.total\n\n\ndef summary(lines):\n    return r.total(lines)\n".to_owned()),
+        ("star", format!("from shop import receipt\nfrom invoice import *{calls}")),
+        ("dynamic", format!("from shop import receipt\n\nglobals()[\"receipt\"] = invoice{calls}")),
+        ("search_path", format!("import sys\n\nsys.path.insert(0, \"legacy\")\nfrom shop import receipt{calls}")),
+        ("class_body", "from shop import receipt\n\n\nclass Report(metaclass=Prepared):\n    size = receipt.total([1])\n".to_owned()),
+        ("class_body_name", "from shop.receipt import total\n\n\nclass Report(metaclass=Prepared):\n    size = total([1])\n".to_owned()),
+        ("method_default", "from shop import receipt\n\n\nclass Report(metaclass=Prepared):\n    def summary(self, size=receipt.total([1])):\n        return size\n".to_owned()),
+        ("private_name", "import shop.receipt as __r\n\n\nclass Report:\n    def summary(self, lines):\n        return __r.total(lines)\n".to_owned()),
+        ("before_import", "def summary(lines):\n    return receipt.total(lines)\n\n\nfrom shop import receipt\n".to_owned()),
+        ("computed_receiver", "from shop import receipt\n\n\ndef summary(lines):\n    return receipt.load().total(lines)\n".to_owned()),
+        // import した名前がモジュールの関数を指さない。
+        ("borrowed", "from shop import borrowed\n\n\ndef summary(lines):\n    return borrowed.total(lines)\n".to_owned()),
+        ("assigned", "from shop import assigned\n\n\ndef summary(lines):\n    return assigned.total(lines)\n".to_owned()),
+        ("decorated", "from shop import decorated\n\n\ndef summary(lines):\n    return decorated.total(lines)\n".to_owned()),
+    ];
+    let mut files = vec![
+        ("invoice.py".to_owned(), INVOICE.to_owned()),
+        ("shop/__init__.py".to_owned(), String::new()),
+        ("shop/receipt.py".to_owned(), RECEIPT.to_owned()),
+        (
+            "shop/borrowed.py".to_owned(),
+            "from invoice import total\n".to_owned(),
+        ),
+        (
+            "shop/assigned.py".to_owned(),
+            format!("{RECEIPT}\n\ntotal = OTHER\n"),
+        ),
+        (
+            "shop/decorated.py".to_owned(),
+            format!("@replaced\n{RECEIPT}"),
+        ),
+        // 同じリポジトリで証明できる形。全部が残る理由が別にあると気付ける。
+        (
+            "proven.py".to_owned(),
+            caller("from shop import receipt", "receipt.total(lines)"),
+        ),
+    ];
+    // 呼び出しの行。束縛し直しの行に現れる `invoice.total` とは分けて見る。
+    let expected: Vec<_> = bodies
+        .iter()
+        .map(|(name, text)| {
+            let line = text
+                .lines()
+                .take_while(|line| !line.contains("total("))
+                .count();
+            format!("use_{name}.py:{} [total]", line + 1)
+        })
+        .collect();
+    for (name, text) in bodies {
+        files.push((format!("use_{name}.py"), text));
+    }
+    let repo = repo_with(&files);
+    repo.write("invoice.py", CHANGED_INVOICE);
+    let (code, rows) = unresolved(&repo, &[]);
+    assert_eq!(code, Some(1));
+    let missing: Vec<_> = expected.iter().filter(|row| !rows.contains(row)).collect();
+    assert!(missing.is_empty(), "{missing:?}: {rows:?}");
+    assert!(!rows.contains(&row("proven.py")), "{rows:?}");
+}
+
+/// モジュール名をファイル 1 つに決められない配置。
+#[test]
+fn impact_python_module_proof_keeps_callers_with_ambiguous_files() {
+    let repo = repo_with(&[
+        ("invoice.py", INVOICE),
+        // 初期化子の無いディレクトリ。
+        ("bare/bill.py", RECEIPT),
+        // 初期化子が同じ名前を別のモジュールに束縛する。`total` は invoice の関数になる。
+        ("active/__init__.py", "import invoice as entry\n"),
+        ("active/entry.py", RECEIPT),
+        // 同じ名前のモジュールが別の場所にもある。
+        ("twice/__init__.py", ""),
+        ("twice/slip.py", RECEIPT),
+        ("other/twice/__init__.py", ""),
+        ("other/twice/slip.py", INVOICE),
+        // 先に見つかった同名のモジュールの属性を読みうる。
+        ("shadowed/__init__.py", ""),
+        ("shadowed/memo.py", RECEIPT),
+        ("other/shadowed.py", "import invoice as memo\n"),
+        // 配布の設定が `mapped` を `legacy` に付け替えうる。
+        (
+            "setup.cfg",
+            "[options]\npackage_dir =\n    mapped = legacy\n",
+        ),
+        ("mapped/__init__.py", ""),
+        ("mapped/note.py", RECEIPT),
+        ("legacy/note.py", INVOICE),
+        // 同じファイル名がほかに無ければ、付け替えられても別のファイルにはならない。
+        ("mapped/unique.py", RECEIPT),
+        (
+            "use_bare.py",
+            &caller("from bare import bill", "bill.total(lines)"),
+        ),
+        (
+            "use_active.py",
+            &caller("from active import entry", "entry.total(lines)"),
+        ),
+        (
+            "use_twice.py",
+            &caller("from twice.slip import total", "total(lines)"),
+        ),
+        (
+            "use_shadowed.py",
+            &caller("from shadowed import memo", "memo.total(lines)"),
+        ),
+        (
+            "use_mapped.py",
+            &caller("import mapped.note", "mapped.note.total(lines)"),
+        ),
+        (
+            "proven.py",
+            &caller("import mapped.unique", "mapped.unique.total(lines)"),
+        ),
+    ]);
+    repo.write("invoice.py", CHANGED_INVOICE);
+    let expected = ["active", "bare", "mapped", "shadowed", "twice"]
+        .map(|name| row(&format!("use_{name}.py")))
+        .to_vec();
+    assert_eq!(unresolved(&repo, &[]), (Some(1), expected));
+}
+
+/// 変更したファイルは、走査で見えなくても、移して消えていても、モジュールの候補に数える。
+#[test]
+fn impact_python_module_proof_counts_the_changed_files_as_candidates() {
+    // git が移動と見分けられるように、変えない行を足す。
+    let rest = "\n\ndef discount(prices, rate):\n    lowest = min(prices)\n    highest = max(prices)\n    return (highest - lowest) * rate\n";
+    let moved = format!("{INVOICE}{rest}");
+    let repo = repo_with(&[
+        (".github/scripts/release.py", INVOICE),
+        ("tools/release.py", RECEIPT),
+        ("tools/notes.py", RECEIPT),
+        ("shop/__init__.py", ""),
+        ("shop/receipt.py", &moved),
+        ("legacy/shop/__init__.py", ""),
+        ("legacy/shop/receipt.py", RECEIPT),
+        // `sys.path` に入るディレクトリは、参照のファイルからは分からない。
+        (
+            "pyproject.toml",
+            "[tool.pytest.ini_options]\npythonpath = [\".github/scripts\", \"tools\", \".\"]\n",
+        ),
+        (
+            "tests/release_name_helper.py",
+            &caller("from release import total", "total(lines)"),
+        ),
+        (
+            "tests/release_helper.py",
+            &caller("import release", "release.total(lines)"),
+        ),
+        (
+            "tests/receipt_helper.py",
+            &caller("from shop.receipt import total", "total(lines)"),
+        ),
+        (
+            "tests/notes_helper.py",
+            &caller("import notes", "notes.total(lines)"),
+        ),
+    ]);
+    repo.write(".github/scripts/release.py", CHANGED_INVOICE);
+    repo.git(["mv", "shop/receipt.py", "shop/bill.py"]);
+    repo.write("shop/bill.py", format!("{CHANGED_INVOICE}{rest}"));
+    let (code, rows) = unresolved(&repo, &[]);
+    assert_eq!(code, Some(1));
+    // 変更した 2 つのファイルのそれぞれに載る。
+    for path in [
+        "tests/receipt_helper.py",
+        "tests/release_helper.py",
+        "tests/release_name_helper.py",
+    ] {
+        assert!(rows.contains(&row(path)), "{path}: {rows:?}");
+    }
+    assert!(!rows.contains(&row("tests/notes_helper.py")), "{rows:?}");
+}
+
+/// index の写しが書き出さなかった symlink や submodule は、モジュールの候補になりうる。
+#[test]
+fn staged_opaque_entries_keep_python_module_callers() {
+    let absolute = caller("from shop import receipt", "receipt.total(lines)");
+    let relative = caller("from . import receipt", "receipt.total(lines)");
+    for (path, mode, expected) in [
+        (None, "", vec![]),
+        (
+            Some("shop/receipt/__init__.py"),
+            "120000",
+            vec!["report.py", "shop/report.py"],
+        ),
+        (Some("other/shop"), "120000", vec!["report.py"]),
+        (Some("vendor/lib"), "160000", vec!["report.py"]),
+    ] {
+        let repo = repo_with(&[
+            ("invoice.py", INVOICE),
+            ("shop/__init__.py", ""),
+            ("shop/receipt.py", RECEIPT),
+            ("shop/report.py", &relative),
+            ("report.py", &absolute),
+        ]);
+        if let Some(path) = path {
+            // Git の mode だけを置き、OS の symlink 作成権限に依存させない。
+            repo.write("link-target.txt", "../elsewhere");
+            let args: &[&str] = if mode == "160000" {
+                &["rev-parse", "HEAD"]
+            } else {
+                &["hash-object", "-w", "link-target.txt"]
+            };
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.root())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let oid = String::from_utf8(output.stdout).unwrap();
+            repo.remove_file("link-target.txt");
+            repo.git([
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                mode,
+                oid.trim(),
+                path,
+            ]);
+            repo.git(["commit", "-m", "opaque entry", "-q"]);
+        }
+        repo.write("invoice.py", CHANGED_INVOICE);
+        repo.git(["add", "invoice.py"]);
+        let expected: Vec<_> = expected.into_iter().map(row).collect();
+        assert_eq!(hook_impacts(&repo, &["--staged"]), expected, "{path:?}");
+    }
+}

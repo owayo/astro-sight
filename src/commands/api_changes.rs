@@ -1067,6 +1067,7 @@ mod static_const;
 mod type_annotation;
 
 mod python_call_arity;
+pub(crate) use python_call_arity::{mangling_sensitive, module_lookup_is_dynamic_uncached};
 mod python_contract;
 pub(crate) mod python_module_path;
 

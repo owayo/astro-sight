@@ -463,13 +463,47 @@ The proof preserves parameter types, count and order, return types, receivers, g
 
 This comparison applies to function items. Containers keep their existing checks: a one-line trait can still report `api.mod` for the trait itself, and an impl owner can still have an impact. References and dead-code occurrence counts are unchanged.
 
-### Python Relative Import Bindings
+### Python Import Bindings
 
-An unaliased, unconditional module-level `from .cli import main` can bind `main()` to a different function than an unrelated changed `legacy.main`. Impact analysis excludes that use only when the relative module resolves uniquely inside the workspace and contains a single, undecorated, direct definition of the imported function. References to the actual defining module, `.pyi` changes, and import-name occurrences keep their existing handling. `refs` and dead-code reference counts are unchanged.
+A reference that shares its name with a changed function is excluded from the impact when it can be shown to use a function in another file. This covers names brought in by an unconditional, module-level import statement:
 
-The proof requires package initializers containing only comments, plain string literals, or `pass`. Rebinding, duplicate imports, star imports, dynamic namespace operations (including `__dict__` and frame namespace access), parse failures, and module `__getattr__` prevent it. Absolute imports, aliases, namespace packages, class bodies, type positions, lambdas, and comprehensions keep the conservative result. Arbitrary runtime replacement from another file, custom import hooks, and string-based monkey patching are outside this static proof. Package and target evidence is reused within one analysis and discarded before the next query; imported names unrelated to the changed symbols are skipped.
+| Import | Reference |
+|---|---|
+| `from .receipt import total`, `from shop.receipt import total` | `total(lines)` |
+| `from . import receipt`, `from shop import receipt`, `import receipt` | `receipt.total(lines)` |
+| `import shop.receipt` | `shop.receipt.total(lines)` |
 
-Rebinding counts only when the name being bound is the function's own name. Besides assignments, imports, and parameters, the check covers assignment expressions such as `(size := len(lines))` and the patterns of `match` statements. Every name written in a `case` pattern counts as bound, including class and keyword names. A subscripted annotation such as `list[str]` binds no name and does not affect the proof. A file that declares type parameters (`def first[T](...)`, `class Box[T]`) or contains a `type` statement or a Python 2 `exec` statement stays unproven.
+A module may be imported under an alias, as in `import shop.receipt as r`. Function aliases such as `from shop.receipt import total as t` are not part of this proof.
+
+A reference is excluded only when all of these hold:
+
+- The module name resolves to a single file inside the workspace.
+- That file defines the function directly at module level, once and undecorated.
+- In the calling file, that import statement is the only one that binds the function or module name, and the reference comes after it. `import shop.receipt` and `import shop.ledger` bind the same `shop`, so a file may contain both.
+- When the function is read as a module attribute, the file never passes the module or a parent package as a value (`configure(receipt)`), assigns to its attributes (`receipt.total = other`), or imports it again inside a function or an `if`.
+
+The reference may appear inside functions, methods, lambdas, and comprehensions. Type positions, import statements, expressions evaluated directly in a class body (including default values, decorators, and annotations of methods), and names mangled inside a class, such as `__x`, stay unproven. In a package's `__init__.py`, an attribute of a module variable also stays unproven when the package has a submodule with the variable's name, because importing that submodule anywhere replaces the variable.
+
+This proof never excludes references to the changed function itself, `.pyi` changes, or names in import statements. `refs` and dead-code reference counts are unchanged.
+
+Relative imports resolve from the location of the calling file. In staged analysis, they stay unresolved when a symlink or submodule in the index could be a module with the same name.
+
+An absolute import resolves when exactly one file in the workspace can be loaded under that module name. Whichever directories are on `sys.path`, a module loaded from the workspace is then that file, so the rule is not limited to the workspace root or `src` ([rationale and rejected alternatives, in Japanese](adr/0001-python-module-resolution.md)). For `import shop.receipt`, the candidates are files whose path ends in `shop/receipt.py` or `shop/receipt/__init__.py`. Files are collected with the same ignore and hidden-file rules as `refs`. Files changed in the diff, and the original paths of deleted or moved files, count as candidates even when that scan does not find them.
+
+In any of these cases, an absolute import stays unresolved and the reference stays in the impact:
+
+- There is an extension module, bytecode file, or stub with the same name (`.so`, `.pyd`, `.pyc`, `.pyi`, `.pyw`), a file whose name differs only in case, or a symlink named like any part of the module name.
+- An intermediate package has no `__init__.py` (a namespace package), or the workspace contains a `.py` file named like an intermediate package or an `__init__.py` with side effects for a package of that name. An initializer may contain only comments, plain string literals, and `pass`; the same applies to relative imports.
+- The directory of the calling file contains another module or directory with the first name. A script loads that one first.
+- A `pyproject.toml`, `setup.cfg`, or `setup.py` may map package directories to other names, for example through `package_dir` or `force-include`. The mapping cannot change the result, and the name still resolves, when no other file shares the file name and the configuration does not mention the last part of the module name.
+- The calling file uses `sys.path`, `sys.modules`, or import hooks. `sys.argv` and `sys.exit()` do not matter.
+- The workspace has more than 200,000 entries. In staged analysis, a submodule in the index has the same effect.
+
+The proofs for absolute imports and module attributes are disabled when `context --staged` or `impact --staged` reads callers from the working tree. `review --staged` applies them within its index snapshot.
+
+Rebinding, duplicate imports, star imports, dynamic namespace operations (including `__dict__` and frame namespace access), parse failures, and module `__getattr__` prevent the proof. Arbitrary runtime replacement from another file, custom import hooks, and string-based monkey patching are outside this static proof. The file list and the evidence for packages and targets are reused within one analysis and discarded before the next query; imported names unrelated to the changed symbols are skipped.
+
+Rebinding counts only when the name being bound is the name of the function or module. An import statement binds only one name per item: `shop` for `import shop.receipt`, and `invoice_total` for `from invoice import total as invoice_total`. Besides assignments, imports, and parameters, the check covers assignment expressions such as `(size := len(lines))`, the patterns of `match` statements, and the Python 2 form `except Error, name:`. Default values of parameters only read names and do not count. Every name written in a `case` pattern counts as bound, including class and keyword names. A subscripted annotation such as `list[str]` binds no name and does not affect the proof. A file that declares type parameters (`def first[T](...)`, `class Box[T]`) or contains a `type` statement or a Python 2 `exec` statement stays unproven.
 
 `exec`, `eval`, `globals`, `locals`, and `vars` are not namespace operations when they appear only as the name of an attribute (`model.eval()`), a keyword argument (`train(eval=True)`), or a function or class declaration (`def eval(self)`). If the name `builtins`, `__builtin__`, or `import_module` also appears in the file, the built-in function itself can be called as an attribute, so the file stays unproven. `setattr` and `__import__` prevent the proof even as attributes, and `__builtins__` prevents it wherever it appears.
 
@@ -494,7 +528,7 @@ Rebinding, aliases, passing the result to a call or `return`, nested scopes, `lo
 
 A local assignment can retrieve an imported function by name. After `total = globals()["total"]`, a call to `total(1)` remains a caller of the changed function. Impact analysis follows the lookup through local aliases. The assignment target itself is a write and ordinary local callables keep their usual scope.
 
-Impact analysis can also identify a unique, undecorated function declared directly in the reference file as the owner of a bare use after its declaration. Rebinding, duplicate or conditional definitions, decorators, and dynamic namespace operations keep the reference unproven. The conditions for rebinding and namespace operations are the same as for [relative imports](#python-relative-import-bindings).
+Impact analysis can also identify a unique, undecorated function declared directly in the reference file as the owner of a bare use after its declaration. Rebinding, duplicate or conditional definitions, decorators, and dynamic namespace operations keep the reference unproven. The conditions for rebinding and namespace operations, and the positions that stay unproven, are the same as for [imports](#python-import-bindings).
 
 For a modified function proven to be a normal module function on both sides, the attribute name on the left of a plain assignment is excluded from callers. Attribute calls, function values, augmented assignments, references on the right, and changes to methods or properties retain their existing handling. These two proofs are disabled when `context --staged` or `impact --staged` reads callers from the working tree while using index sources. `review --staged` can apply them within its index snapshot. The `refs` occurrence list and dead-code counts are unchanged.
 

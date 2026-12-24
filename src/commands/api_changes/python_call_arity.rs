@@ -879,7 +879,7 @@ fn scope_is_class_body(node: Node<'_>) -> bool {
 /// クラスの中で `_クラス名__x` に変換される名前 (`__x`) か、変換後の綴り (`_C__x`) でありうる名前。
 /// 末尾に `__` の付く名前は変換されず、変換の結果にもならない。書いた綴りと変換後の綴りの束縛を
 /// 突き合わせられない。
-fn mangling_sensitive(name: &str) -> bool {
+pub(crate) fn mangling_sensitive(name: &str) -> bool {
     !name.ends_with("__")
         && (name.starts_with("__") || (name.starts_with('_') && name.contains("__")))
 }
@@ -2231,7 +2231,7 @@ fn module_lookup_is_dynamic(file: PyFile<'_>, caches: &mut ApiClosureCaches) -> 
 /// モジュールの `__getattr__`・`sys.path`・`sys.modules`・import hook (`sys.meta_path` など) を
 /// 使うか。`from sys import path`・`import sys as s`・`runtime = sys` のように別名で `sys` の属性を
 /// 引き得る書き方も、探索の書き換えを追えないので含める。
-fn module_lookup_is_dynamic_uncached(root: Node<'_>, source: &[u8]) -> bool {
+pub(crate) fn module_lookup_is_dynamic_uncached(root: Node<'_>, source: &[u8]) -> bool {
     let lookup_state = |name: &str| {
         matches!(
             name,

@@ -68,6 +68,12 @@ filter = 'binary_id(astro-sight::integration) & test(integration::impact_python_
 priority = 50
 threads-required = 2
 
+# import したモジュールの関数の帰属を、配置・束縛・index の対照で確認する。
+[[profile.default.overrides]]
+filter = 'binary_id(astro-sight::integration) & test(integration::impact_python_modules::)'
+priority = 50
+threads-required = 2
+
 # 内包表記の束縛と通常の namespace を、通常・index の7形式で対比する。
 [[profile.default.overrides]]
 filter = 'binary_id(astro-sight::integration) & test(integration::impact_python_comprehensions::)'
