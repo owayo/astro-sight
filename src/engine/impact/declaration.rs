@@ -665,6 +665,15 @@ impl LazyOldSide {
             .collect()
     }
 
+    /// 変更前の構文木の根・ソース・シンボル。復元できなければ `None`。
+    pub(super) fn declarations(
+        &self,
+        input: &DeclarationChangeInput<'_>,
+    ) -> Option<(Node<'_>, &[u8], &[Symbol])> {
+        let old = self.get(input)?;
+        Some((old.tree.root_node(), &old.source, &old.symbols))
+    }
+
     fn get(&self, input: &DeclarationChangeInput<'_>) -> Option<&OldSide> {
         self.0.get_or_init(|| build_old_side(input)).as_ref()
     }

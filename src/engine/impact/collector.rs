@@ -10,9 +10,11 @@ use lru::LruCache;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::engine::go_scope::GoFile;
 use crate::engine::js_occurrence::JsSignatureSite;
 use crate::engine::lexical_binding::LexicalBinding;
 use crate::engine::refs;
+use crate::engine::swift_scope;
 use crate::language::LangId;
 
 use super::import_facts::{
@@ -284,7 +286,8 @@ impl RouteDecisionContext<'_> {
 
         // 呼び出し側の契約が同じと旧新の宣言から証明した参照を informational に残す。
         let compatible_signature_informational =
-            file_context.compatible_signature_keys.contains(symbol_name);
+            file_context.compatible_signature_keys.contains(symbol_name)
+                || file_context.reach.is_compatible(symbol_name);
         // 初期値だけを変えた非公開の const / static は、`const` の付かない関数の本体で値を
         // そのまま使う参照を情報提供に回す (static は借用などの場所としての利用も。const を
         // 場所として使う参照は値が `'static` へ昇格できるかで変わるので通常のまま)。
@@ -434,6 +437,11 @@ pub(super) struct ImpactCollector<'a> {
     pub(super) java_constructors: &'a super::java_constructors::Changes,
     pub(super) java_types: &'a super::java_types::Project,
     pub(super) java_sites: super::java_types::Sites,
+    /// 参照ファイルが Go のとき、名前ごとのローカルの宣言とパッケージ。
+    pub(super) go_file: Option<GoFile>,
+    /// 参照ファイルが Swift のとき、関数やメソッドを指さない名前の位置。
+    pub(super) swift_non_functions: std::collections::HashSet<tree_sitter::Point>,
+    pub(super) c_includes: &'a super::c_includes::IncludeIndex<'a>,
     pub(super) jsx_shapes: Vec<super::jsx_props::JsxShape>,
     pub(super) jsx_parse_clean: std::cell::OnceCell<bool>,
     pub(super) import_spans: std::cell::OnceCell<filters::ImportSpans>,
@@ -491,6 +499,8 @@ pub(super) struct ImpactCollector<'a> {
     pub(super) all_symbol_names: &'a [String],
     /// 変更元ごとの、method の sym_ix → 親型の sym_ix。
     pub(super) method_parents: &'a [HashMap<u32, usize>],
+    /// 所有型と Java のコンストラクターの名前の sym_ix。
+    pub(super) owner_names: &'a std::collections::HashSet<usize>,
     pub(super) pool: &'a std::sync::Mutex<StringPool>,
     /// 出力・map key 用の workspace 相対 path。
     pub(super) path_str: &'a str,
@@ -525,6 +535,25 @@ pub(super) struct ImpactCollector<'a> {
 }
 
 impl<'a> refs::RefVisitor for ImpactCollector<'a> {
+    /// 言語の系統とファイルの場所だけで影響先にならないと分かる名前は探さない。`get` や `run` のような
+    /// 小文字の Go の関数を変えたとき、ほかのパッケージのファイルをすべて構文解析しないで済む。
+    fn wants(&self, sym_ix: usize) -> bool {
+        let Some(ref_lang) = self.ref_lang else {
+            return true;
+        };
+        let contexts = &self.sym_to_fc[sym_ix];
+        // 所有型とコンストラクターの名前は、別の言語で同じ名前の関数を変えていても探す。
+        contexts.is_empty()
+            || self.owner_names.contains(&sym_ix)
+            || contexts.iter().any(|&fc| {
+                let ctx = &self.file_contexts[fc as usize];
+                lang_compat_group(ctx.lang_id) == lang_compat_group(ref_lang)
+                    && ctx
+                        .reach
+                        .may_reach(&self.all_symbol_names[sym_ix], self.path_str)
+            })
+    }
+
     fn needs_alias_scan(&self, lang: LangId, source: &[u8]) -> bool {
         (self.ts_barrels.has_changed_variables() || self.import_modules.has_changed_functions())
             && matches!(lang, LangId::Typescript | LangId::Tsx | LangId::Javascript)
@@ -577,6 +606,15 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
         }
         if lang == LangId::Java && !self.ref_events.is_empty() {
             self.java_sites = self.java_types.resolve(root, source);
+        }
+        if lang == LangId::Go && !self.ref_events.is_empty() {
+            let names = self.changed_names;
+            self.go_file = Some(GoFile::read(root, source, |name| names.contains_key(name)));
+        }
+        if lang == LangId::Swift && !self.ref_events.is_empty() {
+            let names = self.changed_names;
+            self.swift_non_functions =
+                swift_scope::non_function_names(root, source, |name| names.contains_key(name));
         }
         if lang == LangId::Python && !self.ref_events.is_empty() {
             let contexts = self.file_contexts;
@@ -3128,18 +3166,41 @@ impl<'a> ImpactCollector<'a> {
         {
             return true;
         }
+        let name = &self.all_symbol_names[e.sym_ix as usize];
+        let at = tree_sitter::Point::new(e.line as usize, e.column as usize);
+        if ctx
+            .reach
+            .excludes_go_name(name, self.path_str, self.go_file.as_ref(), at)
+            || ctx.reach.is_swift_function(name) && self.swift_non_functions.contains(&at)
+            || ctx.reach.is_c_static(name)
+                && !self.c_includes.may_share_unit(&ctx.new_path, self.path_str)
+        {
+            return true;
+        }
         // C++ は auto・factory・型別名で所有型の名前を書かずに呼べる。
-        if ctx.lang_id != LangId::Python
+        let lacks_owner = ctx.lang_id != LangId::Python
             && ctx.lang_id != LangId::Cpp
             && self.parent_type_in_this_file(e, fc_ix) == Some(false)
             && !private_method_candidate
-            && !e.rust_attribute_call
-        {
+            && !e.rust_attribute_call;
+        // 公開 API でない宣言の所有型は `Reach` が持つ。同じ名前の公開の宣言も変えていれば、どちらの所有型も
+        // 無いときだけ外す。
+        let lacks_owner = ctx.reach.non_public(name).map_or(lacks_owner, |names| {
+            (lacks_owner || !names.also_public) && names.lacks_owner(|owner| self.mentions(owner))
+        });
+        if lacks_owner {
             return true;
         }
         self.test_regions
             .get_or_init(|| TestRegions::read(self.source_path_str))
             .contains(tree_sitter::Point::new(e.line as usize, e.column as usize))
+    }
+
+    /// 参照ファイルに名前 `name` が現れたか (`name` は検索する名前に限る)。
+    fn mentions(&self, name: &str) -> bool {
+        self.changed_names
+            .get(name)
+            .is_some_and(|&index| self.ref_hit[index])
     }
 
     /// 除外しなかった候補の振り分け先。外側の優先順位 (可視性拡大の informational →
@@ -3735,6 +3796,7 @@ mod tests {
             call_edges: Vec::new(),
             cross_file_symbol_keys: Default::default(),
             method_parent_types: Default::default(),
+            reach: Default::default(),
             affected_name_by_cikey: Default::default(),
             object_member_changes: Default::default(),
             jsx_prop_changes: Default::default(),

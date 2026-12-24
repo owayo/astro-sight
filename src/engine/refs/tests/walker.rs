@@ -783,3 +783,47 @@ int foo_l(void);
         assert_eq!(segments, expected, "{lang_id:?}");
     }
 }
+
+/// visitor が探さない名前は渡さない。探す名前が 1 つも無いファイルは、構文解析もしない。
+#[test]
+fn visitor_receives_only_the_names_it_wants() {
+    struct Recorder {
+        wanted: &'static [usize],
+        seen: Vec<u32>,
+        trees: usize,
+    }
+    impl RefVisitor for Recorder {
+        fn wants(&self, sym_ix: usize) -> bool {
+            self.wanted.contains(&sym_ix)
+        }
+        fn on_ref(&mut self, event: RefVisitEvent<'_>) {
+            self.seen.push(event.sym_ix);
+        }
+        fn finish_tree(&mut self, _: tree_sitter::Node<'_>, _: &[u8], _: LangId) {
+            self.trees += 1;
+        }
+    }
+    let names = ["run", "total"].map(str::to_owned);
+    let ac = build_ac_case_insensitive(&names).unwrap();
+    let source = b"package shop\n\nfunc f() {\n\trun(total())\n}\n";
+    for (wanted, seen, trees) in [
+        (&[0, 1][..], &[0, 1][..], 1),
+        (&[1], &[1], 1),
+        (&[], &[], 0),
+    ] {
+        let mut recorder = Recorder {
+            wanted,
+            seen: Vec::new(),
+            trees: 0,
+        };
+        visit_refs_and_defs_in_source_cb(
+            &names,
+            &ac,
+            camino::Utf8Path::new("a.go"),
+            &parser::SourceBuf::Vec(source.to_vec()),
+            &mut recorder,
+        )
+        .unwrap();
+        assert_eq!((recorder.seen.as_slice(), recorder.trees), (seen, trees));
+    }
+}

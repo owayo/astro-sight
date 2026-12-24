@@ -1,3 +1,4 @@
+mod c_includes;
 mod collector;
 mod declaration;
 mod filters;
@@ -29,6 +30,7 @@ mod rust_reexport_owner;
 pub(crate) mod rust_std_origin;
 mod rust_visibility_scope;
 mod signature;
+mod symbol_reach;
 pub(crate) mod test_context;
 mod ts_barrels;
 mod ts_const_aliases;
@@ -266,6 +268,8 @@ struct FileContext {
     /// `cross_file_symbol_keys` の名前 → method の親型。ファイルの中で同名の収録シンボルの親型が 1 つに
     /// 決まる名前だけを持つ。別のファイルの同名の宣言は親型が違うので、ファイルをまたいでまとめない。
     method_parent_types: HashMap<String, String>,
+    /// `cross_file_symbol_keys` の宣言を、別のファイルのどこから指せるか。
+    reach: symbol_reach::Reach,
     /// `affected` の `ci_key(lang_id, name)` → 元の name の事前 index。
     /// on_ref ホットループでの per-ref 線形 `find` + `ci_key` の String 割当を O(1) 参照に
     /// 置換する (旧実装は ref ごとに `affected.iter().find(|a| ci_key(..)==key)` を実行していた)。

@@ -14,8 +14,11 @@ use camino::Utf8Path;
 use super::{
     FileContext, NewSideSource, ci_key, classify_symbol_change, declaration,
     detect_signature_changes, filters, find_parent_type_name, is_in_test_context, jsx_props,
-    object_members, reexport_move::ReexportMoveIndex, rust_impl_owner, rust_line_endings,
-    rust_private_items, rust_visibility_scope, signature, symbol_kind_str, symbol_overlaps_hunks,
+    object_members,
+    reexport_move::ReexportMoveIndex,
+    rust_impl_owner, rust_line_endings, rust_private_items, rust_visibility_scope, signature,
+    symbol_kind_str, symbol_overlaps_hunks,
+    symbol_reach::{self, IncludedChange, Reach, Visibility},
 };
 use crate::commands::log_phase;
 use crate::engine::change_evidence::{MAX_EVIDENCE_SOURCE_BYTES, has_js_unicode_escape};
@@ -154,6 +157,9 @@ pub(super) fn collect<'a>(
                 .entry(name)
                 .or_default()
                 .push((file_contexts.len(), arity));
+        }
+        for owner in analyzed.context.reach.owners() {
+            registry.push_name(owner.clone());
         }
         registry.register(analyzed.registrations);
         file_contexts.push(analyzed.context);
@@ -942,10 +948,9 @@ fn analyze_changed_file(
         deletion_gaps: &changed_line_facts.deletion_gaps,
     };
     // 収録判定と親型は affected の元のシンボルごとに求める (affected と同じ並び)。
-    // 外側の `None` は cross-file 検索に載せないシンボル、`Some(親型)` は載せるシンボル
-    // (親型の無いシンボルは `Some(None)`)。
+    // `None` は cross-file 検索に載せないシンボル。
     let java_types = old_side.java_type_changes(&declaration_input);
-    let included_parents: Vec<Option<Option<String>>> = affected
+    let included: Vec<Option<IncludedChange>> = affected
         .iter()
         .zip(&originals)
         .map(|(sym, original)| {
@@ -959,14 +964,25 @@ fn analyze_changed_file(
                     .unwrap_or_else(|| {
                         cross_file_filter.should_include_for_cross_file(sym, original)
                     }))
-            .then(|| {
-                find_parent_type_name(root, &source, &original.range, lang_id)
-                    .map(|parent| ci_key(lang_id, &parent))
+            .then(|| IncludedChange {
+                parent: find_parent_type_name(root, &source, &original.range, lang_id)
+                    .map(|parent| ci_key(lang_id, &parent)),
+                non_public: symbol_reach::visibility(root, &source, lang_id, original)
+                    == Visibility::NonPublic,
             })
         })
         .collect();
+    let reach = Reach::collect(
+        &declaration_input,
+        &old_side,
+        &originals
+            .iter()
+            .zip(&included)
+            .filter_map(|(original, change)| Some((*original, change.as_ref()?)))
+            .collect::<Vec<_>>(),
+    );
     let (cross_file_symbol_keys, registrations) =
-        cross_file_registrations(lang_id, &affected, &included_parents);
+        cross_file_registrations(lang_id, &affected, &included);
     let method_parent_types = registrations
         .iter()
         .filter_map(|(key, parent)| Some((key.clone(), parent.clone()?)))
@@ -1126,6 +1142,7 @@ fn analyze_changed_file(
             call_edges,
             cross_file_symbol_keys,
             method_parent_types,
+            reach,
             affected_name_by_cikey,
             object_member_changes,
             jsx_prop_changes,
@@ -1794,14 +1811,19 @@ fn rust_private_symbols_of_changes(
 /// 省いてはいけない)。親型は名前だけを鍵にして引くので、同じファイルで同名の収録シンボルの親型が
 /// 1 つに決まる場合だけ登録する。親型の無い同名シンボル (自由関数) や別の型の同名メソッドが混ざる
 /// 場合は、どれかの親型で呼び出し元を絞ると取り違えるため登録しない。
+/// 公開 API でないシンボルの親型も登録しない (`Reach` が持つ)。
 fn cross_file_registrations(
     lang_id: LangId,
     affected: &[AffectedSymbol],
-    included_parents: &[Option<Option<String>>],
+    included: &[Option<IncludedChange>],
 ) -> (HashSet<String>, Vec<(String, Option<String>)>) {
     let mut agreed_parents: HashMap<String, Option<String>> = HashMap::new();
-    for (sym, parent) in affected.iter().zip(included_parents) {
-        let Some(parent) = parent else {
+    for (sym, change) in affected.iter().zip(included) {
+        let Some(IncludedChange {
+            parent,
+            non_public: false,
+        }) = change
+        else {
             continue;
         };
         agreed_parents
@@ -1815,8 +1837,8 @@ fn cross_file_registrations(
     }
     let mut keys = HashSet::new();
     let mut registrations = Vec::new();
-    for (sym, parent) in affected.iter().zip(included_parents) {
-        if parent.is_none() {
+    for (sym, change) in affected.iter().zip(included) {
+        if change.is_none() {
             continue;
         }
         let key = ci_key(lang_id, &sym.name);

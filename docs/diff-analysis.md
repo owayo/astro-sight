@@ -187,6 +187,35 @@ This analysis covers stable Rust and sources in the analyzed directory. It assum
 
 References inside the test module and explicit imports, paths, re-exports, and other globs keep their existing classifications. The test-module check requires a plain `#[cfg(test)]` and rejects modules or imports with attributes that can change their meaning. Parse errors keep the conservative classification. A single-name import such as Rust 2015's `use run;` also counts as evidence.
 
+### Declarations outside the public API
+
+`context`, `impact`, and `review` look for affected callers whenever another file can see the changed declaration, even if it is not public API. Changing the parameters of a lowercase Go function, or of a Swift function without an access modifier, reports the outdated calls left in other files. The rules of each language decide the scope.
+
+| Language | Declarations whose callers are searched | Not searched |
+| --- | --- | --- |
+| Go | Every function and method. For a lowercase name, only files in the same directory whose package clause has the same name | None |
+| Swift | Declarations without an access modifier, `internal`, `package`, `public`, `open` | `private` and `fileprivate` declarations and their members, declarations inside a function |
+| Python | Functions and classes at file level (including `_convert` and names missing from `__all__`), methods (including `_load`) | Declarations inside a function, `__convert` inside a class (its name is mangled), special methods such as `__init__` |
+| PHP | Functions, `public` and `protected` methods, abstract methods, interface methods, `private` methods of a trait | `private` methods outside a trait |
+| C / C++ | Functions without `static`, `static` functions in a header | `static` functions in a source file (files that may join its translation unit are searched) |
+
+For the other languages, the scope is the same as for public API. It includes Java methods that are not `private`, and `internal` in Kotlin and C#. A JavaScript or TypeScript function that is not exported cannot be seen outside its module, so it is not searched. Private Rust declarations are searched by checking the module layout, as described under [impact](#impact-detect-unresolved-impacts-for-stop-hooks). This scope applies only to impact analysis. It does not change what the API diff (`api.mod`, `api.rm`) and dead-code cover, or the output of `refs` and `symbols`.
+
+Lowercase Go names often match variables and fields, so a line is dropped when it is known not to refer to the changed function or method. Uppercase names follow the same rules.
+
+- For a changed function, names hidden by a local declaration are dropped. The check covers `:=`, `var`, `const`, parameters, named results, `range`, a type `switch`, parameters of a function literal, and type parameters. A declaration takes effect at the end of its statement, so the right side of `total := total(xs)` is reported as a call and later uses of `total` are not.
+- For a changed function, selectors such as `r.convert` in the same package, struct field declarations, and the key in `Row{convert: 1}` are dropped as well. `shop.Convert(1)` in another package is reported without checking what `shop` refers to.
+- If the referencing file declares its own function of the same name, a bare name refers to that function and is dropped. A bare `Convert(1)` in a file with a dot import such as `import . "example.com/shop"` is reported.
+- For a changed method, only selectors and interface methods of the same name are reported. The receiver's type is not checked, so a method or field of the same name on another type in the package is reported too.
+- When a function is rewritten as a method, or the other way around, calls in the old form are reported as well.
+- In a file with a syntax error, lines are not dropped by how the name is used.
+
+For a changed Swift function or method, argument labels, enum cases, `.open` without a call, and the names of variables and parameters (including the reads they hide) are dropped, while forms that can pass the function as a value, such as `map(convert)` and `rates.convert`, are reported even without a call.
+
+For Swift and PHP methods, public or not, only files that contain the name of the owning type are searched. Python methods are reported whatever the receiver is. Special methods such as `__init__` are an exception: every class has them and the name alone cannot tell the classes apart, so their callers are not searched. If the only change to a non-public Python function or method is an optional parameter added at the end, its callers go to `informational_callers`.
+
+When a `static` function in a C or C++ source file (`.c`, `.cc`, `.cpp`, `.cxx`) changes, calls to a `static` function of the same name in another source file are not reported. If a file includes the source, as in `#include "rates.c"`, references in that file and in the files included along with it are reported. Includes are followed by file name only. The target of a macro include such as `#include CONFIG_HEADER` is unknown, so references in headers it may bring in are kept too. When the change adds `static` to a function, calls in other files that could see it before are still reported.
+
 ### Rust method calls and local bindings in a specific Cargo build
 
 A method call such as `task.run()` can change when a same-name free function changes. For example, an extension trait can use the free function’s type to choose its return type. Normal analysis keeps the caller blocking when it cannot establish both the receiver and a fixed method contract.
@@ -581,7 +610,7 @@ If a type stub (`.pyi`) has a definition with the same name, or another language
 
 From the result of `context`, `impact` flags impacts on files outside the diff as "unresolved". It is meant for the Stop hook of an AI agent: when affected code is left untouched, it blocks and prompts the agent to continue. `impact` only follows symbols that still exist in the changed tree, so deleted symbols are not detected (exit 0 even if calls remain). To stop on deletions too, use `review --dir . --git --hook`, which detects removed public APIs as `api.rm`.
 
-Signature changes are matched on identifier boundaries as in `context`, so a change to a test helper or a derived name does not spread as if the base function had changed. Local symbols declared inside a function are not used as starting points of cross-file impacts. TypeScript/JavaScript, Rust, Python, Go, Java, and Kotlin are supported, and nested Kotlin functions are told apart from top-level functions with the same name.
+Signature changes are matched on identifier boundaries as in `context`, so a change to a test helper or a derived name does not spread as if the base function had changed. Local symbols declared inside a function are not used as starting points of cross-file impacts. [Declarations outside the public API](#declarations-outside-the-public-api) describes how far other declarations are searched. TypeScript/JavaScript, Rust, Python, Go, Java, and Kotlin are supported, and nested Kotlin functions are told apart from top-level functions with the same name.
 
 For a unique root TypeScript/TSX function with one inline object parameter, type changes confined to properties that remain optional on both sides can make individual JSX callers informational. The caller must use a direct identifier tag and omit every changed prop. Supplying a prop, even as `undefined`, JSX spreads, type arguments, mismatched tags, and implicit children for a changed `children` prop do not qualify. Any bytes between paired tags, including spaces, tabs and line breaks, count as children. Existing low-confidence results retain priority.
 
