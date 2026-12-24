@@ -248,6 +248,99 @@ fn assert_child_call_impacts(repo: &TestRepo, sites: [(&str, bool); 2]) {
 }
 
 #[test]
+fn rust_widened_function_distinguishes_sibling_imports_in_format() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("src/clock");
+    repo.create_dir_all("src/meter");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname='readings'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    repo.write(
+        "src/main.rs",
+        "mod clock;\nmod meter;\nfn main() { println!(\"{} {}\", clock::line(3), meter::read(4)); }\n",
+    );
+    repo.write(
+        "src/clock/mod.rs",
+        "mod words;\nmod render;\npub(crate) fn line(n: u64) -> String { render::line(n) }\n",
+    );
+    repo.write(
+        "src/clock/words.rs",
+        "pub(super) fn label(n: u64) -> String { format!(\"{n}s\") }\n",
+    );
+    let reader = "src/clock/render.rs";
+    repo.write(
+        reader,
+        r#"use super::words::label;
+pub(super) fn line(n: u64) -> String {
+    let start = label(0);
+    format!("{start} to {}", label(n))
+}
+"#,
+    );
+    repo.write(
+        "src/meter/mod.rs",
+        "mod gauge;\nmod view;\npub(crate) fn read(n: u64) -> String { view::read(n) }\n",
+    );
+    let gauge = "src/meter/gauge.rs";
+    let view = "src/meter/view.rs";
+    let old = "pub(super) fn text(n: u64) -> String { format!(\"level {}\", label(n)) }\nfn label(n: u64) -> String { format!(\"{n}%\") }\n";
+    let widened = old.replace("fn label", "pub(super) fn label");
+    let call = "use super::gauge::text;\npub(super) fn read(n: u64) -> String {\n    text(n)\n}\n";
+    let body = call.replace("text(n)", "format!(\"{}!\", text(n))");
+    let both = call
+        .replace("::text;", "::{label, text};")
+        .replace("text(n)", "format!(\"{} {}\", text(n), label(n))");
+    repo.write(gauge, old);
+    repo.write(view, call);
+    repo.init_git();
+    repo.commit_all("base");
+
+    for (source, caller) in [
+        (old, body.as_str()),
+        (widened.as_str(), call),
+        (widened.trim_end(), call),
+        (&widened, &body),
+        (&widened, &both),
+    ] {
+        repo.write(gauge, source);
+        repo.write(view, caller);
+        assert_child_call_impacts(&repo, [(reader, false), (view, false)]);
+    }
+
+    // 同じ format! の中でも、内側の use だけが変更元を指す。
+    repo.write(
+        "src/meter/mod.rs",
+        "mod gauge;\nmod view;\nfn label(n: u64) -> String { n.to_string() }\npub(crate) fn read(n: u64) -> String { view::read(n) }\n",
+    );
+    repo.write(
+        view,
+        r#"use super::label;
+pub(super) fn read(n: u64) -> String {
+    format!("{} {}", label(0), {
+        use super::gauge::label;
+        label(n)
+    })
+}
+"#,
+    );
+    repo.commit_all("use the shared label inside a block");
+    repo.write(
+        gauge,
+        widened
+            .replace("label(n: u64)", "label(n: u64, _: bool)")
+            .replace("label(n)", "label(n, true)"),
+    );
+    assert_child_call_impacts(&repo, [(reader, false), (view, true)]);
+    let context = repo.run_json("context", &["--git"]);
+    let callers = context["changes"][0]["impacted_callers"]
+        .as_array()
+        .unwrap();
+    assert_eq!(callers.len(), 1, "{context}");
+    assert_eq!(repo.caller_source_line(&callers[0]), "label(n)");
+}
+
+#[test]
 fn rust_child_function_keeps_its_owner_when_another_module_imports_a_return_type() {
     let root = "mod table;\nmod report;\npub fn totals() -> (u32, u32) {
     (table::Row(1).count(), report::count(1).unwrap())
