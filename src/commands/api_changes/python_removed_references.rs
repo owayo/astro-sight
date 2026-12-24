@@ -1,6 +1,5 @@
 //! 識別子としては現れない Python の名前参照を、モジュール関数の削除判定に足す。
 
-use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -162,9 +161,10 @@ impl Uses {
         let workspace = Workspace {
             root,
             files,
+            namespaces: PythonNamespaceCache::with_changed_files(
+                extra.iter().filter_map(|path| path.to_str()),
+            ),
             old_files: extra,
-            namespaces: PythonNamespaceCache::default(),
-            module_names: OnceCell::new(),
         };
         let scanned = self.scan_files(&workspace, gitlinks);
         self.attribute_module_reads(&workspace.root);
@@ -634,32 +634,13 @@ struct Workspace {
     /// いまは無いファイルも、変更前には import できた。
     old_files: Vec<PathBuf>,
     namespaces: PythonNamespaceCache,
-    module_names: OnceCell<HashSet<String>>,
 }
 
 impl Workspace {
     /// workspace のどこかに、`name` のモジュールかパッケージがありうるか。`sys.path` は別のフォルダの
-    /// 設定 (`conftest.py`・`PYTHONPATH` など) でも変わるので、置き場によらず名前だけを、大文字小文字を
-    /// 区別せずに比べる。`--dir` がパッケージの中なら、上のフォルダの名前からも import できる。
+    /// 設定 (`conftest.py`・`PYTHONPATH` など) でも変わるので、置き場によらず名前だけで確かめる。
     fn may_define_module(&self, name: &str) -> bool {
-        self.module_names
-            .get_or_init(|| {
-                self.files
-                    .iter()
-                    .filter_map(|path| path.strip_prefix(&self.root).ok())
-                    .chain(self.old_files.iter().map(PathBuf::as_path))
-                    .flat_map(|file| {
-                        let python = file.to_str().and_then(path_lang) == Some(LangId::Python);
-                        file.parent()
-                            .into_iter()
-                            .flatten()
-                            .chain(file.file_stem().filter(|_| python))
-                    })
-                    .chain(&self.root)
-                    .map(|name| name.to_string_lossy().to_ascii_lowercase())
-                    .collect()
-            })
-            .contains(&name.to_ascii_lowercase())
+        self.namespaces.may_define_module(&self.root, name)
     }
 
     /// 変更前には、`caller` の import が探す場所に `name` のモジュールかパッケージがあったか。
@@ -709,12 +690,16 @@ impl<'a> Caller<'a> {
         if name.starts_with('_') || name == "builtins" {
             return false;
         }
-        let may_be_local = if is_python_standard_library(name) {
-            self.workspace.had_visible_module(name, self.file)
-        } else {
-            self.changes_search_path || self.workspace.may_define_module(name)
-        };
-        !self.replaces_modules && !may_be_local && self.import_roots.proves_external(module)
+        let is_standard = is_python_standard_library(name);
+        if self.replaces_modules || (self.changes_search_path && !is_standard) {
+            return false;
+        }
+        self.import_roots.proves_external(module, None)
+            && if is_standard {
+                !self.workspace.had_visible_module(name, self.file)
+            } else {
+                !self.workspace.may_define_module(name)
+            }
     }
 }
 
@@ -1104,8 +1089,10 @@ mod tests {
             ("numpy", "lib/numpy.py", true),
             ("numpy", "lib/NumPy.pyi", true),
             ("numpy", "lib/numpy/core.py", true),
+            ("numpy", "lib/numpy.pyd", true),
             ("numpy", "lib/numpy_extra.py", false),
             ("numpy", "web/numpy.js", false),
+            ("numpy", "web/numpy/index.js", false),
             ("math", "pyproject.toml", false),
             ("numpy", "pyproject.toml", true),
         ] {

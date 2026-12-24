@@ -54,7 +54,7 @@ pub(crate) struct PythonClassCache {
     mock_receivers: HashMap<(String, usize, String), bool>,
     /// ファイルごとに既存の解析木から証明した、対象メソッド以外への呼び出し位置。
     non_method_sites: HashMap<String, HashSet<usize>>,
-    namespace_directories: crate::engine::impact::PythonNamespaceCache,
+    pub(super) namespaces: crate::engine::impact::PythonNamespaceCache,
     /// キャッシュが効いていることを確かめるための計算回数 (テスト用)。
     #[cfg(test)]
     pub(super) stats: PythonClassCacheStats,
@@ -2206,9 +2206,12 @@ pub(super) fn reference_is_non_method(
                 Some(crate::engine::impact::python_non_method_sites(
                     file.tree.root_node(),
                     &file.source,
-                    &root,
-                    &path,
-                    &caches.python_classes.namespace_directories,
+                    &crate::engine::impact::PythonImportRoots::new(
+                        &root,
+                        &path,
+                        &caches.python_classes.namespaces,
+                    ),
+                    |_| true,
                 ))
             };
             load().unwrap_or_default()
