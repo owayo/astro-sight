@@ -100,53 +100,91 @@ pub(super) fn resolve_in_view(dir: &str, module: &str) -> Option<String> {
     (!view_hides_module(&view, module)).then_some(resolved)
 }
 
+/// [`scan_workspace`] が見る項目の上限。
+const MAX_ENTRIES: usize = 200_000;
+
+/// [`scan_workspace`] で見つけた項目の種類。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    File,
+    Directory,
+    Symlink,
+}
+
+/// `dir` を refs と同じ ignore・隠しファイルの規則で走査し (`__pycache__` には入らない)、項目を `dir` からの
+/// 相対パスで `visit` に渡す。並列に走査するので、渡す順は決まらない。staged の snapshot が書き出さなかった
+/// symlink も渡す。走査できないか、大きすぎるか、中身の分からない gitlink があれば `None`。
+pub(crate) fn scan_workspace(dir: &Path, visit: impl Fn(&Path, EntryKind) + Sync) -> Option<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let count = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    ignore::WalkBuilder::new(dir)
+        .filter_entry(|entry| entry.file_name() != "__pycache__")
+        .build_parallel()
+        .run(|| {
+            Box::new(|entry| {
+                let found = entry
+                    .ok()
+                    .and_then(|entry| Some((entry.file_type()?, entry)));
+                let (Some((kind, entry)), true) =
+                    (found, count.fetch_add(1, Ordering::Relaxed) < MAX_ENTRIES)
+                else {
+                    failed.store(true, Ordering::Relaxed);
+                    return ignore::WalkState::Quit;
+                };
+                if let Ok(relative) = entry.path().strip_prefix(dir) {
+                    visit(
+                        relative,
+                        if kind.is_symlink() {
+                            EntryKind::Symlink
+                        } else if kind.is_dir() {
+                            EntryKind::Directory
+                        } else {
+                            EntryKind::File
+                        },
+                    );
+                }
+                ignore::WalkState::Continue
+            })
+        });
+    if failed.into_inner() {
+        return None;
+    }
+    let view = crate::git_support::tree_view(dir);
+    let omitted = view.omitted()?;
+    if count.into_inner() + omitted.len() > MAX_ENTRIES {
+        return None;
+    }
+    for (path, kind) in omitted {
+        if matches!(kind, crate::git_support::OmittedKind::Gitlink) {
+            return None;
+        }
+        visit(path, EntryKind::Symlink);
+    }
+    Some(())
+}
+
 /// workspace の中で、root と `src` の直下以外の場所にあるモジュール (`x.py`・`x.pyc`・拡張
 /// モジュール)・パッケージ (`x/__init__.py`)・namespace package になり得るディレクトリ (`x/`)・
 /// symlink の名前。スクリプトの実行は自身のディレクトリを、pytest はテストの basedir を `sys.path` の
 /// 先頭に入れるので、そうした場所の同じ名前のモジュールは、root や `src` から解決したファイルより
-/// 先に選ばれ得る (root が `sys.path` に無ければ namespace package も選ばれる)。refs と同じ ignore・
-/// 隠しファイルの規則で走査し (`__pycache__` には入らない)、staged の snapshot が書き出さなかった
-/// symlink の名前と、それを初期化子に持つパッケージの名前も含める。走査できないか、大きすぎるか、
-/// 中身の分からない gitlink があれば `None`。
+/// 先に選ばれ得る (root が `sys.path` に無ければ namespace package も選ばれる)。staged の snapshot が
+/// 書き出さなかった symlink の名前と、それを初期化子に持つパッケージの名前も含める。走査できなければ
+/// `None` ([`scan_workspace`])。
 pub(super) fn modules_outside_roots(dir: &str) -> Option<std::collections::HashSet<String>> {
-    const MAX_ENTRIES: usize = 200_000;
-    let root = Path::new(dir);
-    let mut names = std::collections::HashSet::new();
-    let mut count = 0usize;
-    for entry in ignore::WalkBuilder::new(root)
-        .filter_entry(|entry| entry.file_name() != "__pycache__")
-        .build()
-    {
-        let entry = entry.ok()?;
-        count += 1;
-        if count > MAX_ENTRIES {
-            return None;
-        }
-        let kind = entry.file_type()?;
-        if let Ok(relative) = entry.path().strip_prefix(root) {
-            record_module(relative, kind.is_dir(), kind.is_symlink(), &mut names);
-        }
-    }
-    let view = crate::git_support::tree_view(root);
-    for (path, kind) in view.omitted()? {
-        count += 1;
-        if count > MAX_ENTRIES || matches!(kind, crate::git_support::OmittedKind::Gitlink) {
-            return None;
-        }
-        record_module(path, false, true, &mut names);
-    }
-    Some(names)
+    let names = std::sync::Mutex::new(std::collections::HashSet::new());
+    scan_workspace(Path::new(dir), |relative, kind| {
+        let mut names = names.lock().expect("Python module names poisoned");
+        record_module(relative, kind, &mut names);
+    })?;
+    Some(names.into_inner().expect("Python module names poisoned"))
 }
 
 /// `relative` がモジュール・パッケージの初期化子・ディレクトリ・symlink なら、`import` で選ばれ得る
 /// その名前を `names` に入れる。root と `src` の直下のモジュールとパッケージは `resolve` が調べる。
 /// symlink は先がディレクトリやパッケージかもしれないので、置き場によらず名前と親の名前を入れる。
-fn record_module(
-    relative: &Path,
-    directory: bool,
-    link: bool,
-    names: &mut std::collections::HashSet<String>,
-) {
+fn record_module(relative: &Path, kind: EntryKind, names: &mut std::collections::HashSet<String>) {
     let Some(name) = relative.file_name().and_then(|name| name.to_str()) else {
         return;
     };
@@ -154,14 +192,14 @@ fn record_module(
     let stem = name.split('.').next().unwrap_or(name);
     let at_root =
         |directory: &Path| directory.as_os_str().is_empty() || directory == Path::new("src");
-    if link {
+    if kind == EntryKind::Symlink {
         names.insert(stem.to_owned());
         if let Some(package) = parent.file_name().and_then(|package| package.to_str()) {
             names.insert(package.to_owned());
         }
         return;
     }
-    if directory {
+    if kind == EntryKind::Directory {
         if !at_root(parent) {
             names.insert(name.to_owned());
         }

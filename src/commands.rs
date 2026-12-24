@@ -11,7 +11,13 @@ use crate::models::skip::SkipInfo;
 use crate::service::{AppService, AstParams};
 
 mod common;
-pub(crate) use api_changes::python_module_path::resolve as resolve_python_module;
+pub(crate) use api_changes::python_module_path::{
+    EntryKind as WorkspaceEntryKind, resolve as resolve_python_module, scan_workspace,
+};
+pub(crate) use api_changes::{
+    mangling_sensitive as python_mangling_sensitive,
+    module_lookup_is_dynamic_uncached as python_module_lookup_is_dynamic,
+};
 pub(crate) use git_input::index_module_paths;
 pub(crate) mod git_snapshot;
 mod host_entries;

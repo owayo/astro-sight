@@ -168,3 +168,4 @@ python tools/bench-result-summary.py --repeats 9 `
 
 - [同時変更の根拠の読み方（英語）](cochange-evidence.md)
 - [Rust の参照検索の計測](benchmarks/2026-10-29-refs/README.md)
+- [設計判断の記録](adr/README.md)

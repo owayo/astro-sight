@@ -469,15 +469,49 @@ Rust の型付き通常引数では、名前や分解パターンだけを変え
 
 この証明の対象は関数項目です。容器は従来の規則で判定するため、1 行で書いた trait は trait 自体の `api.mod` が残り、impl owner の影響も残る場合があります。`refs` と dead-code の出現件数は変わりません。
 
-### Python の相対 import 束縛
+### Python の import 束縛
 
-別名のない、無条件のモジュール直下の `from .cli import main` で読み込んだ `main()` は、無関係な `legacy.main` の変更による影響から除外する。除外するのは、相対モジュールを workspace 内の一意なファイルへ解決でき、import した関数が無装飾・直接定義で各1件だけ存在する場合に限る。実際の定義元の変更、型スタブ `.pyi` の変更、import 名の出現位置は従来の扱いを維持する。`refs` の出現一覧と dead-code の参照件数も変えない。
+変更した関数と同名の参照でも、別のファイルの関数を指すと分かれば影響から除外する。対象は、モジュール直下の無条件の import 文で取り込んだ次の形。
 
-package の初期化はコメント・通常の文字列リテラル・`pass` だけを許す。再束縛、重複 import、star import、動的な名前空間操作（`__dict__` や frame の名前空間へのアクセスを含む）、解析失敗、モジュールの `__getattr__` があれば証明しない。絶対 import、別名、namespace package、クラス本体、型位置、lambda、内包表記は保守的な判定に残す。別ファイルからの任意の実行時差し替え、独自 import hook、文字列による monkey patch はこの静的な証明の対象外。package と定義元の証拠は1回の解析内で再利用し、次の問い合わせには持ち越さない。変更シンボルと無関係な import 名は解決しない。
+| 取り込み方 | 参照 |
+|---|---|
+| `from .receipt import total`、`from shop.receipt import total` | `total(lines)` |
+| `from . import receipt`、`from shop import receipt`、`import receipt` | `receipt.total(lines)` |
+| `import shop.receipt` | `shop.receipt.total(lines)` |
 
-再束縛かどうかは、対象の関数と同じ名前を束縛するかで決める。代入・import・引数のほかに、代入式 `(size := len(lines))` と `match` の `case` も調べる。`case` のパターンでは、クラス名やキーワードも含めて、書かれた名前をすべて束縛として数える。`list[str]` のような添字付きの型注釈は名前を束縛しないので、証明を妨げない。型引数の宣言（`def first[T](...)`、`class Box[T]`）、`type` 文、Python 2 の `exec` 文のどれかがあるファイルは証明しない。
+モジュールは `import shop.receipt as r` のように別名で取り込んでもよい。`from shop.receipt import total as t` のような関数の別名は、この証明では扱わない。
 
-`exec`・`eval`・`globals`・`locals`・`vars` は、属性（`model.eval()`）、キーワード引数（`train(eval=True)`）、関数やクラスの宣言（`def eval(self)`）の名前としてだけ現れるなら、名前空間の操作に数えない。同じファイルに `builtins`・`__builtin__`・`import_module` のどれかの名前もあれば、組み込み関数そのものを属性として呼べるので証明しない。`setattr` と `__import__` は属性でも、`__builtins__` はどこに現れても、証明の対象から外す。
+除外するのは、次の条件をすべて満たす参照に限る。
+
+- モジュール名を workspace 内の 1 つのファイルへ解決できる。
+- そのファイルが、無装飾の関数をモジュール直下で 1 回だけ直接定義している。
+- 呼び出す側で、関数かモジュールの名前を束縛しているのがその import 文だけで、参照がそれより後にある。`import shop.receipt` と `import shop.ledger` は同じ `shop` を束縛するので、両方あってもよい。
+- モジュールの属性として読む形では、そのモジュールか親のパッケージを、同じファイルの中で値として渡す（`configure(receipt)`）、属性へ代入する（`receipt.total = other`）、関数や `if` の中で別に import する、のどれもしていない。
+
+参照は、関数・メソッド・lambda・内包表記の中にあってもよい。型の位置、import 文の中、クラスの本体で直に評価する位置（メソッドの引数の既定値・デコレータ・注釈を含む）、クラスの中の `__x` のように名前が変換される識別子は証明しない。パッケージの `__init__.py` では、変数と同じ名前の子のモジュールがあるとき、その変数を受け手にした属性も証明しない。子のモジュールがどこかで import されると、変数がそのモジュールに置き換わる。
+
+変更した関数そのものを指す参照、型スタブ `.pyi` の変更、import 文に現れる名前は、この証明で除外しない。`refs` の出現一覧と dead-code の参照件数も変えない。
+
+相対 import は、参照するファイルの位置から解決する。staged の解析で、index の symlink か submodule が同じ名前のモジュールになりうるときは解決しない。
+
+絶対 import は、そのモジュール名で読まれうるファイルが workspace の中に 1 つだけのときに解決する。どのディレクトリが `sys.path` に入っていても、workspace の中から読まれるならそのファイルになるからで、root や `src` の直下に限らない（[理由と見送った案](adr/0001-python-module-resolution.md)）。`import shop.receipt` なら、パスの末尾が `shop/receipt.py` か `shop/receipt/__init__.py` に一致するファイルを数える。ファイルは `refs` と同じ ignore・隠しファイルの規則で探し、差分で変えたファイルと、消した・移したファイルの元のパスは、そこに見つからなくても数える。
+
+次のどれかに当たれば、絶対 import は解決せず、参照を影響に残す。
+
+- 同じ名前の拡張モジュール・バイトコード・スタブ（`.so`・`.pyd`・`.pyc`・`.pyi`・`.pyw`）、大文字小文字だけが違うファイル、モジュール名のどれかと同じ名前の symlink がある。
+- 途中のパッケージに `__init__.py` が無い（namespace package）。または、workspace のどこかに、途中のパッケージと同じ名前の `.py` か、作用のある `__init__.py` がある。`__init__.py` に書いてよいのは、コメント・通常の文字列リテラル・`pass` だけで、これは相対 import でも同じ。
+- 参照するファイルと同じディレクトリに、先頭の名前を持つ別のモジュールかディレクトリがある。スクリプトとして実行すると、そちらを先に読む。
+- `pyproject.toml`・`setup.cfg`・`setup.py` のどれかが、`package_dir` や `force-include` などでパッケージのディレクトリを付け替えうる。ただし、同じファイル名がほかに無く、その設定にモジュール名の末尾も現れなければ、付け替えても別のファイルにはならないので解決する。
+- 参照するファイルが `sys.path`・`sys.modules`・import hook を使う。`sys.argv` や `sys.exit()` は妨げない。
+- workspace の項目が 200,000 件を超える。staged の解析では、index に submodule がある場合も含む。
+
+絶対 import とモジュールの属性の証明は、参照を作業ツリーから読む `context --staged`・`impact --staged` では使わない。`review --staged` は index のスナップショットの中で使う。
+
+再束縛、重複 import、star import、動的な名前空間操作（`__dict__` や frame の名前空間へのアクセスを含む）、解析失敗、モジュールの `__getattr__` があれば証明しない。別ファイルからの任意の実行時差し替え、独自 import hook、文字列による monkey patch はこの静的な証明の対象外。ファイルの一覧と、package・定義元の証拠は1回の解析内で再利用し、次の問い合わせには持ち越さない。変更シンボルと無関係な import 名は解決しない。
+
+再束縛かどうかは、対象の関数かモジュールと同じ名前を束縛するかで決める。import 文が束縛するのは、`import shop.receipt` なら `shop`、`from invoice import total as invoice_total` なら `invoice_total` だけになる。代入・import・引数のほかに、代入式 `(size := len(lines))` と `match` の `case`、Python 2 の `except Error, name:` も調べる。引数の既定値は名前を読むだけなので数えない。`case` のパターンでは、クラス名やキーワードも含めて、書かれた名前をすべて束縛として数える。`list[str]` のような添字付きの型注釈は名前を束縛しないので、証明を妨げない。型引数の宣言（`def first[T](...)`、`class Box[T]`）、`type` 文、Python 2 の `exec` 文のどれかがあるファイルは証明しない。
+
+`exec`・`eval`・`globals`・`locals`・`vars` は、属性（`model.eval()`）、キーワード引数（`train(eval=True)`）、関数やクラスの宣言（`def eval(self)`）の名前としてだけ現れるなら、名前空間の操作に数えない。同じファイルに `builtins`・`__builtin__`・`import_module` のどれかの名前もあれば、組み込み関数そのものを属性として呼べるので証明しない。`setattr` と `__import__` は属性でも、`__builtins__` はどこに現れても、そのファイルでは証明しない。
 
 ### Python の省略可能引数の削除
 
@@ -500,7 +534,7 @@ package の初期化はコメント・通常の文字列リテラル・`pass` �
 
 `total = globals()["total"]` で import 済みの関数を取り出した場合、その後の `total(1)` は変更した関数の呼び出し元に残る。名前空間へのアクセスが別名の代入を経由する場合も調べる。代入先の名前は書き込みとして扱い、通常のローカル関数の呼び出しには従来のスコープ判定を適用する。
 
-参照ファイルの直下で直接定義された、無装飾で一意な通常関数も、宣言後の裸の参照の所有元として証明する。再束縛、重複・条件付き定義、decorator、動的な名前空間操作があれば保留する。再束縛と名前空間操作の条件は、[相対 import の証明](#python-の相対-import-束縛)と同じ。
+参照ファイルの直下で直接定義された、無装飾で一意な通常関数も、宣言後の裸の参照の所有元として証明する。再束縛、重複・条件付き定義、decorator、動的な名前空間操作があれば保留する。再束縛と名前空間操作の条件、証明しない位置は、[import の証明](#python-の-import-束縛)と同じ。
 
 変更対象が旧新とも通常のモジュール直下関数と証明できる場合は、属性への単純代入の左辺の属性名を caller から外す。属性呼び出し、関数値、複合代入、右辺の実参照、method/property の変更は従来の扱いを維持する。参照を作業ツリーから読む `context --staged`・`impact --staged` ではこの2種の証拠を適用しない。`review --staged` は index のスナップショット内で適用できる。`refs` の出現一覧と dead-code の件数は変えない。
 
