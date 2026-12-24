@@ -263,6 +263,9 @@ struct FileContext {
     /// 「modified の Factory.php は include / added の Id.php は exclude」の
     /// ように **per-file 単位で** 振り分けられる。
     cross_file_symbol_keys: HashSet<String>,
+    /// `cross_file_symbol_keys` の名前 → method の親型。ファイルの中で同名の収録シンボルの親型が 1 つに
+    /// 決まる名前だけを持つ。別のファイルの同名の宣言は親型が違うので、ファイルをまたいでまとめない。
+    method_parent_types: HashMap<String, String>,
     /// `affected` の `ci_key(lang_id, name)` → 元の name の事前 index。
     /// on_ref ホットループでの per-ref 線形 `find` + `ci_key` の String 割当を O(1) 参照に
     /// 置換する (旧実装は ref ごとに `affected.iter().find(|a| ci_key(..)==key)` を実行していた)。
@@ -456,7 +459,6 @@ where
         mut file_contexts,
         search_names: all_symbol_names,
         java_constructors,
-        method_parent_types,
         included_count,
     } = pass1::collect(
         diff_input,
@@ -513,7 +515,6 @@ where
         &mut file_contexts,
         &all_symbol_names,
         &sym_ix,
-        &method_parent_types,
         dir,
         Pass2Evidence {
             options,
