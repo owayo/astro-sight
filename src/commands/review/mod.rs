@@ -705,6 +705,9 @@ fn keep_reference_based_downgrades_blocking(api: &mut ApiChanges) {
     for change in &mut api.modified {
         change.unverified = None;
     }
+    for symbol in &mut api.removed {
+        symbol.name_lookups = None;
+    }
     super::api_changes::fill_modification_diagnostics(&mut api.modified);
 }
 
@@ -1494,6 +1497,7 @@ mod snapshot_tests {
             file: "a.ts".into(),
             refs_internal: 0,
             cfg_availability: None,
+            name_lookups: None,
         };
         let change = |name: &str| ApiSymbolChange {
             change_evidence: None,
@@ -1541,6 +1545,16 @@ mod snapshot_tests {
             const_value_changes: vec![change("value")],
             ..ApiChanges::default()
         };
+        api.removed[0].name_lookups = Some(crate::models::review::NameLookups {
+            observed: 1,
+            complete: true,
+            omitted: 0,
+            sites: vec![crate::models::review::NameLookupSite {
+                file: "unstaged.py".to_owned(),
+                line: 42,
+                kind: crate::models::review::NameLookupKind::Dynamic,
+            }],
+        });
         api.modified[0].kind = "trait".to_owned();
         api.modified[0].unverified = Some(crate::models::review::ApiModificationUnverified {
             reason: crate::models::review::ApiModificationUnverifiedReason::TypeMemberProofFailed,
@@ -1580,6 +1594,7 @@ mod snapshot_tests {
                 .collect::<Vec<_>>(),
             ["removed", "dead", "unresolved"]
         );
+        assert!(api.removed.iter().all(|s| s.name_lookups.is_none()));
         assert!(api.removed_dead.is_empty());
         assert!(api.removed_unresolved.is_empty());
         assert_eq!(api.uncertain_removals.len(), 1);

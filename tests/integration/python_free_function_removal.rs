@@ -164,7 +164,11 @@ fn python_renamed_function_checks_string_users_in_the_review_snapshot() {
             if blocks {
                 assert_eq!(
                     value["api"]["rm"],
-                    serde_json::json!([{"f":"tools/util.py","n":"total"}]),
+                    serde_json::json!([{
+                        "f": "tools/util.py",
+                        "n": "total",
+                        "name_lookups": one_lookup("tests/test_util.py", 3, "literal"),
+                    }]),
                     "{value}"
                 );
             } else {
@@ -573,4 +577,280 @@ def annotated(arg: Literal["noise"]) -> Annotated["list[api.by_annotation]", "no
             }
         }
     }
+}
+
+const LEDGER_OLD: &str =
+    "def settle(entries):\n    return sum(entries)\n\n\ndef opening():\n    return 0\n";
+const CASHIER_OLD: &str =
+    "from ledger import settle\n\n\ndef close_day(entries):\n    return settle(entries)\n";
+/// `settle` を作り替えて改名した後、中身を変えずに改名した後、消した後の `ledger.py` と `cashier.py`。
+const SETTLE_CHANGES: [[(&str, &str); 2]; 3] = [
+    [
+        (
+            "ledger.py",
+            "def close_out(entries, carry=0):\n    return sum(entries) + carry\n\n\ndef opening():\n    return 0\n",
+        ),
+        (
+            "cashier.py",
+            "from ledger import close_out\n\n\ndef close_day(entries):\n    return close_out(entries)\n",
+        ),
+    ],
+    [
+        (
+            "ledger.py",
+            "def close_out(entries):\n    return sum(entries)\n\n\ndef opening():\n    return 0\n",
+        ),
+        (
+            "cashier.py",
+            "from ledger import close_out\n\n\ndef close_day(entries):\n    return close_out(entries)\n",
+        ),
+    ],
+    [
+        ("ledger.py", "def opening():\n    return 0\n"),
+        (
+            "cashier.py",
+            "def close_day(entries):\n    return entries\n",
+        ),
+    ],
+];
+
+fn write_files(repo: &TestRepo, files: &[(&str, &str)]) {
+    for (path, source) in files {
+        repo.create_dir_all(std::path::Path::new(path).parent().unwrap());
+        repo.write(path, source);
+    }
+}
+
+/// `before` をコミットした後、`after` を作業ツリーに書く。
+fn edited_repo(before: &[(&str, &str)], after: &[(&str, &str)]) -> TestRepo {
+    let repo = TestRepo::new();
+    repo.init_git();
+    write_files(&repo, before);
+    repo.commit_all("base");
+    write_files(&repo, after);
+    repo
+}
+
+/// 作業ツリーの差分は残したまま、`files` だけを HEAD に入れる。
+fn commit_files(repo: &TestRepo, files: &[(&str, &str)]) {
+    write_files(repo, files);
+    for (path, _) in files {
+        repo.git(["add", path]);
+    }
+    repo.git(["commit", "-m", "case", "-q"]);
+}
+
+/// 消した `settle` が `api.rm` に残れば、添えられた `name_lookups` を返す。通常の JSON と hook で
+/// 同じになることと、止まるのが残ったときだけであることも確かめる。
+fn settle_lookups(repo: &TestRepo, flags: &[&str]) -> Option<serde_json::Value> {
+    let flags = [&["--git"], flags].concat();
+    let review = repo.run_json("review", &flags);
+    let output = cargo_bin()
+        .args(["review", "--hook", "--dir"])
+        .arg(repo.root())
+        .args(&flags)
+        .output()
+        .unwrap();
+    let hook: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    let find = |entries: &serde_json::Value, key: &str| {
+        let entry = entries.as_array()?.iter().find(|s| s[key] == "settle")?;
+        Some(entry["name_lookups"].clone())
+    };
+    let removed = find(&review["api_changes"]["removed"], "name");
+    assert_eq!(removed, find(&hook["api"]["rm"], "n"), "{review}\n{hook}");
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(removed.is_some())),
+        "{hook}"
+    );
+    for dead in [
+        &review["api_changes"]["removed_dead"],
+        &hook["api"]["rm_dead"],
+    ] {
+        for entry in dead.as_array().into_iter().flatten() {
+            assert!(entry.get("name_lookups").is_none(), "{entry}");
+        }
+    }
+    removed
+}
+
+fn one_lookup(file: &str, line: usize, kind: &str) -> Option<serde_json::Value> {
+    Some(serde_json::json!({
+        "observed": 1,
+        "complete": true,
+        "omitted": 0,
+        "sites": [{"file": file, "line": line, "kind": kind}],
+    }))
+}
+
+/// 標準ライブラリのモジュールから名前で引く式は、消した関数の参照に数えない。受け手が分からない式と
+/// 削除元のモジュールから引く式は数え、その行を添える (Issue #826)。
+#[test]
+fn python_removed_function_reports_only_name_lookups_that_can_reach_it() {
+    let repo = edited_repo(
+        &[("ledger.py", LEDGER_OLD), ("cashier.py", CASHIER_OLD)],
+        &SETTLE_CHANGES[0],
+    );
+    for (gauges, expected) in [
+        (
+            "import math\n\n\ndef reading(value):\n    return getattr(math, \"sqrt\")(value)\n",
+            None,
+        ),
+        (
+            "import math\n\n\ndef reading(kind, value):\n    return getattr(math, kind)(value)\n",
+            None,
+        ),
+        (
+            "import math\n\n\ndef reading(kind):\n    return hasattr(math, kind)\n",
+            None,
+        ),
+        (
+            "def reading(gauge, name):\n    return getattr(gauge, name)\n",
+            one_lookup("gauges.py", 1, "dynamic"),
+        ),
+        (
+            "import ledger\n\n\ndef reading(name):\n    return getattr(ledger, name)\n",
+            one_lookup("gauges.py", 4, "dynamic"),
+        ),
+        (
+            "import ledger\n\n\ndef reading():\n    return getattr(ledger, \"settle\")\n",
+            one_lookup("gauges.py", 4, "literal"),
+        ),
+    ] {
+        commit_files(&repo, &[("gauges.py", gauges)]);
+        assert_eq!(settle_lookups(&repo, &[]), expected, "{gauges}");
+    }
+}
+
+/// 削除だけの差分と中身を変えない改名でも同じに扱い、配布の設定ファイルは標準ライブラリの証明を
+/// 妨げない。
+#[test]
+fn python_name_lookups_are_reported_for_every_kind_of_removal() {
+    let base = [
+        ("ledger.py", LEDGER_OLD),
+        ("cashier.py", CASHIER_OLD),
+        ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+        (
+            "gauges.py",
+            "import math\n\n\ndef reading(kind):\n    return getattr(math, kind)\n",
+        ),
+    ];
+    let repo = edited_repo(&base, &[]);
+    for changes in &SETTLE_CHANGES {
+        write_files(&repo, changes);
+        assert_eq!(settle_lookups(&repo, &[]), None, "{changes:?}");
+    }
+    commit_files(
+        &repo,
+        &[(
+            "relay.py",
+            "def relay(target, name):\n    return getattr(target, name)\n",
+        )],
+    );
+    for changes in &SETTLE_CHANGES {
+        write_files(&repo, changes);
+        assert_eq!(
+            settle_lookups(&repo, &[]),
+            one_lookup("relay.py", 1, "dynamic"),
+            "{changes:?}"
+        );
+    }
+}
+
+/// 標準ライブラリに無いモジュールは、workspace のどこにも同名のモジュールが無く、配布の設定も無い
+/// ときだけ外部とみなす。標準ライブラリの名前は、別の場所の同名のモジュールに左右されない。
+#[test]
+fn python_name_lookups_separate_external_modules_from_modules_in_the_workspace() {
+    let repo = edited_repo(
+        &[
+            ("tools/ledger.py", LEDGER_OLD),
+            ("myapp/logging.py", "def configure():\n    return None\n"),
+            (
+                "scripts/run.py",
+                "import logging\n\n\ndef run(level):\n    return getattr(logging, level)\n",
+            ),
+            (
+                "scripts/plot.py",
+                "import numpy\n\n\ndef plot(kind):\n    return getattr(numpy, kind)\n",
+            ),
+        ],
+        &[("tools/ledger.py", "def opening():\n    return 0\n")],
+    );
+    assert_eq!(settle_lookups(&repo, &[]), None);
+    // `tools` を探索先に足す設定 (`conftest.py`・`PYTHONPATH`) の下では、削除元のモジュールを読む。
+    commit_files(
+        &repo,
+        &[(
+            "tests/use.py",
+            "import ledger\n\n\ndef use(name):\n    return getattr(ledger, name)\n",
+        )],
+    );
+    assert_eq!(
+        settle_lookups(&repo, &[]),
+        one_lookup("tests/use.py", 4, "dynamic")
+    );
+    repo.git(["rm", "-q", "tests/use.py"]);
+    commit_files(&repo, &[("pyproject.toml", "[project]\nname = \"demo\"\n")]);
+    assert_eq!(
+        settle_lookups(&repo, &[]),
+        one_lookup("scripts/plot.py", 4, "dynamic")
+    );
+}
+
+/// 差分で消したり移したりしたモジュールは、いまの workspace に無くても外部とはみなさない。
+#[test]
+fn python_name_lookups_treat_modules_deleted_by_the_diff_as_local() {
+    let repo = edited_repo(
+        &[
+            ("ledger.py", LEDGER_OLD),
+            ("compat.py", "from ledger import *\n"),
+            (
+                "use.py",
+                "import compat\n\n\ndef use(name):\n    return getattr(compat, name)\n",
+            ),
+        ],
+        &[("ledger.py", "def opening():\n    return 0\n")],
+    );
+    repo.git(["mv", "compat.py", "shim.py"]);
+    assert_eq!(
+        settle_lookups(&repo, &[]),
+        one_lookup("use.py", 4, "dynamic")
+    );
+    repo.git(["mv", "shim.py", "compat.py"]);
+    commit_files(
+        &repo,
+        &[(
+            "use.py",
+            "import ledger\n\n\ndef use(name):\n    return getattr(ledger, name)\n",
+        )],
+    );
+    repo.remove_file("ledger.py");
+    assert_eq!(
+        settle_lookups(&repo, &[]),
+        one_lookup("use.py", 4, "dynamic")
+    );
+}
+
+/// `--staged` は index の内容から位置を求める。
+#[test]
+fn python_name_lookup_lines_come_from_the_reviewed_snapshot() {
+    let relay = "def relay(target, name):\n    return getattr(target, name)\n";
+    let repo = edited_repo(
+        &[
+            ("ledger.py", LEDGER_OLD),
+            ("cashier.py", CASHIER_OLD),
+            ("relay.py", relay),
+        ],
+        &SETTLE_CHANGES[0],
+    );
+    repo.stage_all();
+    repo.write("relay.py", format!("# moved\n# down\n{relay}"));
+    assert_eq!(
+        settle_lookups(&repo, &["--staged"]),
+        one_lookup("relay.py", 1, "dynamic")
+    );
+    assert_eq!(
+        settle_lookups(&repo, &[]),
+        one_lookup("relay.py", 3, "dynamic")
+    );
 }

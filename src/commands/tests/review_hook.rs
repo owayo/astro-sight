@@ -96,6 +96,7 @@ fn change_evidence_hook_requires_proven_change_or_existing_detection() {
         file: "b.rs".into(),
         refs_internal: 0,
         cfg_availability: None,
+        name_lookups: None,
     });
     let build = build_review_hook_json(&blocking, ".", false);
     assert!(build.is_blocking);
@@ -946,6 +947,7 @@ fn build_review_hook_json_api_add_only_is_informational() {
                 file: "a.rs".to_string(),
                 refs_internal: 0,
                 cfg_availability: None,
+                name_lookups: None,
             }],
             removed: Vec::new(),
             modified: Vec::new(),
@@ -1036,6 +1038,7 @@ fn build_review_hook_json_api_add_carries_extraction_scope() {
             file: "a.rs".to_string(),
             refs_internal: 0,
             cfg_availability: None,
+            name_lookups: None,
         }],
         ..empty_api()
     });
@@ -1062,6 +1065,7 @@ fn build_review_hook_json_api_add_carries_extraction_scope() {
             file: "a.rs".to_string(),
             refs_internal: 0,
             cfg_availability: None,
+            name_lookups: None,
         }],
         ..empty_api()
     });
@@ -1122,6 +1126,7 @@ fn build_review_hook_json_api_add_carries_internal_ref_count() {
         file: "module.ts".to_string(),
         refs_internal: 2,
         cfg_availability: None,
+        name_lookups: None,
     }]);
     let build = build_review_hook_json(
         &with_internal_refs,
@@ -1142,6 +1147,7 @@ fn build_review_hook_json_api_add_carries_internal_ref_count() {
         file: "module.ts".to_string(),
         refs_internal: 0,
         cfg_availability: None,
+        name_lookups: None,
     }]);
     let build = build_review_hook_json(
         &without_internal_refs,
@@ -1232,6 +1238,7 @@ fn build_review_hook_json_api_removed_is_blocking() {
                 file: "a.rs".to_string(),
                 refs_internal: 0,
                 cfg_availability: None,
+                name_lookups: None,
             }],
             modified: Vec::new(),
             moved: Vec::new(),
@@ -1513,6 +1520,7 @@ fn build_review_hook_json_removed_dead_only_is_not_blocking() {
                     file: "MapZoomUtils.kt".to_string(),
                     refs_internal: 0,
                     cfg_availability: None,
+                    name_lookups: None,
                 },
                 ApiSymbol {
                     inline_module: None,
@@ -1521,6 +1529,7 @@ fn build_review_hook_json_removed_dead_only_is_not_blocking() {
                     file: "MapZoomUtils.kt".to_string(),
                     refs_internal: 0,
                     cfg_availability: None,
+                    name_lookups: None,
                 },
             ],
             modified_closed_in_diff: Vec::new(),
@@ -2304,6 +2313,7 @@ fn build_review_hook_json_blocking_categories_match_filtered_output_and_exit() {
         file: "changed.ts".into(),
         refs_internal: 0,
         cfg_availability: None,
+        name_lookups: None,
     };
     let change = || ApiSymbolChange {
         change_evidence: None,
@@ -2468,6 +2478,7 @@ fn build_review_hook_json_preserves_unanalyzable_source_detail() {
                 file: "api.ts".into(),
                 refs_internal: 0,
                 cfg_availability: None,
+                name_lookups: None,
             });
         }
         let build = build_review_hook_json(&result, dir.path().to_str().unwrap(), false);
@@ -2613,6 +2624,7 @@ fn build_review_hook_json_reports_cfg_availability() {
         file: "src/lib.rs".to_owned(),
         refs_internal: 0,
         cfg_availability: Some(availability.clone()),
+        name_lookups: None,
     };
     let mut result = ReviewResult::default();
     result.api_changes.removed.push(symbol("live"));
@@ -2623,6 +2635,72 @@ fn build_review_hook_json_reports_cfg_availability() {
     assert_eq!(value["api"]["rm"][0]["cfg"], expected, "{value}");
     assert_eq!(value["api"]["rm_dead"][0]["cfg"], expected, "{value}");
     assert!(build.is_blocking, "参照の残る rm は blocking");
+}
+
+/// 文字列で名前を引く式の位置 (Issue #826) は、hook の rm にも通常の JSON・TOON と同じ形で添える。
+/// 位置の無い関数には欄を出さず、TOON でも `null` で埋めない。
+#[test]
+fn build_review_hook_json_reports_name_lookups() {
+    use crate::models::review::{NameLookupKind, NameLookupSite, NameLookups};
+    use crate::output::{JsonStyle, OutputFormat, OutputOptions, serialize_document};
+    let site = |line, kind| NameLookupSite {
+        file: "gauges.py".to_owned(),
+        line,
+        kind,
+    };
+    let symbol = |name: &str, name_lookups| ApiSymbol {
+        inline_module: None,
+        name: name.to_owned(),
+        kind: "function".to_owned(),
+        file: "ledger.py".to_owned(),
+        refs_internal: 0,
+        cfg_availability: None,
+        name_lookups,
+    };
+    let lookups = NameLookups {
+        observed: 7,
+        complete: false,
+        omitted: 5,
+        sites: vec![
+            site(8, NameLookupKind::Literal),
+            site(4, NameLookupKind::Dynamic),
+        ],
+    };
+    let mut result = ReviewResult::default();
+    result.api_changes.removed = vec![symbol("settle", Some(lookups)), symbol("opening", None)];
+
+    let expected = serde_json::json!({
+        "observed": 7,
+        "complete": false,
+        "omitted": 5,
+        "sites": [
+            {"file": "gauges.py", "line": 8, "kind": "literal"},
+            {"file": "gauges.py", "line": 4, "kind": "dynamic"},
+        ],
+    });
+    let build = build_review_hook_json(&result, ".", false);
+    assert!(build.is_blocking);
+    let value = build.value.expect("hook output");
+    assert_eq!(
+        value["api"]["rm"],
+        serde_json::json!([
+            {"f": "ledger.py", "n": "settle", "name_lookups": expected},
+            {"f": "ledger.py", "n": "opening"},
+        ])
+    );
+    let removed = serde_json::to_value(&result.api_changes.removed).unwrap();
+    assert_eq!(removed[0]["name_lookups"], expected);
+    assert!(removed[1].get("name_lookups").is_none());
+    let toon = serialize_document(
+        &result.api_changes,
+        OutputOptions::new(OutputFormat::Toon, JsonStyle::Compact),
+    )
+    .unwrap();
+    assert!(
+        toon.contains("sites[2]{file,line,kind}:") && toon.contains("gauges.py,8,literal"),
+        "{toon}"
+    );
+    assert!(!toon.contains("null"), "{toon}");
 }
 
 /// Rust の束縛の変化を名指し得るファイルを探し切れなかった申告は、公開シグネチャの変化を見逃し得る

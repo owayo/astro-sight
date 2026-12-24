@@ -453,6 +453,7 @@ mod tests {
             file: "lib/base.ts".into(),
             refs_internal,
             cfg_availability: None,
+            name_lookups: None,
         };
         let change = |name: &str, no_callers: bool| ApiSymbolChange {
             change_evidence: None,

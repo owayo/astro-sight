@@ -407,15 +407,29 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
     let reexport_removed = std::mem::take(&mut state.buckets.reexport_removed);
     let rust_packages =
         removed_cargo::RemovedRustPackages::new(dir, base_blobs, diff_files, renames);
-    let (mut removed_kept, removed_dead, removed_unresolved) = partition_removed_dead_candidates(
-        dir,
-        base_blobs,
-        &rust_packages,
-        removed,
-        std::mem::take(&mut state.buckets.python_renames),
-        &ambiguous_relation_keys,
-        &mut state.buckets.parse_truncations,
-    );
+    let python_removals = python_removed_references::PythonRemovals {
+        renames: std::mem::take(&mut state.buckets.python_renames),
+        gone_files: diff_files
+            .iter()
+            .chain(renames)
+            .filter(|file| {
+                file.old_path != file.new_path
+                    && removed_attribution::path_lang(&file.old_path)
+                        == Some(crate::language::LangId::Python)
+            })
+            .map(|file| std::path::PathBuf::from(&file.old_path))
+            .collect(),
+    };
+    let (mut removed_kept, removed_dead, removed_unresolved, name_lookups) =
+        partition_removed_dead_candidates(
+            dir,
+            base_blobs,
+            &rust_packages,
+            removed,
+            python_removals,
+            &ambiguous_relation_keys,
+            &mut state.buckets.parse_truncations,
+        );
     source_exports.settle(&mut moved, &mut removed_kept);
     removed_kept.extend(unverified_removed);
     // 有る設定の一部から消えた Rust の項目 (Issue #291) は、項目そのものは残るので移動の相殺に
@@ -512,7 +526,10 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
         added,
         removed: removed_kept
             .into_iter()
-            .map(|c| c.into_api_symbol())
+            .map(|c| ApiSymbol {
+                name_lookups: name_lookups.get(&(c.file.clone(), c.name.clone())).cloned(),
+                ..c.into_api_symbol()
+            })
             .chain(cfg_removed_kept)
             .chain(reexport_removed_kept)
             .collect(),

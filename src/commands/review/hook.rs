@@ -119,6 +119,9 @@ struct HookNameFile<'a> {
     /// Rust の項目の有る設定の一部から消えたときの旧新の条件 (rm・rm_dead。Issue #291)。
     #[serde(skip_serializing_if = "Option::is_none")]
     cfg: Option<&'a crate::models::review::CfgAvailability>,
+    /// 文字列で名前を引く式を理由に残した Python の関数の、その位置 (rm。Issue #826)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name_lookups: Option<&'a crate::models::review::NameLookups>,
 }
 
 /// api.add 用 DTO。`HookNameFile` と分けるのは、同一ファイル内参照数を持つのが added だけで、
@@ -371,6 +374,7 @@ impl<'a> HookApi<'a> {
                 inline_module,
                 f: file.as_str(),
                 cfg: None,
+                name_lookups: None,
             };
         let added: Vec<HookAddedSymbol<'a>> = api
             .added
@@ -433,6 +437,7 @@ impl<'a> HookApi<'a> {
                 .iter()
                 .map(|change| HookNameFile {
                     cfg: change.cfg_availability.as_ref(),
+                    name_lookups: change.name_lookups.as_ref(),
                     ..name_file(&change.name, change.inline_module.as_deref(), &change.file)
                 })
                 .collect(),
