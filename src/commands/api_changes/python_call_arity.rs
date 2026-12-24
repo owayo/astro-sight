@@ -54,7 +54,6 @@ pub(crate) struct PythonClassCache {
     mock_receivers: HashMap<(String, usize, String), bool>,
     /// ファイルごとに既存の解析木から証明した、対象メソッド以外への呼び出し位置。
     non_method_sites: HashMap<String, HashSet<usize>>,
-    pub(super) namespaces: crate::engine::impact::PythonNamespaceCache,
     /// キャッシュが効いていることを確かめるための計算回数 (テスト用)。
     #[cfg(test)]
     pub(super) stats: PythonClassCacheStats,
@@ -2209,7 +2208,7 @@ pub(super) fn reference_is_non_method(
                     &crate::engine::impact::PythonImportRoots::new(
                         &root,
                         &path,
-                        &caches.python_classes.namespaces,
+                        &caches.python_imports.namespaces,
                     ),
                     |_| true,
                 ))
@@ -2761,6 +2760,66 @@ pub(super) fn changed_top_level_call_matches_signature(
         return false;
     }
     contract.accepts_call(call, &caller.source)
+}
+
+/// `node` が、直下の関数 `name` を定義したファイル `path` の中の、その関数の呼び出し (`name(...)`) の名前か。
+///
+/// 名前を束縛するのが関数の定義だけで、囲む関数と lambda の引数にも隠されなければ、メソッドや内包表記の中の
+/// 呼び出しも同じ関数を呼ぶ。定義より前の呼び出しは、ファイルを読み込んだ後に動く関数の本体にあるものだけを
+/// 数え、関数自身の中の再帰は数えない。`globals()` などによる実行時の差し替えは見ないので、参照を追随の
+/// 対象から外す証拠には使わない。
+pub(super) fn calls_function_of_same_file(
+    dir: &str,
+    path: &str,
+    name: &str,
+    node: Node<'_>,
+    caches: &mut ApiClosureCaches,
+) -> bool {
+    let is_callee = node.parent().is_some_and(|call| {
+        call.kind() == "call"
+            && call
+                .child_by_field_name("function")
+                .is_some_and(|callee| callee.id() == node.id())
+    });
+    if !is_callee {
+        return false;
+    }
+    let Some(parsed) = parsed_ref_file_shared(dir, path, caches) else {
+        return false;
+    };
+    let file = PyFile {
+        path,
+        root: parsed.tree.root_node(),
+        source: &parsed.source,
+    };
+    let Some(function) =
+        super::python_signature::find_python_function_by_name(file.root, file.source, name)
+    else {
+        return false;
+    };
+    let after_definition = function.end_byte() <= node.start_byte();
+    let before_definition = node.end_byte() <= function.start_byte();
+    (after_definition || before_definition && function_with_body(node).is_some())
+        && !has_other_root_binding(file, function, name, caches)
+        && !shadowed_by_parameter(node, file.source, name)
+        && !shadowed_by_lambda_parameter(node, file.source, name)
+        && !(mangling_sensitive(name) && inside_class(node))
+}
+
+/// `node` を囲む lambda の引数が `name` を隠すか。引数の既定値の中の名前も隠すとみなす。
+fn shadowed_by_lambda_parameter(node: Node<'_>, source: &[u8], name: &str) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if parent.kind() == "lambda"
+            && parent
+                .child_by_field_name("parameters")
+                .is_some_and(|parameters| contains_identifier(parameters, source, name))
+        {
+            return true;
+        }
+        current = parent.parent();
+    }
+    false
 }
 
 #[cfg(test)]
