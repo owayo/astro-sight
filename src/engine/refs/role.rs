@@ -4,6 +4,9 @@
 //! `RefConfidence` に落とす。いずれも impact 分析で blocking / informational を
 //! 振り分ける材料になる。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use tree_sitter::Node;
 
 use crate::language::LangId;
@@ -157,6 +160,7 @@ pub(crate) fn classify_method_ref_confidence(
     source: &[u8],
     lang_id: LangId,
     is_def: bool,
+    php_receivers: &PhpReceiverCache,
 ) -> RefConfidence {
     if is_def {
         return RefConfidence::ExactOwner;
@@ -164,7 +168,7 @@ pub(crate) fn classify_method_ref_confidence(
     if !matches!(lang_id, LangId::Php) {
         return RefConfidence::ExactOwner;
     }
-    classify_php_method_ref(node, source)
+    classify_php_method_ref(node, source, php_receivers)
 }
 
 /// PHP の identifier ノードから method ref の確信度を判定する。
@@ -176,7 +180,11 @@ pub(crate) fn classify_method_ref_confidence(
 /// - `function_call_expression` (`bar()`) など receiver なし呼び出しは ExactOwner 扱い
 ///   (グローバル関数 / namespace 関数として全箇所が caller になりうる)
 /// - 上記以外 (定義 / クラス名等) は ExactOwner
-fn classify_php_method_ref(node: Node<'_>, source: &[u8]) -> RefConfidence {
+fn classify_php_method_ref(
+    node: Node<'_>,
+    source: &[u8],
+    receivers: &PhpReceiverCache,
+) -> RefConfidence {
     let Some(parent) = node.parent() else {
         return RefConfidence::ExactOwner;
     };
@@ -185,19 +193,32 @@ fn classify_php_method_ref(node: Node<'_>, source: &[u8]) -> RefConfidence {
         "scoped_call_expression" | "scoped_property_access_expression" => RefConfidence::ExactOwner,
         // $x->bar() — receiver の型を最低限調査
         "member_call_expression" | "member_access_expression" => {
-            php_member_call_inferred_or_bare(parent, source)
+            php_member_call_inferred_or_bare(parent, source, receivers)
         }
         _ => RefConfidence::ExactOwner,
     }
 }
 
 /// `$x->bar()` の receiver `$x` の型を簡易判定する (`php_receiver_confidence`)。
-fn php_member_call_inferred_or_bare(call_expr: Node<'_>, source: &[u8]) -> RefConfidence {
+fn php_member_call_inferred_or_bare(
+    call_expr: Node<'_>,
+    source: &[u8],
+    receivers: &PhpReceiverCache,
+) -> RefConfidence {
     // receiver ノードを取得 (member_call_expression の object フィールド)
     match call_expr.child_by_field_name("object") {
-        Some(receiver) => php_receiver_confidence(receiver, source),
+        Some(receiver) => php_receiver_confidence(receiver, source, receivers),
         None => RefConfidence::BareNameOnly,
     }
+}
+
+/// 関数の中で受け手の変数の型を推論できるかの、(関数, 変数) ごとの結果。
+///
+/// 受け手ごとに関数の本体を辿ると、同じ変数の呼び出しが並ぶ関数で参照の数の 2 乗の時間が
+/// かかる。Node::id は同じ Tree 内でのみ有効なので、1 ファイルの walk に閉じる。
+#[derive(Default)]
+pub(crate) struct PhpReceiverCache {
+    inferable: RefCell<HashMap<(usize, String), bool>>,
 }
 
 /// PHP の receiver 式 (`$x->bar()` の `$x`、callable 配列 `[$x, 'bar']` の `$x`) の型を
@@ -211,7 +232,11 @@ fn php_member_call_inferred_or_bare(call_expr: Node<'_>, source: &[u8]) -> RefCo
 ///
 /// 詳細な型推論は行わず、見つかったら InferredOwner にする保守的判定。
 /// `$this` は InferredOwner (enclosing class が判明している)。
-pub(crate) fn php_receiver_confidence(receiver: Node<'_>, source: &[u8]) -> RefConfidence {
+pub(crate) fn php_receiver_confidence(
+    receiver: Node<'_>,
+    source: &[u8],
+    receivers: &PhpReceiverCache,
+) -> RefConfidence {
     // $this->bar(): enclosing class が型として推論可能
     if let Ok(rcv_text) = receiver.utf8_text(source)
         && rcv_text == "$this"
@@ -235,10 +260,16 @@ pub(crate) fn php_receiver_confidence(receiver: Node<'_>, source: &[u8]) -> RefC
     // `$repo->save()` が常に BareNameOnly になり、汎用名のメソッドの呼び出し元が impact の
     // blocking から外れていた。
     let var_marker = format!("${var_name}");
-    let inferable = ["parameters", "body"]
-        .into_iter()
-        .filter_map(|field| function.child_by_field_name(field))
-        .any(|scope| php_scope_has_inferable_var_type(scope, source, &var_marker));
+    let key = (function.id(), var_marker);
+    let cached = receivers.inferable.borrow().get(&key).copied();
+    let inferable = cached.unwrap_or_else(|| {
+        let found = ["parameters", "body"]
+            .into_iter()
+            .filter_map(|field| function.child_by_field_name(field))
+            .any(|scope| php_scope_has_inferable_var_type(scope, source, &key.1));
+        receivers.inferable.borrow_mut().insert(key, found);
+        found
+    });
     if inferable {
         RefConfidence::InferredOwner
     } else {

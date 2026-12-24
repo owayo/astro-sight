@@ -1,10 +1,13 @@
+use std::ops::ControlFlow;
+
 use camino::Utf8Path;
-use lru::LruCache;
+use tree_sitter::{Node, Point};
 
 use crate::engine::parser;
+use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 use crate::language::LangId;
 
-use super::{ParsedFile, descendant_for_range};
+use super::descendant_for_range;
 
 /// シンボルがテストコンテキスト内にあるか確認する。
 ///
@@ -16,7 +19,7 @@ use super::{ParsedFile, descendant_for_range};
 /// 1. ファイルパスベースの判定（高速、全言語対応）
 /// 2. AST ベースの判定（精密、言語固有）
 pub(crate) fn is_in_test_context(
-    root: tree_sitter::Node,
+    root: Node,
     source: &[u8],
     symbol_range: &crate::models::location::Range,
     lang_id: LangId,
@@ -27,17 +30,10 @@ pub(crate) fn is_in_test_context(
         return true;
     }
     // AST ベースの判定（言語別）
-    match lang_id {
-        LangId::Rust => is_rust_test_context(root, source, symbol_range),
-        LangId::Python => is_python_test_context(root, source, symbol_range),
-        LangId::Javascript | LangId::Typescript | LangId::Tsx => {
-            is_js_test_context(root, source, symbol_range)
-        }
-        LangId::Java | LangId::Kotlin => is_jvm_test_context(root, source, symbol_range),
-        LangId::CSharp => is_csharp_test_context(root, source, symbol_range),
-        LangId::Ruby => is_ruby_test_context(root, source, symbol_range),
-        _ => false,
-    }
+    supports_ast_test_context(lang_id)
+        && any_ancestor(root, symbol_range, |n| {
+            is_test_item(n, preceding_named_siblings(n), source, lang_id)
+        })
 }
 
 /// ファイルパスからテストファイルかどうかを判定する。
@@ -98,10 +94,10 @@ pub(crate) fn is_test_file_path(path: &str) -> bool {
 
 /// `symbol_range` を覆う最小のノードから根までの祖先 (自身を含む) に、`is_test` を
 /// 満たすノードがあるか。
-fn any_ancestor(
-    root: tree_sitter::Node,
+fn any_ancestor<'tree>(
+    root: Node<'tree>,
     symbol_range: &crate::models::location::Range,
-    is_test: impl FnMut(tree_sitter::Node) -> bool,
+    is_test: impl FnMut(Node<'tree>) -> bool,
 ) -> bool {
     let Some(node) = descendant_for_range(root, symbol_range) else {
         return false;
@@ -115,10 +111,7 @@ fn any_ancestor(
 /// 時間になる (深い use ツリーの中の参照で数十秒かかっていた)。根から `node` へ 1 回
 /// だけ降りて道筋を記録する。道筋を一意に決められない場合 (幅 0 のノード、`root` が
 /// 木の根でない場合) は従来どおり `Node::parent` でたどる。
-fn ancestors_inclusive<'tree>(
-    root: tree_sitter::Node<'tree>,
-    node: tree_sitter::Node<'tree>,
-) -> Vec<tree_sitter::Node<'tree>> {
+fn ancestors_inclusive<'tree>(root: Node<'tree>, node: Node<'tree>) -> Vec<Node<'tree>> {
     if let Some(mut path) = path_from_root(root, node) {
         path.reverse();
         return path;
@@ -134,12 +127,10 @@ fn ancestors_inclusive<'tree>(
 
 /// 木の根 `root` から `target` までの道筋 (両端を含み、外側から)。
 ///
-/// 兄弟の範囲は重ならないので、幅が正の `target` の範囲を含む子は各段で高々 1 つで、
-/// それが `target` の祖先になる。`target` に着かなければ `None`。
-fn path_from_root<'tree>(
-    root: tree_sitter::Node<'tree>,
-    target: tree_sitter::Node<'tree>,
-) -> Option<Vec<tree_sitter::Node<'tree>>> {
+/// 兄弟の範囲は重ならないので、幅が正の `target` の範囲を含む子は各段で高々 1 つ
+/// (`target` の開始より後に終わる最初の子) で、それが `target` の祖先になる。`target` に
+/// 着かなければ `None`。
+fn path_from_root<'tree>(root: Node<'tree>, target: Node<'tree>) -> Option<Vec<Node<'tree>>> {
     let (start, end) = (target.start_byte(), target.end_byte());
     if start >= end || root.parent().is_some() {
         return None;
@@ -147,47 +138,62 @@ fn path_from_root<'tree>(
     let mut path = vec![root];
     let mut cursor = root.walk();
     while cursor.node().id() != target.id() {
-        if !cursor.goto_first_child() {
+        // 兄弟を先頭から数えると、文が並ぶファイルの後ろの対象ほど時間がかかる。
+        cursor.goto_first_child_for_byte(start)?;
+        let child = cursor.node();
+        if start < child.start_byte() || child.end_byte() < end {
             return None;
         }
-        loop {
-            let child = cursor.node();
-            if child.start_byte() <= start && end <= child.end_byte() {
-                break;
-            }
-            if !cursor.goto_next_sibling() {
-                return None;
-            }
-        }
-        path.push(cursor.node());
+        path.push(child);
     }
     Some(path)
 }
 
-/// Rust: `#[test]` attribute / `#[cfg(test)]` module
-fn is_rust_test_context(
-    root: tree_sitter::Node,
-    source: &[u8],
-    symbol_range: &crate::models::location::Range,
-) -> bool {
-    any_ancestor(root, symbol_range, |n| is_rust_test_item(n, source))
+/// `node` の前にある名前付きの兄弟を、近い順に返す。1 つ引くごとに根から親を探し直すので、
+/// 木を辿る処理では使わない ([`test_item_ranges`])。
+fn preceding_named_siblings(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let mut current = node;
+    std::iter::from_fn(move || {
+        current = current.prev_named_sibling()?;
+        Some(current)
+    })
 }
 
-fn is_rust_test_item(n: tree_sitter::Node, source: &[u8]) -> bool {
-    (n.kind() == "function_item" && has_attribute_text(n, source, "test"))
-        || (n.kind() == "mod_item" && has_attribute_text(n, source, "cfg(test)"))
+/// `n` がテストの項目か (言語別)。祖先に 1 つでもあれば、その中はテストコンテキスト。
+///
+/// `preceding` は `n` の前にある名前付きの兄弟を近い順に返す。
+fn is_test_item<'tree>(
+    n: Node<'tree>,
+    preceding: impl Iterator<Item = Node<'tree>>,
+    source: &[u8],
+    lang_id: LangId,
+) -> bool {
+    match lang_id {
+        LangId::Rust => is_rust_test_item(n, preceding, source),
+        LangId::Python => is_python_test_item(n, source),
+        LangId::Javascript | LangId::Typescript | LangId::Tsx => is_js_test_item(n, source),
+        LangId::Java | LangId::Kotlin => is_jvm_test_item(n, preceding, source),
+        LangId::CSharp => is_csharp_test_item(n, source),
+        LangId::Ruby => is_ruby_test_item(n, source),
+        _ => false,
+    }
+}
+
+/// Rust: `#[test]` attribute / `#[cfg(test)]` module
+fn is_rust_test_item<'tree>(
+    n: Node<'tree>,
+    preceding: impl Iterator<Item = Node<'tree>>,
+    source: &[u8],
+) -> bool {
+    match n.kind() {
+        "function_item" => has_attribute_text(preceding, source, "test"),
+        "mod_item" => has_attribute_text(preceding, source, "cfg(test)"),
+        _ => false,
+    }
 }
 
 /// Python: `test_*` 関数名 / `TestCase` サブクラス内
-fn is_python_test_context(
-    root: tree_sitter::Node,
-    source: &[u8],
-    symbol_range: &crate::models::location::Range,
-) -> bool {
-    any_ancestor(root, symbol_range, |n| is_python_test_item(n, source))
-}
-
-fn is_python_test_item(n: tree_sitter::Node, source: &[u8]) -> bool {
+fn is_python_test_item(n: Node, source: &[u8]) -> bool {
     if n.kind() == "function_definition"
         && let Some(name) = n.child_by_field_name("name")
         && let Ok(text) = name.utf8_text(source)
@@ -219,51 +225,45 @@ fn is_python_test_item(n: tree_sitter::Node, source: &[u8]) -> bool {
 }
 
 /// JS/TS/TSX: `test()`/`it()`/`describe()` call 内
-fn is_js_test_context(
-    root: tree_sitter::Node,
-    source: &[u8],
-    symbol_range: &crate::models::location::Range,
-) -> bool {
-    any_ancestor(root, symbol_range, |n| is_js_test_item(n, source))
-}
-
-fn is_js_test_item(n: tree_sitter::Node, source: &[u8]) -> bool {
+fn is_js_test_item(n: Node, source: &[u8]) -> bool {
+    // 呼び出し先は長い連鎖 (`a.b().c()…`) にもなるので、文字列にせずバイト列で比べる。
     n.kind() == "call_expression"
         && n.child_by_field_name("function")
-            .and_then(|func| func.utf8_text(source).ok())
+            .and_then(|func| source.get(func.byte_range()))
             .is_some_and(|name| {
                 matches!(
                     name,
-                    "test"
-                        | "it"
-                        | "describe"
-                        | "beforeEach"
-                        | "afterEach"
-                        | "beforeAll"
-                        | "afterAll"
+                    b"test"
+                        | b"it"
+                        | b"describe"
+                        | b"beforeEach"
+                        | b"afterEach"
+                        | b"beforeAll"
+                        | b"afterAll"
                 )
             })
 }
 
 /// Java/Kotlin: `@Test` アノテーション
-fn is_jvm_test_context(
-    root: tree_sitter::Node,
+fn is_jvm_test_item<'tree>(
+    n: Node<'tree>,
+    preceding: impl Iterator<Item = Node<'tree>>,
     source: &[u8],
-    symbol_range: &crate::models::location::Range,
 ) -> bool {
-    any_ancestor(root, symbol_range, |n| is_jvm_test_item(n, source))
-}
-
-fn is_jvm_test_item(n: tree_sitter::Node, source: &[u8]) -> bool {
     let is_method = matches!(
         n.kind(),
         "method_declaration" | "function_declaration" | "constructor_declaration"
     );
-    is_method && has_jvm_annotation(n, source, "Test")
+    is_method && has_jvm_annotation(n, preceding, source, "Test")
 }
 
 /// Java/Kotlin のアノテーション（`@Test` 等）の存在チェック。
-fn has_jvm_annotation(node: tree_sitter::Node, source: &[u8], name: &str) -> bool {
+fn has_jvm_annotation<'tree>(
+    node: Node<'tree>,
+    preceding: impl Iterator<Item = Node<'tree>>,
+    source: &[u8],
+    name: &str,
+) -> bool {
     // Java: modifiers > marker_annotation > identifier
     // Kotlin: modifiers > annotation > ... > simple_identifier
     let mut cursor = node.walk();
@@ -277,19 +277,15 @@ fn has_jvm_annotation(node: tree_sitter::Node, source: &[u8], name: &str) -> boo
             return true;
         }
     }
-    // prev sibling check (annotation が method の前に独立ノードとして存在する場合)
-    let mut prev = node.prev_named_sibling();
-    while let Some(p) = prev {
+    // annotation が method の前に独立ノードとして存在する場合
+    for p in preceding {
         if matches!(p.kind(), "marker_annotation" | "annotation") {
             if let Ok(text) = p.utf8_text(source)
                 && text.contains(name)
             {
                 return true;
             }
-            prev = p.prev_named_sibling();
-        } else if p.kind().contains("comment") {
-            prev = p.prev_named_sibling();
-        } else {
+        } else if !p.kind().contains("comment") {
             break;
         }
     }
@@ -297,21 +293,13 @@ fn has_jvm_annotation(node: tree_sitter::Node, source: &[u8], name: &str) -> boo
 }
 
 /// C#: `[Test]`/`[Fact]`/`[TestMethod]` アトリビュート
-fn is_csharp_test_context(
-    root: tree_sitter::Node,
-    source: &[u8],
-    symbol_range: &crate::models::location::Range,
-) -> bool {
-    any_ancestor(root, symbol_range, |n| is_csharp_test_item(n, source))
-}
-
-fn is_csharp_test_item(n: tree_sitter::Node, source: &[u8]) -> bool {
+fn is_csharp_test_item(n: Node, source: &[u8]) -> bool {
     n.kind() == "method_declaration"
         && has_csharp_attribute(n, source, &["Test", "TestMethod", "Fact", "Theory"])
 }
 
 /// C# のアトリビュート（`[Test]` 等）の存在チェック。
-fn has_csharp_attribute(node: tree_sitter::Node, source: &[u8], names: &[&str]) -> bool {
+fn has_csharp_attribute(node: Node, source: &[u8], names: &[&str]) -> bool {
     // attribute_list が method_declaration の子ノードとして存在
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -329,15 +317,7 @@ fn has_csharp_attribute(node: tree_sitter::Node, source: &[u8], names: &[&str]) 
 }
 
 /// Ruby: `describe`/`it` call 内 / `test_*` メソッド名
-fn is_ruby_test_context(
-    root: tree_sitter::Node,
-    source: &[u8],
-    symbol_range: &crate::models::location::Range,
-) -> bool {
-    any_ancestor(root, symbol_range, |n| is_ruby_test_item(n, source))
-}
-
-fn is_ruby_test_item(n: tree_sitter::Node, source: &[u8]) -> bool {
+fn is_ruby_test_item(n: Node, source: &[u8]) -> bool {
     // RSpec: describe/it/before/after call
     if n.kind() == "call"
         && let Some(method) = n.child_by_field_name("method")
@@ -353,10 +333,13 @@ fn is_ruby_test_item(n: tree_sitter::Node, source: &[u8]) -> bool {
             .is_some_and(|text| text.starts_with("test_") || text == "setup" || text == "teardown")
 }
 
-/// ノードの前に指定テキストを含む attribute_item 兄弟が存在するか確認する。
-pub(crate) fn has_attribute_text(node: tree_sitter::Node, source: &[u8], pattern: &str) -> bool {
-    let mut prev = node.prev_named_sibling();
-    while let Some(p) = prev {
+/// 直前に続く attribute_item (間のコメントは読み飛ばす) に、指定テキストを含むものがあるか。
+fn has_attribute_text<'tree>(
+    preceding: impl Iterator<Item = Node<'tree>>,
+    source: &[u8],
+    pattern: &str,
+) -> bool {
+    for p in preceding {
         match p.kind() {
             "attribute_item" => {
                 if let Ok(text) = p.utf8_text(source)
@@ -364,20 +347,22 @@ pub(crate) fn has_attribute_text(node: tree_sitter::Node, source: &[u8], pattern
                 {
                     return true;
                 }
-                prev = p.prev_named_sibling();
             }
-            "line_comment" | "block_comment" => {
-                prev = p.prev_named_sibling();
-            }
+            "line_comment" | "block_comment" => {}
             _ => break,
         }
     }
     false
 }
 
+/// テストの項目の前に並ぶ印 (属性・アノテーション) か、その間のコメントか。
+fn marks_following_item(kind: &str) -> bool {
+    matches!(kind, "attribute_item" | "marker_annotation" | "annotation")
+        || kind.contains("comment")
+}
+
 /// `LangId` が AST ベースのテストコンテキスト判定に対応しているか。
-/// 非対応言語ではファイル内容を読まずに即 false を返すことで、
-/// 大規模な PHP/HTML/CSS リポジトリで Tree/mmap が溜まるのを防ぐ。
+/// 非対応言語の参照ファイルは、読まずに「テストの項目なし」とする。
 fn supports_ast_test_context(lang_id: LangId) -> bool {
     matches!(
         lang_id,
@@ -393,55 +378,85 @@ fn supports_ast_test_context(lang_id: LangId) -> bool {
     )
 }
 
-/// ターゲットファイルの指定行/列の参照がテストコンテキスト内にあるか確認する。
+/// 参照ファイル 1 つの中で、テストコンテキストになる範囲。
 ///
-/// 3 段階で判定し、必要最小限のファイルだけをパースする:
-///   1. パス判定（ファイル読み込み不要、全言語共通）
-///   2. 拡張子から言語を判定し、AST 判定非対応の言語は即 false（PHP 等）
-///   3. 対応言語のみパースし、再パースを避けるため LRU キャッシュに保持する
-///
-/// LRU 上限でキャッシュを有界にすることで、数千〜数万ファイル級のリポジトリでも
-/// Tree + SourceBuf が残留しても RSS ピークが定数に収束する。
-pub(crate) fn is_ref_in_target_test_context(
-    path: &str,
-    line: usize,
-    column: usize,
-    cache: &mut LruCache<String, Option<ParsedFile>>,
-) -> bool {
-    // 1. パスベース判定（ファイル読み込み不要）
-    if is_test_file_path(path) {
-        return true;
+/// 参照ごとに根から祖先を引くと、参照の数と、並んだ文の数や入れ子の深さの積の時間がかかる
+/// (Issue #838)。木を 1 回だけ辿って範囲を集め、参照の位置は二分探索で引く。参照ファイル
+/// 1 つの判定の間だけ持ち、ファイルをまたいで持ち越さない。
+pub(super) enum TestRegions {
+    /// パスから、ファイル全体がテストと分かる。
+    WholeFile,
+    /// テストの項目 ([`is_test_item`]) の範囲 `[開始, 終了)`。入れ子は外側だけを位置の順に持つ。
+    Items(Vec<(Point, Point)>),
+}
+
+impl TestRegions {
+    /// `path` のファイルの範囲を求める。
+    ///
+    /// 3 段階で判定し、必要最小限のファイルだけをパースする:
+    ///   1. パス判定（ファイル読み込み不要、全言語共通）
+    ///   2. 拡張子から言語を判定し、AST 判定非対応の言語は範囲なし（PHP 等）
+    ///   3. 対応言語のみパースする。構文木とソースは、範囲を集めたら手放す
+    pub(super) fn read(path: &str) -> Self {
+        if is_test_file_path(path) {
+            return Self::WholeFile;
+        }
+        let utf8_path = Utf8Path::new(path);
+        let items = LangId::from_path(utf8_path)
+            .ok()
+            .filter(|&lang_id| supports_ast_test_context(lang_id))
+            .and_then(|_| {
+                let source = parser::read_file(utf8_path).ok()?;
+                let (tree, lang_id) = parser::parse_file(utf8_path, &source).ok()?;
+                Some(test_item_ranges(
+                    tree.root_node(),
+                    source.as_bytes(),
+                    lang_id,
+                ))
+            })
+            .unwrap_or_default();
+        Self::Items(items)
     }
 
-    // 2. 言語判定: AST 判定非対応なら parse せずに即 false
-    let utf8_path = Utf8Path::new(path);
-    let Ok(lang_id) = LangId::from_path(utf8_path) else {
-        return false;
-    };
-    if !supports_ast_test_context(lang_id) {
-        return false;
+    /// 参照の位置 `point` がテストコンテキスト内にあるか。
+    pub(super) fn contains(&self, point: Point) -> bool {
+        match self {
+            Self::WholeFile => true,
+            // 範囲は重ならないので、`point` 以前に始まる最後の範囲だけを見ればよい。
+            Self::Items(items) => items[..items.partition_point(|&(start, _)| start <= point)]
+                .last()
+                .is_some_and(|&(_, end)| point < end),
+        }
     }
+}
 
-    // 3. 対応言語のみ parse して LRU にキャッシュ
-    if cache.get(path).is_none() {
-        let parsed = parser::read_file(utf8_path).ok().and_then(|source| {
-            let (tree, parsed_lang_id) = parser::parse_file(utf8_path, &source).ok()?;
-            // mmap 経路を維持するため SourceBuf をそのままキャッシュする
-            Some((tree, source, parsed_lang_id))
-        });
-        cache.put(path.to_string(), parsed);
-    }
-
-    let Some(Some((tree, source, lang_id))) = cache.get(path) else {
-        return false;
-    };
-
-    let range = crate::models::location::Range {
-        start: crate::models::location::Point { line, column },
-        end: crate::models::location::Point { line, column },
-    };
-
-    is_in_test_context(tree.root_node(), source.as_bytes(), &range, *lang_id, path)
+/// 木の中のテストの項目の範囲を、入れ子では外側だけ、位置の順に返す。範囲に入る位置は、その
+/// 位置から祖先を辿って ([`any_ancestor`]) テストの項目に着く位置と同じ。
+fn test_item_ranges(root: Node<'_>, source: &[u8], lang_id: LangId) -> Vec<(Point, Point)> {
+    let mut items = Vec::new();
+    // 深さごとの、いま見ているノードの直前に続く印とコメント。兄弟を `prev_named_sibling` で
+    // 引くと、ノードごとに根から親を探し直す。
+    let mut marks: Vec<Vec<Node<'_>>> = Vec::new();
+    let _: ControlFlow<()> = walk_preorder(root, Children::All, |node, depth| {
+        marks.truncate(depth + 1);
+        marks.resize_with(depth + 1, Vec::new);
+        if !node.is_named() {
+            return ControlFlow::Continue(Walk::Descend);
+        }
+        let run = &mut marks[depth];
+        let is_item = is_test_item(node, run.iter().rev().copied(), source, lang_id);
+        if marks_following_item(node.kind()) {
+            run.push(node);
+        } else {
+            run.clear();
+        }
+        if is_item {
+            items.push((node.start_position(), node.end_position()));
+            return ControlFlow::Continue(Walk::Skip);
+        }
+        ControlFlow::Continue(Walk::Descend)
+    });
+    items
 }
 
 #[cfg(test)]
@@ -523,6 +538,28 @@ mod tests {
         chain
     }
 
+    /// 位置 `point` だけを指す範囲。
+    fn range_at(point: Point) -> crate::models::location::Range {
+        crate::models::location::Range {
+            start: point.into(),
+            end: point.into(),
+        }
+    }
+
+    /// 修正前の判定: 範囲を覆うノードから祖先を 1 段ずつ辿り、テストの項目を探す。
+    fn climbs_to_test_item(
+        root: Node,
+        source: &str,
+        lang: LangId,
+        range: &crate::models::location::Range,
+    ) -> bool {
+        descendant_for_range(root, range).is_some_and(|target| {
+            parent_walk(target)
+                .into_iter()
+                .any(|n| is_test_item(n, preceding_named_siblings(n), source.as_bytes(), lang))
+        })
+    }
+
     fn all_nodes(root: tree_sitter::Node) -> Vec<tree_sitter::Node> {
         let mut cursor = root.walk();
         let mut nodes = vec![root];
@@ -535,65 +572,43 @@ mod tests {
         nodes
     }
 
-    fn range_of(node: tree_sitter::Node) -> crate::models::location::Range {
-        let point = |p: tree_sitter::Point| crate::models::location::Point {
-            line: p.row,
-            column: p.column,
-        };
-        crate::models::location::Range {
-            start: point(node.start_position()),
-            end: point(node.end_position()),
-        }
-    }
-
-    type TestItem = fn(tree_sitter::Node, &[u8]) -> bool;
-
-    fn samples() -> Vec<(LangId, &'static str, TestItem)> {
+    fn samples() -> Vec<(LangId, &'static str)> {
         vec![
             (
                 LangId::Rust,
                 "fn prod() { helper(); }\n#[test]\nfn it_works() { let x = helper(); }\n#[cfg(test)]\nmod tests {\n    // c\n    fn util() { if true { helper() } else { 2 } }\n}\nfn broken() { let y = (1 + ; }\n",
-                is_rust_test_item,
             ),
             (
                 LangId::Python,
                 "def prod():\n    helper()\n\ndef test_one():\n    helper()\n\nclass T(unittest.TestCase):\n    def run(self):\n        return [helper(x) for x in y]\n\n@pytest.fixture\ndef fx():\n    return helper(\n",
-                is_python_test_item,
             ),
             (
                 LangId::Javascript,
                 "function prod() { helper(); }\ndescribe('x', () => { it('y', () => { helper(1, [2]); }); });\nconst v = g(h(helper(\n",
-                is_js_test_item,
             ),
             (
                 LangId::Typescript,
                 "export function prod(): void { helper(); }\ntest('t', async () => { await helper<number>(1); });\n",
-                is_js_test_item,
             ),
             (
                 LangId::Tsx,
                 "export const C = () => <div>{helper()}</div>;\nit('r', () => { render(<C />); });\n",
-                is_js_test_item,
             ),
             (
                 LangId::Java,
                 "class A {\n  void prod() { helper(); }\n  @Test\n  void t() { helper(); }\n  A() { helper(; }\n}\n",
-                is_jvm_test_item,
             ),
             (
                 LangId::Kotlin,
                 "class A {\n  fun prod() { helper() }\n  @Test fun t() { helper() }\n}\n",
-                is_jvm_test_item,
             ),
             (
                 LangId::CSharp,
                 "class A {\n  void Prod() { Helper(); }\n  [Fact]\n  public void T() { Helper(); }\n}\n",
-                is_csharp_test_item,
             ),
             (
                 LangId::Ruby,
                 "def prod\n  helper\nend\ndescribe 'x' do\n  it 'y' do\n    helper(1)\n  end\nend\ndef test_one\n  helper\nend\n",
-                is_ruby_test_item,
             ),
         ]
     }
@@ -603,15 +618,13 @@ mod tests {
     /// 各言語のテスト判定は祖先の列への述語なので、判定結果も修正前と一致する。
     #[test]
     fn ancestors_and_test_context_match_parent_walk() {
-        for (lang, source, is_test_item) in samples() {
+        for (lang, source) in samples() {
             let tree = parser::parse_source(source.as_bytes(), lang).unwrap();
             let root = tree.root_node();
             let mut fast_paths = 0;
             let mut test_ranges = 0;
             for node in all_nodes(root) {
-                let ids = |chain: Vec<tree_sitter::Node>| {
-                    chain.iter().map(|n| n.id()).collect::<Vec<_>>()
-                };
+                let ids = |chain: Vec<Node>| chain.iter().map(|n| n.id()).collect::<Vec<_>>();
                 assert_eq!(
                     ids(ancestors_inclusive(root, node)),
                     ids(parent_walk(node)),
@@ -621,14 +634,10 @@ mod tests {
                 );
                 fast_paths += usize::from(path_from_root(root, node).is_some());
 
-                let range = range_of(node);
-                let expected = descendant_for_range(root, &range).is_some_and(|target| {
-                    parent_walk(target)
-                        .into_iter()
-                        .any(|n| is_test_item(n, source.as_bytes()))
-                });
+                let range = node.range().into();
+                let expected = climbs_to_test_item(root, source, lang, &range);
                 assert_eq!(
-                    any_ancestor(root, &range, |n| is_test_item(n, source.as_bytes())),
+                    is_in_test_context(root, source.as_bytes(), &range, lang, "src/prod"),
                     expected,
                     "{lang:?} {} {:?}",
                     node.kind(),
@@ -641,8 +650,59 @@ mod tests {
         }
     }
 
+    /// 参照ファイルごとに 1 回だけ集めるテストの範囲は、どの位置でも、その位置から祖先を辿る
+    /// 修正前の判定と一致する。印とコメントの並び・入れ子の項目と、1 文字を消して構文エラーから
+    /// 回復した木 (ERROR・補われたトークン) も比べる。
+    #[test]
+    fn test_regions_match_ancestor_walk_at_every_position() {
+        let marked = [
+            (
+                LangId::Rust,
+                "#[cfg(test)]\nuse a::b;\nmod plain { fn f() { g(); } }\n#[allow(x)]\n// c\n#[cfg(test)]\n/* d */\nmod t {\n    #[test]\n    fn a() { g(); }\n    fn b() { g(); }\n}\nfn last() { #[test] fn inner() { g(); } g(); }\n",
+            ),
+            (
+                LangId::Java,
+                "class A {\n  @Test // c\n  @Slow void a() { g(); }\n  // @Test\n  void b() { g(); }\n  static class B { @Test void c() { g(); } void d() { g(); } }\n}\n",
+            ),
+            (
+                LangId::Python,
+                "@app.route('/')\n@pytest.mark.slow\nclass A:\n    def b(self):\n        def test_c():\n            g()\n        g()\ng()\n",
+            ),
+        ];
+        let mut inside = 0;
+        for (lang, source) in samples().into_iter().chain(marked) {
+            let broken = (0..source.len()).step_by(3).map(|at| {
+                let mut text = source.to_owned();
+                text.remove(at);
+                text
+            });
+            for text in std::iter::once(source.to_owned()).chain(broken) {
+                let tree = parser::parse_source(text.as_bytes(), lang).unwrap();
+                let root = tree.root_node();
+                let regions = TestRegions::Items(test_item_ranges(root, text.as_bytes(), lang));
+                let mut point = Point::default();
+                for byte in text.bytes() {
+                    let expected = climbs_to_test_item(root, &text, lang, &range_at(point));
+                    assert_eq!(
+                        regions.contains(point),
+                        expected,
+                        "{lang:?} {point:?} {text}"
+                    );
+                    inside += usize::from(expected);
+                    point = if byte == b'\n' {
+                        Point::new(point.row + 1, 0)
+                    } else {
+                        Point::new(point.row, point.column + 1)
+                    };
+                }
+            }
+        }
+        assert!(inside > 0, "テスト内の位置を含む");
+    }
+
     /// 深い入れ子の中の参照も、深さに比例する時間で判定できる。修正前は祖先 1 段ごとに
     /// `Node::parent` が根から辿り直すため、4 万段の use ツリーで数分かかっていた。
+    /// 参照ファイルの範囲を集める走査も、入れ子の関数ごとに直前の兄弟を引き直さない。
     #[test]
     fn deep_reference_is_judged_within_deadline() {
         let handle = std::thread::spawn(|| {
@@ -679,24 +739,27 @@ mod tests {
                 let offset = source.find("f}").or_else(|| source.find("f(1)")).unwrap();
                 let line = source[..offset].matches('\n').count();
                 let column = offset - source[..offset].rfind('\n').map_or(0, |i| i + 1);
-                let point = crate::models::location::Point { line, column };
-                let range = crate::models::location::Range {
-                    start: point,
-                    end: point,
-                };
+                let point = Point::new(line, column);
+                let range = range_at(point);
                 let target = descendant_for_range(root, &range).unwrap();
                 assert!(
                     path_from_root(root, target).is_some(),
                     "{lang:?}: 根から降りる"
                 );
-                results.push(is_in_test_context(
-                    root,
-                    source.as_bytes(),
-                    &range,
-                    lang,
-                    path,
-                ));
+                let inside = is_in_test_context(root, source.as_bytes(), &range, lang, path);
+                let items = test_item_ranges(root, source.as_bytes(), lang);
+                assert_eq!(TestRegions::Items(items).contains(point), inside);
+                results.push(inside);
             }
+            let source = format!(
+                "{}#[test] fn t() {{}}{}",
+                "fn a() { ".repeat(depth / 2),
+                " }".repeat(depth / 2)
+            );
+            let tree = parser::parse_source(source.as_bytes(), LangId::Rust).unwrap();
+            let items = test_item_ranges(tree.root_node(), source.as_bytes(), LangId::Rust);
+            let start = source.find("fn t").unwrap();
+            assert_eq!(items, [(Point::new(0, start), Point::new(0, start + 9))]);
             results
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);

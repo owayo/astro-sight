@@ -7,6 +7,7 @@ use crate::engine::lexical_binding::LexicalBinding;
 use crate::engine::python_scope::{PythonScopeIndex, namespace};
 
 use crate::engine::refs::is_rust_struct_field_non_callable;
+use crate::engine::tree_walk;
 
 pub(super) type Positions = HashSet<(usize, usize)>;
 
@@ -198,7 +199,9 @@ pub(super) fn python_local_positions(root: Node<'_>, source: &[u8], name: &str) 
     };
     all.into_iter()
         .filter(|n| n.kind() == "identifier" && n.utf8_text(source).ok() == Some(name))
-        .filter(|n| index.resolve(*n, source) == LexicalBinding::FunctionLocal)
+        .filter(|n| {
+            index.resolve(*n, &tree_walk::ancestors(*n), source) == LexicalBinding::FunctionLocal
+        })
         .map(position)
         .collect()
 }

@@ -8,6 +8,9 @@
 //! スタック溢れはプロセスごと abort するので、テストはすべて子プロセスで実行する
 //! (テストプロセスは巻き込まれない)。exit 0 だけでなく、深い部分の**後ろ**の参照が
 //! 返ること、深いファイルからしか使われないシンボルを dead にしないことまで確かめる。
+//!
+//! 入れ子ではなく同じ階層に数千の呼び出しが並ぶ入力で、時間が呼び出しの数の 2 乗に伸びないことも、
+//! 同じ期限付きの実行で確かめる。
 
 use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
@@ -17,7 +20,11 @@ use super::support::*;
 
 /// 子プロセスを期限付きで実行する。stdout / stderr は並行して読み、期限を過ぎたら
 /// kill して失敗にする (無限ループの退行でテストが止まらないように)。
-fn run_bounded(mut command: Command, stdin: Option<String>) -> Output {
+fn run_bounded(command: Command, stdin: Option<String>) -> Output {
+    run_within(command, stdin, Duration::from_secs(300))
+}
+
+fn run_within(mut command: Command, stdin: Option<String>, limit: Duration) -> Output {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -43,7 +50,7 @@ fn run_bounded(mut command: Command, stdin: Option<String>) -> Output {
         let _ = stderr.read_to_end(&mut buf);
         buf
     });
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let deadline = Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.try_wait().expect("try_wait") {
             break status;
@@ -1329,4 +1336,218 @@ fn calls_resolves_callers_of_deeply_nested_calls_in_time() {
         groups,
         vec![("outer".to_string(), 5_000, 1), ("after".to_string(), 0, 1)]
     );
+}
+
+/// 呼び出しが並ぶファイルを `context` で解析する期限。debug ビルドでも数秒で終わり、時間が呼び出しの数の
+/// 2 乗に伸びていた修正前は 2 分以上かかる件数を使う。
+const MANY_CALLS_LIMIT: Duration = Duration::from_secs(60);
+
+/// `convert` の引数を増やしたリポジトリ。`files` は (パス, 変更前, 変更後) で、変更後が無ければ
+/// コミットしたままにする。
+fn changed_convert_repo(files: &[(&str, &str, Option<&str>)]) -> TestRepo {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.create_dir_all("src");
+    for (path, before, _) in files {
+        repo.write(path, before);
+    }
+    repo.commit_all("init");
+    for (path, _, after) in files {
+        if let Some(after) = after {
+            repo.write(path, after);
+        }
+    }
+    repo
+}
+
+/// `context --git` で、`caller` にある `convert` の呼び出し元の行を種類ごとに返す。
+fn converted_caller_lines(label: &str, repo: &TestRepo, caller: &str) -> [Vec<u64>; 3] {
+    let mut command = cargo_bin();
+    command.args(["context", "--git", "--dir"]).arg(repo.root());
+    let stdout = assert_finished(label, &run_within(command, None, MANY_CALLS_LIMIT));
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("context JSON");
+    let change = json["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|change| {
+            let mut symbols = change["affected_symbols"].as_array().into_iter().flatten();
+            symbols.any(|symbol| symbol["name"] == "convert")
+        })
+        .unwrap_or_else(|| panic!("{label}: {}", stdout.chars().take(400).collect::<String>()));
+    [
+        "impacted_callers",
+        "low_confidence_callers",
+        "informational_callers",
+    ]
+    .map(|key| {
+        change[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .inspect(|entry| assert_eq!(entry["path"], caller, "{label}"))
+            .filter_map(|entry| entry["line"].as_u64())
+            .collect()
+    })
+}
+
+/// context: 変更した関数の呼び出しが 1 つのファイルに数千並んでも、期限内に全部を行の順に返す
+/// (Issue #838)。参照ごとに、テストの中かを根から引き直す処理 (Python・TypeScript・Java)、
+/// 外側のスコープの宣言を調べ直す処理 (TypeScript)、受け手の型を関数の本体から探し直す処理 (PHP) で、
+/// 呼び出しの数の 2 乗の時間がかかっていた。
+#[test]
+fn context_lists_thousands_of_calls_in_one_file_in_time() {
+    let calls =
+        |count: usize, call: &dyn Fn(usize) -> String| -> String { (0..count).map(call).collect() };
+
+    let count = 16_000;
+    let repo = changed_convert_repo(&[
+        (
+            "rates.py",
+            "def convert(amount):\n    return amount\n",
+            Some("def convert(amount, percent):\n    return amount\n"),
+        ),
+        (
+            "daily.py",
+            &format!(
+                "from rates import convert\n{}",
+                calls(count, &|i| format!("convert({i})\n"))
+            ),
+            None,
+        ),
+    ]);
+    assert_eq!(
+        converted_caller_lines("python", &repo, "daily.py"),
+        [(1..=count as u64).collect(), vec![], vec![0]]
+    );
+
+    let count = 8_000;
+    let repo = changed_convert_repo(&[
+        (
+            "rates.ts",
+            "export function convert(a: number) { return a; }\n",
+            Some("export function convert(a: number, b: number) { return a; }\n"),
+        ),
+        (
+            "daily.ts",
+            &format!(
+                "import {{ convert }} from './rates';\n{}",
+                calls(count, &|i| format!("function f{i}() {{ convert({i}); }}\n"))
+            ),
+            None,
+        ),
+    ]);
+    assert_eq!(
+        converted_caller_lines("typescript", &repo, "daily.ts"),
+        [(1..=count as u64).collect(), vec![], vec![0]]
+    );
+
+    let count = 16_000;
+    let java = |parameters: &str| {
+        format!(
+            "public class Rates {{\n  public static int convert({parameters}) {{ return a; }}\n}}\n"
+        )
+    };
+    let repo = changed_convert_repo(&[
+        ("Rates.java", &java("int a"), Some(&java("int a, int b"))),
+        (
+            "Daily.java",
+            &format!(
+                "class Daily {{ void run() {{\n{}}} }}\n",
+                calls(count, &|i| format!("Rates.convert({i});\n"))
+            ),
+            None,
+        ),
+    ]);
+    assert_eq!(
+        converted_caller_lines("java", &repo, "Daily.java"),
+        [(1..=count as u64).collect(), vec![], vec![]]
+    );
+
+    let count = 4_000;
+    let php = |parameters: &str| {
+        format!(
+            "<?php\nclass Rates {{\n  public function convert({parameters}) {{ return $a; }}\n}}\n"
+        )
+    };
+    let repo = changed_convert_repo(&[
+        ("Rates.php", &php("$a"), Some(&php("$a, $b"))),
+        (
+            "Daily.php",
+            &format!(
+                "<?php function run(Rates $rates, $other) {{\n{}}}\n",
+                calls(count, &|i| format!("$other->convert({i});\n"))
+            ),
+            None,
+        ),
+    ]);
+    assert_eq!(
+        converted_caller_lines("php", &repo, "Daily.php"),
+        [(1..=count as u64).collect(), vec![], vec![]]
+    );
+}
+
+/// context: Rust の 1 つの関数に呼び出しが数千並んでも、取り込んだ名前の束縛し直しと、囲む
+/// スコープの属性を参照ごとに関数の本体から探し直さず、期限内に全部を返す (Issue #838)。
+#[test]
+fn context_lists_thousands_of_rust_calls_in_one_function_in_time() {
+    let count = 4_000;
+    let body: String = (0..count).map(|i| format!("    convert({i});\n")).collect();
+    let repo = changed_convert_repo(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            None,
+        ),
+        ("src/lib.rs", "pub mod daily;\npub mod rates;\n", None),
+        (
+            "src/rates.rs",
+            "pub(crate) fn convert(a: u32) -> u32 {\n    a\n}\n",
+            Some("pub(crate) fn convert(a: u32, b: u32) -> u32 {\n    a + b\n}\n"),
+        ),
+        (
+            "src/daily.rs",
+            &format!("use crate::rates::convert;\npub fn run() {{\n{body}}}\n"),
+            None,
+        ),
+    ]);
+    assert_eq!(
+        converted_caller_lines("rust", &repo, "src/daily.rs"),
+        [(2..count as u64 + 2).collect(), vec![], vec![0]]
+    );
+}
+
+/// review: 数千の呼び出しを同じ差分で直したとき、呼び出しごとにローカルの束縛をスコープから
+/// 探し直さず、期限内に追随済みと判定する (Issue #838)。直し残しがあれば hook を止める (対照)。
+#[test]
+fn review_checks_thousands_of_updated_calls_in_one_function_in_time() {
+    let caller = |count: usize, updated: usize| -> String {
+        let body: String = (0..count)
+            .map(|i| {
+                let extra = if i < updated { ", 1" } else { "" };
+                format!("  convert({i}{extra});\n")
+            })
+            .collect();
+        format!("import {{ convert }} from './rates';\nexport function run() {{\n{body}}}\n")
+    };
+    for (count, updated, status, bucket) in [(3_000, 3_000, 0, "mod_closed"), (30, 29, 1, "mod")] {
+        let repo = changed_convert_repo(&[
+            (
+                "rates.ts",
+                "export function convert(a: number) { return a; }\n",
+                Some("export function convert(a: number, b: number) { return a; }\n"),
+            ),
+            ("daily.ts", &caller(count, 0), Some(&caller(count, updated))),
+        ]);
+        let mut command = cargo_bin();
+        command
+            .args(["review", "--git", "--hook", "--dir"])
+            .arg(repo.root());
+        let output = run_within(command, None, Duration::from_secs(90));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let head: String = stderr.chars().take(400).collect();
+        assert_eq!(output.status.code(), Some(status), "{updated}: {head}");
+        let json: serde_json::Value = serde_json::from_str(&stderr).expect("hook JSON");
+        assert_eq!(json["api"][bucket][0]["n"], "convert", "{updated}: {head}");
+    }
 }

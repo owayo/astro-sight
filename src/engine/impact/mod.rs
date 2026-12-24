@@ -332,15 +332,9 @@ fn rust_function_names(lang: LangId, affected: &[AffectedSymbol]) -> HashSet<Str
         .collect()
 }
 
-/// キャッシュされたパース結果: (tree, ソースバッファ, 言語)。
-/// `SourceBuf` を直接保持することで mmap のゼロコピー経路を維持する。
-type ParsedFile = (tree_sitter::Tree, crate::engine::parser::SourceBuf, LangId);
-
-/// `assemble_impacts` でテストコンテキスト判定に使う LRU キャッシュ上限。
-/// 1 エントリあたり Tree + SourceBuf(Mmap) + LangId を保持するため、
-/// 大規模リポジトリ（数万ファイル）でもピーク RSS を抑える目的で上限を設ける。
+/// 参照ファイルごとの import の事実 (`import_facts::RefFileFacts`) を持つ LRU キャッシュ上限。
 /// streaming Pass では per-file で順次走査しキャッシュ hit は同一ファイル連続時のみのため、
-/// 16 でも実用上十分。worker 並列で最大 `workers × SIZE` の mmap を抱えるため小さめに保つ。
+/// 16 でも実用上十分。
 const TARGET_FILE_CACHE_SIZE: usize = 16;
 
 /// 言語別にシンボル名を正規化した HashMap/HashSet キー。

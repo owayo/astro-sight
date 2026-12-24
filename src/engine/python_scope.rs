@@ -131,7 +131,14 @@ impl PythonScopeIndex {
         })
     }
 
-    pub(crate) fn resolve(&self, node: Node<'_>, source: &[u8]) -> LexicalBinding {
+    /// `ancestors` は `node` の祖先 (根から親まで)。参照ごとに `Node::parent` で辿ると、深い式の
+    /// 中では参照の数と深さの 2 乗の積の時間がかかる。
+    pub(crate) fn resolve(
+        &self,
+        node: Node<'_>,
+        ancestors: &[Node<'_>],
+        source: &[u8],
+    ) -> LexicalBinding {
         if node.kind() != "identifier" {
             return LexicalBinding::Unknown;
         }
@@ -142,7 +149,7 @@ impl PythonScopeIndex {
         let Ok(name) = node.utf8_text(source) else {
             return LexicalBinding::Unknown;
         };
-        let Some(parent) = node.parent() else {
+        let Some(&parent) = ancestors.last() else {
             return LexicalBinding::Unknown;
         };
         if (parent.kind() == "attribute" && field_contains(parent, "attribute", node))
@@ -154,7 +161,7 @@ impl PythonScopeIndex {
         let mut crossed_function_body = false;
         let mut within_target = true;
         let mut writes_local = false;
-        while let Some(parent) = child.parent() {
+        for &parent in ancestors.iter().rev() {
             if within_target && !TARGET_WRAPPERS.contains(&parent.kind()) {
                 within_target = false;
                 let field = match parent.kind() {
@@ -349,7 +356,10 @@ mod tests {
             .descendant_for_byte_range(start, start + 13)
             .unwrap();
         PythonScopeIndex::build(node, source.as_bytes())
-            .map(|index| index.resolve(node, source.as_bytes()))
+            .map(|index| {
+                let ancestors = crate::engine::tree_walk::ancestors(node);
+                index.resolve(node, &ancestors, source.as_bytes())
+            })
             .unwrap_or_default()
     }
 

@@ -24,7 +24,7 @@ fn php_callable_array_method_segment_extracts_method_string() {
         None
     }
     let arr = find_array(tree.root_node()).expect("array_creation_expression must exist");
-    let seg = php_callable_array_method_segment(arr, source, lang_id);
+    let seg = php_callable_array_method_segment(arr, source, lang_id, &Default::default());
     assert!(
         seg.is_some(),
         "[C::class, 'foo'] should yield a method segment, got None"
@@ -57,7 +57,7 @@ fn php_callable_array_method_segment_rejects_non_class_const() {
         None
     }
     let arr = find_array(tree.root_node()).expect("array_creation_expression must exist");
-    assert!(php_callable_array_method_segment(arr, source, lang_id).is_none());
+    assert!(php_callable_array_method_segment(arr, source, lang_id, &Default::default()).is_none());
 }
 
 /// PHP 文字列 callable `'Cls@method'` 形式で method 部分が抽出されることを検証 (N4)。
@@ -753,11 +753,57 @@ fn php_typed_parameter_receiver_is_inferred_owner() {
         let names = php_member_call_name_nodes(tree.root_node(), source.as_bytes(), "save");
         assert_eq!(names.len(), 1, "{label}");
         assert_eq!(
-            classify_method_ref_confidence(names[0], source.as_bytes(), LangId::Php, false),
+            classify_method_ref_confidence(
+                names[0],
+                source.as_bytes(),
+                LangId::Php,
+                false,
+                &PhpReceiverCache::default()
+            ),
             *expected,
             "{label}"
         );
     }
+}
+
+/// 受け手の型の推論は、1 つのファイルの中で覚えた結果を使い回しても、参照ごとに関数を調べた
+/// 結果と一致する (同じ名前の変数を関数ごとに、同じ関数の変数を変数ごとに分ける)。
+#[test]
+fn php_receiver_cache_matches_uncached_classification() {
+    use crate::models::reference::RefConfidence::{BareNameOnly, InferredOwner};
+    let source = "<?php
+function typed(Repo $a, $b) { $a->save(1); $b->save(2); $a->save(3); $b->save(4); }
+function untyped($a) { $a->save(5); $this->save(6); $a->save(7); }
+class S { function m($a, $b) { $b = new Repo(); $a->save(8); $b->save(9); return [$a, 'save']; } }
+$a->save(10);
+";
+    let tree = parser::parse_source(source.as_bytes(), LangId::Php).unwrap();
+    let shared = PhpReceiverCache::default();
+    let classify = |node, cache: &PhpReceiverCache| {
+        classify_method_ref_confidence(node, source.as_bytes(), LangId::Php, false, cache)
+    };
+    let names = php_member_call_name_nodes(tree.root_node(), source.as_bytes(), "save");
+    let cached: Vec<_> = names.iter().map(|n| classify(*n, &shared)).collect();
+    let uncached: Vec<_> = names
+        .iter()
+        .map(|n| classify(*n, &PhpReceiverCache::default()))
+        .collect();
+    assert_eq!(cached, uncached);
+    assert_eq!(
+        cached,
+        [
+            InferredOwner,
+            BareNameOnly,
+            InferredOwner,
+            BareNameOnly,
+            BareNameOnly,
+            InferredOwner,
+            BareNameOnly,
+            BareNameOnly,
+            InferredOwner,
+            BareNameOnly,
+        ]
+    );
 }
 
 /// 修正前の再帰版 (浅い入力でだけ使う参照実装)。
@@ -915,8 +961,13 @@ fn php_callable_forms_are_method_refs() {
             },
         );
         let array_node = found.expect("array_creation_expression");
-        let segment = php_callable_array_method_segment(array_node, source.as_bytes(), LangId::Php)
-            .map(|(name, _, _, confidence)| (name, confidence));
+        let segment = php_callable_array_method_segment(
+            array_node,
+            source.as_bytes(),
+            LangId::Php,
+            &PhpReceiverCache::default(),
+        )
+        .map(|(name, _, _, confidence)| (name, confidence));
         assert_eq!(segment, *expected, "{array}");
     }
     // 型付き引数の変数は `$x->m()` と同じく InferredOwner
@@ -937,7 +988,8 @@ fn php_callable_forms_are_method_refs() {
         php_callable_array_method_segment(
             typed_array.expect("array"),
             typed.as_bytes(),
-            LangId::Php
+            LangId::Php,
+            &PhpReceiverCache::default()
         )
         .map(|(name, _, _, confidence)| (name, confidence)),
         Some(("save", InferredOwner))

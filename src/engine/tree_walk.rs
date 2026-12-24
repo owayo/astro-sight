@@ -69,6 +69,16 @@ pub(crate) fn walk_preorder<'tree, B>(
     }
 }
 
+/// `node` の祖先を、根から親まで順に返す。
+///
+/// `Node::parent` は 1 段ごとに根から親を探し直すので、深さの 2 乗の時間がかかる。多くのノードで
+/// 祖先が要る走査は、[`walk_preorder`] の深さに合わせて祖先の列を持つ。
+pub(crate) fn ancestors(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut path: Vec<_> = std::iter::successors(node.parent(), Node::parent).collect();
+    path.reverse();
+    path
+}
+
 /// `root` を含む部分木に、`pred` を満たすノードがあるか (前順で最初に見つけた時点で終える)。
 pub(crate) fn any_node<'tree>(
     root: Node<'tree>,

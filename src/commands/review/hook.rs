@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::commands::DiffCallerResolution;
 use crate::models::impact::ImpactedCaller;
-use crate::models::review::{ApiChanges, ReviewResult};
+use crate::models::review::{ApiChanges, ReviewResult, UnresolvedApiCall};
 use crate::models::truncation::TruncationReason;
 
 /// `--hook` の出力判定結果。
@@ -808,35 +808,59 @@ fn collect_hook_impact_groups(
     }
 
     // API の呼び出し契約で未証明だった参照は、ファイルや行の変更だけでは解決済みにしない。
+    let modified: HashSet<_> = result
+        .api_changes
+        .modified
+        .iter()
+        .map(|change| (change.file.as_str(), change.name.as_str()))
+        .collect();
+    let mut unproven: BTreeMap<&str, Vec<&UnresolvedApiCall>> = BTreeMap::new();
     for call in &result.api_changes.unresolved_modified_callers {
-        if !result
-            .api_changes
-            .modified
-            .iter()
-            .any(|change| change.file == call.file && change.name == call.name)
-        {
-            continue;
+        if modified.contains(&(call.file.as_str(), call.name.as_str())) {
+            unproven.entry(&call.file).or_default().push(call);
         }
-        let group = groups.unresolved.entry(call.file.clone()).or_default();
-        group.changed_symbols.insert(call.name.clone());
-        if let Some((_, _, symbols)) = group
-            .refs
-            .iter_mut()
-            .find(|(path, line, _)| *path == call.reference.path && *line == call.reference.line)
-        {
-            symbols.push(call.name.clone());
-            symbols.sort_unstable();
-            symbols.dedup();
-        } else {
-            group.refs.push((
-                call.reference.path.clone(),
-                call.reference.line,
-                vec![call.name.clone()],
-            ));
-        }
-        group.refs.sort_unstable();
+    }
+    for (file, calls) in unproven {
+        add_unproven_calls(
+            groups.unresolved.entry(file.to_owned()).or_default(),
+            &calls,
+        );
     }
     groups
+}
+
+/// 未証明の参照を、同じ位置の参照があればそのシンボルに、なければ新しい参照として足し、位置の順に
+/// 並べる。参照ごとに一覧を探して並べ直すと参照の数の 2 乗の時間がかかるので、位置から引く。
+fn add_unproven_calls(group: &mut HookImpactGroup, calls: &[&UnresolvedApiCall]) {
+    let mut refs: BTreeMap<(String, usize), Vec<Vec<String>>> = BTreeMap::new();
+    for (path, line, symbols) in std::mem::take(&mut group.refs) {
+        refs.entry((path, line)).or_default().push(symbols);
+    }
+    for (done, call) in calls.iter().enumerate() {
+        group.changed_symbols.insert(call.name.clone());
+        let same_line = refs
+            .entry((call.reference.path.clone(), call.reference.line))
+            .or_insert_with(|| vec![Vec::new()]);
+        let symbols = &mut same_line[0];
+        symbols.push(call.name.clone());
+        symbols.sort_unstable();
+        symbols.dedup();
+        // 同じ位置の参照が重なる (同じファイルが 2 回載った差分) とき、2 件目からは小さい順に選ぶ。
+        if done == 0 {
+            refs.values_mut()
+                .for_each(|same_line| same_line.sort_unstable());
+        } else {
+            same_line.sort_unstable();
+        }
+    }
+    group.refs = refs
+        .into_iter()
+        .flat_map(|((path, line), same_line)| {
+            same_line
+                .into_iter()
+                .map(move |symbols| (path.clone(), line, symbols))
+        })
+        .collect();
 }
 
 /// hook の JSON の組み立て。項目を載せること・hook の出力を出すこと・hook を止めることは一致しない
@@ -1250,6 +1274,84 @@ pub(super) fn review_hook_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 未証明の参照の足し方は、1 件ごとに一覧を探して並べ直していた修正前と一致する (同じ行の別の
+    /// シンボル・新しい行・同じ位置が重なる参照を含む)。
+    #[test]
+    fn unproven_calls_match_one_by_one_insertion() {
+        fn one_by_one(group: &mut HookImpactGroup, calls: &[&UnresolvedApiCall]) {
+            for call in calls {
+                group.changed_symbols.insert(call.name.clone());
+                if let Some((_, _, symbols)) = group.refs.iter_mut().find(|(path, line, _)| {
+                    *path == call.reference.path && *line == call.reference.line
+                }) {
+                    symbols.push(call.name.clone());
+                    symbols.sort_unstable();
+                    symbols.dedup();
+                } else {
+                    group.refs.push((
+                        call.reference.path.clone(),
+                        call.reference.line,
+                        vec![call.name.clone()],
+                    ));
+                }
+                group.refs.sort_unstable();
+            }
+        }
+        let call = |name: &str, path: &str, line: usize| UnresolvedApiCall {
+            file: "api.ts".to_owned(),
+            name: name.to_owned(),
+            reference: crate::models::reference::SymbolReference {
+                path: path.to_owned(),
+                line,
+                column: 0,
+                context: None,
+                kind: None,
+                confidence: None,
+            },
+        };
+        let calls = [
+            call("open", "b.ts", 4),
+            call("close", "b.ts", 4),
+            call("open", "a.ts", 9),
+            call("open", "b.ts", 4),
+            call("close", "a.ts", 2),
+            call("open", "b.ts", 2),
+            call("close", "b.ts", 2),
+        ];
+        let entry = |path: &str, line: usize, symbols: &[&str]| {
+            (
+                path.to_owned(),
+                line,
+                symbols.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+            )
+        };
+        for refs in [
+            vec![],
+            vec![entry("a.ts", 9, &["view"]), entry("b.ts", 4, &["close"])],
+            vec![
+                entry("b.ts", 4, &["zoom"]),
+                entry("b.ts", 2, &["open"]),
+                entry("b.ts", 4, &["alpha"]),
+                entry("b.ts", 2, &["open"]),
+            ],
+        ] {
+            for count in 0..=calls.len() {
+                let calls: Vec<_> = calls[..count].iter().collect();
+                let group = || HookImpactGroup {
+                    changed_symbols: Default::default(),
+                    refs: refs.clone(),
+                };
+                let (mut expected, mut actual) = (group(), group());
+                one_by_one(&mut expected, &calls);
+                if count > 0 {
+                    add_unproven_calls(&mut actual, &calls);
+                }
+                assert_eq!(actual.refs, expected.refs, "{count}");
+                assert_eq!(actual.changed_symbols, expected.changed_symbols);
+            }
+        }
+    }
 
     /// 止める理由を足したら、ほかの項目を載せていなくても出力を出して hook を止める。理由は
     /// enum の順に重複なく並ぶ。
