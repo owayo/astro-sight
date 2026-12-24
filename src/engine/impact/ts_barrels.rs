@@ -237,6 +237,34 @@ impl TsBarrelIndex {
         result
     }
 
+    /// `caller` の import に書いた `specifier` が指すファイル。
+    pub(super) fn imported_file(&self, caller: &str, specifier: &str) -> Option<String> {
+        self.resolve_for::<false>(caller, specifier)
+    }
+
+    /// `file` が `exported` の名前で公開するものが、`changed` (ファイルと名前) の宣言か。再公開を
+    /// たどれなければ `None`。
+    pub(super) fn exports_declaration(
+        &self,
+        file: &str,
+        exported: &str,
+        changed: (&str, &str),
+    ) -> Option<bool> {
+        let mut visiting = HashSet::new();
+        match self.origin(
+            OriginUse::Import,
+            file,
+            exported,
+            changed.0,
+            changed.1,
+            &mut visiting,
+        ) {
+            Origin::Changed => Some(true),
+            Origin::Other => Some(false),
+            Origin::Absent | Origin::Unknown => None,
+        }
+    }
+
     /// 直接のオブジェクトなら問い合わせたパスを比較し、独立なリテラルなら影響しない。
     /// 再輸出や変数経由の別名では、オブジェクトがパスの途中に現れる可能性も残す。
     pub(super) fn query_observes_change(

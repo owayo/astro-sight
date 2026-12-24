@@ -216,7 +216,7 @@ fn string_node_inner_text(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<
 /// specifier (`@/lib/db/schema` / `./db/schema` / `lib/db/schema.ts` 等) から末尾 basename
 /// (extension drop、ディレクトリの最後のセグメント) を返す。`index` / `mod` は親ディレクトリ名
 /// に置換する (barrel index は親の名前で参照されることが多い)。
-fn specifier_basename(specifier: &str) -> Option<String> {
+pub(super) fn specifier_basename(specifier: &str) -> Option<String> {
     let trimmed = specifier.trim();
     if trimmed.is_empty() {
         return None;
@@ -241,7 +241,7 @@ fn specifier_basename(specifier: &str) -> Option<String> {
 }
 
 /// `source_path` の basename (ファイル名 stem、拡張子除去、`index`/`mod` は親ディレクトリ名)。
-fn path_basename(source_path: &str) -> Option<String> {
+pub(super) fn path_basename(source_path: &str) -> Option<String> {
     let p = std::path::Path::new(source_path);
     let stem = p.file_stem().and_then(|s| s.to_str())?;
     if matches!(stem, "index" | "mod") {

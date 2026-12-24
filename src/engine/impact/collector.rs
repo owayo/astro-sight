@@ -29,6 +29,8 @@ use super::test_context::TestRegions;
 use super::types::{StringPool, SymEntries, TypedCallerMap};
 use super::{FileContext, ci_key, filters, lang_compat_group};
 
+mod constructor_calls;
+
 /// per-worker の中間状態。per-file バッファ (`ref_hit` / `ref_events` / `def_events`) は
 /// `finish_file` / `reset_buffers` で再利用されるため、巨大ファイルでも再割当ては発生しない。
 pub(super) struct WorkerState {
@@ -437,6 +439,7 @@ impl RouteDecisionContext<'_> {
 pub(super) struct ImpactCollector<'a> {
     pub(super) new_side_is_worktree: bool,
     pub(super) java_constructors: &'a super::java_constructors::Changes,
+    pub(super) constructors: &'a super::constructors::Index,
     pub(super) java_types: &'a super::java_types::Project,
     pub(super) java_sites: super::java_types::Sites,
     /// 参照ファイルが Go のとき、名前ごとのローカルの宣言とパッケージ。
@@ -607,6 +610,7 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
                 }
             });
         }
+        self.collect_constructor_calls(root, source, lang);
         if lang == LangId::Java && !self.ref_events.is_empty() {
             self.java_sites = self.java_types.resolve(root, source);
         }

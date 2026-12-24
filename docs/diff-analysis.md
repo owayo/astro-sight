@@ -413,7 +413,39 @@ When a different top-level class declares a method of the same name, review can 
 
 After a diff updates the callers of `Cache.put`, an unchanged `Map.put` elsewhere can still allow `api.mod_closed` when the declaration and import identify `java.util.Map`. Review checks direct method locals, parameters, fields and class-qualified calls. For another project type it looks for the same method on a separate top-level class with no explicit inheritance or implemented interfaces. It keeps calls with uncertain type relationships, including calls on `var` bindings or return values.
 
-### Java constructors
+### Constructor parameter changes
+
+Names such as `__init__` and `constructor` do not appear at the call site. When a constructor disappears or its parameters change, impact therefore looks for the calls that create the class with arguments the old declaration accepts, and lists them under the class name. References that do not create an instance, such as type annotations, `isinstance`, imports, and base class lists, are left out.
+
+| Language | Compared declarations | Examples of listed calls |
+|---|---|---|
+| Java | Explicit constructors | `new Rates(1)`, `this(1)`, `super(1)`, implicit `super()` |
+| Python | `__init__` (or `__new__` without one), and the fields of a `@dataclass` imported from `dataclasses` | `Rates(1)`, `rates.Rates(1)`, `cls(1)`, `super().__init__(1)`, `Rates.__init__(self, 1)` |
+| JavaScript / TypeScript | `constructor` | `new Rates(1)`, `new ns.Rates(1)`, `super(1)` |
+| PHP | `__construct` | `new Rates(1)`, `new self(1)`, `new static(1)`, `parent::__construct(1)` |
+| C# | Constructors in the class body | `new Rates(1)`, `new(1)` with a declared type, `this(1)`, `base(1)`, implicit `base()` |
+| Swift | `init`, and the memberwise `init` of a struct | `Rates(1)`, `Rates.init(1)`, `.init(1)` with a declared type, `super.init(1)` |
+| Ruby | `initialize` | `Rates.new(1)`, `new(1)` in a class method, `super(1)`, `super` without arguments |
+| Kotlin | Secondary constructors (`constructor(...)`) | `Rates(1)`, `::Rates`, `this(1)`, `super(1)` |
+
+Changes to C++ constructors, and to primary constructors in Kotlin and C# class headers, do not follow this table: impact lists every reference to the class.
+
+#### Languages other than Java
+
+Impact binds the arguments of each call to the old and new declarations and lists only the calls that no longer fit.
+
+- Adding a trailing optional parameter, accepting a wider range of arguments, or editing only the body keeps existing calls valid, so nothing is listed.
+- A call is listed when reordering or inserting parameters makes a positional value land on a different parameter.
+- A call with an unknown number of arguments, such as `Rates(*args)` or a spread, is listed when some way of filling it no longer fits.
+- In TypeScript, PHP, C#, Swift, and Kotlin, changing only a parameter type lists the calls, as it does for functions. PHP calls stay valid when the new type accepts every old type, such as `int` to `?int`.
+- An argument that a JavaScript call already omitted is not counted as newly missing. Extra arguments that JavaScript or PHP already discarded are not counted either.
+- For overloads, only the calls that match a removed or changed overload are checked.
+
+When a class inherits its constructor from a base class in the same file, the calls appear under the name of the base class. If the new constructor cannot be read, for example because it moved to a base class in another file, the calls that fit the old declaration remain listed. Impact does not follow calls that create an intermediate subclass in a file that never mentions the changed class.
+
+A different class with the same name is excluded when imports, namespaces, or a declaration in the same file identify it; otherwise the call remains listed. In JavaScript and TypeScript, a call goes to `low_confidence_callers` when impact cannot confirm that its file imports the changed file.
+
+#### Java
 
 An explicit constructor appears as a `method` of its class in `symbols` and as a qualified name such as `ReportScreen.ReportScreen` in API changes. When a constructor disappears or its parameters change, impact lists `new`, `this(...)`, and `super(...)` calls matching the old argument count. This includes implicit `super()` calls from subclasses. For varargs, the fixed parameters set the minimum count.
 
