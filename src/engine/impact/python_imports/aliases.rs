@@ -1,4 +1,4 @@
-//! from-import の別名を読む位置を、取り込みうる変更した関数に帰属させる。
+//! from-import の別名を読む位置を、取り込みうる変更した関数とクラスに帰属させる。
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -9,18 +9,29 @@ use super::normalized;
 use crate::engine::python_scope::{self, parameter_target};
 use crate::engine::tree_walk::{Children, Walk, any_node, walk_preorder};
 
-/// 変更した関数を取り込みうる、別名の import。
-struct Import {
+/// 変更した関数かクラスを取り込みうる、別名の import。
+struct Import<'tree> {
     local: String,
-    /// 取り込みうる関数 (変更したファイルとシンボル)。1 つに決められなければ複数になる。
+    /// 取り込みうる宣言 (変更したファイルとシンボル)。1 つに決められなければ複数になる。
     owners: Vec<(u32, u32)>,
+    /// import に書いた、取り込む前の名前。
+    name: Node<'tree>,
     multiline_site: Option<(u32, u32)>,
+}
+
+/// 別名の import の行の扱い。
+#[derive(Default)]
+pub(in crate::engine::impact) struct ImportRows<'tree> {
+    /// 情報扱いにできる、複数行の import の名前の位置。
+    pub(in crate::engine::impact) informational: HashSet<(u32, u32)>,
+    /// 別名を読む位置を追い切れない import の名前と、取り込みうる宣言。
+    pub(in crate::engine::impact) unfollowed: Vec<(Node<'tree>, u32, u32)>,
 }
 
 /// 名前を束縛する文。
 struct Binding<'a> {
-    /// 変更した関数を取り込みうる import。ほかの束縛は `None`。
-    import: Option<&'a Import>,
+    /// 変更した宣言を取り込みうる import。ほかの束縛は `None`。
+    import: Option<&'a Import<'a>>,
     /// 束縛が済む位置。別の関数が `global`・`nonlocal` で束縛するなら、いつ済むか分からない。
     end: Option<usize>,
     /// 束縛する文のブロック。スコープの最も外側なら `None`。
@@ -92,11 +103,11 @@ fn captured(pattern: Node<'_>) -> Option<Node<'_>> {
     })
 }
 
-fn imported_aliases(
-    root: Node<'_>,
+fn imported_aliases<'tree>(
+    root: Node<'tree>,
     source: &[u8],
     resolve: &mut impl FnMut(&str, &str) -> Vec<(u32, u32)>,
-) -> HashMap<usize, Import> {
+) -> HashMap<usize, Import<'tree>> {
     let mut imports = HashMap::new();
     let _ = walk_preorder(root, Children::Named, |node, _| {
         if node.kind() == "import_from_statement"
@@ -121,6 +132,7 @@ fn imported_aliases(
                     let import = Import {
                         local: local.into_owned(),
                         owners,
+                        name: name.child_by_field_name("name").unwrap_or(name),
                         multiline_site: (start.row != node.start_position().row)
                             .then_some((start.row as u32, start.column as u32)),
                     };
@@ -136,7 +148,7 @@ fn imported_aliases(
 /// 別名を束縛する文と、別名を読む位置を、字句スコープごとに集める。
 struct Scan<'a, 'tree> {
     source: &'a [u8],
-    imports: &'a HashMap<usize, Import>,
+    imports: &'a HashMap<usize, Import<'tree>>,
     names: HashSet<&'a str>,
     scopes: Vec<Scope<'a>>,
     /// ブロックから、同じスコープでそれを囲むブロックへ。
@@ -147,7 +159,7 @@ struct Scan<'a, 'tree> {
 }
 
 impl<'a, 'tree> Scan<'a, 'tree> {
-    fn new(source: &'a [u8], imports: &'a HashMap<usize, Import>) -> Self {
+    fn new(source: &'a [u8], imports: &'a HashMap<usize, Import<'tree>>) -> Self {
         Self {
             source,
             imports,
@@ -469,7 +481,7 @@ impl<'a, 'tree> Scan<'a, 'tree> {
     }
 
     /// 読む時点で別名が指しうる import。無関係な束縛に隠れていると分かれば空になる。
-    fn reaching(&self, read: &AliasRead<'a, 'tree>) -> Vec<&'a Import> {
+    fn reaching(&self, read: &AliasRead<'a, 'tree>) -> Vec<&'a Import<'a>> {
         let mut found = Vec::new();
         let mut current = Some(read.scope);
         let mut site = Some(read.site);
@@ -527,20 +539,21 @@ impl<'a, 'tree> Scan<'a, 'tree> {
     }
 }
 
-/// 別名を読む位置ごとに、取り込みうる変更した関数を `emit` に渡す。`resolve` は、モジュールと名前から
-/// その関数を返す。戻り値は、情報扱いにできる複数行 import の位置 (別名を使う行は `emit` に渡す)。
+/// 別名を読む位置ごとに、取り込みうる変更した宣言を `emit` に渡す。`resolve` は、モジュールと名前から
+/// その宣言を返す。
 pub(in crate::engine::impact) fn visit_reads<'tree>(
     root: Node<'tree>,
     source: &[u8],
     mut resolve: impl FnMut(&str, &str) -> Vec<(u32, u32)>,
     mut emit: impl FnMut(Node<'tree>, u32, u32),
-) -> HashSet<(u32, u32)> {
+) -> ImportRows<'tree> {
+    let mut rows = ImportRows::default();
     if memchr::memmem::find(source, b"as").is_none() {
-        return HashSet::new();
+        return rows;
     }
     let imports = imported_aliases(root, source, &mut resolve);
     if imports.is_empty() {
-        return HashSet::new();
+        return rows;
     }
     let mut scan = Scan::new(source, &imports);
     scan.run(root);
@@ -556,10 +569,19 @@ pub(in crate::engine::impact) fn visit_reads<'tree>(
             emit(read.node, owner, symbol);
         }
     }
-    imports
-        .values()
-        .filter_map(|import| import.multiline_site)
-        .collect()
+    for import in imports.values() {
+        if root.has_error() {
+            // 構文エラーに隠れて読む位置を見落としうるので、import の行を影響に残す。
+            let owners = import.owners.iter();
+            rows.unfollowed
+                .extend(owners.map(|&(owner, symbol)| (import.name, owner, symbol)));
+        } else {
+            rows.informational.extend(import.multiline_site);
+        }
+    }
+    rows.unfollowed
+        .sort_unstable_by_key(|&(name, owner, symbol)| (name.start_byte(), owner, symbol));
+    rows
 }
 
 #[cfg(test)]

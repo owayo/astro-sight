@@ -37,6 +37,7 @@ mod integration {
     mod impact_competing_definitions;
     mod impact_cpp_inferred_receivers;
     mod impact_diff_input;
+    mod impact_import_aliases;
     mod impact_import_context;
     mod impact_jsx_props;
     mod impact_object_members;

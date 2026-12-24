@@ -2,6 +2,7 @@ mod c_includes;
 mod collector;
 mod declaration;
 mod filters;
+mod import_aliases;
 mod import_facts;
 pub(crate) mod java_constructors;
 mod java_types;

@@ -44,6 +44,8 @@ pub(super) struct WorkerState {
     /// basename 集合をキャッシュする。fail-closed: 構築失敗時は `None` を格納し、その ref は
     /// 「直接 import あり」相当として high impact 維持。
     pub(super) import_facts_cache: LruCache<String, Option<RefFileFacts>>,
+    /// 別名の import の先を確かめるために読んだファイル。
+    pub(super) alias_sources: LruCache<String, Option<super::import_aliases::ParsedFile>>,
     pub(super) ref_hit: Vec<bool>,
     pub(super) ref_events: Vec<RefEventMini>,
     pub(super) def_events: Vec<u32>,
@@ -521,6 +523,7 @@ pub(super) struct ImpactCollector<'a> {
     /// TS/TSX/JS 名前衝突 FP 抑制用。`finish_file` 時に ref file (= `path_str`) の
     /// import specifier basename 集合を参照して high vs low routing を切り替える。
     pub(super) import_facts_cache: &'a mut LruCache<String, Option<RefFileFacts>>,
+    pub(super) alias_sources: &'a mut LruCache<String, Option<super::import_aliases::ParsedFile>>,
     /// `path_str` が属する workspace dir。`import_facts_cache` の構築で
     /// `dir/ref_path` を読むために使う。
     pub(super) dir: &'a str,
@@ -626,7 +629,7 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
             let search_path = std::cell::LazyCell::new(|| {
                 super::python_imports::may_change_search_path(root, source)
             });
-            let import_sites = super::python_imports::aliases::visit_reads(
+            let import_rows = super::python_imports::aliases::visit_reads(
                 root,
                 source,
                 |module, remote| {
@@ -639,24 +642,31 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
                         };
                         let changed = sym_to_fc[symbol].iter().filter_map(|&fc| {
                             let ctx = &contexts[fc as usize];
-                            ctx.python_modified_module_function_names
-                                .contains(name)
-                                .then_some(super::python_imports::reexports::ChangedFunction {
+                            is_python_module_declaration(ctx, name).then_some(
+                                super::python_imports::reexports::ChangedFunction {
                                     owner: fc,
                                     symbol: symbol as u32,
                                     file: &ctx.new_path,
-                                })
+                                },
+                            )
                         });
                         changed.collect()
                     })
                 },
                 |node, fc, sym| self.collect_alias_ref(node, source, &mut lines, fc, sym),
             );
-            if !import_sites.is_empty() {
+            if !import_rows.informational.is_empty() {
                 for event in self.ref_events.iter_mut() {
-                    event.is_import |= import_sites.contains(&(event.line, event.column));
+                    let site = (event.line, event.column);
+                    event.is_import |= import_rows.informational.contains(&site);
                 }
             }
+            for (name, fc, sym) in import_rows.unfollowed {
+                self.collect_unfollowed_import(name, source, &mut lines, fc, sym);
+            }
+        }
+        if super::import_aliases::follows(lang) {
+            self.collect_import_aliases(root, source, lang);
         }
         if self.ref_events.is_empty() {
             return;
@@ -743,6 +753,74 @@ impl ImpactCollector<'_> {
         for event in self.ref_events.iter_mut() {
             let point = tree_sitter::Point::new(event.line as usize, event.column as usize);
             event.python_own_name = own.contains(&point);
+        }
+    }
+
+    /// Kotlin・PHP・Zig の別名の import が取り込みうる変えた宣言に、別名の利用を参照として加える。
+    fn collect_import_aliases(&mut self, root: tree_sitter::Node<'_>, source: &[u8], lang: LangId) {
+        use super::import_aliases::{self, Changed, Sources};
+        let imported: Vec<_> = self
+            .ref_events
+            .iter()
+            .filter(|event| event.is_import)
+            .map(|event| {
+                let point = tree_sitter::Point::new(event.line as usize, event.column as usize);
+                (point, event.sym_ix)
+            })
+            .collect();
+        let mut sources = Sources::new(Path::new(self.dir), self.alias_sources);
+        let aliases = import_aliases::read(root, source, lang, imported, |import, symbol| {
+            let name = &self.all_symbol_names[symbol as usize];
+            let mut owners = Vec::new();
+            for &fc in &self.sym_to_fc[symbol as usize] {
+                let parent = self.method_parents[fc as usize].get(&symbol);
+                let changed = Changed::new(
+                    &self.file_contexts[fc as usize],
+                    name,
+                    parent.is_some_and(|&parent| parent != symbol as usize),
+                );
+                let uses = import.uses(self.path_str, &changed, &mut sources);
+                owners.extend(uses.map(|uses| (fc, uses)));
+            }
+            // 同じファイルに同名の宣言が複数あれば、同じ番号が続く。
+            owners.dedup();
+            owners
+        });
+        if aliases.is_empty() {
+            return;
+        }
+        let mut lines = None;
+        if root.has_error() {
+            // 構文エラーに隠れて利用を見落としうるので、import の行を影響に残す。
+            for alias in &aliases {
+                for &(fc, _) in &alias.owners {
+                    self.collect_unfollowed_import(
+                        alias.name,
+                        source,
+                        &mut lines,
+                        fc,
+                        alias.symbol,
+                    );
+                }
+            }
+        }
+        import_aliases::visit_uses(root, source, lang, &aliases, |node, fc, sym| {
+            self.collect_alias_ref(node, source, &mut lines, fc, sym);
+        });
+    }
+
+    /// 別名の利用を追い切れない import の名前を、情報扱いの import ではなく利用として加える。
+    fn collect_unfollowed_import(
+        &mut self,
+        name: tree_sitter::Node<'_>,
+        source: &[u8],
+        lines: &mut Option<refs::LineIndex>,
+        fc: u32,
+        sym: u32,
+    ) {
+        self.collect_alias_ref(name, source, lines, fc, sym);
+        if let Some(event) = self.ref_events.last_mut() {
+            event.is_import = false;
         }
     }
 
@@ -2003,6 +2081,15 @@ impl ImpactCollector<'_> {
             rust_value_use,
         });
     }
+}
+
+/// `name` の変更が、モジュールから import できる関数かクラスのものか。
+fn is_python_module_declaration(context: &FileContext, name: &str) -> bool {
+    context.python_modified_module_function_names.contains(name)
+        || context.lang_id == LangId::Python
+            && context.affected.iter().any(|symbol| {
+                symbol.name == name && symbol.kind == "class" && symbol.change_type == "modified"
+            })
 }
 
 /// 同名の別 kind をまとめて除外しない。変更後 kind も含めて全件を確認する。
