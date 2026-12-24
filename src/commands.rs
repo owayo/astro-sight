@@ -17,6 +17,7 @@ pub(crate) use api_changes::python_module_path::{
 pub(crate) use api_changes::{
     mangling_sensitive as python_mangling_sensitive,
     module_lookup_is_dynamic_uncached as python_module_lookup_is_dynamic,
+    modules_may_be_replaced as python_modules_may_be_replaced,
 };
 pub(crate) use git_input::index_module_paths;
 pub(crate) mod git_snapshot;

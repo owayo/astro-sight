@@ -146,11 +146,23 @@ fn staged_opaque_namespaces_preserve_literal_proofs() {
 }
 
 /// 配布の設定は標準ライブラリを置き換えられないので、`subprocess.run` は変更した `run` の呼び出し側に
-/// 数えない。ほかのモジュールは、設定が別のディレクトリへ割り当てうるので残す (Issue #826)。
+/// 数えない。ほかのモジュールは、設定がその名前にディレクトリを割り当てうるときだけ残す (Issue #826)。
 #[test]
-fn packaging_configs_keep_only_standard_library_namespaces_proven() {
+fn packaging_configs_keep_only_the_modules_they_may_name() {
+    assert_eq!(
+        callers_with_packaging_config("[project]\nname = \"demo\"\ndependencies = [\"helper\"]\n"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        callers_with_packaging_config("[tool.setuptools.package-dir]\nhelper = \"src\"\n"),
+        ["relay.py"]
+    );
+}
+
+/// 変更した `run` の呼び出し側のファイル。
+fn callers_with_packaging_config(config: &str) -> Vec<String> {
     let repo = TestRepo::new();
-    repo.write("pyproject.toml", "[project]\nname = \"demo\"\n");
+    repo.write("pyproject.toml", config);
     repo.write("job.py", "def run(args):\n    return args\n");
     repo.write(
         "shell.py",
@@ -164,11 +176,10 @@ fn packaging_configs_keep_only_standard_library_namespaces_proven() {
     repo.commit_all("initial");
     repo.write("job.py", "def run(args, timeout):\n    return args\n");
     let context = repo.run_json("context", &["--git"]);
-    let callers: Vec<_> = context["changes"][0]["impacted_callers"]
+    context["changes"][0]["impacted_callers"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|caller| caller["path"].as_str().unwrap())
-        .collect();
-    assert_eq!(callers, ["relay.py"], "{context}");
+        .map(|caller| caller["path"].as_str().unwrap().to_owned())
+        .collect()
 }

@@ -163,19 +163,39 @@ impl<'a> ImportRoots<'a> {
         }
         let name = first.to_ascii_lowercase();
         let is_standard = is_standard_library(first);
+        self.directories().is_some_and(|directories| {
+            directories.iter().all(|directory| {
+                !directory.roots.contains(&name) && (!directory.packaging || is_standard)
+            })
+        }) && (is_standard || self.is_absent(module, attribute))
+    }
+
+    /// 同じ名前で読まれうるものがワークスペースのどこにも無いことで、`module` が外のモジュールだと証明できるか。
+    ///
+    /// [`Self::proves_external`] と違い、標準ライブラリの名前も、別の場所の同名のファイルがあれば証明しない。
+    /// 標準ライブラリのほかは、末尾の名前だけが同じものがあるときも証明しない。`backend/main.py` を、配備先で
+    /// フォルダの名前を変えて `app.main` として読むことがある。
+    pub(super) fn proves_absent(&self, module: &str, attribute: &str) -> bool {
+        let first = module.split('.').next().unwrap_or(module);
+        let last = module.rsplit('.').next().unwrap_or(module);
+        self.is_absent(module, Some(attribute))
+            && (is_standard_library(first) || !self.cache.may_define_module(self.workspace, last))
+            && self.directories().is_some()
+    }
+
+    /// `builtins` には利用者が関数を足しうるので、ファイルが無くても証明しない。
+    fn is_absent(&self, module: &str, attribute: Option<&str>) -> bool {
+        module != "builtins"
+            && self.workspace.to_str().is_some_and(|dir| {
+                let modules = &self.cache.modules;
+                modules.is_absent(dir, self.workspace, module, attribute)
+            })
+    }
+
+    fn directories(&self) -> Option<&[Arc<DirectoryShadows>]> {
         self.directories
             .get_or_init(|| shadow_roots(self.workspace, self.path, self.cache))
-            .as_ref()
-            .is_some_and(|directories| {
-                directories.iter().all(|directory| {
-                    !directory.roots.contains(&name) && (!directory.packaging || is_standard)
-                })
-            })
-            && (is_standard
-                || self.workspace.to_str().is_some_and(|dir| {
-                    let modules = &self.cache.modules;
-                    modules.is_absent(dir, self.workspace, module, attribute)
-                }))
+            .as_deref()
     }
 }
 

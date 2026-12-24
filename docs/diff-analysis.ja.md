@@ -123,7 +123,7 @@ Rust のファイル直下の宣言 (とファイル直下の inherent メソッ
 
 Python でも、既存の同一パスのファイル 1 つだけを変更し、旧 AST に import・代入を含めてクラス名と同じ識別子が無ければ、ファイル直下の新規クラスとその直下の一意なメソッドを、削除と追加が混ざる hunk でも `added` にする。メソッドは所有クラス込みで対応付けるので、追加クラスの同名メソッドが、既存の変更メソッドの所有元を曖昧にしない。クラス・メソッドの同一性の重複、間接的な宣言、反射・動的な束縛、非 ASCII 識別子の同一性が不明な場合、解析・旧ソース復元の失敗、証明のソース量上限の超過は保守的な分類を維持する。通常の `refs` の出現一覧と、既存の実際の呼び出し元の検出は変えない。
 
-Python の呼び出し元は、別ファイルに同名宣言があることや、参照ファイルに所有クラス名が無いことだけでは捨てない。一意で再束縛の無い局所関数、文字列リテラルのメンバー、root/alias の束縛が安定した厳密な import 先の外部 module 名前空間の呼び出しを区別する。module の証明では、参照ファイルのディレクトリから workspace root までの各祖先と、標準の workspace `src` root に、同名のローカルソース・bytecode・native module・package が無いことを調べる。観測した import path・cwd の変更、import hook、反射的なアクセス、再束縛があれば証明しない。観測した workspace 内の名前空間の帰属を調べるもので、外部依存を実行・解析したり、任意の実行時の別名を否定したりはしない。標準ライブラリの module (Python 3.9〜3.14 のどの版にもある公開名。`builtins` を除く) は packaging 設定では置き換わらない。`myapp/logging.py` のような同名のファイルがほかのディレクトリにあっても、`logging` は標準ライブラリを指すとみなし、ここまでの条件で証明する。ほかの module は、`sys.path` や pytest の `pythonpath` に足したディレクトリからも読まれるので、workspace のどこにも、その名前で読まれうるファイルが無いことも求める。`import a.b` なら `a` と `a.b` の両方を調べる。数えるファイルは[絶対 import の解決](#python-の-import-束縛)と同じで、拡張 module・スタブ・大文字小文字だけが違うファイル・symlink も含む。ファイルの一覧を作れないとき、確認するディレクトリに `pyproject.toml`・`setup.cfg`・`setup.py` があるとき、ほかのディレクトリの packaging 設定がその名前を付けうるときは証明しない。packaging 設定の独自 root は解決しない。リテラルと局所関数の証明は引き続き使える。不明な受け手とローカル module の別名は blocking に残す。証明は参照ファイルごとにソース 1 MiB、確認する root のディレクトリエントリ合計 4096 件までとし、照合・解析の失敗も参照を消す根拠にしない。直接の staged impact は呼び出し元を作業ツリーから読むため、この追加の束縛証明を使わない。staged review は index snapshot を使う。
+Python の呼び出し元は、別ファイルに同名宣言があることや、参照ファイルに所有クラス名が無いことだけでは捨てない。一意で再束縛の無い局所関数、文字列リテラルのメンバー、root/alias の束縛が安定した厳密な import 先の外部 module 名前空間の呼び出しを区別する。module の証明では、参照ファイルのディレクトリから workspace root までの各祖先と、標準の workspace `src` root に、同名のローカルソース・bytecode・native module・package が無いことを調べる。観測した import path・cwd の変更、import hook、反射的なアクセス、再束縛があれば証明しない。観測した workspace 内の名前空間の帰属を調べるもので、外部依存を実行・解析したり、任意の実行時の別名を否定したりはしない。`builtins` には利用者が関数を足せるので証明しない。標準ライブラリの module (Python 3.9〜3.14 のどの版にもある公開名) は packaging 設定では置き換わらない。`myapp/logging.py` のような同名のファイルがほかのディレクトリにあっても、`logging` は標準ライブラリを指すとみなし、ここまでの条件で証明する。ほかの module は、`sys.path` や pytest の `pythonpath` に足したディレクトリからも読まれるので、workspace のどこにも、その名前で読まれうるファイルが無いことも求める。`import a.b` なら `a` と `a.b` の両方を調べる。数えるファイルは[絶対 import の解決](#python-の-import-束縛)と同じで、拡張 module・スタブ・大文字小文字だけが違うファイル・symlink も含む。ファイルの一覧を作れないとき、確認するディレクトリに `pyproject.toml`・`setup.cfg`・`setup.py` があるとき、ほかのディレクトリの packaging 設定がその名前を付けうるときは証明しない。packaging 設定の独自 root は解決しない。リテラルと局所関数の証明は引き続き使える。不明な受け手とローカル module の別名は blocking に残す。証明は参照ファイルごとにソース 1 MiB、確認する root のディレクトリエントリ合計 4096 件までとし、照合・解析の失敗も参照を消す根拠にしない。直接の staged impact は呼び出し元を作業ツリーから読むため、この追加の束縛証明を使わない。staged review は index snapshot を使う。
 
 Python で `from producer import total as calculate` と書くと、`producer.total` のシグネチャ変更に対して `impacted_callers` は `calculate` を読む行を示す。`calculate(1)` のような呼び出しのほか、`map(calculate, prices)` のように値として使う行も載る。既定値、代入の右辺、辞書の値、`return`、デコレーター、型注釈も同じ。`calculate` を束縛するだけの代入先と引数、`obj.calculate` と `f(calculate=1)` の名前、`del calculate` は、読む行に数えない。`from rates import Rates as R` のように取り込んだクラスも、`class Rates(Base):` の行を変えると、`R()`・`class Report(R)`・型注釈の `R` を読む行が載る。クラスのメソッドだけを変えたときは載せない。import の宣言行は、別名をどう使っても `informational_callers` に載る。複数行に分けて書いた import も同じ。`refs --name total` と `refs --name calculate` はそれぞれ指定した綴りの出現を返す。
 
@@ -614,7 +614,15 @@ Rust の型付き通常引数では、名前や分解パターンだけを変え
 - 参照するファイルが `sys.path`・`sys.modules`・import hook を使う。`sys.argv` や `sys.exit()` は妨げない。
 - workspace の項目が 200,000 件を超える。staged の解析では、index に submodule がある場合も含む。
 
-絶対 import とモジュールの属性の証明は、参照を作業ツリーから読む `context --staged`・`impact --staged` では使わない。`review --staged` は index のスナップショットの中で使う。
+取り込んだモジュールが workspace の外のものだと証明できるときも、参照を影響から除外する。`from subprocess import total` の `total(lines)`、`import os` の `os.path.total(lines)`、値として渡す `map(subprocess.total, lines)` のどれでもよい。束縛の条件は上と同じで、さらに次をすべて求める。
+
+- そのモジュールとして読まれうるファイルも、途中のパッケージも、`total` という名前の子のモジュールも、workspace のどこにも無い。標準ライブラリの名前でも、同じ名前のファイルがあれば残す。数えるファイルは絶対 import の解決と同じ。候補が 1 つも無いので、参照するファイルが `sys.path` に何を足していても妨げない。
+- 標準ライブラリのほかは、モジュール名の末尾と同じ名前のモジュールやフォルダも無い。`server/invoice.py` を、配備先でフォルダの名前を変えて `app.invoice` として読むことがある。
+- モジュールが `builtins` ではなく、参照するファイルが `sys.modules` や import hook を使わない。
+
+`from flask import current_app` の `current_app` や `sys.stdout` のように、モジュールとは限らない値の属性 (`current_app.total(lines)`) は、変えたのがモジュール直下の関数だけなら除外し、メソッドなら残す。値が workspace のクラスのオブジェクトでありうるからである。`import` 文に書いたモジュールと `os.path` は、モジュールと分かる。
+
+絶対 import・モジュールの属性・workspace の外のモジュールの証明は、参照を作業ツリーから読む `context --staged`・`impact --staged` では使わない。`review --staged` は index のスナップショットの中で使う。
 
 再束縛、重複 import、star import、動的な名前空間操作（`__dict__` や frame の名前空間へのアクセスを含む）、解析失敗、モジュールの `__getattr__` があれば証明しない。別ファイルからの任意の実行時差し替え、独自 import hook、文字列による monkey patch はこの静的な証明の対象外。ファイルの一覧と、package・定義元の証拠は1回の解析内で再利用し、次の問い合わせには持ち越さない。変更シンボルと無関係な import 名は解決しない。
 

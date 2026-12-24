@@ -209,6 +209,36 @@ fn python_function_changes_close_beside_same_named_definitions() {
             ],
         },
         Case {
+            label: "name imported from an external module",
+            files: vec![
+                INVOICE,
+                unchanged(
+                    "report.py",
+                    "from subprocess import total\n\n\ndef summary(lines):\n    return total(lines)\n",
+                ),
+            ],
+        },
+        Case {
+            label: "external function passed as a value",
+            files: vec![
+                INVOICE,
+                unchanged(
+                    "report.py",
+                    "import os\n\n\ndef summary(lines):\n    return list(map(os.path.total, lines))\n",
+                ),
+            ],
+        },
+        Case {
+            label: "attribute of an external object",
+            files: vec![
+                INVOICE,
+                unchanged(
+                    "report.py",
+                    "from flask import current_app\n\n\ndef summary(lines):\n    return current_app.total(lines)\n",
+                ),
+            ],
+        },
+        Case {
             label: "JavaScript member",
             files: vec![
                 INVOICE,

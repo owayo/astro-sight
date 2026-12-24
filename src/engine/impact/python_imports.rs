@@ -22,6 +22,11 @@ pub(super) mod non_method;
 mod own_names;
 pub(super) mod reexports;
 
+/// ワークスペースの外のモジュールの名前を指す参照の、定義元の代わり。どのファイルの経路とも一致しない。
+const EXTERNAL_MODULE: &str = "<external module>";
+/// ワークスペースの外から取り込んだ値の属性を指す参照の、定義元の代わり。値がモジュールとは限らず、
+/// `current_app.send()` のように、ワークスペースのクラスのメソッドを呼びうる。
+pub(super) const EXTERNAL_VALUE: &str = "<external value>";
 /// `import` で辿るモジュールの深さの上限。これより長い属性の連なりはモジュールとして読まない。
 const MAX_MODULE_DEPTH: usize = 32;
 
@@ -338,13 +343,11 @@ impl PythonImportIndex {
             .get_or_init(|| Path::new(dir).canonicalize().ok())
             .as_ref()?;
         let ref_path = workspace.join(path);
+        let import_roots = non_method::ImportRoots::new(workspace, &ref_path, &cache.namespaces);
         let non_method_sites = if allow_local_functions {
-            non_method::sites(
-                root,
-                source,
-                &non_method::ImportRoots::new(workspace, &ref_path, &cache.namespaces),
-                |name| changed_names.contains_key(name),
-            )
+            non_method::sites(root, source, &import_roots, |name| {
+                changed_names.contains_key(name)
+            })
         } else {
             HashSet::new()
         };
@@ -367,10 +370,12 @@ impl PythonImportIndex {
                     source,
                     dir,
                     workspace,
-                    path: ref_path,
+                    path: &ref_path,
+                    import_roots: &import_roots,
                     cache,
                     bindings,
                     lookup_is_dynamic: OnceCell::new(),
+                    may_replace_modules: OnceCell::new(),
                 }
                 .owners(&usage, changed_names)
             })
@@ -395,7 +400,8 @@ impl PythonImportIndex {
         own_names::sites(root, source, names)
     }
 
-    /// `build` に渡した木の参照 `node` が指す関数の、定義元のファイル。
+    /// `build` に渡した木の参照 `node` が指す関数の、定義元のファイル。ワークスペースの外のものなら、どのファイルとも
+    /// 一致しない経路 ([`EXTERNAL_MODULE`]・[`EXTERNAL_VALUE`])。
     pub(crate) fn owner(&self, node: Node<'_>, _source: &[u8]) -> Option<&Path> {
         self.owners.get(&node.id()).map(AsRef::as_ref)
     }
@@ -611,10 +617,12 @@ struct FileProof<'a> {
     source: &'a [u8],
     dir: &'a str,
     workspace: &'a Path,
-    path: PathBuf,
+    path: &'a Path,
+    import_roots: &'a non_method::ImportRoots<'a>,
     cache: &'a PythonImportCache,
     bindings: TopLevelBindings<'a>,
     lookup_is_dynamic: OnceCell<bool>,
+    may_replace_modules: OnceCell<bool>,
 }
 
 impl<'a> FileProof<'a> {
@@ -639,7 +647,8 @@ impl<'a> FileProof<'a> {
             return owners;
         }
         let exposed = self.exposed_modules(usage);
-        let mut modules = HashMap::new();
+        let imported = self.imported_modules(usage);
+        let mut members = HashMap::new();
         for names in usage.members.iter().filter_map(|node| dotted_names(*node)) {
             let texts: Vec<_> = names.iter().map(|name| self.text(*name)).collect();
             let Some(binding) = self
@@ -655,19 +664,58 @@ impl<'a> FileProof<'a> {
                 let Some(module) = binding.origin.module(&texts[1..index]) else {
                     continue;
                 };
-                let owner: &Option<Arc<Path>> =
-                    modules.entry(module).or_insert_with_key(|module| {
-                        self.resolve(module)
-                            .filter(|owner| !self.is_exposed(owner, &exposed))
+                let owner = members
+                    .entry((module, *name))
+                    .or_insert_with_key(|(module, name)| {
+                        self.member_owner(module, name, &exposed, &imported)
                     });
-                if let Some(owner) = owner
-                    && self.defines(owner, name)
-                {
-                    owners.insert(names[index].id(), owner.clone());
-                }
+                owners.extend(owner.clone().map(|owner| (names[index].id(), owner)));
             }
         }
         owners
+    }
+
+    /// 属性として読んだ `module.name` の定義元。`exposed` はこのファイルで属性を書き換えられうるモジュール、
+    /// `imported` は [`Self::imported_modules`]。
+    fn member_owner(
+        &self,
+        module: &str,
+        name: &str,
+        exposed: &HashSet<String>,
+        imported: &HashSet<&str>,
+    ) -> Option<Arc<Path>> {
+        if let Some(owner) = self.resolve(module) {
+            return (!self.is_exposed(&owner, exposed) && self.defines(&owner, name))
+                .then_some(owner);
+        }
+        if is_exposed_name(module, exposed) || !self.is_external(module, name) {
+            return None;
+        }
+        // `import os` で読める `os.path` は、標準ライブラリのモジュール。
+        let is_module = imported.contains(module) || module == "os.path";
+        let owner = if is_module {
+            EXTERNAL_MODULE
+        } else {
+            EXTERNAL_VALUE
+        };
+        Some(Path::new(owner).into())
+    }
+
+    /// `import` 文に書いたモジュールと、その途中のパッケージ。
+    fn imported_modules(&self, usage: &Usage<'_>) -> HashSet<&'a str> {
+        let mut modules = HashSet::new();
+        for statement in &usage.imports {
+            if statement.kind() != "import_statement" {
+                continue;
+            }
+            let mut items = statement.walk();
+            for item in statement.children_by_field_name("name", &mut items) {
+                let module = self.text(item.child_by_field_name("name").unwrap_or(item));
+                modules.insert(module);
+                modules.extend(module.match_indices('.').map(|(end, _)| &module[..end]));
+            }
+        }
+        modules
     }
 
     fn text(&self, node: Node<'_>) -> &'a str {
@@ -710,11 +758,23 @@ impl<'a> FileProof<'a> {
             Origin::Member {
                 module,
                 name: imported,
-            } if *imported == name => self
-                .resolve(module)
-                .filter(|owner| self.defines(owner, name)),
+            } if *imported == name => match self.resolve(module) {
+                Some(owner) => self.defines(&owner, name).then_some(owner),
+                None => self
+                    .is_external(module, name)
+                    .then(|| Path::new(EXTERNAL_MODULE).into()),
+            },
             _ => None,
         }
+    }
+
+    /// `module` の `name` が、ワークスペースの外のものと証明できるか。ワークスペースのどこにも候補が無いことを
+    /// 求めるので、このファイルが `sys.path` に何を足しても結果は変わらない。
+    fn is_external(&self, module: &str, name: &str) -> bool {
+        self.import_roots.proves_absent(module, name)
+            && !*self.may_replace_modules.get_or_init(|| {
+                crate::commands::python_modules_may_be_replaced(self.root, self.source)
+            })
     }
 
     /// `owner` が、無装飾の関数 `name` を直下で 1 回だけ定義しているか。
@@ -738,7 +798,7 @@ impl<'a> FileProof<'a> {
                 .expect("Python package cache poisoned")
         };
         let owner = if module.starts_with('.') {
-            resolve_relative_module(self.workspace, &self.path, module, &mut packages())
+            resolve_relative_module(self.workspace, self.path, module, &mut packages())
                 .filter(|owner| !self.hides_rival(owner))?
         } else {
             let dynamic = self.lookup_is_dynamic.get_or_init(|| {
@@ -853,6 +913,21 @@ impl<'a> FileProof<'a> {
             is_itself_or_parent || is_same_named
         })
     }
+}
+
+/// `exposed` のどれかを通して、ワークスペースの外の `module` の属性を書き換えられうるか。
+fn is_exposed_name(module: &str, exposed: &HashSet<String>) -> bool {
+    let last = module.rsplit('.').next();
+    exposed.iter().any(|exposed| {
+        // 空白や全角の綴りが混ざる名前は、同じモジュールかを照合できない。
+        !exposed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
+            || exposed.rsplit('.').next() == last
+            || module
+                .strip_prefix(exposed.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
 }
 
 fn resolve_relative_module(
@@ -1580,6 +1655,77 @@ mod tests {
                     "{text}{source}"
                 );
             }
+        }
+    }
+
+    /// ワークスペースの外のモジュールの名前と属性。値がモジュールと分からない属性は区別する。
+    #[test]
+    fn names_outside_the_workspace_have_no_defining_file() {
+        let dir = fixture();
+        for (source, expected) in [
+            (
+                "from subprocess import main\nmain()\n",
+                Some(EXTERNAL_MODULE),
+            ),
+            (
+                "from numpy import main\nregister(main)\n",
+                Some(EXTERNAL_MODULE),
+            ),
+            (
+                "import subprocess\nregister(subprocess.main)\n",
+                Some(EXTERNAL_MODULE),
+            ),
+            (
+                "import subprocess as run\nrun.main()\n",
+                Some(EXTERNAL_MODULE),
+            ),
+            ("import os\nos.path.main()\n", Some(EXTERNAL_MODULE)),
+            (
+                "from os import path as p\np.main()\n",
+                Some(EXTERNAL_MODULE),
+            ),
+            ("import scipy.stats\nscipy.main()\n", Some(EXTERNAL_MODULE)),
+            (
+                "import scipy.stats\nscipy.stats.main()\n",
+                Some(EXTERNAL_MODULE),
+            ),
+            ("import scipy\nscipy.stats.main()\n", Some(EXTERNAL_VALUE)),
+            ("from torch import nn\nnn.main()\n", Some(EXTERNAL_VALUE)),
+            ("import sys\nsys.stdout.main()\n", Some(EXTERNAL_VALUE)),
+            // 別のモジュールの同じ名前や、途中のパッケージを通して書き換えうる。
+            ("import os\nconfigure(os)\nos.path.main()\n", None),
+            ("import os\nos.path.main = other\nos.path.main()\n", None),
+            (
+                "import scipy.stats\nfrom web import stats\nconfigure(stats)\nscipy.stats.main()\n",
+                None,
+            ),
+            (
+                "import subprocess\nconfigure(subprocess.PIPE)\nsubprocess.main()\n",
+                Some(EXTERNAL_MODULE),
+            ),
+            (
+                "from subprocess import main\nmain = wrap(main)\nmain()\n",
+                None,
+            ),
+            // 同じ名前で読まれうるものがある (`pkg/cli.py`・`pkg/nested`)。
+            ("from app.cli import main\nmain()\n", None),
+            ("from app import cli\ncli.main()\n", None),
+            ("from nested import main\nmain()\n", None),
+            ("from builtins import main\nmain()\n", None),
+            ("from __main__ import main\nmain()\n", None),
+            ("from ..other import main\nmain()\n", None),
+        ] {
+            assert_eq!(
+                last_owner(source, dir.path(), "pkg/runner.py"),
+                expected.map(PathBuf::from),
+                "{source}"
+            );
+            // 参照を作業ツリーから読む staged の直接の解析では使わない。
+            assert_eq!(
+                last_owner_of("main", source, dir.path(), "pkg/runner.py", false),
+                None,
+                "{source}"
+            );
         }
     }
 

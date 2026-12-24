@@ -2234,12 +2234,31 @@ fn module_lookup_is_dynamic(file: PyFile<'_>, caches: &mut ApiClosureCaches) -> 
 /// 使うか。`from sys import path`・`import sys as s`・`runtime = sys` のように別名で `sys` の属性を
 /// 引き得る書き方も、探索の書き換えを追えないので含める。
 pub(crate) fn module_lookup_is_dynamic_uncached(root: Node<'_>, source: &[u8]) -> bool {
-    let lookup_state = |name: &str| {
-        matches!(
-            name,
-            "path" | "modules" | "meta_path" | "path_hooks" | "path_importer_cache"
-        )
-    };
+    uses_module_lookup(root, source, |name| {
+        name == "path" || is_module_replacement(name)
+    })
+}
+
+/// [`module_lookup_is_dynamic_uncached`] のうち、`sys.path` だけを使うものを除く。ワークスペースのどこにも候補が
+/// 無いモジュールは、`sys.path` に何を足してもワークスペースの中からは読まれない。
+pub(crate) fn modules_may_be_replaced(root: Node<'_>, source: &[u8]) -> bool {
+    uses_module_lookup(root, source, is_module_replacement)
+}
+
+/// import する名前に別のモジュールを割り当てうる、`sys` の属性か。
+fn is_module_replacement(name: &str) -> bool {
+    matches!(
+        name,
+        "modules" | "meta_path" | "path_hooks" | "path_importer_cache"
+    )
+}
+
+/// モジュールの `__getattr__` か、`lookup_state` に当たる `sys` の属性を使うか。
+fn uses_module_lookup(
+    root: Node<'_>,
+    source: &[u8],
+    lookup_state: impl Fn(&str) -> bool + Copy,
+) -> bool {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let dynamic = match node.kind() {

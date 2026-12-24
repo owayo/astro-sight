@@ -2755,12 +2755,7 @@ impl<'a> ImpactCollector<'a> {
         if ctx.lang_id == LangId::Python && e.python_non_method_site {
             return true;
         }
-        if e.python_own_name
-            && *evidence
-                .python_functions
-                .entry((fc_ix, e.sym_ix))
-                .or_insert_with(|| self.python_function_only(ctx, name))
-        {
+        if e.python_own_name && self.changes_python_function_only(ctx, fc_ix, e.sym_ix, evidence) {
             return true;
         }
         if ctx.lang_id == LangId::Rust
@@ -2776,6 +2771,8 @@ impl<'a> ImpactCollector<'a> {
         if let Some(owner) = facts.python_owner.as_deref()
             && let Some(Some(source_path)) = evidence.python_source_paths.get(fc_ix)
             && owner != source_path
+            && (owner != super::python_imports::EXTERNAL_VALUE
+                || self.changes_python_function_only(ctx, fc_ix, e.sym_ix, evidence))
         {
             return true;
         }
@@ -2888,6 +2885,22 @@ impl<'a> ImpactCollector<'a> {
             }
         }
         evidence.rust_cargo_unreachable.get(fc_ix) == Some(&true)
+    }
+
+    /// [`Self::python_function_only`] を、変更元とシンボルごとに 1 回だけ求める。
+    fn changes_python_function_only(
+        &self,
+        context: &FileContext,
+        fc_ix: usize,
+        sym_ix: u32,
+        evidence: &mut RefFileEvidence<'a>,
+    ) -> bool {
+        *evidence
+            .python_functions
+            .entry((fc_ix, sym_ix))
+            .or_insert_with(|| {
+                self.python_function_only(context, &self.all_symbol_names[sym_ix as usize])
+            })
     }
 
     /// Python の変更元で、`name` の変更がモジュール直下の関数だけか。
