@@ -540,6 +540,21 @@ Impact analysis can also identify a unique, undecorated function declared direct
 
 For a modified function proven to be a normal module function on both sides, the attribute name on the left of a plain assignment is excluded from callers. Attribute calls, function values, augmented assignments, references on the right, and changes to methods or properties retain their existing handling. These two proofs are disabled when `context --staged` or `impact --staged` reads callers from the working tree while using index sources. `review --staged` can apply them within its index snapshot. The `refs` occurrence list and dead-code counts are unchanged.
 
+### Python Function Changes Beside Same-Named Definitions
+
+When the parameters of a top-level Python function change and the same diff updates its calls, the change can count toward `api.mod_closed` even if other files define the same name. The following definitions and references do not belong to the changed function and need no update:
+
+- names that refer to a different function defined in the file of the reference or imported into it, and attributes of a different module (`receipt.total(lines)` after `import receipt`), under the conditions in [Python Import Bindings](#python-import-bindings) and [Python Local Function Definitions and Attribute Writes](#python-local-function-definitions-and-attribute-writes)
+- a same-named function defined inside a function, and a function's local variables and parameters
+- methods of string literals and attributes of external modules (`numpy.total(a)`)
+- definitions and references in languages that cannot refer to a Python definition by identifier (`fn total` in Rust, `cart.total(1)` in JavaScript)
+
+Any other reference may be a call of the changed function, so each one must be on a changed line of the same diff and fit the new parameters. The change stays a blocking `api.mod` while one of them is left as it was: `total(lines)` after `from invoice import total` or `from invoice import *`, `backend.total(x)` with an unknown receiver, or an assignment such as `invoice.total = fake`.
+
+When there is another Python function, class, or method with the same name, an updated call may belong to that definition. At least one updated call must therefore be proven to belong to the changed function. Two kinds of calls count: calls in the file that defines the changed function (except its own recursion), and calls that the import proof assigns to the changed function, such as `total(lines, 2)` after `from invoice import total` or `invoice.total(lines, 2)` after `import invoice`.
+
+If a type stub (`.pyi`) has a definition with the same name, or another language's file that defines it has a marker for exposing it to Python (`#[pyfunction]`, `pybind11`, `extern "C"`, `#[no_mangle]`, and so on), the definitions are not told apart and the change stays blocking. A local variable of the same name that receives the changed function without naming it, as in `total = load("invoice:total")`, is not traced. Staged review uses the index snapshot. The `refs` occurrence list is unchanged.
+
 ## impact: Detect Unresolved Impacts (for Stop Hooks)
 
 From the result of `context`, `impact` flags impacts on files outside the diff as "unresolved". It is meant for the Stop hook of an AI agent: when affected code is left untouched, it blocks and prompts the agent to continue. `impact` only follows symbols that still exist in the changed tree, so deleted symbols are not detected (exit 0 even if calls remain). To stop on deletions too, use `review --dir . --git --hook`, which detects removed public APIs as `api.rm`.

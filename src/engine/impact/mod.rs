@@ -51,6 +51,7 @@ pub(crate) use python_imports::non_method::{
     ImportRoots as PythonImportRoots, NamespaceCache as PythonNamespaceCache,
     is_standard_library as is_python_standard_library, sites as python_non_method_sites,
 };
+pub(crate) use python_imports::{PythonImportCache, PythonImportIndex};
 use reexport_move::ReexportMoveIndex;
 pub(crate) use rust_path_owner::scan_ordinary_sources as rust_import_path_environment_is_closed;
 use signature::detect_signature_changes;

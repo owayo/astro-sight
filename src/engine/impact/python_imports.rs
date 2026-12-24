@@ -23,7 +23,7 @@ pub(super) mod reexports;
 /// `import` で辿るモジュールの深さの上限。これより長い属性の連なりはモジュールとして読まない。
 const MAX_MODULE_DEPTH: usize = 32;
 
-pub(super) struct PythonImportIndex {
+pub(crate) struct PythonImportIndex {
     /// 参照の識別子ごとの、定義元のファイル。
     owners: HashMap<usize, Arc<Path>>,
     non_method_sites: HashSet<usize>,
@@ -31,12 +31,12 @@ pub(super) struct PythonImportIndex {
 
 /// 1 回の impact 走査に閉じた証拠。別の問い合わせへ再利用しない。
 #[derive(Default)]
-pub(super) struct PythonImportCache {
+pub(crate) struct PythonImportCache {
     workspace: OnceLock<Option<PathBuf>>,
     packages: Mutex<HashMap<PathBuf, bool>>,
     absolute_modules: Mutex<HashMap<String, Option<String>>>,
     owners: Mutex<HashMap<PathBuf, Option<HashSet<String>>>>,
-    namespaces: non_method::NamespaceCache,
+    pub(crate) namespaces: non_method::NamespaceCache,
     pub(super) source_paths: OnceLock<Vec<Option<String>>>,
     /// 走査した Python ファイル。モジュールとしての最後の名前で引く。
     files: Option<HashMap<String, Vec<String>>>,
@@ -55,8 +55,15 @@ impl PythonImportCache {
         changed: impl IntoIterator<Item = &'a str>,
     ) -> Self {
         Self {
-            namespaces: non_method::NamespaceCache::with_changed_files(changed),
             files: Some(files_by_module(dir, files)),
+            ..Self::with_changed_files(changed)
+        }
+    }
+
+    /// 走査したファイルの一覧を渡さずに作る。別名の import の取り込み元は、一覧から探さない。
+    pub(crate) fn with_changed_files<'a>(changed: impl IntoIterator<Item = &'a str>) -> Self {
+        Self {
+            namespaces: non_method::NamespaceCache::with_changed_files(changed),
             ..Self::default()
         }
     }
@@ -276,7 +283,7 @@ pub(super) fn may_change_search_path(root: Node<'_>, source: &[u8]) -> bool {
 }
 
 impl PythonImportIndex {
-    pub(super) fn build(
+    pub(crate) fn build(
         mut root: Node<'_>,
         source: &[u8],
         dir: &str,
@@ -339,12 +346,12 @@ impl PythonImportIndex {
         })
     }
 
-    pub(super) fn is_non_method_site(&self, node: Node<'_>) -> bool {
+    pub(crate) fn is_non_method_site(&self, node: Node<'_>) -> bool {
         self.non_method_sites.contains(&node.id())
     }
 
     /// `build` に渡した木の参照 `node` が指す関数の、定義元のファイル。
-    pub(super) fn owner(&self, node: Node<'_>, _source: &[u8]) -> Option<&Path> {
+    pub(crate) fn owner(&self, node: Node<'_>, _source: &[u8]) -> Option<&Path> {
         self.owners.get(&node.id()).map(AsRef::as_ref)
     }
 }

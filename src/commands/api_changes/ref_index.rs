@@ -7,6 +7,7 @@ use crate::engine::parser;
 use crate::service::AppService;
 
 use super::super::git_input::{git_show_blob, validate_git_revision};
+use super::python_function_owner::ChangedFunction;
 use super::{PreparedDiffFile, bare_name};
 
 mod java_receivers;
@@ -201,6 +202,11 @@ impl ApiRefIndex {
             return None;
         }
         self.refs.get(name).map(|v| v.as_slice())
+    }
+
+    /// 参照を集めた名前。
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        self.refs.keys().map(String::as_str)
     }
 
     pub(crate) fn complete_refs_for(
@@ -602,8 +608,10 @@ pub(crate) struct ModifiedClosureInput<'a> {
 /// 関数 (bare 名) に限り `js_ts_shadow::resolve_reference_binding` で参照単位に解決し、
 /// 「同一ファイルの function_declaration に束縛されるローカル呼び出し」だけを判定対象
 /// から除外する (Issue 2026-07-12-api-mod-same-diff-informational: export 関数と
-/// 別ファイルのローカル同名関数の併存で closed 判定が全滅していた)。Python の method
-/// qualname は、他ファイルの同名定義がすべて追加行にあると証明できる場合だけ通す。
+/// 別ファイルのローカル同名関数の併存で closed 判定が全滅していた)。Python の
+/// モジュール直下の関数は、別の定義を指すと証明できた参照を除外し、変更した関数のものと
+/// 証明できた呼び出しが 1 件以上更新済みのときだけ通す (`python_function_owner`)。Python の
+/// method qualname は、他ファイルの同名定義がすべて追加行にあると証明できる場合だけ通す。
 /// それ以外の言語・種類は従来どおり blocking に残す。
 pub(crate) fn is_modified_closed_in_diff(
     input: ModifiedClosureInput<'_>,
@@ -624,7 +632,7 @@ pub(crate) fn is_modified_closed_in_diff(
     // 誤判定して blocking していた問題への対応)。
     // 2 つのキャッシュは detect_api_changes スコープで生成して全 modified シンボルで共有する。
     // per-symbol の git diff サブプロセス起動と tree-sitter parse を unique file 単位に削減する。
-    let call_refs = collect_call_refs(target.refs, input.dir, target.bare, caches);
+    let call_refs = collect_call_refs(&target.refs, input.dir, target.bare, caches);
     if call_refs.is_empty() && target.aliased_calls.is_empty() {
         return false;
     }
@@ -639,7 +647,7 @@ pub(crate) fn is_modified_closed_in_diff(
             if reference_name == target.bare {
                 match classify_reference_owner(&input, &target, reference, caches) {
                     ReferenceOwner::Other => continue,
-                    ReferenceOwner::Unknown => return false,
+                    ReferenceOwner::Candidate | ReferenceOwner::Unknown => return false,
                     ReferenceOwner::Target => {}
                 }
             }
@@ -673,7 +681,7 @@ pub(crate) fn is_modified_closed_in_diff(
             match classify_reference_owner(&input, &target, r, caches) {
                 ReferenceOwner::Target => owned.push(*r),
                 ReferenceOwner::Other => {}
-                ReferenceOwner::Unknown => return false,
+                ReferenceOwner::Candidate | ReferenceOwner::Unknown => return false,
             }
         }
         let scope = super::ts_required_members::ClosureScope {
@@ -709,11 +717,11 @@ pub(crate) fn is_modified_closed_in_diff(
     let mut effective_call_refs = 0usize;
     for r in &call_refs {
         match classify_reference_owner(&input, &target, r, caches) {
-            ReferenceOwner::Target => {}
+            ReferenceOwner::Target => effective_call_refs += 1,
+            ReferenceOwner::Candidate => {}
             ReferenceOwner::Other => continue,
             ReferenceOwner::Unknown => return false,
         }
-        effective_call_refs += 1;
         if !prove_reference_updated(&input, &target, r, target.bare, &mut diff_files, caches) {
             return false;
         }
@@ -825,8 +833,10 @@ struct ClosureTarget<'a> {
     java: Option<java_receivers::Receivers>,
     /// Python のクラス直下のメソッド (`Class.method`)。
     python_method: bool,
+    /// Python のモジュール直下の関数。
+    python_function: Option<ChangedFunction>,
     rust_module_function: Option<super::rust_ref_sites::ModuleFunctionProof>,
-    refs: &'a [crate::models::reference::SymbolReference],
+    refs: std::borrow::Cow<'a, [crate::models::reference::SymbolReference]>,
     /// 直接の named import を通して束縛を証明した別名側の呼び出し。
     aliased_calls: Vec<ts_import_alias::AliasedCall>,
     /// 変更対象ファイル以外にも同名の定義がある。
@@ -836,9 +846,11 @@ struct ClosureTarget<'a> {
 }
 
 /// 呼び出し参照 1 件の帰属。
-enum ReferenceOwner {
+pub(super) enum ReferenceOwner {
     /// 変更対象の定義への参照。追随を証明する対象として数える。
     Target,
+    /// 変更対象の定義への参照かもしれない。追随を求めるが、閉じる証拠には数えない。
+    Candidate,
     /// 別の定義への参照。判定から外す。
     Other,
     /// 帰属を決められない。閉じない。
@@ -883,8 +895,8 @@ impl<'a> DiffFileLookup<'a> {
 ///
 /// 同名定義が複数ある場合: 変更対象ファイル (`target_new_path`) 内の定義が 1 つに
 /// 特定できなければ None。他ファイルの同名定義は、JS/TS/TSX のトップレベル関数 (bare 名)
-/// なら参照ごとの shadow 解決 ([`classify_reference_owner`]) へ進む。Python の method
-/// qualname は、他ファイルの同名定義がすべて追加行にあると証明できる場合だけ通す。
+/// と Python のモジュール直下の関数なら、参照ごとの判定 ([`classify_reference_owner`]) へ進む。
+/// Python の method qualname は、他ファイルの同名定義がすべて追加行にあると証明できる場合だけ通す。
 fn prepare_closure_target<'a>(
     input: &ModifiedClosureInput<'a>,
     diff_files: &mut DiffFileLookup<'a>,
@@ -912,6 +924,17 @@ fn prepare_closure_target<'a>(
         return None;
     }
     let refs = index.refs_for(bare)?;
+    // Python のモジュール直下の関数は、同名の別の定義と参照を見分ける。型スタブの宣言は、別のファイルの
+    // 実装と対になりうるので見分けない。
+    let python_function = target_lang == Some(crate::language::LangId::Python)
+        && kind == "function"
+        && !name.contains('.')
+        && !super::python_function_owner::is_type_stub(target_new_path);
+    let refs = if python_function {
+        super::python_function_owner::python_references(dir, refs, caches)?
+    } else {
+        std::borrow::Cow::Borrowed(refs)
+    };
     // `.vue` などの解析できない埋め込みソースにある利用は refs に現れない。名前が現れ得る
     // ソースがあれば、見えた呼び出しだけで追随済みとは言えない。
     if matches!(
@@ -926,7 +949,7 @@ fn prepare_closure_target<'a>(
         return None;
     }
     if matches!(arg_evidence, ClosureArgEvidence::PythonProtocolParams(_))
-        && !super::python_protocol_arg::imports_are_unaliased(dir, refs, bare, caches)
+        && !super::python_protocol_arg::imports_are_unaliased(dir, &refs, bare, caches)
     {
         return None;
     }
@@ -962,43 +985,51 @@ fn prepare_closure_target<'a>(
     } else {
         None
     };
+    let foreign_defs: Vec<_> = defs
+        .iter()
+        .copied()
+        .filter(|r| !std::ptr::eq(*r, target_defs[0]))
+        .collect();
+    let has_foreign_defs = !foreign_defs.is_empty();
+    let changed_function = if python_function {
+        Some(ChangedFunction::resolve(
+            dir,
+            target_new_path,
+            bare,
+            &foreign_defs,
+            caches,
+        )?)
+    } else {
+        None
+    };
     // 他ファイルの同名定義がある場合、Python メソッドでは全定義の名前位置がこの
     // diff の追加行にあることを証明できれば、呼び出し側の追随判定へ進む。
     // 定義の帰属は曖昧でも、全候補が更新済みならどの定義へ束縛されてもよい。
     // JS/TS/TSX のトップレベル関数は従来の shadow resolver を使う。
-    let has_foreign_defs = defs.len() > target_def_count;
     let python_foreign_defs_updated = has_foreign_defs
         && name.contains('.')
         && target_lang == Some(crate::language::LangId::Python)
-        && defs
-            .iter()
-            .filter(|r| {
-                !target_defs.iter().any(|target| {
-                    target.path == r.path && target.line == r.line && target.column == r.column
-                })
-            })
-            .all(|r| {
-                let Some(parsed) = parsed_ref_file(dir, &r.path, caches) else {
-                    return false;
-                };
-                if parsed.lang_id != crate::language::LangId::Python
-                    || parsed.tree.root_node().has_error()
-                {
-                    return false;
-                }
-                let Some(df) = diff_files.find(&r.path) else {
-                    return false;
-                };
-                caches
-                    .changed_new_lines
-                    .entry(df.new_path.clone())
-                    .or_insert_with(|| {
-                        std::rc::Rc::new(changed_new_lines_for_diff_file(dir, base, df))
-                    })
-                    .contains(&r.line)
-            });
+        && foreign_defs.iter().all(|r| {
+            let Some(parsed) = parsed_ref_file(dir, &r.path, caches) else {
+                return false;
+            };
+            if parsed.lang_id != crate::language::LangId::Python
+                || parsed.tree.root_node().has_error()
+            {
+                return false;
+            }
+            let Some(df) = diff_files.find(&r.path) else {
+                return false;
+            };
+            caches
+                .changed_new_lines
+                .entry(df.new_path.clone())
+                .or_insert_with(|| std::rc::Rc::new(changed_new_lines_for_diff_file(dir, base, df)))
+                .contains(&r.line)
+        });
     if has_foreign_defs
         && java.is_none()
+        && !python_function
         && !python_foreign_defs_updated
         && !python_method
         && (name.contains('.')
@@ -1015,12 +1046,13 @@ fn prepare_closure_target<'a>(
         return None;
     }
     // 元名の索引に現れない別名の利用も全件監査する。未対応の輸送は従来どおり閉じない。
-    let aliased_calls = ts_import_alias::collect(input, refs, caches)?;
+    let aliased_calls = ts_import_alias::collect(input, &refs, caches)?;
     Some(ClosureTarget {
         java,
         bare,
         target_lang,
         python_method,
+        python_function: changed_function,
         rust_module_function: input.rust_module_function_change,
         refs,
         aliased_calls,
@@ -1042,6 +1074,9 @@ fn classify_reference_owner(
         target_new_path,
         ..
     } = input;
+    if let Some(function) = &target.python_function {
+        return function.classify(input.index, dir, target.bare, r, caches);
+    }
     if let Some(java) = &target.java {
         return java
             .classify(dir, r, caches)
@@ -1760,6 +1795,10 @@ pub(crate) struct ApiClosureCaches {
     /// Python のクラス・束縛の解決結果。参照ごとに定義ファイルや呼び出し側の解析木全体を
     /// 走査し直さないよう、(ファイル, 名前) 単位で 1 回だけ計算する。
     pub(super) python_classes: super::python_call_arity::PythonClassCache,
+    /// Python の import の解決と、外部のモジュールの証明。同じファイルの一覧を使い回す。
+    pub(super) python_imports: crate::engine::impact::PythonImportCache,
+    /// Python のモジュール直下の関数の、参照ごとの帰属の証拠。
+    pub(super) python_function_owners: super::python_function_owner::FunctionOwnerCache,
     /// JS / TS を埋め込む解析できないソース (`.vue` 等) の内容。1 回の検出で 1 回だけ読む。
     embedded_js_sources: Option<std::rc::Rc<EmbeddedJsSources>>,
     /// (旧パス, 新パス) → 宣言名と違う公開名で公開されている JS/TS の宣言名。

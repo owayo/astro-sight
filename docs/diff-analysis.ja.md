@@ -546,6 +546,21 @@ Rust の型付き通常引数では、名前や分解パターンだけを変え
 
 変更対象が旧新とも通常のモジュール直下関数と証明できる場合は、属性への単純代入の左辺の属性名を caller から外す。属性呼び出し、関数値、複合代入、右辺の実参照、method/property の変更は従来の扱いを維持する。参照を作業ツリーから読む `context --staged`・`impact --staged` ではこの2種の証拠を適用しない。`review --staged` は index のスナップショット内で適用できる。`refs` の出現一覧と dead-code の件数は変えない。
 
+### Python の関数の変更と同名の別の定義
+
+モジュール直下の関数の引数を変え、呼び出しも同じ差分で直した変更は、ほかのファイルに同じ名前の定義があっても `api.mod_closed` に数えられる。次の定義と参照は変えた関数のものではないので、直していなくてよい。
+
+- 参照のあるファイルで定義した別の関数か、import した別の関数を指す名前と、別のモジュールの属性（`import receipt` の後の `receipt.total(lines)`）。証明の条件は[Python の import 束縛](#python-の-import-束縛)と[Python の同名直下関数と属性代入](#python-の同名直下関数と属性代入)のとおり
+- 関数の中で定義した同名の関数、関数のローカル変数と引数
+- 文字列リテラルのメソッドと、外部モジュールの属性（`numpy.total(a)`）
+- Python の定義を識別子で指せない言語の定義と参照（Rust の `fn total`、JavaScript の `cart.total(1)`）
+
+ほかの参照は変えた関数の呼び出しかもしれないので、どれも同じ差分の変更行にあり、新しい引数に合うことを求める。`from invoice import total` や `from invoice import *` の後の `total(lines)`、受け手の分からない `backend.total(x)`、代入の `invoice.total = fake` のどれかが元のまま残っていれば、`api.mod` のまま blocking にする。
+
+同じ名前の Python の関数・クラス・メソッドがほかにもあるときは、直した呼び出しがそちらのものかもしれない。そこで、変えた関数のものと証明できる呼び出しが 1 件以上直っていることも求める。数えるのは、変えた関数を定義したファイルの中の呼び出し（関数自身の再帰を除く）と、import の証明で変えた関数のものと分かる呼び出し（`from invoice import total` の後の `total(lines, 2)`、`import invoice` の後の `invoice.total(lines, 2)`）である。
+
+同じ名前の定義が型スタブ（`.pyi`）にあるときと、ほかの言語の定義のファイルに Python へ公開する印（`#[pyfunction]`・`pybind11`・`extern "C"`・`#[no_mangle]` など）があるときは、見分けずに blocking のまま残す。変えた関数を名前を書かずに取り出し、同じ名前のローカル変数に入れて呼ぶ形（`total = load("invoice:total")`）は追えない。staged review は index のスナップショットで確かめる。`refs` の出現一覧は変わらない。
+
 ## impact - 未解決の影響検出（Stop hook 用）
 
 `context` の結果から、diff に含まれないファイルへの影響を「未解決」と判定する。AI エージェントの Stop hook で使用し、未対応の影響先があればブロックして続行を促す。`impact` が追うのは変更後のツリーに残っているシンボルだけで、削除したシンボルは検出しない（呼び出しが残っていても exit 0）。削除まで止めたい場合は、公開 API の削除を `api.rm` として検出する `review --dir . --git --hook` を使う。
