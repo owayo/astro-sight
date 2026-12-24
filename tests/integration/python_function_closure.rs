@@ -450,6 +450,91 @@ fn python_function_changes_stay_blocking_without_proof() {
     }
 }
 
+/// 関数を取り込まないファイルの変数と、呼び出しの引数の名前は、変えた関数の呼び出しではない (Issue #842)。
+#[test]
+fn python_function_changes_close_beside_variables_and_argument_names() {
+    let cases = [
+        (
+            "argument name",
+            "def show(render, n):\n    return render(total=n)\n",
+        ),
+        ("variable", "total = 0\n\n\ndef show():\n    return total\n"),
+        ("loop variable", "for total in values:\n    print(total)\n"),
+        ("class attribute", "class Row:\n    total = 0\n"),
+        (
+            "dataclass field",
+            "from dataclasses import dataclass\n\n\n@dataclass\nclass Row:\n    total: int\n",
+        ),
+    ]
+    .map(|(label, source)| Case {
+        label,
+        files: vec![INVOICE, unchanged("report.py", source)],
+    });
+    let repo = repo(&cases);
+    for staged in [false, true] {
+        if staged {
+            repo.stage_all();
+        }
+        let review = review(&repo, staged);
+        assert_eq!(
+            misclassified(&review, &cases, "modified_closed_in_diff"),
+            Vec::<String>::new(),
+            "staged={staged}: {}",
+            review["api_changes"]
+        );
+        let (code, json) = hook(&repo, staged);
+        assert_eq!(code, Some(0), "staged={staged}: {json}");
+    }
+}
+
+/// 変数が変えた関数でありうるファイルと、変えたファイルの中の名前は、今までどおり閉じる証拠に数えない。
+#[test]
+fn python_function_changes_stay_blocking_beside_variables_that_may_hold_the_function() {
+    let mut cases = vec![
+        ("wildcard import", "from invoice import *\n\ntotal = 0\n"),
+        (
+            "function passed as an argument",
+            "from invoice import total\n\nrender(total=total)\n",
+        ),
+        (
+            "function assigned to a variable",
+            "import invoice\n\ntotal = invoice.total\nregister(total)\n",
+        ),
+        ("unbound name", "register(total)\n"),
+        ("syntax error", "total = 0\n\n\ndef broken(\n"),
+    ]
+    .into_iter()
+    .map(|(label, source)| Case {
+        label,
+        files: vec![INVOICE, unchanged("report.py", source)],
+    })
+    .collect::<Vec<_>>();
+    cases.push(Case {
+        label: "class attribute in the changed file",
+        files: vec![
+            (
+                "invoice.py",
+                "def total(prices):\n    return sum(prices)\n\n\ndef main():\n    return total([1])\n\n\nclass Row:\n    total = 0\n",
+                "def total(prices, tax):\n    return sum(prices) + tax\n\n\ndef main():\n    return total([1], 2)\n\n\nclass Row:\n    total = 0\n",
+            ),
+            RECEIPT,
+        ],
+    });
+    let repo = repo(&cases);
+    for staged in [false, true] {
+        if staged {
+            repo.stage_all();
+        }
+        let review = review(&repo, staged);
+        assert_eq!(
+            misclassified(&review, &cases, "modified"),
+            Vec::<String>::new(),
+            "staged={staged}: {}",
+            review["api_changes"]
+        );
+    }
+}
+
 /// hook の `impacts` のうち、`source` の変更の影響を受けるファイル。
 fn impacted_paths(json: &serde_json::Value, source: &str) -> Vec<String> {
     json["impacts"]

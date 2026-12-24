@@ -542,12 +542,32 @@ Impact analysis can also identify a unique, undecorated function declared direct
 
 For a modified function proven to be a normal module function on both sides, the attribute name on the left of a plain assignment is excluded from callers. Attribute calls, function values, augmented assignments, references on the right, and changes to methods or properties retain their existing handling. These two proofs are disabled when `context --staged` or `impact --staged` reads callers from the working tree while using index sources. `review --staged` can apply them within its index snapshot. The `refs` occurrence list and dead-code counts are unchanged.
 
+#### Python Variables and Argument Names
+
+The following names share the spelling of the changed function but cannot refer to it, so impact analysis excludes them:
+
+- The name of a call argument, such as `total` in `render(total=n)`. The value on the right of `render(total=total)` is treated as a variable. The name in `patch.multiple(invoice, total=fake)` stays, because that call replaces an attribute of the module.
+- A file's own variables, when the file does not import the changed function. This covers positions that bind the name (`total = 0`, `for total in rows`, `total: int` in a class body) and positions that read a bound variable (`print(total)`).
+
+This applies only when module-level functions are all that changed under that name in the changed file. If a method or class variable of the same name also changed, `total` in `Row(total=1)` may refer to it, so the names stay. They also stay when the changed file binds the name elsewhere and the diff touches a class, because a change to a class variable cannot be told apart there. Names stay as well when the changed function is in a type stub (`.pyi`) or the referring file has a syntax error.
+
+A variable can hold the changed function as its value. It stays in any of these cases:
+
+- The file imports the name anywhere. Imports inside a function or an `if`, `from invoice import total as t`, `import *`, and `%run` in a notebook all count.
+- The file manipulates namespaces dynamically, under the same conditions as the [import proof](#python-import-bindings).
+- The variable is called (`total(1)`) or used as a decorator (`@total`).
+- The variable is read, and the file uses the value of an attribute with the same name somewhere (`total = invoice.total`). Only calling the attribute (`total = cart.total()`) does not count. The variable also stays in a file that looks attributes up by a name known only at run time, through `getattr(invoice, name)` or `attrgetter`.
+- The variable is read where no binding in the file is visible. Whoever runs the file may add the name first. Built-in names such as `open` are excluded, including calls.
+
+A function that another module passes under a different name (`total = plugins.HANDLER`) is not traced, because the name gives no clue. This evidence is disabled when `context --staged` or `impact --staged` reads callers from the working tree.
+
 ### Python Function Changes Beside Same-Named Definitions
 
 When the parameters of a top-level Python function change and the same diff updates its calls, the change can count toward `api.mod_closed` even if other files define the same name. The following definitions and references do not belong to the changed function and need no update:
 
 - names that refer to a different function defined in the file of the reference or imported into it, and attributes of a different module (`receipt.total(lines)` after `import receipt`), under the conditions in [Python Import Bindings](#python-import-bindings) and [Python Local Function Definitions and Attribute Writes](#python-local-function-definitions-and-attribute-writes)
 - a same-named function defined inside a function, and a function's local variables and parameters
+- in another file, the names of call arguments (`render(total=n)`), and the variables and class variables of a file that does not import the changed function; [Python Variables and Argument Names](#python-variables-and-argument-names) lists when a variable stays
 - methods of string literals and attributes of external modules (`numpy.total(a)`)
 - definitions and references in languages that cannot refer to a Python definition by identifier (`fn total` in Rust, `cart.total(1)` in JavaScript)
 

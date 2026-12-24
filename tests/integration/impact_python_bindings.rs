@@ -1087,3 +1087,371 @@ fn impact_python_syntax_that_can_rebind_the_name_keeps_the_caller() {
         .collect();
     assert!(excluded.is_empty(), "{excluded:?}: {rows:?}");
 }
+
+/// `total` を取り込まないファイルの、同じ名前の変数・引数の名前・クラスの属性。どれも変えた関数を指さない。
+const OWN_NAMES: [(&str, &str); 14] = [
+    (
+        "argument",
+        "def show(render, n):\n    return render(total=n)\n",
+    ),
+    ("dict_argument", "def row(n):\n    return dict(total=n)\n"),
+    (
+        "class_argument",
+        "from typing import TypedDict\n\n\nclass Movie(TypedDict, total=False):\n    name: str\n",
+    ),
+    ("variable", "total = 0\n\n\ndef show():\n    return total\n"),
+    (
+        "annotated",
+        "total: int = 0\n\n\ndef show():\n    return total\n",
+    ),
+    ("loop", "for total in values:\n    print(total)\n"),
+    ("class_attribute", "class Row:\n    total = 0\n"),
+    (
+        "field",
+        "from dataclasses import dataclass\n\n\n@dataclass\nclass Row:\n    total: int\n",
+    ),
+    (
+        "comprehension",
+        "SIZES = [total for total in range(3) if total]\n",
+    ),
+    ("handle", "with opened() as total:\n    print(total)\n"),
+    (
+        "assigned_result",
+        "def show(cart):\n    if (total := len(cart)) > 1:\n        return total\n    return 0\n",
+    ),
+    (
+        "captured",
+        "match values:\n    case [total, *_]:\n        print(total)\n",
+    ),
+    (
+        "declared_global",
+        "def load():\n    global total\n    total = 1\n\n\ndef show():\n    return total\n",
+    ),
+    // 同じ名前の属性を引かない `getattr`。
+    (
+        "other_lookup",
+        "total = getattr(args, \"verbose\", None)\nprint(total)\n",
+    ),
+];
+
+/// 1 行ずつ、`name.py:3 [total]` の形にする。
+fn rows_of(files: &[(&str, &str, &[usize])]) -> Vec<String> {
+    let mut rows: Vec<_> = files
+        .iter()
+        .flat_map(|(name, _, lines)| {
+            lines
+                .iter()
+                .map(move |line| format!("{name}.py:{line} [total]"))
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// `review --hook` の `impacts` に挙がったファイル。
+fn hook_impact_files(repo: &TestRepo, args: &[&str]) -> Vec<String> {
+    let output = cargo_bin()
+        .args(["review", "--hook", "--dir"])
+        .arg(repo.root())
+        .args(args)
+        .output()
+        .unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    let hook: serde_json::Value = serde_json::from_slice(&text)
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&text)));
+    let mut files: Vec<_> = hook["impacts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|impact| impact["refs"].as_array().unwrap())
+        .map(|row| row["p"].as_str().unwrap().to_owned())
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+#[test]
+fn impact_python_variables_and_argument_names_are_not_callers() {
+    let repo = TestRepo::new();
+    repo.write("invoice.py", INVOICE);
+    for (name, text) in OWN_NAMES {
+        repo.write(format!("{name}.py"), text);
+    }
+    repo.init_git();
+    repo.commit_all("base");
+    let occurrences = || {
+        let refs = repo.run_json("refs", &["--name", "total", "--token-budget", "unlimited"]);
+        refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| ["path", "ln", "col", "kind"].map(|key| row[key].clone()))
+            .collect::<Vec<_>>()
+    };
+    let before = occurrences();
+    for (name, _) in OWN_NAMES {
+        let path = format!("{name}.py");
+        assert!(before.iter().any(|row| row[0] == path), "{path}");
+    }
+    repo.write("invoice.py", CHANGED_INVOICE);
+    assert_eq!(unresolved(&repo), (Some(0), vec![]));
+    assert!(hook_impact_files(&repo, &["--git"]).is_empty());
+    assert_eq!(occurrences(), before);
+    repo.stage_all();
+    assert!(hook_impact_files(&repo, &["--git", "--staged"]).is_empty());
+    // 直接の staged 解析は参照を作業ツリーから読むので、この証拠を使わない。
+    let (code, rows) = unresolved_with(&repo, &["--git", "--staged"]);
+    assert_eq!(code, Some(1));
+    for (name, _) in OWN_NAMES {
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with(&format!("{name}.py:"))),
+            "{name}: {rows:?}"
+        );
+    }
+
+    // 変えた関数を呼ぶ行と、受け手の分からない属性は残る。
+    repo.write("invoice.py", INVOICE);
+    let real: [(&str, &str, &[usize]); 4] = [
+        (
+            "real_name",
+            "from invoice import total\n\ntotal([1])\n",
+            &[3],
+        ),
+        ("real_star", "from invoice import *\n\ntotal([1])\n", &[3]),
+        (
+            "real_module",
+            "import invoice\n\ninvoice.total([1])\n",
+            &[3],
+        ),
+        (
+            "real_receiver",
+            "def show(cart):\n    return cart.total()\n",
+            &[2],
+        ),
+    ];
+    for (name, text, _) in real {
+        repo.write(format!("{name}.py"), text);
+    }
+    repo.commit_all("call the changed function");
+    repo.write("invoice.py", CHANGED_INVOICE);
+    assert_eq!(unresolved(&repo), (Some(1), rows_of(&real)));
+    let files: Vec<_> = ["module", "name", "receiver", "star"]
+        .map(|name| format!("real_{name}.py"))
+        .to_vec();
+    assert_eq!(hook_impact_files(&repo, &["--git"]), files);
+    repo.stage_all();
+    assert_eq!(hook_impact_files(&repo, &["--git", "--staged"]), files);
+}
+
+/// 変数が変えた関数そのものになりうるか、確かめられないファイル。
+#[test]
+fn impact_python_variables_that_may_hold_the_function_stay_callers() {
+    let kept: [(&str, &str, &[usize]); 17] = [
+        ("star", "from invoice import *\n\ntotal = total\n", &[3]),
+        (
+            "in_try",
+            "try:\n    from invoice import total\nexcept ImportError:\n    total = None\n\nprint(total)\n",
+            &[4, 6],
+        ),
+        (
+            "in_function",
+            "def load():\n    from invoice import total\n\n    return total\n\n\ntotal = 0\n",
+            &[4, 7],
+        ),
+        (
+            "renamed_other",
+            "from other import size as total\n\ntotal(1)\nprint(total)\n",
+            &[3, 4],
+        ),
+        (
+            "exec",
+            "exec(\"from invoice import total\")\ntotal = total\n",
+            &[2],
+        ),
+        (
+            "globals",
+            "import invoice\n\nglobals()[\"total\"] = invoice.total\nprint(total)\n",
+            &[3, 4],
+        ),
+        (
+            "argument_value",
+            "from invoice import total\n\n\ndef show(render):\n    return render(total=total)\n",
+            &[5],
+        ),
+        (
+            "broken",
+            "total = 0\nrender(total=1)\n\n\ndef broken(\n",
+            &[1, 2],
+        ),
+        // 関数の値を、同じ名前の変数で渡す。
+        (
+            "attribute_value",
+            "import invoice\n\ntotal = invoice.total\nprint(sorted([[1]], key=total))\n",
+            &[3, 4],
+        ),
+        (
+            "loop_value",
+            "import invoice\n\nfor total in [invoice.total]:\n    print(sorted([[1]], key=total))\n",
+            &[3, 4],
+        ),
+        (
+            "alias_value",
+            "from invoice import total as t\n\n\nclass Row:\n    total = staticmethod(t)\n",
+            &[5],
+        ),
+        (
+            "looked_up",
+            "import invoice\n\ntotal = getattr(invoice, \"total\")\nprint(sorted([[1]], key=total))\n",
+            &[4],
+        ),
+        (
+            "matched",
+            "import invoice\n\nmatch invoice:\n    case object(total=total):\n        print(sorted([[1]], key=total))\n",
+            &[4, 5],
+        ),
+        (
+            "patched",
+            "import invoice\nfrom unittest.mock import patch\n\npatch.multiple(invoice, total=len).start()\n",
+            &[4],
+        ),
+        // ノートブックの `%run` は、別のファイルを同じ名前空間で実行する。
+        (
+            "notebook",
+            "# MAGIC %run ./invoice\nscale = 2\ntotal = total\n",
+            &[3],
+        ),
+        // 束縛の無い名前は、実行する側が足すことがある。
+        ("unbound", "print(sorted([[1]], key=total))\n", &[1]),
+        // 値の出所の分からない変数の呼び出し。
+        (
+            "called",
+            "from plugins import HANDLERS\n\nfor total in HANDLERS:\n    total([1])\n",
+            &[4],
+        ),
+    ];
+    let repo = TestRepo::new();
+    repo.write("invoice.py", INVOICE);
+    for (name, text, _) in kept {
+        repo.write(format!("{name}.py"), text);
+    }
+    repo.init_git();
+    repo.commit_all("base");
+    repo.write("invoice.py", CHANGED_INVOICE);
+    let (code, rows) = unresolved(&repo);
+    assert_eq!(code, Some(1));
+    let missing: Vec<_> = rows_of(&kept)
+        .into_iter()
+        .filter(|row| !rows.contains(row))
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}: {rows:?}");
+}
+
+/// 関数の変更前と変更後と、変えたクラスのほかの宣言。`{name}` は、場合ごとに別の名前にする。
+struct FunctionChange {
+    path: &'static str,
+    before: &'static str,
+    after: &'static str,
+}
+
+/// 場合ごとに、引数の名前と変数だけに同じ名前を使うファイルの行が載るか。
+fn callers_of_same_named_names(cases: &[FunctionChange]) -> Vec<bool> {
+    let repo = TestRepo::new();
+    let named = |text: &str, index: usize| text.replace("total", &format!("total_{index:02}"));
+    let path = |index: usize, file: &str| format!("case{index:02}/{file}");
+    for (index, case) in cases.iter().enumerate() {
+        repo.create_dir_all(path(index, ""));
+        repo.write(path(index, case.path), named(case.before, index));
+        repo.write(
+            path(index, "report.py"),
+            named("total = 0\nrender(total=total)\n", index),
+        );
+    }
+    repo.init_git();
+    repo.commit_all("base");
+    for (index, case) in cases.iter().enumerate() {
+        repo.write(path(index, case.path), named(case.after, index));
+    }
+    let (_, rows) = unresolved(&repo);
+    (0..cases.len())
+        .map(|index| {
+            let lines: Vec<_> = [1, 2]
+                .map(|line| {
+                    let row = format!("{}:{line} ", path(index, "report.py"));
+                    rows.iter().any(|found| found.starts_with(&row))
+                })
+                .to_vec();
+            assert_eq!(lines[0], lines[1], "{index}: {rows:?}");
+            lines[0]
+        })
+        .collect()
+}
+
+#[test]
+fn impact_python_own_names_need_only_the_function_change() {
+    let cases = [
+        // 装飾・条件付きの定義・別のスコープの変数があってもよい。
+        FunctionChange {
+            path: "invoice.py",
+            before: "@cached\ndef total(prices):\n    return sum(prices)\n",
+            after: "@cached\ndef total(prices, tax):\n    return sum(prices) + tax\n",
+        },
+        FunctionChange {
+            path: "invoice.py",
+            before: "if FAST:\n    def total(prices):\n        return sum(prices)\n",
+            after: "if FAST:\n    def total(prices, tax):\n        return sum(prices) + tax\n",
+        },
+        FunctionChange {
+            path: "invoice.py",
+            before: "def total(prices):\n    return sum(prices)\n\n\ndef show(total):\n    return total\n",
+            after: "def total(prices, tax):\n    return sum(prices) + tax\n\n\ndef show(total):\n    return total\n",
+        },
+        // 変えていないメソッドとフィールド。
+        FunctionChange {
+            path: "invoice.py",
+            before: "class Row:\n    def total(self):\n        return 0\n\n\n# rows\n# rows\n# rows\n# rows\ndef total(prices):\n    return sum(prices)\n",
+            after: "class Row:\n    def total(self):\n        return 0\n\n\n# rows\n# rows\n# rows\n# rows\ndef total(prices, tax):\n    return sum(prices) + tax\n",
+        },
+        FunctionChange {
+            path: "invoice.py",
+            before: "class Row:\n    total: int = 0\n\n\n# rows\n# rows\n# rows\n# rows\ndef total(prices):\n    return sum(prices)\n",
+            after: "class Row:\n    total: int = 0\n\n\n# rows\n# rows\n# rows\n# rows\ndef total(prices, tax):\n    return sum(prices) + tax\n",
+        },
+    ];
+    assert_eq!(callers_of_same_named_names(&cases), [false; 5]);
+}
+
+/// 引数の名前は、同じファイルで変えたメソッドの引数やクラスのフィールドを指しうる。
+#[test]
+fn impact_python_own_names_stay_beside_changed_members() {
+    let cases = [
+        FunctionChange {
+            path: "invoice.py",
+            before: "class Row:\n    def total(self):\n        return 0\n\n\ndef total(prices):\n    return sum(prices)\n",
+            after: "class Row:\n    def total(self, tax):\n        return tax\n\n\ndef total(prices, tax):\n    return sum(prices) + tax\n",
+        },
+        FunctionChange {
+            path: "invoice.py",
+            before: "class Row:\n    total = 0\n\n\ndef total(prices):\n    return sum(prices)\n",
+            after: "class Row:\n    total = 1\n\n\ndef total(prices, tax):\n    return sum(prices) + tax\n",
+        },
+        FunctionChange {
+            path: "invoice.py",
+            before: "@dataclass\nclass Row:\n    size: int\n    total: int\n\n\ndef total(prices):\n    return sum(prices)\n",
+            after: "@dataclass\nclass Row:\n    size: int\n\n\ndef total(prices, tax):\n    return sum(prices) + tax\n",
+        },
+        FunctionChange {
+            path: "invoice.py",
+            before: "class total:\n    size = 0\n\n\ndef total(prices):\n    return sum(prices)\n",
+            after: "class total:\n    size = 1\n\n\ndef total(prices, tax):\n    return sum(prices) + tax\n",
+        },
+        // 型スタブの関数は、実装のファイルが自分の変数として読む。
+        FunctionChange {
+            path: "report.pyi",
+            before: "def total(prices: list) -> int: ...\n",
+            after: "def total(prices: list, tax: int) -> int: ...\n",
+        },
+    ];
+    assert_eq!(callers_of_same_named_names(&cases), [true; 5]);
+}

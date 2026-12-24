@@ -8,16 +8,18 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tree_sitter::Node;
+use tree_sitter::{Node, Point};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::engine::parser;
-use crate::engine::tree_walk::{Children, Walk, walk_preorder};
+use crate::engine::tree_walk::{Children, Walk, any_node, walk_preorder};
 use crate::language::LangId;
+use crate::models::impact::HunkInfo;
 
 pub(super) mod aliases;
 mod modules;
 pub(super) mod non_method;
+mod own_names;
 pub(super) mod reexports;
 
 /// `import` で辿るモジュールの深さの上限。これより長い属性の連なりはモジュールとして読まない。
@@ -44,6 +46,8 @@ pub(crate) struct PythonImportCache {
     exports: Mutex<HashMap<String, Option<Arc<reexports::Exports>>>>,
     /// 別名の import ごとの、取り込みうる変更した関数。
     traced: Mutex<HashMap<reexports::AliasImport, Vec<(u32, u32)>>>,
+    /// 差分のファイルごとの、[`Self::edits_class`]。
+    class_edits: Mutex<HashMap<String, bool>>,
 }
 
 impl PythonImportCache {
@@ -66,6 +70,32 @@ impl PythonImportCache {
             namespaces: non_method::NamespaceCache::with_changed_files(changed),
             ..Self::default()
         }
+    }
+
+    /// 差分のファイル `path` の `hunks` が、クラスに触れているか。消した行は変更後のソースに残らないので、
+    /// 前後の 1 行も見る。読めなければ、触れているとみなす。
+    pub(super) fn edits_class(&self, dir: &str, path: &str, hunks: &[HunkInfo]) -> bool {
+        let mut edits = self
+            .class_edits
+            .lock()
+            .expect("Python class cache poisoned");
+        *edits.entry(path.to_owned()).or_insert_with(|| {
+            let source = parser::read_file(&camino::Utf8Path::new(dir).join(path)).ok();
+            let Some(source) = source else {
+                return true;
+            };
+            let Ok(tree) = parser::parse_source(&source, LangId::Python) else {
+                return true;
+            };
+            any_node(tree.root_node(), Children::Named, |node| {
+                let rows = node.start_position().row..=node.end_position().row;
+                node.kind() == "class_definition"
+                    && hunks.iter().any(|hunk| {
+                        hunk.new_start.saturating_sub(2) <= *rows.end()
+                            && *rows.start() <= hunk.new_start + hunk.new_count
+                    })
+            })
+        })
     }
 
     pub(super) fn alias_source(&self, dir: &str, path: &str, module: &str) -> Option<String> {
@@ -348,6 +378,16 @@ impl PythonImportIndex {
 
     pub(crate) fn is_non_method_site(&self, node: Node<'_>) -> bool {
         self.non_method_sites.contains(&node.id())
+    }
+
+    /// `names` と同じ名前の識別子のうち、`root` のファイル自身の変数か呼び出しの引数の名前で、ほかの
+    /// ファイルの関数を指さない位置。
+    pub(crate) fn own_names(
+        root: Node<'_>,
+        source: &[u8],
+        names: &HashMap<String, usize>,
+    ) -> HashSet<Point> {
+        own_names::sites(root, source, names)
     }
 
     /// `build` に渡した木の参照 `node` が指す関数の、定義元のファイル。
