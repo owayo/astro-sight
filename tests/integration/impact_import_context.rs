@@ -394,3 +394,632 @@ fn renamed_typescript_function_imports_report_only_calls_bound_to_the_changed_ex
         assert_eq!(output.status.code(), Some(1));
     }
 }
+
+/// 利用側の 1 行に期待する扱い。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Site {
+    /// 変えた宣言の名前が出ない。
+    Other,
+    /// 情報扱いの import。
+    Import,
+    /// blocking の利用。
+    Use,
+}
+use Site::{Import, Other, Use};
+
+/// 引数を足す宣言と、それを使う変更しないファイル。関数と同名のメソッドを同時に変えると、所有する型の名前で
+/// 参照を絞る別の規則が働くので、Java と C# のメソッドは関数と違う名前にする。
+struct Language {
+    producer: &'static str,
+    before: &'static str,
+    /// 置き換える文字列と、後の文字列。
+    edits: &'static [(&'static str, &'static str)],
+    consumer: &'static str,
+}
+
+impl Language {
+    fn after(&self) -> String {
+        self.edits
+            .iter()
+            .fold(self.before.to_owned(), |source, (old, new)| {
+                assert!(source.contains(old), "{}: {old}", self.producer);
+                source.replacen(old, new, 1)
+            })
+    }
+}
+
+const KOTLIN: Language = Language {
+    producer: "Rates.kt",
+    before: "package demo\n\nclass Rates\n\nfun convert(amount: Int): Int {\n    return amount\n}\n",
+    edits: &[
+        ("class Rates", "open class Rates"),
+        ("(amount: Int)", "(amount: Int, percent: Int)"),
+    ],
+    consumer: "Report.kt",
+};
+const JAVA: Language = Language {
+    producer: "Rates.java",
+    before: "package demo;\n\npublic class Rates {\n    public static int exchange(int amount) {\n        return amount;\n    }\n}\n",
+    edits: &[
+        ("public class", "public final class"),
+        ("(int amount)", "(int amount, int percent)"),
+    ],
+    consumer: "Report.java",
+};
+const PYTHON: Language = Language {
+    producer: "rates.py",
+    before: "def convert(amount):\n    return amount\n",
+    edits: &[("(amount)", "(amount, percent)")],
+    consumer: "report.py",
+};
+const SWIFT: Language = Language {
+    producer: "Rates.swift",
+    before: "public class Rates {}\n\npublic func convert(_ amount: Int) -> Int {\n    return amount\n}\n",
+    edits: &[
+        ("public class", "public final class"),
+        ("(_ amount: Int)", "(_ amount: Int, _ percent: Int)"),
+    ],
+    consumer: "Report.swift",
+};
+const GO: Language = Language {
+    producer: "rates.go",
+    before: "package rates\n\nfunc Convert(amount int) int {\n\treturn amount\n}\n",
+    edits: &[("(amount int)", "(amount int, percent int)")],
+    consumer: "report.go",
+};
+const PHP: Language = Language {
+    producer: "Rates.php",
+    before: "<?php\nnamespace Demo;\n\ntrait Audit {}\n\nfunction convert(string $amount): string\n{\n    return $amount;\n}\n",
+    edits: &[
+        ("trait Audit {}", "trait Audit { }"),
+        ("(string $amount)", "(string $amount, int $percent)"),
+    ],
+    consumer: "Report.php",
+};
+const CSHARP: Language = Language {
+    producer: "Rates.cs",
+    before: "namespace Demo {\n    public class Rates {\n        public static int Exchange(int amount) {\n            return amount;\n        }\n    }\n}\n",
+    edits: &[
+        ("public class", "public sealed class"),
+        ("(int amount)", "(int amount, int percent)"),
+    ],
+    consumer: "Report.cs",
+};
+const C: Language = Language {
+    producer: "rates.c",
+    before: "int convert(int amount) {\n    return amount;\n}\n",
+    edits: &[("(int amount)", "(int amount, int percent)")],
+    consumer: "report.c",
+};
+const CPP: Language = Language {
+    producer: "rates.cpp",
+    before: "int rescale(int amount) {\n    return amount;\n}\n",
+    edits: &[("(int amount)", "(int amount, int percent)")],
+    consumer: "report.cpp",
+};
+const ZIG: Language = Language {
+    producer: "rates.zig",
+    before: "pub fn convert(amount: u32) u32 {\n    return amount;\n}\n",
+    edits: &[("(amount: u32)", "(amount: u32, percent: u32)")],
+    consumer: "report.zig",
+};
+const RUBY: Language = Language {
+    producer: "rates.rb",
+    before: "def convert(amount)\n  amount\nend\n\ndef require(name)\n  name\nend\n",
+    edits: &[
+        ("(amount)", "(amount, percent)"),
+        ("(name)", "(name, version)"),
+    ],
+    consumer: "report.rb",
+};
+const BASH: Language = Language {
+    producer: "rates.sh",
+    before: "convert() {\n  echo \"$1\"\n}\n",
+    edits: &[("convert() {", "function convert {")],
+    consumer: "report.sh",
+};
+const JAVASCRIPT: Language = Language {
+    producer: "rates.js",
+    before: "export function convert(amount) {\n  return amount;\n}\n",
+    edits: &[("(amount)", "(amount, percent)")],
+    consumer: "report.js",
+};
+
+/// 宣言だけを変えて、利用側の各行の扱いと `impact` の終了コードを確かめる。別の言語の宣言は参照の先に
+/// ならないので、1 つのリポジトリにまとめて流す。
+fn assert_import_sites(cases: &[(Language, &[(Site, &str)])]) {
+    let repo = TestRepo::new();
+    repo.init_git();
+    for (index, (language, lines)) in cases.iter().enumerate() {
+        repo.create_dir_all(index.to_string());
+        repo.write(format!("{index}/{}", language.producer), language.before);
+        let source: String = lines.iter().flat_map(|(_, line)| [line, "\n"]).collect();
+        repo.write(format!("{index}/{}", language.consumer), source);
+    }
+    repo.commit_all("initial");
+    for (index, (language, _)) in cases.iter().enumerate() {
+        repo.write(format!("{index}/{}", language.producer), language.after());
+    }
+    let (code, blocking) = impact_lines(&repo);
+    let context = repo.run_json("context", &["--git"]);
+    let informational = callers(&context, "informational_callers");
+    let mut wrong = Vec::new();
+    for (index, (language, lines)) in cases.iter().enumerate() {
+        let path = format!("{index}/{}", language.consumer);
+        for (number, (expected, line)) in (1..).zip(*lines) {
+            let actual = if blocking.contains(&format!("{path}:{number}")) {
+                Use
+            } else if informational.contains(&(path.clone(), number - 1)) {
+                Import
+            } else {
+                Other
+            };
+            if actual != *expected {
+                wrong.push(format!(
+                    "{path}:{number} {actual:?} != {expected:?}: {line}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    let blocks = cases
+        .iter()
+        .flat_map(|(_, lines)| *lines)
+        .any(|(site, _)| *site == Use);
+    assert_eq!(code, i32::from(blocks));
+}
+
+/// `impact` の終了コードと、blocking の行 (`パス:行番号`)。
+fn impact_lines(repo: &TestRepo) -> (i32, Vec<String>) {
+    let output = cargo_bin()
+        .args(["impact", "--git", "--dir"])
+        .arg(repo.root())
+        .output()
+        .unwrap();
+    let lines = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("→ ")?.split(' ').next())
+        .map(str::to_owned)
+        .collect();
+    (output.status.code().unwrap(), lines)
+}
+
+/// `require(...)` は JS 以外では普通の関数で、引数の中の呼び出しは import ではない。
+#[test]
+fn calls_inside_require_arguments_are_blocking_in_every_language() {
+    assert_import_sites(&[
+        (
+            KOTLIN,
+            &[
+                (Other, "fun report() {"),
+                (Use, "    require(convert(1) > 0)"),
+                (Other, "}"),
+            ],
+        ),
+        (
+            KOTLIN,
+            &[
+                (Other, "fun report() {"),
+                (Use, "    val rate = require(convert(1))"),
+                (Use, "    val note = convert(1) // = require(x)"),
+                (Use, "    val text = \"@import(x)\" + convert(1)"),
+                (Other, "}"),
+            ],
+        ),
+        (
+            JAVA,
+            &[
+                (Other, "class Report {"),
+                (Other, "    void run() {"),
+                (Use, "        require(Rates.exchange(1));"),
+                (Use, "        int rate = require(Rates.exchange(1));"),
+                (Other, "    }"),
+                (Other, "}"),
+            ],
+        ),
+        (PYTHON, &[(Use, "require(convert(1))")]),
+        (PYTHON, &[(Use, "x = require(convert(1))")]),
+        (
+            SWIFT,
+            &[
+                (Use, "require(convert(1) > 0)"),
+                (Use, "let rate = require(convert(1))"),
+            ],
+        ),
+        (
+            GO,
+            &[
+                (Other, "package app"),
+                (Other, "func report() {"),
+                (Use, "\trequire(rates.Convert(1))"),
+                (Use, "\trate := require(rates.Convert(1))"),
+                (Other, "}"),
+            ],
+        ),
+        (
+            CSHARP,
+            &[
+                (Other, "class Report {"),
+                (Other, "    void Run() {"),
+                (Use, "        require(Rates.Exchange(1));"),
+                (Use, "        var rate = require(Rates.Exchange(1));"),
+                (Other, "    }"),
+                (Other, "}"),
+            ],
+        ),
+        (
+            C,
+            &[
+                (Other, "void report(void) {"),
+                (Use, "    require(convert(1));"),
+                (Use, "    int rate = require(convert(1));"),
+                (Other, "}"),
+            ],
+        ),
+        (
+            CPP,
+            &[
+                (Other, "void report() {"),
+                (Use, "    require(rescale(1));"),
+                (Use, "    auto rate = require(rescale(1));"),
+                (Other, "}"),
+            ],
+        ),
+    ]);
+}
+
+/// import の文に見える行でも、パスを組み立てる式・条件・型の中の参照と、import ではない `use` の参照は
+/// 普通の利用。
+#[test]
+fn references_evaluated_on_import_like_lines_are_blocking() {
+    assert_import_sites(&[
+        (
+            PHP,
+            &[
+                (Other, "<?php"),
+                (Use, "require(convert('a'));"),
+                (Use, "require convert('a');"),
+                (Use, "require __DIR__ . convert('a');"),
+                (Use, "$config = require(convert('a'));"),
+                (Other, "$load = function ($path)"),
+                (Use, "    use ($base) { return convert($path); };"),
+                (Other, "class Report {"),
+                (Use, "    use Audit;"),
+                (Other, "}"),
+            ],
+        ),
+        (
+            RUBY,
+            &[
+                (Use, "require convert('a')"),
+                (Use, "require(convert('a'))"),
+                (Use, "require \"#{convert('a')}/x\""),
+                (Use, "require 'x' if convert('a')"),
+                (Use, "rate = require(convert('a'))"),
+                (Use, "use Rack::Thing, convert('a')"),
+                (Use, "require :name, String"),
+            ],
+        ),
+        (
+            ZIG,
+            &[
+                (Use, "const rate = @import(\"rates.zig\").convert(1);"),
+                (Use, "const base = convert(@import(\"rates.zig\").base);"),
+                (
+                    Use,
+                    "const f: *const fn (u32) u32 = @import(\"rates.zig\").convert;",
+                ),
+                (Other, "test {"),
+                (Use, "    require(convert(1));"),
+                (Use, "    const x = require(convert(1));"),
+                (Use, "    handler = @import(\"rates.zig\").convert;"),
+                (Other, "}"),
+            ],
+        ),
+        (
+            BASH,
+            &[
+                (Use, "require $(convert 1)"),
+                (Use, "use $(convert 1)"),
+                (Use, "import $(convert 1)"),
+                (Use, "source \"$(convert 1)\""),
+                (Use, "source ./lib.sh convert"),
+            ],
+        ),
+    ]);
+}
+
+/// 対照: 1 行に書いた本物の import は情報扱いのままで、それだけのファイルでは終了コードが 0 になる。
+#[test]
+fn single_line_imports_stay_informational_in_every_language() {
+    assert_import_sites(&[
+        (
+            KOTLIN,
+            &[
+                (Other, "package app"),
+                (Import, "import demo.convert"),
+                (Import, "import demo.convert as other"),
+                (Import, "import demo.Rates.*"),
+                (Import, "import demo.convert; import demo.Rates"),
+            ],
+        ),
+        (
+            JAVA,
+            &[
+                (Other, "package app;"),
+                (Import, "import demo.Rates;"),
+                (Import, "import static demo.Rates.*;"),
+                (Import, "import static demo.Rates.exchange;"),
+            ],
+        ),
+        (
+            PYTHON,
+            &[
+                (Import, "from rates import convert"),
+                (Import, "from rates import convert as other"),
+                (Import, "import os; from rates import convert"),
+            ],
+        ),
+        (
+            SWIFT,
+            &[
+                (Import, "import class Demo.Rates"),
+                (Import, "import func Demo.convert"),
+            ],
+        ),
+        (
+            GO,
+            &[
+                (Other, "package app"),
+                (Import, "import Convert \"example.com/rates\""),
+            ],
+        ),
+        (
+            PHP,
+            &[
+                (Other, "<?php"),
+                (Import, "use Demo\\Audit;"),
+                (Import, "use function Demo\\convert;"),
+                (Import, "use function Demo\\convert as other;"),
+                (Import, "use function Demo\\{convert, rate};"),
+            ],
+        ),
+        (C, &[(Import, "#include convert")]),
+        (
+            CPP,
+            &[(Import, "#include rescale"), (Import, "import rescale;")],
+        ),
+        (
+            ZIG,
+            &[
+                (Import, "const convert = @import(\"rates.zig\").convert;"),
+                (Import, "pub const other = @import(\"rates.zig\").convert;"),
+                (
+                    Import,
+                    "const picked = if (fast) @import(\"rates.zig\").convert else @import(\"slow.zig\").convert;",
+                ),
+                (Other, "const chosen = switch (kind) {"),
+                (Import, "    .fast => @import(\"rates.zig\").convert,"),
+                (Other, "};"),
+                (Other, "test {"),
+                (Import, "    _ = @import(\"rates.zig\").convert;"),
+                (Other, "}"),
+            ],
+        ),
+        (
+            RUBY,
+            &[(Import, "require 'json'"), (Import, "require('json')")],
+        ),
+    ]);
+}
+
+/// 対照: import でない関数の引数と、資源の管理や型の別名の `using` は、今までどおり blocking。
+#[test]
+fn ordinary_calls_and_resource_usings_stay_blocking() {
+    assert_import_sites(&[
+        (
+            KOTLIN,
+            &[
+                (Import, "import demo.convert"),
+                (Other, "fun report() {"),
+                (Use, "    check(convert(1) > 0)"),
+                (Use, "    val x = requireNotNull(convert(1))"),
+                (Other, "}"),
+            ],
+        ),
+        (
+            JAVA,
+            &[
+                (Other, "class Report {"),
+                (Use, "    int rate = ensure(Rates.exchange(1));"),
+                (Other, "}"),
+            ],
+        ),
+        (
+            PYTHON,
+            &[
+                (Use, "from rates import convert; convert(1)"),
+                (Use, "ensure(convert(1))"),
+            ],
+        ),
+        (
+            CSHARP,
+            &[
+                (Use, "using Other = Demo.Rates;"),
+                (Other, "class Report {"),
+                (Other, "    void Run() {"),
+                (Use, "        using var a = Rates.Exchange(1);"),
+                (Use, "        using (var b = Rates.Exchange(1)) { }"),
+                (Use, "        using Stream c = Rates.Exchange(1);"),
+                (Other, "    }"),
+                (Other, "}"),
+            ],
+        ),
+    ]);
+}
+
+/// 折り返した import や、行頭が import の文でない書き方も、構文木で確かめて情報扱いにする。
+#[test]
+fn wrapped_and_prefixed_imports_are_informational() {
+    assert_import_sites(&[
+        (
+            JAVA,
+            &[
+                (Other, "import static demo"),
+                (Import, "    .Rates"),
+                (Import, "    .exchange;"),
+            ],
+        ),
+        (
+            PYTHON,
+            &[
+                (Other, "from rates import ("),
+                (Import, "    convert,"),
+                (Other, ")"),
+                (Import, "if True: from rates import convert"),
+            ],
+        ),
+        (SWIFT, &[(Import, "@testable import class Demo.Rates")]),
+        (
+            GO,
+            &[
+                (Other, "package app"),
+                (Other, "import ("),
+                (Import, "\tConvert \"example.com/rates\""),
+                (Other, ")"),
+            ],
+        ),
+        (
+            PHP,
+            &[
+                (Other, "<?php"),
+                (Other, "use function Demo\\{"),
+                (Import, "    convert,"),
+                (Other, "    rate"),
+                (Other, "};"),
+            ],
+        ),
+        (
+            CSHARP,
+            &[
+                (Import, "global using static Demo.Rates;"),
+                (Import, "using static Demo.Rates;"),
+            ],
+        ),
+        (
+            ZIG,
+            &[
+                (Other, "const other ="),
+                (Other, "    @import(\"rates.zig\")"),
+                (Import, "    .convert;"),
+            ],
+        ),
+        (BASH, &[(Import, "source convert"), (Import, ". convert")]),
+    ]);
+}
+
+/// 構文エラーのあるファイルは行の文字列で判定するが、使うのはその言語の規則だけにする。
+#[test]
+fn files_with_syntax_errors_use_the_import_rules_of_their_language() {
+    assert_import_sites(&[
+        (
+            KOTLIN,
+            &[
+                (Import, "import demo.convert"),
+                (Other, "fun report() {"),
+                (Use, "    require(convert(1) > 0)"),
+                (Other, "}"),
+                (Other, "fun broken( {"),
+            ],
+        ),
+        (
+            PYTHON,
+            &[
+                (Import, "from rates import convert"),
+                (Use, "x = require(convert(1))"),
+                (Other, "def broken(:"),
+            ],
+        ),
+        (
+            PHP,
+            &[
+                (Other, "<?php"),
+                (Import, "use function Demo\\convert;"),
+                (Use, "require convert('a');"),
+                (Other, "function broken( {"),
+            ],
+        ),
+        (
+            ZIG,
+            &[
+                (Import, "const convert = @import(\"rates.zig\").convert;"),
+                (Use, "const rate = @import(\"rates.zig\").convert(1);"),
+                (Other, "fn broken( {"),
+            ],
+        ),
+        (
+            RUBY,
+            &[
+                (Import, "require 'json'"),
+                (Use, "require convert('a')"),
+                (Other, "def broken("),
+            ],
+        ),
+    ]);
+}
+
+/// 拡張子の無いスクリプトは、shebang の言語の規則で判定する。
+#[test]
+fn scripts_without_an_extension_use_the_language_of_the_shebang() {
+    assert_import_sites(&[
+        (
+            Language {
+                consumer: "report",
+                ..PYTHON
+            },
+            &[
+                (Other, "#!/usr/bin/env python3"),
+                (Import, "from rates import convert"),
+                (Use, "require(convert(1))"),
+            ],
+        ),
+        (
+            Language {
+                consumer: "report",
+                ..JAVASCRIPT
+            },
+            &[
+                (Other, "#!/usr/bin/env node"),
+                (Import, "import { convert } from './rates.js';"),
+                (Use, "const rate = require('./rates.js').convert(1);"),
+            ],
+        ),
+    ]);
+}
+
+/// Kotlin の `require(...)` の中の呼び出しで、`impact` と Stop hook の `review` が止まる。
+#[test]
+fn impact_and_review_hook_block_on_calls_inside_kotlin_require() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write(KOTLIN.producer, KOTLIN.before);
+    repo.write(
+        "Report.kt",
+        "import demo.convert\n\nfun report() {\n    require(convert(1) > 0)\n}\n",
+    );
+    repo.commit_all("initial");
+    repo.write(KOTLIN.producer, KOTLIN.after());
+    assert_eq!(impact_lines(&repo), (1, vec!["Report.kt:4".to_owned()]));
+    let hook = review_hook(&repo, false, 1);
+    let lines = |key: &str| -> Vec<u64> {
+        hook[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|impact| impact["refs"].as_array().unwrap())
+            .map(|site| site["ln"].as_u64().unwrap())
+            .collect()
+    };
+    assert_eq!(lines("impacts"), [3], "{hook}");
+    assert_eq!(lines("impact_info"), [0], "{hook}");
+}
