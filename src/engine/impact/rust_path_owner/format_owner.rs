@@ -680,10 +680,9 @@ impl RustPathOwnerIndex {
             && self.import_binding_safe_beside(callee, source, name, Some(invocation.id()))
     }
 
-    /// 標準のマクロの証明の土台: 参照ファイルとその祖先のファイル (crate root まで) の
-    /// マクロの名前の環境。ソースの配置と依存の置き換えが無いことも確かめる。`std`・`core`・
-    /// `alloc` という名前の依存は標準のマクロの入口 (prelude) を差し替え得るので、package の
-    /// manifest にあれば証明しない。参照ファイルごとに 1 度だけ作る。
+    /// 標準のマクロの証明の土台 ([`macro_environment`])。`std`・`core`・`alloc` という名前の依存は標準の
+    /// マクロの入口 (prelude) を差し替え得るので、package の manifest にあれば証明しない。`include!` が
+    /// 木のどこかにあるときも使わない。参照ファイルごとに 1 度だけ作る。
     pub(super) fn standard_macro_base(
         &self,
         dir: &Path,
@@ -691,103 +690,7 @@ impl RustPathOwnerIndex {
         project: &RustPathOwnerProjectProof,
     ) -> Option<&Environment> {
         self.format_environment
-            .get_or_init(|| {
-                if !project.allows_static_source_path(Path::new(ref_path)) {
-                    return None;
-                }
-                if Path::new(ref_path)
-                    .parent()
-                    .and_then(Path::parent)
-                    .is_some_and(|parent| {
-                        parent.file_name().is_some_and(|name| name == "tests")
-                            && parent.parent().is_some_and(|package| {
-                                dir.join(package).join("Cargo.toml").is_file()
-                            })
-                    })
-                {
-                    return integration_macro_base(dir, Path::new(ref_path), project);
-                }
-                let (package, src, _) = source_module_path(dir, Path::new(ref_path))?;
-                if !project
-                    .cargo_configs
-                    .keeps_dependency_sources(&dir.join(&package))
-                {
-                    return None;
-                }
-                let manifest = read_input_text_file(&dir.join(&package).join("Cargo.toml"))?;
-                let value = toml::from_str::<toml::Value>(&manifest).ok()?;
-                if super::super::rust_std_origin::has_sysroot_dependency(&value, false) {
-                    return None;
-                }
-                let binary_root = src.join("main.rs");
-                let default_binary = project.module_wiring_unchanged
-                    && value.get("bin").is_none()
-                    && value
-                        .get("package")?
-                        .get("autobins")
-                        .is_none_or(|setting| setting.as_bool() == Some(true));
-                let (chain, roots) = enum_owner::ancestor_chain(dir, ref_path, default_binary)?;
-                let mut combined = Environment::default();
-                // 親 module の import は子へ継承されないが、`use super::*;` は親の名前を
-                // 持ち込む。参照ファイルから途切れずに持ち込まれる祖先の import は見える範囲に入れる。
-                let mut visible = true;
-                for (index, file) in chain.iter().chain(&roots).enumerate() {
-                    if !project.allows_static_source_path(file) {
-                        return None;
-                    }
-                    let source = read_input_file(&dir.join(file))?;
-                    let tree = parser::parse_source(&source, LangId::Rust).ok()?;
-                    let root = tree.root_node();
-                    if root.has_error() {
-                        return None;
-                    }
-                    // 属性・モジュール・マクロの定義や import が旧新で変われば根拠にしない。
-                    let binary_macro_root = default_binary && file == &binary_root;
-                    let environment = |root, bytes: &[u8]| {
-                        module_environment(root, bytes, file, project, visible, binary_macro_root)
-                    };
-                    let (mut local, glob) = environment(root, &source)?;
-                    if (glob || memchr::memmem::find(&source, b"serde").is_some())
-                        && let Some(old) = project.reexport_old_sources.get(file)
-                    {
-                        let old = old.as_deref()?;
-                        let tree = parser::parse_source(old, LangId::Rust).ok()?;
-                        let previous = tree.root_node();
-                        let (env, old_glob) = environment(previous, old)?;
-                        if old_glob != glob || has_parent_glob(previous) != has_parent_glob(root) {
-                            return None;
-                        }
-                        local.merge(env);
-                    }
-                    if glob {
-                        let cached = project
-                            .macro_glob_names
-                            .lock()
-                            .expect("macro glob cache poisoned")
-                            .get(file)
-                            .cloned();
-                        let names = cached.unwrap_or_else(|| {
-                            let names =
-                                local_glob_names(file, root, &source, project).map(Arc::new);
-                            project
-                                .macro_glob_names
-                                .lock()
-                                .expect("macro glob cache poisoned")
-                                .insert(file.to_owned(), names.clone());
-                            names
-                        })?;
-                        local.imports.extend(names.iter().cloned());
-                    }
-                    combined.merge(local);
-                    // crate root は module の連鎖の最上位の親。root どうしは持ち込まない。
-                    if index < chain.len() {
-                        visible = visible && has_parent_glob(root);
-                    }
-                }
-                // マクロ名ごとの判定は外側の block を合わせてから行う (`plain` は要素を
-                // 足すほど偽に寄るので、先に絞っても結果は変わらない)。
-                Some(combined)
-            })
+            .get_or_init(|| macro_environment(dir, ref_path, project, false))
             .as_ref()
     }
 
@@ -826,6 +729,136 @@ impl RustPathOwnerIndex {
         };
         prove().is_some()
     }
+}
+
+/// 参照ファイルとその祖先のファイル (crate root まで) の、マクロの名前の環境。ソースの配置と依存の
+/// 置き換えが無いことも確かめる。`separate` は、参照元が依存でつながらない別の package のライブラリにあると
+/// 確かめた参照 ([`super::separate_package`]) に使う。中身を確かめた `include!` が木のどこかにあってもよく
+/// (参照ファイルか祖先の直下にあれば環境を決めない)、バイナリなどの target を manifest に書いていてもよい。
+/// index の写しでも決める。
+pub(super) fn macro_environment(
+    dir: &Path,
+    ref_path: &str,
+    project: &RustPathOwnerProjectProof,
+    separate: bool,
+) -> Option<Environment> {
+    let placed = |file: &Path| {
+        if separate {
+            project.compiled_in_place(file)
+        } else {
+            project.allows_static_source_path(file)
+        }
+    };
+    if !placed(Path::new(ref_path)) {
+        return None;
+    }
+    if Path::new(ref_path)
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|parent| {
+            parent.file_name().is_some_and(|name| name == "tests")
+                && parent
+                    .parent()
+                    .is_some_and(|package| dir.join(package).join("Cargo.toml").is_file())
+        })
+    {
+        return integration_macro_base(dir, Path::new(ref_path), project);
+    }
+    let (package, src, modules) = if separate {
+        library_module_path(dir, Path::new(ref_path))?
+    } else {
+        source_module_path(dir, Path::new(ref_path))?
+    };
+    if separate && project.edition_2018_or_later(&package) != Some(true) {
+        return None;
+    }
+    let sources_kept = if separate {
+        project.keeps_dependency_sources(&package)
+    } else {
+        project
+            .cargo_configs
+            .keeps_dependency_sources(&dir.join(&package))
+    };
+    if !sources_kept {
+        return None;
+    }
+    let manifest = read_input_text_file(&dir.join(&package).join("Cargo.toml"))?;
+    let value = toml::from_str::<toml::Value>(&manifest).ok()?;
+    if super::super::rust_std_origin::has_sysroot_dependency(&value, false) {
+        return None;
+    }
+    let binary_root = src.join("main.rs");
+    let default_binary = project.module_wiring_unchanged
+        && value.get("bin").is_none()
+        && value
+            .get("package")?
+            .get("autobins")
+            .is_none_or(|setting| setting.as_bool() == Some(true));
+    let (chain, roots) = enum_owner::ancestor_chain(dir, ref_path, &src, &modules, default_binary)
+        .or_else(|| {
+            separate
+                .then(|| enum_owner::crate_root_chain(dir, &src, ref_path))
+                .flatten()
+        })?;
+    let mut combined = Environment::default();
+    // 親 module の import は子へ継承されないが、`use super::*;` は親の名前を
+    // 持ち込む。参照ファイルから途切れずに持ち込まれる祖先の import は見える範囲に入れる。
+    let mut visible = true;
+    for (index, file) in chain.iter().chain(&roots).enumerate() {
+        if !placed(file) {
+            return None;
+        }
+        let source = read_input_file(&dir.join(file))?;
+        let tree = parser::parse_source(&source, LangId::Rust).ok()?;
+        let root = tree.root_node();
+        if root.has_error() {
+            return None;
+        }
+        // 属性・モジュール・マクロの定義や import が旧新で変われば根拠にしない。
+        let binary_macro_root = default_binary && file == &binary_root;
+        let environment = |root, bytes: &[u8]| {
+            module_environment(root, bytes, file, project, visible, binary_macro_root)
+        };
+        let (mut local, glob) = environment(root, &source)?;
+        if (glob || memchr::memmem::find(&source, b"serde").is_some())
+            && let Some(old) = project.reexport_old_sources.get(file)
+        {
+            let old = old.as_deref()?;
+            let tree = parser::parse_source(old, LangId::Rust).ok()?;
+            let previous = tree.root_node();
+            let (env, old_glob) = environment(previous, old)?;
+            if old_glob != glob || has_parent_glob(previous) != has_parent_glob(root) {
+                return None;
+            }
+            local.merge(env);
+        }
+        if glob {
+            let cached = project
+                .macro_glob_names
+                .lock()
+                .expect("macro glob cache poisoned")
+                .get(file)
+                .cloned();
+            let names = cached.unwrap_or_else(|| {
+                let names = local_glob_names(file, root, &source, project).map(Arc::new);
+                project
+                    .macro_glob_names
+                    .lock()
+                    .expect("macro glob cache poisoned")
+                    .insert(file.to_owned(), names.clone());
+                names
+            })?;
+            local.imports.extend(names.iter().cloned());
+        }
+        combined.merge(local);
+        // crate root は module の連鎖の最上位の親。root どうしは持ち込まない。
+        if index < chain.len() {
+            visible = visible && has_parent_glob(root);
+        }
+    }
+    // マクロ名ごとの判定は外側の block を合わせてから行う (`plain` は要素を
+    // 足すほど偽に寄るので、先に絞っても結果は変わらない)。
+    Some(combined)
 }
 
 pub(super) struct StockExpressions {

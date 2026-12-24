@@ -23,6 +23,7 @@ pub(crate) use rust_macro_site::{OpaqueAttributeScopes, changes_name_resolution}
 mod rust_owner_alias;
 mod rust_parameter_method;
 mod rust_path_owner;
+mod rust_private_items;
 mod rust_receivers;
 mod rust_reexport_owner;
 pub(crate) mod rust_std_origin;
@@ -289,6 +290,9 @@ struct FileContext {
     rust_private_root_functions: HashSet<String>,
     /// 上記のうち、旧新とも pub(crate) の関数。可視性の変更は含めない。
     rust_crate_functions: HashSet<String>,
+    /// 旧新とも、同じ名前の宣言がどれもファイル直下の `pub` でない定数・static・型・trait の名前
+    /// (`ci_key` 正規化済み)。
+    rust_private_root_items: HashMap<String, rust_private_items::PrivateItem>,
     /// Private inherent method candidates; a value proves the same owner on both sides.
     rust_private_method_owners: HashMap<String, declaration::PrivateMethodOwner>,
     /// 新旧とも定義モジュールの外に公開していない型。

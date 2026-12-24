@@ -5,6 +5,8 @@
 //! 取り込み・`#[path]`・外部の子モジュール・マクロの定義が無ければ、中身をその位置に書いたのと同じに
 //! 扱う。変更元が別のファイルを取り込む場合や、変更元やその子を別の場所に取り込む場合は呼び出しの候補を残す。
 
+mod items;
+
 use super::support::*;
 
 /// `files` をコミットしてから `changes` を作業ツリーに書いたリポジトリ。
@@ -26,6 +28,11 @@ fn changed_repo(files: &[(&str, &str)], changes: &[(&str, &str)]) -> TestRepo {
 
 /// `review --git --hook` の終了コードと、`impacts` に出た参照 (パス, 0 起点の行)。
 fn hook(repo: &TestRepo) -> (i32, Vec<(String, u64)>) {
+    hook_with(repo, &[])
+}
+
+/// [`hook`] に `--staged` などの引数 `extra` を足したもの。
+fn hook_with(repo: &TestRepo, extra: &[&str]) -> (i32, Vec<(String, u64)>) {
     let output = cargo_bin()
         .current_dir(repo.root())
         .env(
@@ -33,6 +40,7 @@ fn hook(repo: &TestRepo) -> (i32, Vec<(String, u64)>) {
             std::fs::canonicalize(repo.root()).unwrap(),
         )
         .args(["review", "--dir", ".", "--git", "--hook"])
+        .args(extra)
         .output()
         .unwrap();
     let code = output.status.code().unwrap();
@@ -57,7 +65,12 @@ fn hook(repo: &TestRepo) -> (i32, Vec<(String, u64)>) {
 
 /// `context --git` のどの振り分け先にも出た caller (パス, 0 起点の行)。
 fn callers(repo: &TestRepo) -> Vec<(String, u64)> {
-    let context = repo.run_json("context", &["--git"]);
+    callers_with(repo, &[])
+}
+
+/// [`callers`] に `--staged` などの引数 `extra` を足したもの。
+fn callers_with(repo: &TestRepo, extra: &[&str]) -> Vec<(String, u64)> {
+    let context = repo.run_json("context", &[&["--git"], extra].concat());
     let mut found = Vec::new();
     for change in context["changes"].as_array().unwrap() {
         for bucket in [
@@ -582,4 +595,435 @@ fn rust_private_module_function_retains_exported_macro_argument() {
         sites.contains(&("macros/src/lib.rs".to_owned(), 1)),
         "{sites:?}"
     );
+}
+
+const SHOP_WORKSPACE: &str = "[workspace]\nmembers = [\"shop\", \"tally\"]\nresolver = \"3\"\n";
+const SHOP: &str = "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+const TALLY: &str = "[package]\nname = \"tally\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+const SHOP_MAIN: &str = "mod prices;\nmod stock;\n\nfn main() {\n    println!(\"{} {}\", prices::first(), stock::run());\n}\n";
+const PRICES: &str =
+    "include!(\"prices_table.rs\");\n\npub fn first() -> u32 {\n    PRICES[0]\n}\n";
+const PRICES_TABLE: &str = "const PRICES: [u32; 2] = [120, 80];\n";
+/// 変更元。非公開の `count` を、外部の子モジュール `detail` も呼ぶ。
+const STOCK: &str = "mod detail;\n\nfn count(name: &str) -> usize {\n    name.len()\n}\n\npub fn run() -> usize {\n    count(\"pens\") + detail::size()\n}\n";
+const DETAIL: &str = "pub fn size() -> usize {\n    super::count(\"ink\")\n}\n";
+/// `shop` に依存しない package の、標準のマクロの中のメソッドの呼び出し。
+const TALLY_MAIN: &str = "fn main() {\n    let sizes = vec![[\"a\", \"b\"].iter().count(), 3];\n    println!(\"{sizes:?}\");\n}\n";
+
+/// `count` に引数を足し、同じファイルの呼び出しも直した版。
+fn extended(source: &str) -> String {
+    source
+        .replace("fn count(name: &str)", "fn count(name: &str, extra: usize)")
+        .replace("name.len()", "name.len() + extra")
+        .replace("count(\"pens\")", "count(\"pens\", 1)")
+        .replace("count(\"ink\")", "count(\"ink\", 1)")
+}
+
+/// Issue #833 の workspace。`extra` で足すか置き換え、`shop/src/stock.rs` と `updated` のファイルの
+/// `count` の呼び出しを新しい引数に直す。
+fn shop_workspace(extra: &[(&str, &str)], updated: &[&str]) -> TestRepo {
+    let mut files = vec![
+        ("Cargo.toml", SHOP_WORKSPACE),
+        ("shop/Cargo.toml", SHOP),
+        ("tally/Cargo.toml", TALLY),
+        ("shop/src/main.rs", SHOP_MAIN),
+        ("shop/src/prices.rs", PRICES),
+        ("shop/src/prices_table.rs", PRICES_TABLE),
+        ("shop/src/stock.rs", STOCK),
+        ("shop/src/stock/detail.rs", DETAIL),
+        ("tally/src/main.rs", TALLY_MAIN),
+    ];
+    for (path, content) in extra {
+        files.retain(|(existing, _)| existing != path);
+        files.push((path, content));
+    }
+    let changes: Vec<(&str, String)> = files
+        .iter()
+        .filter(|(path, _)| *path == "shop/src/stock.rs" || updated.contains(path))
+        .map(|(path, content)| (*path, extended(content)))
+        .collect();
+    let changes: Vec<(&str, &str)> = changes
+        .iter()
+        .map(|(path, content)| (*path, content.as_str()))
+        .collect();
+    changed_repo(&files, &changes)
+}
+
+/// `impact --git` の終了コードと、未解決の影響の行。
+fn impact_with(repo: &TestRepo, extra: &[&str]) -> (i32, Vec<String>) {
+    let output = cargo_bin()
+        .current_dir(repo.root())
+        .env(
+            "__CARGO_TEST_ROOT",
+            std::fs::canonicalize(repo.root()).unwrap(),
+        )
+        .args(["impact", "--dir", ".", "--git"])
+        .args(extra)
+        .output()
+        .unwrap();
+    let lines = String::from_utf8(output.stderr)
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('→'))
+        .map(str::to_owned)
+        .collect();
+    (output.status.code().unwrap(), lines)
+}
+
+const STAGED: [&[&str]; 2] = [&[], &["--staged"]];
+
+/// 変更元に外部の子モジュールがあり、同じ package の別のファイルに `include!` があっても、依存の無い
+/// 別の package の同名の参照を影響に出さない (Issue #833)。参照元の target の置き方にはよらず、作業ツリーと
+/// index で同じ判定になる。
+#[test]
+fn rust_private_function_with_children_ignores_packages_beside_an_include() {
+    let shelf = "struct Shelf;\n\nimpl Shelf {\n    fn count(items: &[u32]) -> usize {\n        items.len()\n    }\n}\n\nfn main() {\n    let total = Shelf::count(&[1, 2]);\n    println!(\"{total}\");\n}\n";
+    let assertion = "fn main() {\n    assert_eq!([\"a\", \"b\"].iter().count(), 2);\n}\n";
+    let target = format!("{TALLY}\n[[bin]]\nname = \"tally\"\npath = \"src/main.rs\"\n");
+    for (name, extra) in [
+        ("vec", vec![]),
+        ("assert_eq", vec![("tally/src/main.rs", assertion)]),
+        ("associated function", vec![("tally/src/main.rs", shelf)]),
+        (
+            "binary targets",
+            vec![
+                ("tally/Cargo.toml", target.as_str()),
+                ("tally/src/bin/tool.rs", TALLY_MAIN),
+            ],
+        ),
+    ] {
+        let repo = shop_workspace(&extra, &["shop/src/stock/detail.rs"]);
+        for extra in STAGED {
+            if !extra.is_empty() {
+                repo.stage_all();
+            }
+            assert_eq!(
+                impact_with(&repo, extra),
+                (0, Vec::new()),
+                "{name} {extra:?}"
+            );
+            assert_eq!(hook_with(&repo, extra), (0, Vec::new()), "{name} {extra:?}");
+        }
+        if name != "associated function" {
+            continue;
+        }
+        // 変更元を呼ぶ子モジュールは、直した後も context に残る。
+        assert_eq!(callers(&repo), [("shop/src/stock/detail.rs".to_owned(), 1)]);
+        // refs は名前の出現をそのまま返す。
+        let refs = repo.run_json("refs", &["--name", "count"]);
+        assert!(
+            refs["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reference| reference["path"] == "tally/src/main.rs"),
+            "{refs}"
+        );
+    }
+}
+
+/// 取り込み先の拡張子と入れ子、子モジュールが取り込む表、変更元の derive、子モジュールの呼び出しの位置
+/// (マクロの引数・メソッドの本体)、自分の package の中を指す target、参照元の書き方によらず、同じ判定になる。
+/// 変更元が参照元のライブラリに依存していても、そのマクロが標準のものと確かめられれば変わらない。
+#[test]
+fn rust_private_function_with_children_ignores_packages_in_ordinary_layouts() {
+    let manifest = format!(
+        "{SHOP}\n[[bin]]\nname = \"shop\"\npath = \"src/main.rs\"\n\n[dependencies]\ntally = {{ path = \"../tally\" }}\n"
+    );
+    let members = format!("{SHOP_WORKSPACE}\n[workspace.package]\nedition = \"2024\"\n");
+    let tally = "[package]\nname = \"tally\"\nversion = \"0.1.0\"\nedition.workspace = true\n\n[lib]\npath = \"src/lib.rs\"\n";
+    let stock = STOCK.replace(
+        "fn count(",
+        "#[derive(Debug)]\npub struct Item;\n\nfn count(",
+    );
+    let detail = "include!(\"scale.rs\");\n\npub struct Size(usize);\n\nimpl Size {\n    pub fn new() -> Self {\n        Self(super::count(\"ink\"))\n    }\n}\n\npub fn size() -> usize {\n    println!(\"{} {:?}\", super::count(\"ink\"), super::Item);\n    Size::new().0 * SCALE\n}\n";
+    let library = "pub mod util;\nuse util::count;\n\npub fn total() -> usize {\n    util::count(&[1]) + count(&[2])\n}\n";
+    let main = r#"use std::fmt::{self, Write};
+
+#[derive(Debug)]
+struct Stats {
+    count: usize,
+}
+
+impl fmt::Display for Stats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.count, self.count + 1)
+    }
+}
+
+fn count(items: &[u32]) -> usize {
+    items.len()
+}
+
+fn main() {
+    let stats = Stats { count: count(&[1, 2]) };
+    let Stats { count: total } = &stats;
+    println!("{total} {} {stats} {stats:?}", count(&[1]));
+    assert!(matches!(stats, Stats { count } if count > 1), "{}", count(&[3]));
+    let count = [1, 2].iter().count();
+    let mut line = String::new();
+    writeln!(line, "{count} {}", vec![count, tally::util::count(&[4])].len()).unwrap();
+    println!("{line}");
+}
+"#;
+    let repo = shop_workspace(
+        &[
+            ("Cargo.toml", &members),
+            ("shop/Cargo.toml", &manifest),
+            ("tally/Cargo.toml", tally),
+            (
+                "shop/src/prices.rs",
+                &PRICES.replace("prices_table.rs", "prices/table.in"),
+            ),
+            ("shop/src/prices/table.in", "include!(\"rows.inc\");\n"),
+            ("shop/src/prices/rows.inc", PRICES_TABLE),
+            ("shop/src/stock.rs", &stock),
+            ("shop/src/stock/detail.rs", detail),
+            ("shop/src/stock/scale.rs", "const SCALE: usize = 2;\n"),
+            ("tally/src/lib.rs", library),
+            (
+                "tally/src/util.rs",
+                "pub fn count(items: &[u32]) -> usize {\n    vec![items.len(), items.iter().count()].len()\n}\n",
+            ),
+            ("tally/src/main.rs", main),
+        ],
+        &["shop/src/stock/detail.rs"],
+    );
+    for extra in STAGED {
+        if !extra.is_empty() {
+            repo.stage_all();
+        }
+        assert_eq!(impact_with(&repo, extra), (0, Vec::new()), "{extra:?}");
+        assert_eq!(hook_with(&repo, extra), (0, Vec::new()), "{extra:?}");
+        assert!(
+            callers_with(&repo, extra)
+                .iter()
+                .all(|(path, _)| path == "shop/src/stock/detail.rs"),
+            "{extra:?}: {:?}",
+            callers_with(&repo, extra)
+        );
+    }
+}
+
+/// 子モジュールの古い呼び出しは、その行だけを報告する。
+#[test]
+fn rust_private_function_beside_an_include_keeps_the_stale_child() {
+    let repo = shop_workspace(&[], &[]);
+    for extra in STAGED {
+        if !extra.is_empty() {
+            repo.stage_all();
+        }
+        assert_eq!(
+            impact_with(&repo, extra),
+            (1, vec!["→ shop/src/stock/detail.rs:2 [count]".to_owned()]),
+            "{extra:?}"
+        );
+        assert_eq!(
+            hook_with(&repo, extra),
+            (1, vec![("shop/src/stock/detail.rs".to_owned(), 1)]),
+            "{extra:?}"
+        );
+    }
+}
+
+/// `tally` のファイル。`shop` の `stock` の子としても、`tally` の中でもコンパイルできる。
+const SHARED: &str = "pub fn total() -> usize {\n    super::count(\"shared\")\n}\n";
+const SHARED_MAIN: &str = "mod shared;\n\nfn count(name: &str) -> usize {\n    name.len()\n}\n\nfn main() {\n    println!(\"{} {}\", shared::total(), count(\"own\"));\n}\n";
+
+/// 変更元か参照元が `include!`・`#[path]` で別の場所にも入る構成では、別の package の参照を残す。
+/// どの構成も変更の前はコンパイルでき、変更の後は `broken` の行が引数の不足で壊れる。変更元か呼び出しを
+/// `include!` で取り込んだモジュールの中の、裸の名前の呼び出しは低確信度なので、`shop` が取り込む構成では、
+/// `tally` の行を残さないと壊れる呼び出しがあるのに hook が通ってしまう。
+#[test]
+fn rust_private_function_beside_an_include_keeps_shared_sources() {
+    let detail_alone = "pub fn size() -> usize {\n    1\n}\n";
+    let copy =
+        "include!(\"stock.rs\");\n\npub fn again() -> usize {\n    count(\"old\") + run()\n}\n";
+    let copy_main = SHOP_MAIN
+        .replace("mod stock;", "mod copy;\nmod stock;")
+        .replace("stock::run());", "stock::run() + copy::again());");
+    let mounted_in_tally = "#[path = \"../../shop/src/stock.rs\"]\nmod stock;\n\nfn main() {\n    println!(\"{}\", stock::run());\n}\n";
+    let included_in_tally = "mod stock {\n    include!(\"../../shop/src/stock.rs\");\n\n    pub fn again() -> usize {\n        count(\"old\") + run()\n    }\n}\n\nfn main() {\n    println!(\"{}\", stock::again());\n}\n";
+    let with_shared = |module: &str| {
+        STOCK
+            .replace("mod detail;\n", &format!("mod detail;\n{module}\n"))
+            .replace("detail::size()", "detail::size() + shared::total()")
+    };
+    let path_shared = with_shared("#[path = \"../../tally/src/shared.rs\"]\nmod shared;");
+    let include_shared =
+        with_shared("mod shared {\n    include!(\"../../tally/src/shared.rs\");\n}");
+    let detail_calls = "use super::count;\ninclude!(\"calls.rs\");\n\npub fn size() -> usize {\n    count(\"ink\") + more()\n}\n";
+    let detail_shared = "mod shared {\n    include!(\"../../../tally/src/shared.rs\");\n}\nuse super::count;\n\npub fn size() -> usize {\n    super::count(\"ink\") + shared::total()\n}\n";
+    // (構成, 足すファイル, 壊れる行, 残す行)
+    type Shared<'a> = (
+        &'a str,
+        Vec<(&'a str, &'a str)>,
+        (&'a str, u64),
+        Vec<(&'a str, u64)>,
+    );
+    let cases: Vec<Shared<'_>> = vec![
+        (
+            "shop includes the changed file",
+            vec![
+                ("shop/src/main.rs", &copy_main),
+                ("shop/src/copy.rs", copy),
+                ("shop/src/detail.rs", detail_alone),
+            ],
+            ("shop/src/copy.rs", 3),
+            vec![("tally/src/main.rs", 1)],
+        ),
+        (
+            "a child module includes its calls",
+            vec![
+                ("shop/src/stock/detail.rs", detail_calls),
+                (
+                    "shop/src/stock/calls.rs",
+                    "pub fn more() -> usize {\n    count(\"old\")\n}\n",
+                ),
+            ],
+            ("shop/src/stock/calls.rs", 1),
+            vec![("tally/src/main.rs", 1)],
+        ),
+        (
+            "tally mounts the changed file",
+            vec![
+                ("tally/src/main.rs", mounted_in_tally),
+                (
+                    "shop/src/detail.rs",
+                    "pub fn size() -> usize {\n    super::count(\"mounted\")\n}\n",
+                ),
+            ],
+            ("shop/src/detail.rs", 1),
+            vec![("shop/src/detail.rs", 1)],
+        ),
+        (
+            "tally includes the changed file",
+            vec![
+                ("tally/src/main.rs", included_in_tally),
+                ("shop/src/detail.rs", detail_alone),
+            ],
+            ("tally/src/main.rs", 4),
+            Vec::new(),
+        ),
+        (
+            "the changed file mounts a tally source",
+            vec![
+                ("shop/src/stock.rs", &path_shared),
+                ("tally/src/main.rs", SHARED_MAIN),
+                ("tally/src/shared.rs", SHARED),
+            ],
+            ("tally/src/shared.rs", 1),
+            vec![("tally/src/shared.rs", 1)],
+        ),
+        (
+            "the changed file includes a tally source",
+            vec![
+                ("shop/src/stock.rs", &include_shared),
+                ("tally/src/main.rs", SHARED_MAIN),
+                ("tally/src/shared.rs", SHARED),
+            ],
+            ("tally/src/shared.rs", 1),
+            vec![("tally/src/shared.rs", 1)],
+        ),
+        (
+            "a child module includes a tally source",
+            vec![
+                ("shop/src/stock/detail.rs", detail_shared),
+                ("tally/src/main.rs", SHARED_MAIN),
+                ("tally/src/shared.rs", SHARED),
+            ],
+            ("tally/src/shared.rs", 1),
+            vec![("tally/src/shared.rs", 1)],
+        ),
+    ];
+    for (name, extra, broken, kept) in cases {
+        let repo = shop_workspace(&extra, &["shop/src/stock/detail.rs"]);
+        let callers = callers(&repo);
+        assert!(
+            callers.contains(&(broken.0.to_owned(), broken.1)),
+            "{name}: {callers:?}"
+        );
+        // 壊れる行が低確信度にしか出ず、ほかの行も無い構成の終了コードは、今までどおり確かめない。
+        if kept.is_empty() {
+            continue;
+        }
+        for flags in STAGED {
+            if !flags.is_empty() {
+                repo.stage_all();
+            }
+            let (code, refs) = hook_with(&repo, flags);
+            assert_eq!(code, 1, "{name} {flags:?}: {refs:?}");
+            for (path, line) in &kept {
+                assert!(
+                    refs.contains(&((*path).to_owned(), *line)),
+                    "{name} {flags:?}: {refs:?}"
+                );
+            }
+        }
+    }
+}
+
+/// 名前を参照元の package で解決すると言えない構成では、今までどおり残す: 参照元が変更元に依存する、
+/// 生成物の `include!` の中身が分からない、標準のものでないマクロの引数にある。変更元が参照元のライブラリに
+/// 依存すると、標準のマクロと同じ名前の別のマクロ (`helper::vec!`) がトークンを変更元へ運び得る。
+#[test]
+fn rust_private_function_beside_an_include_keeps_unproven_references() {
+    let library = "mod prices;\nmod stock;\n\npub fn report() -> usize {\n    prices::first() as usize + stock::run()\n}\n\n#[macro_export]\nmacro_rules! tally_up {\n    ($value:expr) => {\n        $value + $crate::report()\n    };\n}\n";
+    let shop_main = "fn main() {\n    println!(\"{}\", shop::report());\n}\n";
+    let depends = format!("{TALLY}\n[dependencies]\nshop = {{ path = \"../shop\" }}\n");
+    let helper = format!("{TALLY}\n[dependencies]\nhelper = \"1\"\n");
+    let dependent = "fn main() {\n    let sizes = vec![[\"a\", \"b\"].iter().count(), shop::tally_up!(3)];\n    println!(\"{sizes:?}\");\n}\n";
+    let generated = PRICES.replace(
+        "include!(\"prices_table.rs\")",
+        "include!(concat!(env!(\"OUT_DIR\"), \"/prices_table.rs\"))",
+    );
+    let uses = format!("{SHOP}\n[dependencies]\ntally = {{ path = \"../tally\" }}\n");
+    let imported = "use helper::vec;\n\npub fn sizes() -> Vec<usize> {\n    vec![[\"a\", \"b\"].iter().count(), 3]\n}\n";
+    let main = "tally/src/main.rs";
+    let conditional = "helper::cfg_if! {\n    if #[cfg(all())] {\n        pub fn total() -> usize {\n            Shelf::count(&[1, 2])\n        }\n    }\n}\n\nfn main() {\n    println!(\"{}\", total());\n}\n";
+    for (name, extra, (path, line)) in [
+        (
+            "dependent package",
+            vec![
+                ("shop/src/lib.rs", library),
+                ("shop/src/main.rs", shop_main),
+                ("tally/Cargo.toml", depends.as_str()),
+                (main, dependent),
+            ],
+            (main, 1),
+        ),
+        (
+            "generated include",
+            vec![("shop/src/prices.rs", generated.as_str())],
+            (main, 1),
+        ),
+        (
+            "imported macro",
+            vec![
+                ("shop/Cargo.toml", uses.as_str()),
+                ("tally/Cargo.toml", helper.as_str()),
+                ("tally/src/lib.rs", imported),
+                (main, "fn main() {}\n"),
+            ],
+            ("tally/src/lib.rs", 3),
+        ),
+        (
+            "unknown macro",
+            vec![("tally/Cargo.toml", helper.as_str()), (main, conditional)],
+            (main, 3),
+        ),
+    ] {
+        let repo = shop_workspace(&extra, &["shop/src/stock/detail.rs"]);
+        for flags in STAGED {
+            if !flags.is_empty() {
+                repo.stage_all();
+            }
+            assert_eq!(
+                hook_with(&repo, flags),
+                (1, vec![(path.to_owned(), line)]),
+                "{name} {flags:?}"
+            );
+        }
+    }
 }

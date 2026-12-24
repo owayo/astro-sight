@@ -56,7 +56,10 @@ pub(super) fn static_layout(
     }
     let mut pending = vec![root.clone()];
     let mut relocated = Vec::new();
+    // `include!` のために保留するディレクトリ (取り込み先と元の両方を含むもの)。
+    let mut include_bases: Vec<PathBuf> = Vec::new();
     let mut cargo_targets = Vec::new();
+    let mut packages = Vec::new();
     let mut included = false;
     let mut candidates = Vec::new();
     let mut candidate_bytes = 0usize;
@@ -117,6 +120,7 @@ pub(super) fn static_layout(
                     .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"))
             {
                 let package = directory.strip_prefix(&root).ok()?;
+                packages.push(package.to_owned());
                 let manifest = project.alias_cache.manifest(&root, package)?;
                 // 木の中の proc-macro のクレートは、どのマクロの呼び出し・derive・属性からも
                 // (`#[path]` で読んだファイルの外の普通のモジュールでも) `mod calls;`・`include!(..)`・
@@ -229,15 +233,14 @@ pub(super) fn static_layout(
                                 node, &source,
                             )
                         {
+                            // `.rs` でない取り込み先と入れ子は、中身ごと確かめた一覧から引く。
                             if literal_includes
                                 && let Some(target) = literal_include(node, &source, &file, &root)
-                                && let Some(base) = file
-                                    .ancestors()
-                                    .skip(1)
-                                    .find(|base| target.starts_with(base))
+                                    .or_else(|| project.verified_include(&file, node.start_byte()))
+                                && let Some(base) = shared_directory(&file, &target)
                             {
                                 // 取り込み先と元の両方のモジュール配置を保留する。
-                                relocated.push(base.to_owned());
+                                include_bases.push(base.to_owned());
                                 included_files.push(target);
                                 included = true;
                                 return std::ops::ControlFlow::Continue(
@@ -335,17 +338,23 @@ pub(super) fn static_layout(
             }
         }
     }
+    // `.rs` でない取り込み先は走査が読まないので、その中の入れ子の `include!` の先もここで保留する。
+    if included_files.iter().any(|file| !rust_extension(file)) {
+        for (includer, target) in project.verified_includes()?.placements() {
+            include_bases.push(shared_directory(includer, target)?.to_owned());
+            included_files.push(target.to_owned());
+        }
+    }
     // `#[path]`・`include!` で読む `.rs` でないファイル (`defs.inc`) は走査が読まないので、その中の
     // マクロの定義 (`#[macro_use]` で外へ出る)・別名・裸の `#` もここで集める。
-    let extra: Vec<PathBuf> = path_targets
+    let mut extra: Vec<PathBuf> = path_targets
         .iter()
         .chain(&included_files)
-        .filter(|path| {
-            path.extension()
-                .is_none_or(|extension| !extension.eq_ignore_ascii_case("rs"))
-        })
+        .filter(|path| !rust_extension(path))
         .cloned()
         .collect();
+    extra.sort_unstable();
+    extra.dedup();
     for file in &extra {
         let source = read_input_file(file)?;
         if !nfc_source(&source) {
@@ -487,6 +496,9 @@ pub(super) fn static_layout(
             target.with_extension("")
         });
     }
+    // `include!` は、取り込む側とその隣のファイルの置き場を変えない。
+    let mut placements = relocated.clone();
+    relocated.append(&mut include_bases);
     // Cargo の独立した target 自身は、その package の crate root として読まれる。
     // 別の package の target 配下や、include!・#[path] でも読むソースは保留する。
     let independent = cargo_targets
@@ -501,8 +513,18 @@ pub(super) fn static_layout(
             .then(|| relative.to_owned())
         })
         .collect();
-    for (_, target) in cargo_targets {
-        relocated.push(target.parent()?.to_owned());
+    for (package, target) in cargo_targets {
+        let directory = target.parent()?.to_owned();
+        // 自分の package の中の target は、同じ package の crate の入口になるだけ。
+        let owner = target
+            .strip_prefix(&root)
+            .ok()?
+            .ancestors()
+            .find(|ancestor| root.join(ancestor).join("Cargo.toml").is_file());
+        if owner != Some(package.as_path()) {
+            placements.push(directory.clone());
+        }
+        relocated.push(directory);
     }
     relocated.sort();
     relocated.dedup();
@@ -520,6 +542,8 @@ pub(super) fn static_layout(
         }
     }
     project.independent_target_roots.get_or_init(|| independent);
+    project.source_placements.get_or_init(|| placements);
+    project.tree_packages.get_or_init(|| packages);
     project
         .macros_may_export_tokens
         .get_or_init(|| generates_macros || open || external_macros);
@@ -529,6 +553,19 @@ pub(super) fn static_layout(
         .get_or_init(|| !open && !generates_macros);
     let macros = !macro_definitions.is_empty() || generates_macros || open;
     Some((relocated, included, macros))
+}
+
+fn rust_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
+}
+
+/// `include!` を書いたファイルと取り込み先の両方を含む、一番深いディレクトリ。
+fn shared_directory<'p>(includer: &'p Path, target: &Path) -> Option<&'p Path> {
+    includer
+        .ancestors()
+        .skip(1)
+        .find(|directory| target.starts_with(directory))
 }
 
 /// 構文木の `shebang` の節が、rustc では shebang でないものか: ファイルの先頭 (UTF-8 の BOM の後)
@@ -1717,18 +1754,19 @@ impl RustPathOwnerIndex {
     }
 }
 
-/// 参照ファイルから親へ順に並べた module のファイルと、crate root のファイル。参照ファイルが
-/// crate root のときは `modules` は参照ファイルだけで、`roots` からは除く。
+/// 参照ファイル (`src` の下のモジュール `modules`) から親へ順に並べた module のファイルと、crate root の
+/// ファイル。参照ファイルが crate root のときは 1 つ目は参照ファイルだけで、2 つ目からは除く。
 pub(super) fn ancestor_chain(
     dir: &Path,
     ref_path: &str,
+    src: &Path,
+    modules: &[String],
     binary_macro_root: bool,
 ) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let (_, src, modules) = source_module_path(dir, Path::new(ref_path))?;
     let ancestor = |modules: &[String]| {
-        find_module_file(dir, &src, modules, Some("#[cfg(test)]"), binary_macro_root)
+        find_module_file(dir, src, modules, Some("#[cfg(test)]"), binary_macro_root)
     };
-    if ancestor(&modules)? != Path::new(ref_path) {
+    if ancestor(modules)? != Path::new(ref_path) {
         return None;
     }
     let mut chain = vec![PathBuf::from(ref_path)];
@@ -1742,6 +1780,25 @@ pub(super) fn ancestor_chain(
         }
     }
     Some((chain, roots))
+}
+
+/// 参照ファイルが lib と bin の両方を持つ package の crate root のときの、[`ancestor_chain`] と同じ組。
+/// どちらの root も空のモジュールの列に当たるので、`ancestor_chain` では 1 つに決まらない。
+pub(super) fn crate_root_chain(
+    dir: &Path,
+    src: &Path,
+    ref_path: &str,
+) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let roots = [src.join("lib.rs"), src.join("main.rs")];
+    for root in &roots {
+        if !ordinary_file(dir, root)? {
+            return None;
+        }
+    }
+    let (chain, others): (Vec<_>, Vec<_>) = roots
+        .into_iter()
+        .partition(|root| root == Path::new(ref_path));
+    (chain.len() == 1).then_some((chain, others))
 }
 
 pub(super) fn ancestor_files(dir: &Path, ref_path: &str) -> Option<Vec<PathBuf>> {

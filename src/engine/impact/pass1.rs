@@ -15,7 +15,7 @@ use super::{
     FileContext, NewSideSource, ci_key, classify_symbol_change, declaration,
     detect_signature_changes, filters, find_parent_type_name, is_in_test_context, jsx_props,
     object_members, reexport_move::ReexportMoveIndex, rust_impl_owner, rust_line_endings,
-    rust_visibility_scope, signature, symbol_kind_str, symbol_overlaps_hunks,
+    rust_private_items, rust_visibility_scope, signature, symbol_kind_str, symbol_overlaps_hunks,
 };
 use crate::commands::log_phase;
 use crate::engine::change_evidence::{MAX_EVIDENCE_SOURCE_BYTES, has_js_unicode_escape};
@@ -883,6 +883,18 @@ fn analyze_changed_file(
         .filter(|_| in_place)
         .map(|old| private_root_functions(old, &affected, root, &source, &syms))
         .unwrap_or_default();
+    let rust_private_root_items = old
+        .as_ref()
+        .filter(|old| {
+            affected
+                .iter()
+                .any(|symbol| old.items.contains_key(&ci_key(lang_id, &symbol.name)))
+        })
+        .map(|old| {
+            let new = rust_private_items::collect(root, &source, &syms);
+            rust_private_items::changed(&old.items, &new, &affected)
+        })
+        .unwrap_or_default();
     let free: HashSet<_> = sig_changes
         .iter()
         .map(|sig| sig.name.as_str())
@@ -1096,6 +1108,7 @@ fn analyze_changed_file(
             rust_private_root_names,
             rust_private_root_functions,
             rust_crate_functions,
+            rust_private_root_items,
             rust_private_method_owners,
             rust_inherent_method_owners,
             rust_private_types,
@@ -1198,6 +1211,8 @@ struct OldRustPrivateSymbols {
     /// `root_names` のうち、名前を束縛し直さない組み込みの属性だけの関数と、その属性の綴り
     /// ([`plain_root_function`])。
     plain_functions: HashMap<String, PlainRootFunction>,
+    /// ファイル直下の `pub` でない定数・static・型・trait ([`rust_private_items::collect`])。
+    items: HashMap<String, rust_private_items::PrivateItem>,
     method_owners: HashMap<String, declaration::PrivateMethodOwner>,
     /// 旧い版の名前ごとの inherent メソッドの所有型 ([`rust_inherent_owners_by_name`])。
     inherent_owners: HashMap<String, Option<BTreeSet<String>>>,
@@ -1340,6 +1355,11 @@ fn collect_old_rust_private_symbols(
         root_names,
         plain_functions,
         method_owners,
+        items: if in_place {
+            rust_private_items::collect(old_root, &old.source, &old_syms)
+        } else {
+            HashMap::new()
+        },
         ..Default::default()
     };
     if in_place && let Some(bindings) = ordinary_private_bindings(old_root, &old.source) {

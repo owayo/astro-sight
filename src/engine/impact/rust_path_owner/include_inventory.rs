@@ -8,6 +8,7 @@ use tree_sitter::Node;
 
 use super::RustPathOwnerProjectProof;
 use crate::engine::bounded_read::read_input_file;
+use crate::engine::impact::rust_private_items::{PrivateItem, is_name};
 use crate::engine::parser;
 use crate::engine::rust_dynamic_source::node_includes_external_source;
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
@@ -145,6 +146,74 @@ impl IncludeInventory {
         self.sites.get(file)
     }
 
+    /// 確かめた `include!` (今の側) を書いたファイルと、取り込み先。
+    pub(super) fn placements(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        self.sites.iter().flat_map(|(includer, sites)| {
+            sites
+                .values()
+                .map(|target| (includer.as_path(), target.as_path()))
+        })
+    }
+
+    /// 関数 `names` を名指せるファイル (`can_call`) へ取り込む中身が、その名前か `use` を書いているか。
+    /// 取り込んだ中身は取り込む側の `use` を通して、取り込む側は取り込んだ `use` を通して、裸の名前で関数を
+    /// 呼べる。どちらの呼び出しも、そのファイルだけからは根拠が見えず低確信度になる。
+    pub(super) fn hides_calls(
+        &self,
+        names: &HashSet<String>,
+        can_call: impl Fn(&Path) -> bool,
+    ) -> bool {
+        let names = names.iter().map(String::as_str).collect();
+        self.hides(can_call, |contents| {
+            mentions(contents, &names, |node| node.kind() == "identifier")
+        })
+    }
+
+    /// [`Self::hides_calls`] の、定数・static・型・trait の側。型や列挙子・メソッドの位置の名前と、列挙子・trait の
+    /// 項目の名前も数える。
+    pub(super) fn hides_item(
+        &self,
+        name: &str,
+        item: &PrivateItem,
+        can_use: impl Fn(&Path) -> bool,
+    ) -> bool {
+        let names = item
+            .members
+            .iter()
+            .map(String::as_str)
+            .chain([name])
+            .collect();
+        self.hides(can_use, |contents| mentions(contents, &names, is_name))
+    }
+
+    /// `can_use` のファイルが (入れ子も含めて) 取り込む中身に、`mentions` を満たすものがあるか。
+    fn hides(&self, can_use: impl Fn(&Path) -> bool, mentions: impl Fn(&[u8]) -> bool) -> bool {
+        let mut pending: Vec<&Path> = self
+            .sites
+            .keys()
+            .map(PathBuf::as_path)
+            .filter(|file| can_use(file))
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some(includer) = pending.pop() {
+            if !seen.insert(includer) {
+                continue;
+            }
+            for target in self
+                .sites
+                .get(includer)
+                .into_iter()
+                .flat_map(HashMap::values)
+            {
+                if read_input_file(target).is_none_or(|contents| mentions(&contents)) {
+                    return true;
+                }
+                pending.push(target);
+            }
+        }
+        false
+    }
+
     /// 変更元と、その子モジュールを置くディレクトリに取り込み先がないか。
     pub(super) fn avoids(&self, source: &Path) -> bool {
         let subtree = module_directory(source);
@@ -157,9 +226,32 @@ impl IncludeInventory {
     }
 }
 
+/// `source` に `names` のどれかの名前 (`is_name` の葉) か、`use` (マクロの引数の中も) があるか。
+fn mentions(source: &[u8], names: &HashSet<&str>, is_name: impl Fn(Node<'_>) -> bool) -> bool {
+    // 大きな生成の表は、綴りが無ければ構文木を作らない。
+    if !names
+        .iter()
+        .copied()
+        .chain(["use"])
+        .any(|word| memchr::memmem::find(source, word.as_bytes()).is_some())
+    {
+        return false;
+    }
+    let Ok(tree) = parser::parse_source(source, LangId::Rust) else {
+        return true;
+    };
+    crate::engine::tree_walk::any_node(tree.root_node(), Children::All, |node| {
+        node.kind() == "use"
+            || (is_name(node)
+                && node
+                    .utf8_text(source)
+                    .is_ok_and(|text| names.contains(text.strip_prefix("r#").unwrap_or(text))))
+    })
+}
+
 /// `file` のモジュールの子モジュールのファイルを置くディレクトリ (`mod.rs`・`lib.rs`・`main.rs` は
 /// 同じディレクトリ、ほかは拡張子を除いた名前のディレクトリ)。
-fn module_directory(file: &Path) -> Option<PathBuf> {
+pub(super) fn module_directory(file: &Path) -> Option<PathBuf> {
     let name = file.file_name()?.to_str()?;
     if matches!(name, "mod.rs" | "lib.rs" | "main.rs") {
         file.parent().map(Path::to_owned)
@@ -664,6 +756,122 @@ mod tests {
         write(&root, "src/body.in", "mod child;\n");
         let inventory = IncludeInventory::scan(&root, &project(&root, "")).unwrap();
         assert!(inventory.targets.is_empty());
+    }
+
+    /// 定数・型・trait の側は、型の位置の名前と、列挙子・trait の項目の名前も数える。関数の側は数えない。
+    #[test]
+    fn included_items_are_hidden_in_type_and_member_positions() {
+        let source = "enum Kind { Small }\ntrait Shape { fn area(&self); }\n";
+        let items = crate::engine::impact::rust_private_items::items(source);
+        let names: HashSet<String> = ["Kind", "Shape", "Small", "area"].map(str::to_owned).into();
+        for (table, hidden, hidden_call) in [
+            ("fn size(_: Kind) {}", true, false),
+            ("fn size() { rank(Small); }", true, true),
+            ("fn size(line: Line) { line.area(); }", true, false),
+            ("impl Shape for Line {}", true, false),
+            ("fn size(_: Size) {}", false, false),
+            ("const SMALL: u8 = 1;", false, false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            write(
+                &root,
+                "Cargo.toml",
+                "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write(&root, "src/lib.rs", "include!(\"table.in\");\n");
+            write(&root, "src/table.in", &format!("{table}\n"));
+            let inventory = IncludeInventory::scan(&root, &project(&root, "")).unwrap();
+            let found = items
+                .iter()
+                .any(|(name, item)| inventory.hides_item(name, item, |_| true));
+            assert_eq!(found, hidden, "{table}");
+            assert_eq!(
+                inventory.hides_calls(&names, |_| true),
+                hidden_call,
+                "{table}"
+            );
+        }
+    }
+
+    /// 関数を名指せるファイルへ取り込む中身が関数の名前か `use` を書いていれば、そのファイルだけを見ても
+    /// 呼び出しの根拠が見えない。名指せないファイルの取り込みと、表だけの取り込みは妨げない。
+    #[test]
+    fn included_calls_are_hidden_only_in_files_that_can_call() {
+        let names = HashSet::from(["count".to_owned()]);
+        for (child, sibling, table, nested, hidden) in [
+            (
+                "",
+                "include!(\"../stock/table.in\");",
+                "fn f() { count(1); }",
+                "",
+                false,
+            ),
+            (
+                "include!(\"table.in\");",
+                "",
+                "const COUNT: u8 = 1;",
+                "",
+                false,
+            ),
+            (
+                "include!(\"table.in\");",
+                "",
+                "fn f() { count(1); }",
+                "",
+                true,
+            ),
+            (
+                "include!(\"table.in\");",
+                "",
+                "fn f() { r#count(1); }",
+                "",
+                true,
+            ),
+            ("include!(\"table.in\");", "", "use super::*;", "", true),
+            (
+                "include!(\"table.in\");",
+                "",
+                "include!(\"nested.in\");",
+                "const T: u8 = 1;",
+                false,
+            ),
+            (
+                "include!(\"table.in\");",
+                "",
+                "include!(\"nested.in\");",
+                "fn f() { count(1); }",
+                true,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            write(
+                &root,
+                "Cargo.toml",
+                "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write(&root, "src/lib.rs", "mod stock;\nmod prices;\n");
+            write(&root, "src/stock.rs", "mod detail;\nfn count(_: u8) {}\n");
+            write(&root, "src/stock/detail.rs", &format!("{child}\n"));
+            write(&root, "src/stock/table.in", &format!("{table}\n"));
+            write(&root, "src/stock/nested.in", &format!("{nested}\n"));
+            write(&root, "src/prices/mod.rs", &format!("{sibling}\n"));
+            let inventory = IncludeInventory::scan(&root, &project(&root, "")).unwrap();
+            let subtree = module_directory(&root.join("src/stock.rs")).unwrap();
+            assert!(!inventory.targets.is_empty(), "{child}{sibling}");
+            assert_eq!(
+                inventory.hides_calls(&names, |file| file.starts_with(&subtree)),
+                hidden,
+                "{child}{sibling} {table} {nested}"
+            );
+            // 部分木の外のファイルも、関数を名指せるなら数える。
+            assert_eq!(
+                inventory.hides_calls(&names, |_| true),
+                hidden || table.contains("count("),
+                "{child}{sibling} {table} {nested}"
+            );
+        }
     }
 
     /// 差分で変わった取り込み先は、旧側の中身も同じ規則で確かめる。

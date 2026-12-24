@@ -22,9 +22,13 @@ use std::rc::Rc;
 
 use tree_sitter::Tree;
 
-use super::format_owner::{Environment, environment, environment_with_glob, has_parent_glob};
+use super::format_owner::{
+    Environment, environment, environment_with_glob, has_parent_glob, macro_environment,
+};
 use super::*;
+use crate::engine::impact::rust_macro_site::OpaqueAttributeScopes;
 use crate::engine::impact::rust_std_origin::safe_attribute;
+use crate::engine::rust_macro_name::TokenTreeSpans;
 
 /// 入れ子のマクロを書き換える段数の上限。
 const MAX_ROUNDS: usize = 4;
@@ -393,11 +397,20 @@ impl MacroCopy {
         if root.kind() != "source_file" || root.has_error() {
             return None;
         }
-        let base = Rc::new(
-            original
-                .standard_macro_base(dir, ref_path, project)?
-                .clone(),
-        );
+        let base = original
+            .standard_macro_base(dir, ref_path, project)?
+            .clone();
+        Self::rewrite_file(root, source, base, project)
+    }
+
+    /// 構文エラーの無いファイル `root` の写しを、参照ファイルと祖先の環境 `base` から作る。
+    fn rewrite_file(
+        root: Node<'_>,
+        source: &[u8],
+        base: Environment,
+        project: &RustPathOwnerProjectProof,
+    ) -> Option<Self> {
+        let base = Rc::new(base);
         let mut edits: Vec<Edit> = Vec::new();
         let mut callees: Vec<Range<usize>> = Vec::new();
         let mut considered = HashSet::new();
@@ -481,7 +494,23 @@ impl MacroCopy {
         &'c self,
         node: Node<'_>,
     ) -> Option<(Node<'c>, bool)> {
-        let range = node.byte_range();
+        self.locate(node.byte_range(), |kind| {
+            matches!(
+                kind,
+                "identifier"
+                    | "type_identifier"
+                    | "field_identifier"
+                    | "shorthand_field_identifier"
+            )
+        })
+    }
+
+    /// 元のソースの区間に当たる写しの葉 (種類が `accepts` に合うもの) と、それが `use` の宣言の中か。
+    fn locate(
+        &self,
+        range: Range<usize>,
+        accepts: impl Fn(&str) -> bool,
+    ) -> Option<(Node<'_>, bool)> {
         // 名前の区間は昇順で重ならないので、`range` の終わりより前に始まる最後の 1 つだけを見る。
         let after = self
             .callees
@@ -503,15 +532,7 @@ impl MacroCopy {
                 return None;
             }
             in_use |= current.kind() == "use_declaration";
-            if current.byte_range() == copy
-                && matches!(
-                    current.kind(),
-                    "identifier"
-                        | "type_identifier"
-                        | "field_identifier"
-                        | "shorthand_field_identifier"
-                )
-            {
+            if current.byte_range() == copy && accepts(current.kind()) {
                 return Some((current, in_use));
             }
             cursor.goto_first_child_for_byte(copy.start)?;
@@ -565,6 +586,133 @@ impl MacroCopy {
 
     pub(in crate::engine::impact) fn index(&self) -> &RustPathOwnerIndex {
         &self.index
+    }
+}
+
+/// 参照元のファイルの、マクロと属性の中の位置 (Issue #833・#845)。依存でつながらない別の package の参照を
+/// 除くときだけに使う。`source` は参照元のファイルの中身、`position` は参照の位置で、識別子のほか書式の
+/// 文字列の暗黙キャプチャも見る。
+pub(in crate::engine::impact) struct ReaderSites {
+    tree: Tree,
+    /// 参照元のファイルと祖先の、マクロの名前の環境 ([`macro_environment`] の `separate`)。
+    environment: std::cell::OnceCell<Option<Environment>>,
+    /// 標準と証明した呼び出しを書き換えた写し。
+    copy: std::cell::OnceCell<Option<MacroCopy>>,
+    /// 組み込みでない属性が書き換え得る範囲と、マクロの引数の範囲。
+    opaque: std::cell::OnceCell<(OpaqueAttributeScopes, TokenTreeSpans)>,
+    /// 名前の束縛を確かめられないスコープと項目の id ([`uncertain_scopes`])。
+    uncertain: std::cell::OnceCell<Option<HashSet<usize>>>,
+}
+
+impl ReaderSites {
+    pub(in crate::engine::impact) fn parse(source: &[u8]) -> Option<Self> {
+        let tree = parser::parse_source(source, LangId::Rust).ok()?;
+        (!tree.root_node().has_error()).then(|| Self {
+            tree,
+            environment: std::cell::OnceCell::new(),
+            copy: std::cell::OnceCell::new(),
+            opaque: std::cell::OnceCell::new(),
+            uncertain: std::cell::OnceCell::new(),
+        })
+    }
+
+    fn environment(
+        &self,
+        ref_path: &str,
+        project: &RustPathOwnerProjectProof,
+    ) -> Option<Environment> {
+        self.environment
+            .get_or_init(|| macro_environment(&project.root, ref_path, project, true))
+            .clone()
+    }
+
+    /// `position` が、標準のマクロと同じ名前の呼び出し (一番外側) の引数の中か。同じ名前の別のマクロでも
+    /// 変更した関数に着かないとき ([`ReaderTokens::Stay`]) に使う。
+    pub(in crate::engine::impact) fn named(
+        &self,
+        source: &[u8],
+        position: tree_sitter::Point,
+    ) -> bool {
+        let mut cursor = self.tree.walk();
+        while cursor.node().kind() != "macro_invocation" {
+            if cursor.goto_first_child_for_point(position).is_none() {
+                return false;
+            }
+        }
+        macro_name(cursor.node(), source).is_some_and(|name| shape(name).is_some())
+            && cursor.goto_first_child_for_point(position).is_some()
+            && cursor.node().kind() == "token_tree"
+    }
+
+    /// `position` が、標準と証明したマクロの引数の中だけにあるか。書き換えていないマクロの引数、属性の引数の
+    /// 文字列、名前の束縛を確かめられないスコープの中は偽。
+    pub(in crate::engine::impact) fn proved(
+        &self,
+        source: &[u8],
+        position: tree_sitter::Point,
+        ref_path: &str,
+        project: &RustPathOwnerProjectProof,
+    ) -> bool {
+        let copy = self.copy.get_or_init(|| {
+            memchr::memchr(b'!', source)?;
+            let base = self.environment(ref_path, project)?;
+            MacroCopy::rewrite_file(self.tree.root_node(), source, base, project)
+        });
+        let mut cursor = self.tree.walk();
+        let mut argument = false;
+        while cursor.goto_first_child_for_point(position).is_some() {
+            argument |= cursor.node().kind() == "token_tree";
+        }
+        argument
+            && copy
+                .as_ref()
+                .is_some_and(|copy| copy.locate(cursor.node().byte_range(), |_| true).is_some())
+    }
+
+    /// `position` の名前を、書いた場所で解決するか。マクロの引数と、組み込みでない属性を付けた項目の中は、
+    /// 標準のマクロ ([`Self::proved`]) と標準の derive などと証明したときだけ真。
+    pub(in crate::engine::impact) fn in_place(
+        &self,
+        source: &[u8],
+        position: tree_sitter::Point,
+        ref_path: &str,
+        project: &RustPathOwnerProjectProof,
+    ) -> bool {
+        let root = self.tree.root_node();
+        let mut path = Vec::new();
+        let mut cursor = self.tree.walk();
+        while cursor.goto_first_child_for_point(position).is_some() {
+            path.push(cursor.node());
+        }
+        let Some(leaf) = path.last() else {
+            return false;
+        };
+        let (attributes, arguments) = self.opaque.get_or_init(|| {
+            (
+                OpaqueAttributeScopes::build(root, source),
+                TokenTreeSpans::build(root),
+            )
+        });
+        if arguments.has_ancestor(*leaf) {
+            return self.proved(source, position, ref_path, project);
+        }
+        if !attributes.contains(*leaf) {
+            return true;
+        }
+        let uncertain = self.uncertain.get_or_init(|| {
+            let base = Rc::new(self.environment(ref_path, project)?);
+            Some(uncertain_scopes(root, source, &base))
+        });
+        uncertain.as_ref().is_some_and(|uncertain| {
+            !uncertain.contains(&root.id())
+                && path.iter().all(|node| {
+                    !uncertain.contains(&node.id())
+                        && !matches!(
+                            node.kind(),
+                            "attribute_item" | "inner_attribute_item" | "macro_definition"
+                        )
+                })
+        })
     }
 }
 
@@ -758,6 +906,215 @@ mod tests {
         assert_eq!(copy_text("fn f() { vec!{ x } }"), None);
         // 標準でない形の引数
         assert_eq!(copy_text("fn f() { vec![x; ] }"), None);
+    }
+
+    /// `source` の中の `total` の位置ごとの、標準と証明したマクロの引数の中かと、標準の名前のマクロの引数の中か。
+    fn argument_positions(root: &Path, source: &str) -> (Vec<bool>, Vec<bool>) {
+        std::fs::write(root.join("src/main.rs"), source).unwrap();
+        let project = RustPathOwnerProjectProof::new(root, true, true, true, &[], "");
+        let arguments = ReaderSites::parse(source.as_bytes()).unwrap();
+        source
+            .lines()
+            .enumerate()
+            .flat_map(|(line, text)| {
+                text.match_indices("total")
+                    .map(move |(column, _)| tree_sitter::Point::new(line, column))
+            })
+            .map(|position| {
+                (
+                    arguments.proved(source.as_bytes(), position, "src/main.rs", &project),
+                    arguments.named(source.as_bytes(), position),
+                )
+            })
+            .unzip()
+    }
+
+    /// 標準のマクロの引数の識別子と書式の暗黙キャプチャだけを、呼び出した場所で解決すると言う。lib と bin の
+    /// 両方がある package の crate root でも決める。名前だけの判定は、束縛とスコープを見ない。
+    #[test]
+    fn standard_arguments_cover_identifiers_and_captures() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"tally\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "mod rows;\n").unwrap();
+        std::fs::write(root.join("src/rows.rs"), "include!(\"table.rs\");\n").unwrap();
+        std::fs::write(root.join("src/table.rs"), "const ROWS: u8 = 1;\n").unwrap();
+        for (body, proved, named) in [
+            (
+                "    println!(\"{total} {}\", total(1));",
+                vec![true, true],
+                vec![true, true],
+            ),
+            (
+                "    let _ = vec![format!(\"{total}\"), total.0];",
+                vec![true, true],
+                vec![true, true],
+            ),
+            (
+                "    assert!(matches!(value, Some(total) if total > 1));",
+                vec![true, true],
+                vec![true, true],
+            ),
+            ("    let _ = (total(1), vec![0]);", vec![false], vec![false]),
+            (
+                "    let _ = vec![helper::size!(total(1)), total(2)];",
+                vec![false, true],
+                vec![true, true],
+            ),
+            (
+                "    helper::size!(vec![total(1)]);",
+                vec![false],
+                vec![false],
+            ),
+            (
+                "    #[helper::export]\n    fn inner() { vec![total(1)]; }",
+                vec![false],
+                vec![true],
+            ),
+            (
+                "    helper::install!();\n    vec![total(1)];",
+                vec![false],
+                vec![true],
+            ),
+            (
+                "    use helper::vec;\n    let _ = vec![total(1)];",
+                vec![false],
+                vec![true],
+            ),
+        ] {
+            let source = format!("fn main() {{\n{body}\n}}\n");
+            assert_eq!(
+                argument_positions(&root, &source),
+                (proved, named),
+                "{body}"
+            );
+        }
+        // ファイルの直下の import・`include!`・別の crate のマクロの持ち込みは、どの引数も決めない。
+        for prefix in [
+            "use helper::vec;\n",
+            "#[macro_use]\nextern crate helper;\n",
+            "include!(\"table.rs\");\n",
+        ] {
+            let source = format!("{prefix}fn main() {{ vec![total(1)]; }}\n");
+            assert_eq!(
+                argument_positions(&root, &source),
+                (vec![false], vec![true]),
+                "{prefix}"
+            );
+        }
+    }
+
+    /// 定数・型の参照は、マクロの引数と、組み込みでない属性を付けた項目の外なら書いた場所で解決する。標準の
+    /// derive と証明したときは、その項目の中でも同じ。
+    #[test]
+    fn names_resolve_in_place_outside_unknown_macros_and_attributes() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"tally\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        for (source, expected) in [
+            ("struct Order { item: Total }\n", true),
+            ("#[inline]\nfn size() -> Total { 1 }\n", true),
+            (
+                "#[derive(Debug, Clone)]\nstruct Order { item: Total }\n",
+                true,
+            ),
+            (
+                "use helper::Debug;\n#[derive(Debug)]\nstruct Order { item: Total }\n",
+                false,
+            ),
+            (
+                "#[derive(helper::Export)]\nstruct Order { item: Total }\n",
+                false,
+            ),
+            (
+                "#[derive(Debug)]\nstruct Order { #[helper(skip)] item: Total }\n",
+                false,
+            ),
+            ("#[helper::export]\nfn size() -> Total { 1 }\n", false),
+            (
+                "#[derive(Debug)]\n#[helper(with = Total)]\nstruct Order;\n",
+                false,
+            ),
+            ("fn size() { vec![1 as Total]; }\n", true),
+            ("fn size() { helper::size!(Total); }\n", false),
+            ("helper::items!();\nstruct Order { item: Total }\n", true),
+            (
+                "helper::items!();\n#[derive(Debug)]\nstruct Order { item: Total }\n",
+                false,
+            ),
+        ] {
+            std::fs::write(root.join("src/lib.rs"), source).unwrap();
+            let project = RustPathOwnerProjectProof::new(&root, true, true, true, &[], "");
+            let sites = ReaderSites::parse(source.as_bytes()).unwrap();
+            let (line, text) = source
+                .lines()
+                .enumerate()
+                .find(|(_, text)| text.contains("Total"))
+                .unwrap();
+            let position = tree_sitter::Point::new(line, text.find("Total").unwrap());
+            assert_eq!(
+                sites.in_place(source.as_bytes(), position, "src/lib.rs", &project),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    /// ライブラリの入口が既定の位置なら、target や継承した edition を manifest に書いていても決める。
+    #[test]
+    fn library_arguments_are_proved_with_declared_targets() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("tally/src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"tally\"]\nresolver = \"3\"\n\n[workspace.package]\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let source = "pub fn sizes() { vec![total(1)]; }\n";
+        std::fs::write(root.join("tally/src/lib.rs"), source).unwrap();
+        std::fs::write(root.join("tally/src/main.rs"), "fn main() {}\n").unwrap();
+        let position = tree_sitter::Point::new(0, source.find("total").unwrap());
+        for (settings, expected) in [
+            ("edition = \"2024\"\n", true),
+            ("edition.workspace = true\n", true),
+            (
+                "edition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n\n[[bin]]\nname = \"tally\"\npath = \"src/main.rs\"\n",
+                true,
+            ),
+            (
+                "edition = \"2024\"\n\n[lib]\npath = \"core/lib.rs\"\n",
+                false,
+            ),
+            ("edition = \"2015\"\n", false),
+            (
+                "edition = \"2024\"\n\n[dependencies]\nstd = { version = \"1\", package = \"helper\" }\n",
+                false,
+            ),
+        ] {
+            std::fs::write(
+                root.join("tally/Cargo.toml"),
+                format!("[package]\nname = \"tally\"\nversion = \"0.1.0\"\n{settings}"),
+            )
+            .unwrap();
+            let project = RustPathOwnerProjectProof::new(&root, true, true, true, &[], "");
+            let arguments = ReaderSites::parse(source.as_bytes()).unwrap();
+            assert_eq!(
+                arguments.proved(source.as_bytes(), position, "tally/src/lib.rs", &project),
+                expected,
+                "{settings}"
+            );
+        }
     }
 
     #[test]
