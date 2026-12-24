@@ -309,6 +309,7 @@ fn rename_candidates_do_not_change_existing_hook_categories_or_collections() {
                 inline_module: None,
                 refs_internal: 0,
                 cfg_availability: None,
+                name_lookups: None,
             });
         }
         let baseline = crate::commands::review::hook::build_review_hook_json(&result, ".", false);

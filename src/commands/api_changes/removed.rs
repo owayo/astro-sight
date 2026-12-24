@@ -40,16 +40,17 @@ pub(crate) fn partition_removed_dead_candidates(
     base_blobs: &crate::commands::git_input::GitBlobBatch,
     rust_packages: &super::removed_cargo::RemovedRustPackages<'_>,
     candidates: Vec<ApiSymbolCandidate>,
-    python_renames: Vec<ApiSymbolCandidate>,
+    python: super::python_removed_references::PythonRemovals,
     ambiguous_relation_keys: &HashSet<ApiRelationKey>,
     notices: &mut Vec<crate::models::truncation::TruncationInfo>,
 ) -> (
     Vec<ApiSymbolCandidate>,
     Vec<ApiSymbolCandidate>,
     Vec<UnresolvedApiRemoval>,
+    super::python_removed_references::RemovedNameLookups,
 ) {
-    if candidates.is_empty() && python_renames.is_empty() {
-        return (Vec::new(), Vec::new(), Vec::new());
+    if candidates.is_empty() && python.renames.is_empty() {
+        return Default::default();
     }
     let gitlinks = current_gitlinks(dir).unwrap_or_default();
     let (mut removed_kept, mut removed_dead, removed_unresolved) = partition_identifier_references(
@@ -60,12 +61,12 @@ pub(crate) fn partition_removed_dead_candidates(
         ambiguous_relation_keys,
         &gitlinks,
     );
-    super::python_removed_references::retain_referenced(
+    let name_lookups = super::python_removed_references::retain_referenced(
         dir,
         &gitlinks,
         &mut removed_kept,
         &mut removed_dead,
-        python_renames,
+        python,
         notices,
     );
 
@@ -84,7 +85,7 @@ pub(crate) fn partition_removed_dead_candidates(
             removed_kept.extend(promote);
         }
     }
-    (removed_kept, removed_dead, removed_unresolved)
+    (removed_kept, removed_dead, removed_unresolved, name_lookups)
 }
 
 fn partition_identifier_references(

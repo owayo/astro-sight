@@ -9,6 +9,10 @@ use tree_sitter::Node;
 
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 
+mod stdlib;
+
+pub(crate) use stdlib::is_standard_library;
+
 struct LocalFunction {
     name: String,
     scope: std::ops::Range<usize>,
@@ -43,6 +47,8 @@ enum SourceRoot {
 struct DirectoryShadows {
     roots: HashSet<String>,
     entries: usize,
+    /// 配布の設定があり、モジュール名を別のディレクトリへ割り当てうる。
+    packaging: bool,
 }
 
 impl NamespaceCache {
@@ -86,6 +92,50 @@ impl NamespaceCache {
                 Arc::new(root)
             })
             .clone()
+    }
+}
+
+/// 呼び出し側のファイルの import が探す、workspace の中のディレクトリ。一覧は最初に要るときに読む。
+pub(crate) struct ImportRoots<'a> {
+    workspace: &'a Path,
+    path: &'a Path,
+    cache: &'a NamespaceCache,
+    directories: std::cell::OnceCell<Option<Vec<Arc<DirectoryShadows>>>>,
+}
+
+impl<'a> ImportRoots<'a> {
+    /// `workspace` は正規化した root、`path` は呼び出し側のファイルの絶対パス。
+    pub(crate) fn new(workspace: &'a Path, path: &'a Path, cache: &'a NamespaceCache) -> Self {
+        Self {
+            workspace,
+            path,
+            cache,
+            directories: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// `import` 文の `module` が、workspace の外のモジュールを指すと証明できるか。配布の設定は標準
+    /// ライブラリを置き換えられないので、設定があっても、標準ライブラリは同名の import 元が無ければ
+    /// 証明する。
+    pub(crate) fn proves_external(&self, module: &str) -> bool {
+        let first = module.split('.').next().unwrap_or(module);
+        if first.is_empty()
+            || !first
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return false;
+        }
+        let name = first.to_ascii_lowercase();
+        self.directories
+            .get_or_init(|| shadow_roots(self.workspace, self.path, self.cache))
+            .as_ref()
+            .is_some_and(|directories| {
+                directories.iter().all(|directory| {
+                    !directory.roots.contains(&name)
+                        && (!directory.packaging || is_standard_library(first))
+                })
+            })
     }
 }
 
@@ -190,7 +240,7 @@ pub(crate) fn sites(
         return HashSet::new();
     }
     let mut modules = Vec::new();
-    let shadows = std::cell::OnceCell::new();
+    let import_roots = ImportRoots::new(workspace, path, cache);
     let mut cursor = root.walk();
     for statement in root
         .named_children(&mut cursor)
@@ -212,19 +262,7 @@ pub(crate) fn sites(
             let Some(first) = module.split('.').next() else {
                 continue;
             };
-            if first.is_empty()
-                || !first
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                || shadows
-                    .get_or_init(|| shadow_roots(workspace, path, cache))
-                    .as_ref()
-                    .is_none_or(|directories| {
-                        directories
-                            .iter()
-                            .any(|directory| directory.roots.contains(&first.to_ascii_lowercase()))
-                    })
-            {
+            if !import_roots.proves_external(module) {
                 continue;
             }
             let alias = alias.and_then(|node| node.utf8_text(source).ok());
@@ -396,6 +434,7 @@ fn snapshot_has_only_regular_entries(workspace: &Path) -> bool {
 fn read_directory(path: &Path) -> Option<DirectoryShadows> {
     let mut roots = HashSet::new();
     let mut entries = 0usize;
+    let mut packaging = false;
     for entry in std::fs::read_dir(path).ok()? {
         entries += 1;
         if entries > 4096 {
@@ -403,17 +442,11 @@ fn read_directory(path: &Path) -> Option<DirectoryShadows> {
         }
         let name = entry.ok()?.file_name().to_str()?.to_ascii_lowercase();
         if name.ends_with(".pth")
-            || matches!(
-                name.as_str(),
-                "sitecustomize.py"
-                    | "usercustomize.py"
-                    | "pyproject.toml"
-                    | "setup.cfg"
-                    | "setup.py"
-            )
+            || matches!(name.as_str(), "sitecustomize.py" | "usercustomize.py")
         {
             return None;
         }
+        packaging |= matches!(name.as_str(), "pyproject.toml" | "setup.cfg" | "setup.py");
         if [".py", ".pyi", ".pyw", ".pyc", ".pyo", ".pyd", ".so"]
             .iter()
             .any(|suffix| name.ends_with(suffix))
@@ -422,7 +455,11 @@ fn read_directory(path: &Path) -> Option<DirectoryShadows> {
         }
         roots.insert(name);
     }
-    Some(DirectoryShadows { roots, entries })
+    Some(DirectoryShadows {
+        roots,
+        entries,
+        packaging,
+    })
 }
 
 #[cfg(test)]
@@ -478,6 +515,64 @@ mod tests {
                 assert_eq!(found, ["local", "join"], "{directory}/{config}");
             }
         }
+    }
+
+    /// 配布の設定は標準ライブラリを置き換えられない。同名の import 元・`.pth`・上限・読めない snapshot は、
+    /// 標準ライブラリでも証明を止める。
+    #[test]
+    fn python_namespace_standard_library_is_proven_despite_packaging_configs() {
+        let source =
+            b"import subprocess\nimport helper\nsubprocess.run(value)\nhelper.run(value)\n";
+        let tree = parser::parse_source(source, LangId::Python).unwrap();
+        let proven_lines = |entries: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = dir.path().canonicalize().unwrap();
+            for directory in ["nested", "src", ".git"] {
+                std::fs::create_dir(workspace.join(directory)).unwrap();
+            }
+            for entry in entries {
+                std::fs::write(workspace.join(entry), "").unwrap();
+            }
+            let result = sites(
+                tree.root_node(),
+                source,
+                &workspace,
+                &workspace.join("nested/caller.py"),
+                &NamespaceCache::default(),
+            );
+            let mut lines = Vec::new();
+            let _: ControlFlow<()> = walk_preorder(tree.root_node(), Children::Named, |node, _| {
+                if result.contains(&node.id()) {
+                    lines.push(node.start_position().row);
+                }
+                ControlFlow::Continue(Walk::Descend)
+            });
+            lines
+        };
+        assert_eq!(proven_lines(&[]), [2, 3]);
+        for config in ["pyproject.toml", "setup.cfg", "setup.py"] {
+            for directory in ["", "nested/", "src/"] {
+                let config = format!("{directory}{config}");
+                assert_eq!(proven_lines(&[&config]), [2], "{config}");
+                for shadow in [
+                    "subprocess.py",
+                    "subprocess",
+                    "paths.pth",
+                    "sitecustomize.py",
+                ] {
+                    let shadow = format!("{directory}{shadow}");
+                    assert!(
+                        proven_lines(&["pyproject.toml", &shadow]).is_empty(),
+                        "{shadow}"
+                    );
+                }
+            }
+        }
+        let snapshot = format!(".git/{}", crate::git_support::INDEX_SNAPSHOT_MARKER);
+        assert!(proven_lines(&["pyproject.toml", &snapshot]).is_empty());
+        let files: Vec<_> = (0..4096).map(|index| format!("file{index}.txt")).collect();
+        let entries: Vec<_> = files.iter().map(String::as_str).collect();
+        assert!(proven_lines(&entries).is_empty());
     }
 
     #[test]

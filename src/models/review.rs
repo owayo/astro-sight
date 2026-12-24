@@ -309,6 +309,41 @@ pub struct ApiSymbol {
     /// (`#[cfg]` を外した・広げた) 項目に添える。宣言ごとと同じでない項目の削除・追加には付かない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cfg_availability: Option<CfgAvailability>,
+    /// 消した (改名した) Python の関数を、文字列で名前を引く式が指しうるので `removed` に残したときの、
+    /// その位置 (Issue #826)。識別子の参照が残って `removed` に入った関数には付かない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_lookups: Option<NameLookups>,
+}
+
+/// 文字列で名前を引く式 (`getattr(x, name)`・`globals()["total"]`・`mock.patch("api.total")` など) の
+/// うち、消した関数を指しうるもの。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NameLookups {
+    /// 見つけた位置の数。
+    pub observed: usize,
+    /// 対象のファイルを全て調べたか。偽なら `observed` のほかにもありうる。
+    pub complete: bool,
+    /// 見つけた位置のうち、`sites` に載せなかった数。
+    pub omitted: usize,
+    /// 先頭の数件。`literal` を先に、それぞれパスと行の順に並べる。
+    pub sites: Vec<NameLookupSite>,
+}
+
+/// 名前で引く式の位置。line は refs と同じ 0 始まり。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NameLookupSite {
+    pub file: String,
+    pub line: usize,
+    pub kind: NameLookupKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameLookupKind {
+    /// 文字列リテラルが、その関数の名前を指す。
+    Literal,
+    /// 名前が実行時に決まる。
+    Dynamic,
 }
 
 /// Rust の項目の有る条件の旧新 (Issue #291)。宣言 (同じ場所の `#[cfg]` の分岐) ごとに、有る条件の

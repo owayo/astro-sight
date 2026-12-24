@@ -48,7 +48,8 @@ use crate::models::symbol::symbol_kind_str;
 use pass2::{Pass2Evidence, stream_caller_maps};
 use pass3::{build_file_impact, decode_caller_map};
 pub(crate) use python_imports::non_method::{
-    NamespaceCache as PythonNamespaceCache, sites as python_non_method_sites,
+    ImportRoots as PythonImportRoots, NamespaceCache as PythonNamespaceCache,
+    is_standard_library as is_python_standard_library, sites as python_non_method_sites,
 };
 use reexport_move::ReexportMoveIndex;
 pub(crate) use rust_path_owner::scan_ordinary_sources as rust_import_path_environment_is_closed;

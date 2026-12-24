@@ -22,6 +22,7 @@ impl ApiSymbolCandidate {
             file: self.file,
             refs_internal: 0,
             cfg_availability: None,
+            name_lookups: None,
         }
     }
 

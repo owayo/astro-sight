@@ -123,7 +123,7 @@ Rust のファイル直下の宣言 (とファイル直下の inherent メソッ
 
 Python でも、既存の同一パスのファイル 1 つだけを変更し、旧 AST に import・代入を含めてクラス名と同じ識別子が無ければ、ファイル直下の新規クラスとその直下の一意なメソッドを、削除と追加が混ざる hunk でも `added` にする。メソッドは所有クラス込みで対応付けるので、追加クラスの同名メソッドが、既存の変更メソッドの所有元を曖昧にしない。クラス・メソッドの同一性の重複、間接的な宣言、反射・動的な束縛、非 ASCII 識別子の同一性が不明な場合、解析・旧ソース復元の失敗、証明のソース量上限の超過は保守的な分類を維持する。通常の `refs` の出現一覧と、既存の実際の呼び出し元の検出は変えない。
 
-Python の呼び出し元は、別ファイルに同名宣言があることや、参照ファイルに所有クラス名が無いことだけでは捨てない。一意で再束縛の無い局所関数、文字列リテラルのメンバー、root/alias の束縛が安定した厳密な import 先の外部 module 名前空間の呼び出しを区別する。module の証明では、参照ファイルのディレクトリから workspace root までの各祖先と、標準の workspace `src` root に、同名のローカルソース・bytecode・native module・package が無いことを調べる。観測した import path・cwd の変更、import hook、反射的なアクセス、再束縛があれば証明しない。観測した workspace 内の名前空間の帰属を調べるもので、外部依存を実行・解析したり、任意の実行時の別名を否定したりはしない。確認するディレクトリに `pyproject.toml`・`setup.cfg`・`setup.py` があれば、module 名前空間の帰属は証明しない。この証明では packaging 設定の独自 root を解決しない。リテラルと局所関数の証明は引き続き使える。不明な受け手とローカル module の別名は blocking に残す。証明は参照ファイルごとにソース 1 MiB、確認する root のディレクトリエントリ合計 4096 件までとし、照合・解析の失敗も参照を消す根拠にしない。直接の staged impact は呼び出し元を作業ツリーから読むため、この追加の束縛証明を使わない。staged review は index snapshot を使う。
+Python の呼び出し元は、別ファイルに同名宣言があることや、参照ファイルに所有クラス名が無いことだけでは捨てない。一意で再束縛の無い局所関数、文字列リテラルのメンバー、root/alias の束縛が安定した厳密な import 先の外部 module 名前空間の呼び出しを区別する。module の証明では、参照ファイルのディレクトリから workspace root までの各祖先と、標準の workspace `src` root に、同名のローカルソース・bytecode・native module・package が無いことを調べる。観測した import path・cwd の変更、import hook、反射的なアクセス、再束縛があれば証明しない。観測した workspace 内の名前空間の帰属を調べるもので、外部依存を実行・解析したり、任意の実行時の別名を否定したりはしない。標準ライブラリの module (Python 3.9〜3.14 のどの版にもある公開名。`builtins` を除く) は packaging 設定では置き換わらないので、同名の import 元が無ければ証明する。ほかの module は、確認するディレクトリに `pyproject.toml`・`setup.cfg`・`setup.py` があれば証明しない。packaging 設定の独自 root は解決しない。リテラルと局所関数の証明は引き続き使える。不明な受け手とローカル module の別名は blocking に残す。証明は参照ファイルごとにソース 1 MiB、確認する root のディレクトリエントリ合計 4096 件までとし、照合・解析の失敗も参照を消す根拠にしない。直接の staged impact は呼び出し元を作業ツリーから読むため、この追加の束縛証明を使わない。staged review は index snapshot を使う。
 
 Python で `from producer import total as calculate` と書くと、`producer.total` のシグネチャ変更に対して `impacted_callers` は `calculate(1)` の行を示す。別名が未使用の場合や直接の呼び出しにだけ使う場合、import の宣言行は `informational_callers` に載る。別名を値として渡す場合は、複数行の import が blocking に残ることがある。条件分岐内で import した場合は、同じブロックで import の後にある呼び出しを照合する。`refs --name total` と `refs --name calculate` はそれぞれ指定した綴りの出現を返す。
 
@@ -971,6 +971,34 @@ Python の関数定義を、無条件の明示的なローカル `from ... impor
 関数を改名した場合も同じ参照を調べる。たとえば `total` を `sum_values` に改名して直接の呼び出しを直しても、`mock.patch("tools.util.total")` は旧名を探して `AttributeError` になる。`review` は改名を `rename_candidates` に記録した場合も、残った参照が指す旧名を `api.rm` に出す。
 
 別のモジュールで `total = 7` と代入してから `assert total == 7` と書いた場合、その `total` は当該モジュールの整数を指す。`api.total` の呼び出し側が改名に追随していれば、この整数の読み取りだけで `api.rm` にはならない。旧名を取り込む `from api import total` が残れば、削除は引き続き `api.rm` に入る。
+
+`getattr(target, name)` のように名前が実行時に決まる式は、どの関数を引くのか分からないので、消した関数をすべて `api.rm` に残す。ただし、受け手が外部モジュールだと確かめられる式は、名前がリテラルでも変数でも数えない。`math` や `os` は、消した関数を持たないからだ。対象は `getattr`・`hasattr`・`setattr`・`delattr`、`monkeypatch.setattr(os, name, value)`、`patch.object(os, name)`、`vars(math)[name]`、`math.__dict__[name]` である。
+
+外部モジュールとみなす受け手は、モジュール直下の `import math` や `import numpy as np` で束縛し、ほかで束縛し直さない名前に限る。関数の引数、`from X import y` で取り込んだ値、`os.path` のような属性の連鎖から引く式は参照に数える。モジュールが外部にあることは、次の条件で確かめる。
+
+- 標準ライブラリ (Python 3.9〜3.14 のどの版にもある公開モジュール。`builtins` を除く): 呼び出し側のディレクトリから workspace の root までと `src` に、同名のモジュール・パッケージ・ディレクトリが無い。`pyproject.toml` などの配布の設定があってもよい。
+- `numpy` などのほかのモジュール: 上の条件に加えて、確認するディレクトリに `pyproject.toml`・`setup.cfg`・`setup.py` が無く、workspace のどこにも (workspace までのパスを含む) 同名のディレクトリと Python のファイルが無い。呼び出し側のファイルに識別子 `sys`・`chdir`・`fchdir`・`import_module` があれば、探索先を変えうるので外部とはみなさない。
+- `builtins` と、`__main__` のように `_` で始まる名前のモジュール: 外部とはみなさない。
+
+標準ライブラリとほかのモジュールのどちらでも、呼び出し側のファイルに識別子 `modules`・`meta_path`・`path_hooks`・`path_importer_cache`・`__builtins__` がある場合、確認するディレクトリに `.pth`・`sitecustomize.py`・`usercustomize.py` がある場合、項目が合計 4096 件を超える場合、`--staged` の index に symlink か submodule がある場合は、参照に数える。同じ差分で消したモジュールや移したモジュールは、まだ元の場所にあるものとして確かめる。
+
+実行時に受け手を差し替える処理が別のファイルにあっても、この条件では見つけられない。たとえば `mock.patch("app.math", ledger)` で `app` の `math` を差し替えると、`getattr(math, name)` は `ledger` の関数を引ける。`PYTHONPATH` に標準ライブラリと同名のファイルを置く場合と、`--dir` の外のファイルが消した関数を再公開していた場合も同じである。
+
+文字列の名前を理由に `api.rm` へ残した関数には、理由の行を `name_lookups` で添える。`api_changes.removed[]` と hook の `api.rm[]` で同じ形になる。
+
+```json
+{"name":"settle","kind":"function","file":"ledger.py","name_lookups":{"observed":1,"complete":true,"omitted":0,"sites":[{"file":"gauges.py","line":4,"kind":"dynamic"}]}}
+```
+
+| 欄 | 内容 |
+|---|---|
+| `observed` | 見つけた位置の数 (同じ行の同じ種類は 1 件) |
+| `complete` | Python のファイルをすべて調べたか。`dynamic` が 5 件以上集まって残りのファイルを調べなかった場合と、読み取りや解析に失敗した場合は `false` |
+| `omitted` | 見つけた位置のうち、`sites` に載せなかった数 |
+| `sites` | 先頭の 5 件。`literal` を先に、それぞれパスと行の順に並べる。`line` は 0 始まり |
+| `sites[].kind` | `literal` は、文字列リテラルがその関数の名前を指すもの。`dynamic` は、名前が実行時に決まるもの。`__all__` に残った名前は `literal`、組み立てを決められない `__all__` は `dynamic` になる |
+
+`globals()[name]` と `__all__` は、`import *` の無いファイルなら同じファイルの関数だけに届くので、そのファイルから消した関数にだけ添える。識別子の参照が残って `api.rm` に入る関数には付かない。その参照は `refs` で調べる。staged snapshot を作れず、作業ツリーが index と異なる場合も付かない。
 
 ### Python の受け手が未解決なメンバー削除
 

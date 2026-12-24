@@ -1,4 +1,5 @@
 //! index の写しが省いた import 元を、外部 namespace の証拠にしない。
+//! 配布の設定がある workspace では、標準ライブラリだけを外部 namespace と証明する。
 
 use super::support::*;
 
@@ -142,4 +143,32 @@ fn staged_opaque_namespaces_preserve_literal_proofs() {
         Some(("helper.py", "120000")),
     );
     assert_snapshot_review(&repo, false, "literal with opaque namespace");
+}
+
+/// 配布の設定は標準ライブラリを置き換えられないので、`subprocess.run` は変更した `run` の呼び出し側に
+/// 数えない。ほかのモジュールは、設定が別のディレクトリへ割り当てうるので残す (Issue #826)。
+#[test]
+fn packaging_configs_keep_only_standard_library_namespaces_proven() {
+    let repo = TestRepo::new();
+    repo.write("pyproject.toml", "[project]\nname = \"demo\"\n");
+    repo.write("job.py", "def run(args):\n    return args\n");
+    repo.write(
+        "shell.py",
+        "import subprocess\n\n\ndef go():\n    return subprocess.run([\"x\"])\n",
+    );
+    repo.write(
+        "relay.py",
+        "import helper\n\n\ndef go():\n    return helper.run([\"x\"])\n",
+    );
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write("job.py", "def run(args, timeout):\n    return args\n");
+    let context = repo.run_json("context", &["--git"]);
+    let callers: Vec<_> = context["changes"][0]["impacted_callers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|caller| caller["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(callers, ["relay.py"], "{context}");
 }
