@@ -1,5 +1,6 @@
 //! 識別子としては現れない Python の名前参照を、モジュール関数の削除判定に足す。
 
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,6 @@ use unicode_normalization::UnicodeNormalization;
 use super::ApiSymbolCandidate;
 use super::python_contract::{collect_binding_counts, collect_typing_names, subscript_parts};
 use super::removed_attribution::path_lang;
-use super::removed_scope::python_string_value;
 use crate::engine::impact::{PythonImportRoots, PythonNamespaceCache, is_python_standard_library};
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 use crate::engine::{bounded_read, parser, refs, symbols::python_module_export_policy};
@@ -18,11 +18,23 @@ use crate::language::LangId;
 use crate::models::review::{NameLookupKind, NameLookupSite, NameLookups};
 use crate::models::truncation::TruncationInfo;
 
+mod lookup_name;
+mod module_values;
+mod receivers;
+
+use lookup_name::{LookupName, UNKNOWN};
+use module_values::{Exposure, ModuleNames, ModuleValues};
+use receivers::ReceiverBindings;
+
 const MAX_SOURCE: u64 = 2 * 1024 * 1024;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// 出力に載せる位置の数。どの関数も指しうる位置がこれだけ集まれば、残りのファイルを調べても判定は
 /// 変わらないので走査を終える。
 const MAX_SITES: usize = 5;
+
+/// `patch` の対象を文字列で指すライブラリ (`mock`・`pytest_mock`・`asynctest`・`fudge`・`dingus`) と、
+/// それを再公開しうるテスト用のモジュールの、名前に含まれる綴り。
+const MOCK_LIBRARIES: [&str; 4] = ["mock", "test", "fudge", "dingus"];
 
 /// 名前で引く式を調べるのに要る、差分の情報。
 pub(crate) struct PythonRemovals {
@@ -92,7 +104,7 @@ pub(super) fn retain_referenced(
 /// 名前で引く式の位置 (ファイルと 0 始まりの行)。
 type Site = (String, usize);
 
-fn site((file, line): (&str, usize)) -> Site {
+fn site(file: &str, line: usize) -> Site {
     (file.to_owned(), line)
 }
 
@@ -101,8 +113,23 @@ fn site((file, line): (&str, usize)) -> Site {
 struct Names {
     /// 文字列リテラルの名前ごとの位置。
     literal: HashMap<String, BTreeSet<Site>>,
+    /// 一部だけが決まっている名前 ([`LookupName::Partial`]) ごとの位置。
+    partial: HashMap<String, BTreeSet<Site>>,
     /// 名前が実行時に決まり、どの関数も指しうる位置。
     dynamic: BTreeSet<Site>,
+}
+
+/// 名前で引く式が届く関数の範囲。
+#[derive(Clone, Copy)]
+enum Reach<'a> {
+    Any,
+    /// そのファイルの関数だけ。
+    File(&'a str),
+    /// `self`・`cls` の属性。関数が名前を書かずに入りうるときだけ、どのファイルの関数にも届く。
+    Instance,
+    /// このファイルの `sys.modules[__name__]` の属性。消した関数を取り込んでいたかもしれないとき
+    /// だけ、ほかのファイルの関数にも届く。
+    OwnModule(&'a Path),
 }
 
 #[derive(Default)]
@@ -112,6 +139,14 @@ struct Uses {
     any: Names,
     /// 削除元のファイルごとの、そのファイルの関数だけを指しうるもの。
     local: HashMap<String, Names>,
+    /// [`Reach::Instance`] の式。関数ごとに、削除元のファイルの `exposures` で数えるかを決める。
+    instance: Names,
+    /// [`Reach::OwnModule`] の式を、ファイルごとに持つ。数えるかは `instance` と同じように決める。
+    own_module: HashMap<PathBuf, Names>,
+    modules: ModuleValues,
+    /// 削除元のファイルごとの、名前を書かずに関数を入れうる属性。走査を途中で止めたときは、残りの
+    /// ファイルにある理由を含まない。関数は別の理由で残るので、確かでない位置を載せないだけになる。
+    exposures: HashMap<String, Exposure>,
     /// import したモジュールの完全な名前と、そこから引いた名前ごとの位置。
     module_reads: HashMap<String, HashMap<String, BTreeSet<Site>>>,
     declarations: HashMap<String, HashSet<String>>,
@@ -165,9 +200,16 @@ impl Uses {
                 extra.iter().filter_map(|path| path.to_str()),
             ),
             old_files: extra,
+            module_symbols: OnceCell::new(),
         };
         let scanned = self.scan_files(&workspace, gitlinks);
         self.attribute_module_reads(&workspace.root);
+        for (file, _) in self.wanted.values().flatten() {
+            if !self.exposures.contains_key(file) {
+                let exposure = self.modules.exposure(&workspace.root, Path::new(file));
+                self.exposures.insert(file.clone(), exposure);
+            }
+        }
         scanned
     }
 
@@ -242,7 +284,7 @@ impl Uses {
                 if unread {
                     continue;
                 }
-                self.names(proven)
+                self.names(proven.map_or(Reach::Any, Reach::File))
                     .literal
                     .entry(name)
                     .or_default()
@@ -256,12 +298,29 @@ impl Uses {
         let name = candidate.name.nfkc().collect::<String>();
         let mut literal = BTreeSet::new();
         let mut dynamic = BTreeSet::new();
-        for names in [Some(&self.any), self.local.get(&candidate.file)]
-            .into_iter()
-            .flatten()
+        let exposure = self.exposures.get(&candidate.file);
+        let instance = exposure.filter(|exposure| exposure.instances);
+        let own_modules = self.own_module.iter().filter_map(|(path, names)| {
+            exposure
+                .is_some_and(|exposure| exposure.reaches_module(path))
+                .then_some(names)
+        });
+        for names in [
+            Some(&self.any),
+            self.local.get(&candidate.file),
+            instance.map(|_| &self.instance),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(own_modules)
         {
             literal.extend(names.literal.get(&name).into_iter().flatten());
             dynamic.extend(&names.dynamic);
+            for (partial, sites) in &names.partial {
+                if lookup_name::may_equal(partial, &name) {
+                    dynamic.extend(sites);
+                }
+            }
         }
         let observed = literal.len() + dynamic.len();
         if observed == 0 {
@@ -318,6 +377,7 @@ impl Uses {
             self.declarations.insert(file.to_owned(), defs);
         }
         let mut aliases: HashMap<&str, HashSet<Operation>> = HashMap::new();
+        let mut bound_modules = ModuleNames::new(path);
         let mut wildcard_import = false;
         let mut dunder_all_line = None;
         let mut replaces_modules = false;
@@ -358,6 +418,9 @@ impl Uses {
                 }
             }
             wildcard_import |= node.kind() == "wildcard_import";
+            if matches!(node.kind(), "import_statement" | "import_from_statement") {
+                self.modules.import(node, source, &mut bound_modules);
+            }
             if node.kind() == "aliased_import"
                 && let Some(name) = field_text(node, "name", source)
                 && let Some(op) = Operation::named(name.rsplit('.').next().unwrap_or(name))
@@ -370,12 +433,22 @@ impl Uses {
         if let ControlFlow::Break(reason) = checked {
             return Err(reason);
         }
+        // `import *` のあるファイルの名前空間には、ほかのファイルの関数も入りうる。
+        let own = if wildcard_import {
+            Reach::Any
+        } else {
+            Reach::File(file)
+        };
         let caller = Caller {
             file,
+            path,
             source,
             workspace,
+            root,
+            own,
             import_roots: PythonImportRoots::new(&workspace.root, path, &workspace.namespaces),
             imports: stable_module_imports(root, source),
+            bindings: OnceCell::new(),
             replaces_modules,
             changes_search_path,
         };
@@ -384,20 +457,24 @@ impl Uses {
         } else {
             HashMap::new()
         };
-        let local = (!wildcard_import).then_some(file);
         let exports = python_module_export_policy(root, source);
         if let Some(line) = dunder_all_line {
+            let at = &site(file, line);
             if exports.all_is_indeterminate() {
-                self.names(local).dynamic.insert(site((file, line)));
+                self.record_lookup(own, &LookupName::Any, at);
             }
             for name in exports.static_names() {
-                self.record(local, name, (file, line));
+                self.record(own, name, at);
             }
         }
         let mut annotation_end = 0;
         let mut metadata_args = HashSet::new();
         let mut metadata_end = 0;
-        let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, _| {
+        let mut ancestors: Vec<Node<'_>> = Vec::new();
+        // 名前で引く式の受け手。モジュールを引いても、値として渡したことにはならない。
+        let mut lookup_receivers = HashSet::new();
+        let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, depth| {
+            ancestors.truncate(depth);
             if metadata_args.remove(&node.id()) {
                 metadata_end = metadata_end.max(node.end_byte());
             }
@@ -415,7 +492,7 @@ impl Uses {
                 "string" | "concatenated_string"
                     if node.start_byte() < annotation_end && node.start_byte() >= metadata_end =>
                 {
-                    self.observe(&caller, node, None, Form::Annotation);
+                    self.observe(&caller, node, Form::Annotation);
                     return ControlFlow::Continue(Walk::Skip);
                 }
                 "call" => {
@@ -423,18 +500,20 @@ impl Uses {
                         && let Some(name) = leaf_name(function, source)
                         && let Some(args) = node.child_by_field_name("arguments")
                     {
-                        for op in operations(name, &aliases) {
-                            self.call(&caller, op, function, args);
-                        }
-                        if name == "object"
+                        let patches_object = name == "object"
                             && function
                                 .child_by_field_name("object")
                                 .and_then(|n| leaf_name(n, source))
                                 .is_some_and(|n| {
                                     operations(n, &aliases).any(|op| op == Operation::Patch)
-                                })
+                                });
+                        for op in operations(name, &aliases)
+                            .chain(patches_object.then_some(Operation::Attribute))
                         {
-                            self.call(&caller, Operation::Attribute, function, args);
+                            if matches!(op, Operation::Attribute | Operation::SetDelete) {
+                                lookup_receivers.extend(receiver_id(first_argument(args)));
+                            }
+                            self.call(&caller, op, function, args);
                         }
                     }
                 }
@@ -447,138 +526,171 @@ impl Uses {
                         if value.kind() == "attribute"
                             && field_text(value, "attribute", source) == Some("__dict__")
                         {
-                            let module = caller.receiver(value.child_by_field_name("object"));
-                            self.observe(&caller, key, None, Form::Member(module));
+                            let object = value.child_by_field_name("object");
+                            lookup_receivers.extend(receiver_id(object));
+                            self.observe(&caller, key, Form::Member(caller.receiver(object)));
                         } else if value.kind() == "call"
                             && let Some(name) = value
                                 .child_by_field_name("function")
                                 .and_then(|n| leaf_name(n, source))
                         {
                             for op in operations(name, &aliases) {
-                                match op {
-                                    Operation::Globals => {
-                                        self.observe(&caller, key, local, Form::Name)
-                                    }
+                                let form = match op {
+                                    Operation::Globals => Form::Name(own),
                                     Operation::Vars => {
-                                        let receiver = value
+                                        let object = value
                                             .child_by_field_name("arguments")
                                             .and_then(first_argument);
-                                        self.observe(
-                                            &caller,
-                                            key,
-                                            None,
-                                            Form::Member(caller.receiver(receiver)),
-                                        );
+                                        lookup_receivers.extend(receiver_id(object));
+                                        Form::Member(caller.receiver(object))
                                     }
-                                    _ => {}
-                                }
+                                    _ => continue,
+                                };
+                                lookup_receivers.insert(value.id());
+                                self.observe(&caller, key, form);
                             }
                         }
                     }
                 }
                 _ => {}
             }
+            self.modules
+                .visit(node, &ancestors, &bound_modules, &lookup_receivers, source);
+            ancestors.push(node);
             ControlFlow::Continue(Walk::Descend)
         });
         Ok(())
     }
 
-    fn names(&mut self, local: Option<&str>) -> &mut Names {
-        match local {
-            Some(file) => self.local.entry(file.to_owned()).or_default(),
-            None => &mut self.any,
+    fn names(&mut self, reach: Reach<'_>) -> &mut Names {
+        match reach {
+            Reach::Any => &mut self.any,
+            Reach::File(file) => self.local.entry(file.to_owned()).or_default(),
+            Reach::Instance => &mut self.instance,
+            Reach::OwnModule(path) => self.own_module.entry(path.to_owned()).or_default(),
         }
     }
 
-    fn record(&mut self, local: Option<&str>, name: &str, at: (&str, usize)) {
+    /// 文字列リテラルの `name` で引く式を数える。
+    fn record(&mut self, reach: Reach<'_>, name: &str, at: &Site) {
         if self.wanted.contains_key(name) {
-            self.names(local)
+            self.names(reach)
                 .literal
                 .entry(name.to_owned())
                 .or_default()
-                .insert(site(at));
+                .insert(at.clone());
         }
     }
 
-    fn observe(
-        &mut self,
-        caller: &Caller<'_>,
-        expr: Node<'_>,
-        local: Option<&str>,
-        form: Form<'_>,
-    ) {
-        let expr = ungroup(expr);
-        let at = (caller.file, expr.start_position().row);
-        let value = matches!(expr.kind(), "string" | "concatenated_string")
-            .then(|| python_string_value(expr, caller.source))
-            .flatten()
-            .filter(|s| !s.contains('\0'));
-        if let Form::Member(Some(module)) = form
-            && value
-                .as_ref()
-                .is_none_or(|name| self.wanted.contains_key(name))
-            && caller.proves_external(module)
-        {
+    /// `name` が、消した関数のどれかの名前になりうるか。
+    fn may_name_removed(&self, name: &LookupName) -> bool {
+        match name {
+            LookupName::Literal(name) => self.wanted.contains_key(name),
+            LookupName::Partial(partial) => self
+                .wanted
+                .keys()
+                .any(|name| lookup_name::may_equal(partial, name)),
+            LookupName::Any => true,
+        }
+    }
+
+    /// `name` で引く式を、名前がどこまで決まっているかに応じて数える。
+    fn record_lookup(&mut self, reach: Reach<'_>, name: &LookupName, at: &Site) {
+        if !self.may_name_removed(name) {
             return;
         }
-        let Some(value) = value else {
-            self.names(local).dynamic.insert(site(at));
-            return;
-        };
-        match form {
-            Form::Member(Some(module)) => {
-                if self.wanted.contains_key(&value) {
-                    self.module_reads
-                        .entry(module.to_owned())
+        match name {
+            LookupName::Literal(name) => self.record(reach, name, at),
+            LookupName::Partial(partial) => {
+                let partial = partial.clone();
+                let sites = self.names(reach).partial.entry(partial).or_default();
+                sites.insert(at.clone());
+            }
+            LookupName::Any => {
+                self.names(reach).dynamic.insert(at.clone());
+            }
+        }
+    }
+
+    /// `pkg.module.name` の形の `target` が指す関数を数える。
+    fn record_path(&mut self, target: &str, at: &Site) {
+        for (pos, _) in target.match_indices('.') {
+            let qualifier = &target[..pos];
+            let name = target[pos + 1..].split('.').next().unwrap_or_default();
+            for (path, module) in self.wanted.get(name).into_iter().flatten() {
+                if module_matches(module, qualifier) {
+                    self.local
+                        .entry(path.clone())
                         .or_default()
-                        .entry(value)
+                        .literal
+                        .entry(name.to_owned())
                         .or_default()
-                        .insert(site(at));
+                        .insert(at.clone());
                 }
             }
-            Form::Name | Form::Member(None) => self.record(local, &value, at),
-            Form::Path => {
-                for (pos, _) in value.match_indices('.') {
-                    let qualifier = &value[..pos];
-                    let name = value[pos + 1..].split('.').next().unwrap_or_default();
-                    if let Some(targets) = self.wanted.get(name) {
-                        for (path, module) in targets {
-                            if module_matches(module, qualifier) {
-                                self.local
-                                    .entry(path.clone())
-                                    .or_default()
-                                    .literal
-                                    .entry(name.to_owned())
-                                    .or_default()
-                                    .insert(site(at));
-                            }
-                        }
-                    }
+        }
+    }
+
+    /// `expr` の値を名前にして引く式を数える。
+    fn observe(&mut self, caller: &Caller<'_>, expr: Node<'_>, form: Form<'_>) {
+        let expr = ungroup(expr);
+        let at = &site(caller.file, expr.start_position().row);
+        let name = &LookupName::of(expr, caller.source);
+        match (form, name) {
+            (Form::Name(reach), _) => self.record_lookup(reach, name, at),
+            (Form::Member(Receiver::Module(module)), _) => {
+                if !self.may_name_removed(name) || caller.proves_external(module) {
+                    return;
+                }
+                let LookupName::Literal(name) = name else {
+                    return self.record_lookup(Reach::Any, name, at);
+                };
+                self.module_reads
+                    .entry(module.to_owned())
+                    .or_default()
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(at.clone());
+            }
+            (Form::Member(Receiver::OwnModule), _) => {
+                self.record_lookup(caller.own, name, at);
+                self.record_lookup(Reach::OwnModule(caller.path), name, at);
+            }
+            (Form::Member(Receiver::Instance), _) => {
+                self.record_lookup(Reach::Instance, name, at);
+            }
+            (Form::Member(Receiver::Unknown), _) => self.record_lookup(Reach::Any, name, at),
+            (Form::Path, LookupName::Literal(target)) => self.record_path(target, at),
+            (Form::Path, LookupName::Partial(target))
+                if !caller.workspace.may_be_dotted_name(target) => {}
+            (Form::Attributes, LookupName::Literal(path)) => {
+                for name in path.split('.') {
+                    self.record(Reach::Any, name, at);
                 }
             }
-            Form::Attributes => {
-                for name in value.split('.') {
-                    self.record(None, name, at);
-                }
-            }
-            Form::Annotation => {
-                let normalized = value.nfkc().collect::<String>();
+            (Form::Annotation, LookupName::Literal(text)) => {
+                let normalized = text.nfkc().collect::<String>();
                 for name in normalized.split(|c: char| {
                     c.is_whitespace() || (c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_')
                 }) {
-                    self.record(None, name, at);
+                    self.record(Reach::Any, name, at);
                 }
+            }
+            // 分からない部分は点や空白も含みうるので、どの関数も指しうる。
+            (Form::Path | Form::Attributes | Form::Annotation, _) => {
+                self.record_lookup(Reach::Any, &LookupName::Any, at);
             }
         }
     }
 
     fn call(&mut self, caller: &Caller<'_>, op: Operation, function: Node<'_>, args: Node<'_>) {
-        if matches!(op, Operation::Globals | Operation::Vars) {
+        if matches!(op, Operation::Globals | Operation::Vars)
+            || (op == Operation::Patch && caller.calls_unrelated_module(function))
+        {
             return;
         }
         let source = caller.source;
         let mut cursor = args.walk();
-        let receiver = caller.receiver(first_argument(args));
         let mut position = 0;
         let mut dotted_target = false;
         for arg in args.named_children(&mut cursor).filter(|n| !n.is_extra()) {
@@ -598,7 +710,7 @@ impl Uses {
                     if function.kind() == "attribute"
                         && position == 0
                         && (positional || keyword == Some("target"))
-                        && matches!(ungroup(value).kind(), "string" | "concatenated_string") =>
+                        && is_text(value, source) =>
                 {
                     dotted_target = true;
                     Some(Form::Path)
@@ -612,14 +724,16 @@ impl Uses {
                             || arg.kind() == "list_splat"
                             || arg.kind() == "dictionary_splat") =>
                 {
-                    Some(Form::Member(receiver))
+                    Some(Form::Member(caller.receiver(first_argument(args))))
                 }
-                Operation::MethodCaller if positional && position == 0 => Some(Form::Name),
+                Operation::MethodCaller if positional && position == 0 => {
+                    Some(Form::Name(Reach::Any))
+                }
                 Operation::AttrGetter if positional => Some(Form::Attributes),
                 _ => None,
             };
             if let Some(form) = form {
-                self.observe(caller, value, None, form);
+                self.observe(caller, value, form);
             }
             position += usize::from(positional);
         }
@@ -634,6 +748,8 @@ struct Workspace {
     /// いまは無いファイルも、変更前には import できた。
     old_files: Vec<PathBuf>,
     namespaces: PythonNamespaceCache,
+    /// Python のファイルとフォルダの名前に使われている文字。
+    module_symbols: OnceCell<HashSet<char>>,
 }
 
 impl Workspace {
@@ -641,6 +757,32 @@ impl Workspace {
     /// 設定 (`conftest.py`・`PYTHONPATH` など) でも変わるので、置き場によらず名前だけで確かめる。
     fn may_define_module(&self, name: &str) -> bool {
         self.namespaces.may_define_module(&self.root, name)
+    }
+
+    /// 一部が決まっている `mock.patch` の対象が、`pkg.module.name` の形になりうるか。`:` は
+    /// `pkg:module.name` と書ける。識別子に使えない文字は、その文字を名前に含むモジュール
+    /// (`my-tool.py` など) を指すときだけ現れるので、`/` を含む URL は対象にならない。
+    fn may_be_dotted_name(&self, partial: &str) -> bool {
+        partial.chars().all(|c| {
+            c == UNKNOWN
+                || !c.is_ascii()
+                || c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '.' | ':')
+                || self.module_symbols().contains(&c)
+        })
+    }
+
+    fn module_symbols(&self) -> &HashSet<char> {
+        self.module_symbols.get_or_init(|| {
+            self.files
+                .iter()
+                .filter_map(|path| path.strip_prefix(&self.root).ok())
+                .chain(self.old_files.iter().map(PathBuf::as_path))
+                .filter(|file| file.to_str().and_then(path_lang) == Some(LangId::Python))
+                .flat_map(|file| file.parent().into_iter().flatten().chain(file.file_stem()))
+                .flat_map(|name| name.to_string_lossy().chars().collect::<Vec<_>>())
+                .collect()
+        })
     }
 
     /// 変更前には、`caller` の import が探す場所に `name` のモジュールかパッケージがあったか。
@@ -661,26 +803,89 @@ impl Workspace {
 /// 名前で引く式を調べているファイル。
 struct Caller<'a> {
     file: &'a str,
+    path: &'a Path,
     source: &'a [u8],
     workspace: &'a Workspace,
+    root: Node<'a>,
+    /// ファイル自身の名前空間から引く式が届く範囲。
+    own: Reach<'a>,
     import_roots: PythonImportRoots<'a>,
     imports: HashMap<&'a str, &'a str>,
+    bindings: OnceCell<ReceiverBindings>,
     /// `sys.modules` や import hook で、import の結果を差し替えうる。
     replaces_modules: bool,
     /// `sys.path` や作業ディレクトリで、import の探索先を変えうる。
     changes_search_path: bool,
 }
 
+/// 名前で引く式の受け手。
+#[derive(Clone, Copy)]
+enum Receiver<'a> {
+    /// import したモジュールの完全な名前。
+    Module(&'a str),
+    /// `sys.modules[__name__]`。
+    OwnModule,
+    /// メソッドの `self` か `cls`。
+    Instance,
+    Unknown,
+}
+
 impl<'a> Caller<'a> {
-    /// 受け手が、束縛し直さない import の束縛なら、そのモジュールの完全な名前。
-    fn receiver(&self, receiver: Option<Node<'_>>) -> Option<&'a str> {
-        let receiver = ungroup(receiver?);
-        if receiver.kind() != "identifier" {
-            return None;
+    fn receiver(&self, receiver: Option<Node<'_>>) -> Receiver<'a> {
+        let Some(receiver) = receiver.map(ungroup) else {
+            return Receiver::Unknown;
+        };
+        if let Some(module) = self.imported_module(receiver) {
+            Receiver::Module(module)
+        } else if receiver.kind() == "identifier" && self.bindings().is_instance(receiver) {
+            Receiver::Instance
+        } else if self.is_own_module(receiver) {
+            Receiver::OwnModule
+        } else {
+            Receiver::Unknown
         }
-        self.imports
-            .get(receiver.utf8_text(self.source).ok()?)
-            .copied()
+    }
+
+    /// `node` が、束縛し直さない import の束縛なら、そのモジュールの完全な名前。
+    fn imported_module(&self, node: Node<'_>) -> Option<&'a str> {
+        (node.kind() == "identifier")
+            .then(|| self.imports.get(node.utf8_text(self.source).ok()?).copied())
+            .flatten()
+    }
+
+    /// `node` が、このファイルのモジュールを指す `sys.modules[__name__]` か。
+    fn is_own_module(&self, node: Node<'_>) -> bool {
+        let field = |node: Node<'_>, name| field_text(node, name, self.source);
+        node.kind() == "subscript"
+            && field(node, "subscript") == Some("__name__")
+            && node.child_by_field_name("value").is_some_and(|table| {
+                let table = ungroup(table);
+                field(table, "attribute") == Some("modules")
+                    && table
+                        .child_by_field_name("object")
+                        .and_then(|sys| self.imported_module(ungroup(sys)))
+                        == Some("sys")
+            })
+            && !self.bindings().rebinds_module_name
+    }
+
+    fn bindings(&self) -> &ReceiverBindings {
+        self.bindings
+            .get_or_init(|| ReceiverBindings::collect(self.root, self.source))
+    }
+
+    /// `requests.patch(url)` のように、`mock.patch` ではないと分かるモジュールの関数か。
+    fn calls_unrelated_module(&self, function: Node<'_>) -> bool {
+        let module = ungroup(function)
+            .child_by_field_name("object")
+            .and_then(|object| self.imported_module(ungroup(object)));
+        module.is_some_and(|module| {
+            let module = module.to_ascii_lowercase();
+            let package = module.split('.').next().unwrap_or_default();
+            !self.replaces_modules
+                && !MOCK_LIBRARIES.iter().any(|name| module.contains(name))
+                && !self.workspace.may_define_module(package)
+        })
     }
 
     /// `module` が workspace の外のモジュールで、消した関数を持ちえないと証明できるか。
@@ -740,8 +945,8 @@ fn operations<'a>(
 
 #[derive(Clone, Copy)]
 enum Form<'a> {
-    Name,
-    Member(Option<&'a str>),
+    Name(Reach<'a>),
+    Member(Receiver<'a>),
     Path,
     Attributes,
     Annotation,
@@ -773,6 +978,16 @@ fn module_matches(owner: &str, qualifier: &str) -> bool {
             .strip_suffix(&owner[..pos])
             .is_some_and(|rest| rest.ends_with('.'))
     })
+}
+
+/// 文字列リテラルか、文字列リテラルを含む `+` の連結か。
+fn is_text(expr: Node<'_>, source: &[u8]) -> bool {
+    matches!(ungroup(expr).kind(), "string" | "concatenated_string")
+        || !matches!(LookupName::of(expr, source), LookupName::Any)
+}
+
+fn receiver_id(receiver: Option<Node<'_>>) -> Option<usize> {
+    receiver.map(|receiver| ungroup(receiver).id())
 }
 
 fn first_argument(args: Node<'_>) -> Option<Node<'_>> {
@@ -1161,7 +1376,8 @@ mod tests {
                 "getattr(\n    x,\n    'total',\n)",
                 "1/1: caller.py:2 literal",
             ),
-            ("getattr(x, f'{a}_b')", "1/1: caller.py:0 dynamic"),
+            ("getattr(x, f'{a}al')", "1/1: caller.py:0 dynamic"),
+            ("getattr(x, 'to' + 'tal')", "1/1: caller.py:0 literal"),
             ("vars(x)[\n    name\n]", "1/1: caller.py:1 dynamic"),
             ("mock.patch('pkg.api.total')", "1/1: caller.py:0 literal"),
             ("mock.patch(target)", "1/1: caller.py:0 dynamic"),
@@ -1249,6 +1465,27 @@ mod tests {
         for (source, expected) in [
             ("\nglobals()[name]", "1/1: pkg/api.py:1 dynamic"),
             ("\nglobals()['total']", "1/1: pkg/api.py:1 literal"),
+            ("\nglobals()[f'to{name}']", "1/1: pkg/api.py:1 dynamic"),
+            (
+                "import sys\ngetattr(sys.modules[__name__], name)",
+                "1/1: pkg/api.py:1 dynamic",
+            ),
+            (
+                "import sys as s\nhasattr((s.modules[__name__]), 'total')",
+                "1/1: pkg/api.py:1 literal",
+            ),
+            (
+                "import sys\nsetattr(sys.modules[__name__], name, value)",
+                "1/1: pkg/api.py:1 dynamic",
+            ),
+            (
+                "import sys\nvars(sys.modules[__name__])[name]",
+                "1/1: pkg/api.py:1 dynamic",
+            ),
+            (
+                "import sys\nsys.modules[__name__].__dict__['to' + name]",
+                "1/1: pkg/api.py:1 dynamic",
+            ),
             (
                 "import os\n__all__ = [\n    'keep',\n    'total',\n]",
                 "1/1: pkg/api.py:1 literal",
@@ -1263,6 +1500,318 @@ mod tests {
             let removed = [("pkg/api.py", "total"), ("pkg/other.py", "total")];
             let (kept, _) = retained(tmp.path(), &removed, &[]);
             assert_eq!(kept, [Some(expected.to_owned()), None], "{source}");
+        }
+    }
+
+    /// `ledger.py` から `settle` と `opening` を消したときの、それぞれに添える位置。
+    fn ledger_lookups(files: &[(&str, &str)]) -> [Option<String>; 2] {
+        let tmp = tempfile::tempdir().unwrap();
+        write_files(tmp.path(), files);
+        let removed = [("ledger.py", "settle"), ("ledger.py", "opening")];
+        let (kept, notices) = retained(tmp.path(), &removed, &[]);
+        assert_eq!(notices, [], "{files:?}");
+        kept.try_into().unwrap()
+    }
+
+    /// `source` の 1 行目の式が、`settle` と `opening` のそれぞれを指しうるか。
+    fn assert_menu_reaches(source: &str, [settle, opening]: [bool; 2]) {
+        let site = |kept: bool| kept.then(|| "1/1: menu.py:0 dynamic".to_owned());
+        assert_eq!(
+            ledger_lookups(&[("menu.py", source)]),
+            [site(settle), site(opening)],
+            "{source}"
+        );
+    }
+
+    /// 名前の一部が決まっている式は、その部分と合う関数だけを指しうる。
+    #[test]
+    fn partly_written_names_keep_only_the_functions_they_can_spell() {
+        for (source, settle, opening) in [
+            ("getattr(x, f'set{y}')", true, false),
+            ("getattr(x, f'{y}tle')", true, false),
+            ("getattr(x, 'open' + y)", false, true),
+            ("getattr(x, y + 'ing')", false, true),
+            ("getattr(x, f'on_{y}')", false, false),
+            ("getattr(x, 'on_' + y)", false, false),
+            ("hasattr(x, f'set{y}')", true, false),
+            ("setattr(x, f'set{y}', z)", true, false),
+            ("delattr(x, f'set{y}')", true, false),
+            ("monkeypatch.setattr(x, f'set{y}', z)", true, false),
+            ("mock.patch.object(x, attribute=f'set{y}')", true, false),
+            ("vars(x)[f'set{y}']", true, false),
+            ("x.__dict__['set' + y]", true, false),
+            ("methodcaller(f'set{y}')(x)", true, false),
+        ] {
+            assert_menu_reaches(source, [settle, opening]);
+        }
+    }
+
+    /// 決まっている部分が合うか、決まっている部分を読めない名前は、どの関数も指しうる。
+    #[test]
+    fn names_that_may_spell_every_function_keep_all_removals() {
+        for source in [
+            "getattr(x, f'{y}e{z}')",
+            "getattr(x, f'{y}')",
+            "getattr(x, y + z)",
+            "getattr(x, 'on_%s' % y)",
+            "getattr(x, 'on_{}'.format(y))",
+            "getattr(x, '_'.join(['on', y]))",
+            "getattr(x, f'ON_{y}'.lower())",
+            "getattr(x, 'on_' + y if z else y)",
+            "getattr(x, '\\N{LATIN SMALL LETTER O}n_' + y)",
+            // 点を含む値は、別の属性の名前まで続く。
+            "attrgetter(f'on_{y}')(x)",
+        ] {
+            assert_menu_reaches(source, [true; 2]);
+        }
+    }
+
+    /// 一部の関数だけを指しうる位置がいくつあっても、残りのファイルを調べる。
+    #[test]
+    fn partly_written_names_do_not_stop_the_scan() {
+        let settle = "getattr(x, f'set{y}')\n".repeat(MAX_SITES + 1);
+        let files = [("a.py", &*settle), ("b.py", "getattr(x, f'open{y}')")];
+        let sites: Vec<_> = (0..MAX_SITES)
+            .map(|line| format!("a.py:{line} dynamic"))
+            .collect();
+        assert_eq!(
+            ledger_lookups(&files),
+            [
+                Some(format!("5/6: {}", sites.join(", "))),
+                Some("1/1: b.py:0 dynamic".to_owned()),
+            ]
+        );
+    }
+
+    /// `mock.patch` の対象は `ledger.settle` のように点でつないだ名前なので、URL は関数を指さない。
+    #[test]
+    fn patch_targets_that_cannot_be_dotted_names_are_not_counted() {
+        for source in [
+            "client.patch(f'/items/{item}')",
+            "client.patch(base + '/items')",
+            "client.patch(path=item, target=f'{url}?force=1')",
+            "client.patch(f'{host} {path}')",
+            "@router.patch(f'/{PREFIX}/items')\ndef update(): pass",
+            "monkeypatch.setattr(f'my-tool.{name}', value)",
+        ] {
+            assert_menu_reaches(source, [false; 2]);
+        }
+    }
+
+    #[test]
+    fn patch_targets_that_may_be_dotted_names_keep_the_removal() {
+        for source in [
+            "mock.patch(f'ledger.{name}')",
+            "mock.patch('ledger.' + name)",
+            "mock.patch(target=f'pkg:ledger.{name}')",
+            // `task` が `ledger.settle` なら、消した関数の属性を差し替える。
+            "mock.patch(f'{task}.delay')",
+            "monkeypatch.setattr(f'ledger.{name}', value)",
+            "monkeypatch.setattr('ledger.' + name, value)",
+            // 受け手の分からない `patch` は、`mocker.patch` と区別できない。
+            "mocker.patch(target)",
+            "client.patch(url)",
+            "client.patch('/items/%s' % item)",
+        ] {
+            assert_menu_reaches(source, [true; 2]);
+        }
+        // 識別子に使えない文字を含むモジュールも、文字列でなら指せる。
+        let files = [
+            ("menu.py", "monkeypatch.setattr(f'my-tool.{name}', value)"),
+            ("my-tool.py", ""),
+        ];
+        assert!(ledger_lookups(&files)[0].is_some());
+    }
+
+    /// 連結した対象も、差し替える値ではなく対象の側を見る。
+    #[test]
+    fn monkeypatch_targets_built_by_concatenation_are_read_as_paths() {
+        assert_menu_reaches("monkeypatch.setattr('ledger.' + name, 'value')", [true; 2]);
+        assert_eq!(
+            ledger_lookups(&[("menu.py", "monkeypatch.setattr('ledger.' + 'settle', name)")]),
+            [Some("1/1: menu.py:0 literal".to_owned()), None]
+        );
+    }
+
+    /// `requests.patch(url)` は HTTP の PATCH で、`mock.patch` ではない。
+    #[test]
+    fn patch_functions_of_unrelated_external_modules_are_not_counted() {
+        for (source, other) in [
+            ("import requests\nrequests.patch(url)", "a.py"),
+            ("import requests as r\nr.patch(url)", "a.py"),
+            ("import requests\n(requests.patch)(url)", "pyproject.toml"),
+            ("import httpx._api as api\napi.patch(url)", "a.py"),
+        ] {
+            let kept = ledger_lookups(&[("menu.py", source), (other, "")]);
+            assert_eq!(kept, [None, None], "{source}, {other}");
+        }
+    }
+
+    #[test]
+    fn patch_functions_that_may_be_mock_patch_keep_the_removal() {
+        for (source, other) in [
+            ("import requests\nrequests.patch(url)", "requests.py"),
+            (
+                "import requests\nrequests.patch(url)",
+                "lib/requests/api.py",
+            ),
+            ("import mock as requests\nrequests.patch(url)", "a.py"),
+            ("import unittest.mock as m\nm.patch(target)", "a.py"),
+            ("import asynctest\nasynctest.patch(target)", "a.py"),
+            (
+                "import requests\nrequests = load()\nrequests.patch(url)",
+                "a.py",
+            ),
+            ("import requests\nrequests.api.patch(url)", "a.py"),
+            ("from app import requests\nrequests.patch(url)", "a.py"),
+            (
+                "import requests\nimport sys\nsys.modules['requests'] = stub\nrequests.patch(url)",
+                "a.py",
+            ),
+        ] {
+            let [settle, _] = ledger_lookups(&[("menu.py", source), (other, "")]);
+            assert!(settle.is_some(), "{source}, {other}");
+        }
+    }
+
+    fn menu_method_reaches_settle(method: &str) -> bool {
+        let source = format!("class Menu:\n    {method}\n");
+        ledger_lookups(&[("menu.py", &source)])[0].is_some()
+    }
+
+    /// `self` と `cls` はインスタンスとクラスなので、名前がリテラルでも変数でも数えない。
+    #[test]
+    fn names_looked_up_on_instances_are_not_counted() {
+        for method in [
+            "def run(self, name): return getattr(self, name)",
+            "def run(self): return getattr(self, 'settle')",
+            "def run(self, name): return getattr(self, f'set{name}')",
+            "def run(self, key, value): setattr(self, key, value)",
+            "def run(self, name): return hasattr(self, name) and delattr(self, name)",
+            "def run(self, name): return vars(self)[name], self.__dict__[name]",
+            "def run(self, name): return mock.patch.object(self, name)",
+            "def run(self, names): return [getattr(self, n) for n in names]",
+            "@classmethod\n    def run(cls, name): return getattr(cls, name)",
+        ] {
+            assert!(!menu_method_reaches_settle(method), "{method}");
+        }
+    }
+
+    #[test]
+    fn receivers_that_may_not_be_instances_keep_the_removal() {
+        for method in [
+            "def run(self, name): return getattr(self.target, name)",
+            "def run(self, name): return getattr(type(self), name)",
+            "def run(self, target, name): return getattr(target, name)",
+            "@staticmethod\n    def run(self, name): return getattr(self, name)",
+            "def run(self, name):\n        self = load()\n        return getattr(self, name)",
+        ] {
+            assert!(menu_method_reaches_settle(method), "{method}");
+        }
+    }
+
+    const MENU: &str = "class Menu:\n    def run(self, name): return getattr(self, name)\n    def close(self): return getattr(self, 'settle')\n";
+
+    /// インスタンスがモジュールになる式や、消した関数のモジュールを値として渡す式が別のファイルに
+    /// あれば、`self` から引く式も数える。
+    #[test]
+    fn instances_that_may_hold_the_removed_function_keep_the_removal() {
+        for other in [
+            "import types\nclass Lazy(types.ModuleType): pass",
+            "import sys\nclass Lazy(type(sys)): pass",
+            "import sys\nsys.modules[__name__].__class__ = Lazy",
+            "import ledger\nMenu().__dict__.update(vars(ledger))",
+            "import ledger\nMenu.run(ledger, name)",
+            "from ledger import *\nMenu().__dict__.update(globals())",
+            "import importlib\nload(importlib.import_module(name))",
+        ] {
+            for path in ["a.py", "z.py"] {
+                assert_eq!(
+                    ledger_lookups(&[("menu.py", MENU), (path, other)]),
+                    [
+                        Some("2/2: menu.py:2 literal, menu.py:1 dynamic".to_owned()),
+                        Some("1/1: menu.py:1 dynamic".to_owned()),
+                    ],
+                    "{path}: {other}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn instances_that_cannot_hold_the_removed_function_are_not_counted() {
+        for other in [
+            "import ledger\nledger.opening()\ngetattr(ledger, 'LIMIT')",
+            "import config\nload(config)",
+            "import sys\nsys.modules['config'] = stub",
+            "class Point(namedtuple('Point', 'x y')): pass",
+        ] {
+            for path in ["a.py", "z.py"] {
+                let kept = ledger_lookups(&[("menu.py", MENU), (path, other)]);
+                assert_eq!(kept, [None, None], "{path}: {other}");
+            }
+        }
+    }
+
+    /// 走査を途中で止めたら、`self` に届くと分かった位置だけを載せる。
+    #[test]
+    fn partial_name_lookups_skip_unproven_instance_reads() {
+        let relay = "getattr(x, n)\n".repeat(MAX_SITES);
+        for (lazy, expected) in [
+            ("z.py", "5/5 partial: c.py:0 dynamic, "),
+            (
+                "a.py",
+                "5/7 partial: b.py:2 literal, b.py:1 dynamic, c.py:0 dynamic, ",
+            ),
+        ] {
+            let [settle, _] = ledger_lookups(&[
+                (lazy, "class Lazy(types.ModuleType): pass"),
+                ("b.py", MENU),
+                ("c.py", &relay),
+                ("d.py", ""),
+            ]);
+            let settle = settle.unwrap();
+            assert!(settle.starts_with(expected), "{lazy}: {settle}");
+        }
+    }
+
+    /// `sys.modules[__name__]` がこのファイルのモジュールと言えなければ、どの関数も指しうる。
+    #[test]
+    fn own_module_lookups_that_may_reach_other_files_keep_the_removal() {
+        for source in [
+            "import sys\nfrom ledger import *\ngetattr(sys.modules[__name__], name)",
+            "import sys\n__name__ = other\ngetattr(sys.modules[__name__], name)",
+            // ほかのモジュールの中身を、名前を書かずに自分のモジュールへ入れる。
+            "import sys, ledger\nsys.modules[__name__] = ledger\ngetattr(sys.modules[__name__], name)",
+            "import sys, ledger\ndef __getattr__(name): return vars(ledger).get(name)\ngetattr(sys.modules[__name__], name)",
+            "import sys, ledger\nfor key, value in vars(ledger).items(): setattr(sys.modules[__name__], key, value)",
+            // 消した関数も import していて、関数と同じ差分でその import を消したかもしれない。
+            "import sys\nfrom ledger import LIMIT\ngetattr(sys.modules[__name__], name)",
+            "import sys\nsys = other\ngetattr(sys.modules[__name__], name)",
+            "import sys\ngetattr(sys.modules[other], name)",
+            "def pick(sys, name): return getattr(sys.modules[__name__], name)",
+        ] {
+            let [settle, opening] = ledger_lookups(&[("menu.py", source)]);
+            assert!(settle.is_some() && opening.is_some(), "{source}");
+        }
+    }
+
+    /// 別のファイルがモジュールの中身を移せば、自分のモジュールから引く式も消した関数に届く。
+    #[test]
+    fn own_module_lookups_follow_modules_passed_in_other_files() {
+        let menu = (
+            "menu.py",
+            "import sys\ngetattr(sys.modules[__name__], name)",
+        );
+        for (wire, expected) in [
+            (
+                "import ledger, menu\nmenu.__dict__.update(vars(ledger))",
+                true,
+            ),
+            ("import ledger, menu\nmenu.total = ledger.opening()", false),
+        ] {
+            let [settle, _] = ledger_lookups(&[menu, ("wire.py", wire)]);
+            assert_eq!(settle.is_some(), expected, "{wire}");
         }
     }
 
