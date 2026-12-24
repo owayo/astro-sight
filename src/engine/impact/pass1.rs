@@ -1062,6 +1062,17 @@ fn analyze_changed_file(
             symbol.change_evidence = Some(syntax_evidence.get(name, &symbol.kind, lang_id));
         }
     }
+    // 関数の中の関数は、ローカルのシンボルとして affected から除いてある。
+    let python_modified_module_function_names = affected
+        .iter()
+        .filter(|symbol| {
+            lang_id == LangId::Python
+                && symbol.kind == "function"
+                && symbol.change_type == "modified"
+                && symbol.qualified_name.is_none()
+        })
+        .map(|symbol| symbol.name.clone())
+        .collect();
     Some(AnalyzedChangedFile {
         constructors: old_side.changed_constructors(&declaration_input),
         context: FileContext {
@@ -1071,6 +1082,7 @@ fn analyze_changed_file(
             js_modified_direct_function_names: declaration_proof.js_modified_direct_function_names,
             python_modified_direct_function_names: declaration_proof
                 .python_modified_direct_function_names,
+            python_modified_module_function_names,
             rust_function_names: declaration_proof.rust_function_names,
             rust_free_function_names: declaration_proof.rust_free_function_names,
             rust_super_functions,

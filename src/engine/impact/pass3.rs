@@ -194,6 +194,7 @@ mod tests {
         FileContext {
             rebound_const_callers: Default::default(),
             python_modified_direct_function_names: Default::default(),
+            python_modified_module_function_names: Default::default(),
             js_modified_direct_function_names: Default::default(),
             new_path: path.to_string(),
             lang_id: LangId::Php,

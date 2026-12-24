@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -11,11 +12,13 @@ use tree_sitter::Node;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::engine::parser;
+use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 use crate::language::LangId;
 
 pub(super) mod aliases;
 mod modules;
 pub(super) mod non_method;
+pub(super) mod reexports;
 
 /// `import` で辿るモジュールの深さの上限。これより長い属性の連なりはモジュールとして読まない。
 const MAX_MODULE_DEPTH: usize = 32;
@@ -36,13 +39,24 @@ pub(super) struct PythonImportCache {
     owners: Mutex<HashMap<PathBuf, Option<HashSet<String>>>>,
     namespace_directories: non_method::NamespaceCache,
     pub(super) source_paths: OnceLock<Vec<Option<String>>>,
+    /// 走査した Python ファイル。モジュールとしての最後の名前で引く。
+    files: Option<HashMap<String, Vec<String>>>,
+    /// ファイルごとの、モジュールの直下で束縛する名前。
+    exports: Mutex<HashMap<String, Option<Arc<reexports::Exports>>>>,
+    /// 別名の import ごとの、取り込みうる変更した関数。
+    traced: Mutex<HashMap<reexports::AliasImport, Vec<(u32, u32)>>>,
 }
 
 impl PythonImportCache {
-    /// 差分のファイルの経路 (消した・移したファイルは変更前の経路も) を、モジュールの候補に数える。渡さない
-    /// `default()` では、隠しディレクトリや ignore されたファイルと、消えた経路を候補に数えない。
-    pub(super) fn with_changed_files<'a>(paths: impl IntoIterator<Item = &'a str>) -> Self {
-        let changed = paths
+    /// `files` は走査したワークスペースのファイル、`changed` は差分のファイルの経路 (消した・移したファイルは
+    /// 変更前の経路も)。渡さない `default()` では、隠しディレクトリや ignore されたファイルと、消えた経路を
+    /// モジュールの候補に数えない。
+    pub(super) fn new<'a>(
+        dir: &Path,
+        files: &[PathBuf],
+        changed: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let changed = changed
             .into_iter()
             .filter(|path| {
                 LangId::from_path(camino::Utf8Path::new(path))
@@ -52,6 +66,7 @@ impl PythonImportCache {
             .collect();
         Self {
             modules: modules::ModuleResolver::new(changed),
+            files: Some(files_by_module(dir, files)),
             ..Self::default()
         }
     }
@@ -67,10 +82,7 @@ impl PythonImportCache {
                 .or_insert_with(|| crate::commands::resolve_python_module(dir, module))
                 .clone();
         }
-        let workspace = self
-            .workspace
-            .get_or_init(|| Path::new(dir).canonicalize().ok())
-            .as_ref()?;
+        let workspace = self.workspace(dir)?;
         let mut packages = self.packages.lock().expect("Python package cache poisoned");
         let owner =
             resolve_relative_module(workspace, &workspace.join(path), module, &mut packages)?;
@@ -78,6 +90,199 @@ impl PythonImportCache {
             owner.strip_prefix(workspace).ok()?.to_str()?,
         ))
     }
+
+    fn workspace(&self, dir: &str) -> Option<&PathBuf> {
+        self.workspace
+            .get_or_init(|| Path::new(dir).canonicalize().ok())
+            .as_ref()
+    }
+
+    /// `names` と経路の合うワークスペースのファイルを列挙する。`names` は、相対 import なら root からの
+    /// 経路、絶対 import なら末尾を表す。一覧が無ければ、同じフォルダと root と `src` だけを確かめる。
+    fn files_named(
+        &self,
+        dir: &str,
+        folder: &Path,
+        names: &[PathBuf],
+        relative: bool,
+    ) -> Vec<String> {
+        if let Some(files) = &self.files {
+            return names
+                .iter()
+                .flat_map(|name| {
+                    let same_name = files.get(module_name(name)).into_iter().flatten();
+                    same_name.filter(move |file| {
+                        let file = Path::new(file);
+                        if relative {
+                            file == name
+                        } else {
+                            file.ends_with(name)
+                        }
+                    })
+                })
+                .cloned()
+                .collect();
+        }
+        let Some(workspace) = self.workspace(dir) else {
+            return Vec::new();
+        };
+        let mut bases = vec![Path::new("")];
+        if !relative {
+            bases.extend([folder, Path::new("src")]);
+            bases.dedup();
+        }
+        bases
+            .iter()
+            .flat_map(|base| names.iter().map(|name| base.join(name)))
+            .filter(|file| {
+                let path = workspace.join(file);
+                path.canonicalize().is_ok_and(|real| real == path)
+            })
+            .filter_map(|file| {
+                file.to_str()
+                    .map(crate::git_support::normalize_workspace_separators)
+            })
+            .collect()
+    }
+
+    /// `path` の `from module import ...` が読みうるファイルを調べる。`changes_search_path` は、`path` が
+    /// モジュールを探す場所を変えうるか。
+    fn origin<'a>(
+        &self,
+        dir: &str,
+        path: &'a str,
+        module: &str,
+        changes_search_path: bool,
+    ) -> ModuleOrigin<'a> {
+        let folder = Path::new(path).parent().unwrap_or(Path::new(""));
+        let relative = module.starts_with('.');
+        let names = module_files(folder, module);
+        let source = self.alias_source(dir, path, module);
+        let mut files = self.files_named(dir, folder, &names, relative);
+        files.extend(source.clone().filter(|source| !files.contains(source)));
+        // パッケージでないフォルダのファイルは、同じフォルダにあるモジュールを先に読む。
+        let reads_neighbour = || {
+            let beside = Path::new(dir).join(folder);
+            files.iter().any(|file| {
+                names
+                    .iter()
+                    .any(|name| folder.join(name) == Path::new(file))
+            }) && matches!(beside.join("__init__.py").try_exists(), Ok(false))
+                && module
+                    .split_once('.')
+                    .is_none_or(|(package, _)| beside.join(package).join("__init__.py").is_file())
+        };
+        let reads_another =
+            !relative && !changes_search_path && (source.is_some() || reads_neighbour());
+        ModuleOrigin {
+            folder,
+            relative,
+            source,
+            names,
+            reads_another,
+            files,
+        }
+    }
+}
+
+/// import に書いたモジュールが指しうるファイル。
+struct ModuleOrigin<'a> {
+    folder: &'a Path,
+    relative: bool,
+    /// 1 つに解決できたファイル。
+    source: Option<String>,
+    /// モジュールの経路。相対 import は root から、絶対 import は探す場所から数える。
+    names: Vec<PathBuf>,
+    /// 解決できたファイルか隣のファイルを読むと分かるか。
+    reads_another: bool,
+    /// 経路の合うワークスペースのファイル。
+    files: Vec<String>,
+}
+
+impl ModuleOrigin<'_> {
+    /// `file` を読みうるか。
+    fn may_be(&self, file: &str) -> bool {
+        let path = Path::new(file);
+        self.source.as_deref() == Some(file)
+            || self.names.iter().any(|name| {
+                if self.relative {
+                    return self.source.is_none() && path == name;
+                }
+                // スクリプトとして実行すると隣を、そうでなければ root か src を先に読む。
+                let near = [self.folder, Path::new(""), Path::new("src")];
+                path.ends_with(name)
+                    && (!self.reads_another || near.iter().any(|base| base.join(name) == path))
+            })
+    }
+
+    fn readable(&self) -> impl Iterator<Item = &String> {
+        self.files.iter().filter(|file| self.may_be(file))
+    }
+}
+
+/// Python のファイルを、モジュールとしての最後の名前で引けるようにする。
+fn files_by_module(dir: &Path, files: &[PathBuf]) -> HashMap<String, Vec<String>> {
+    let mut named: HashMap<String, Vec<String>> = HashMap::new();
+    for file in files {
+        if file.extension().is_some_and(|extension| extension == "py")
+            && let Some(file) = file.strip_prefix(dir).ok().and_then(Path::to_str)
+        {
+            let file = crate::git_support::normalize_workspace_separators(file);
+            let name = module_name(Path::new(&file)).to_owned();
+            named.entry(name).or_default().push(file);
+        }
+    }
+    named
+}
+
+/// モジュールとしての最後の名前 (`shop/rates.py` と `shop/rates/__init__.py` は `rates`)。
+fn module_name(file: &Path) -> &str {
+    let named = if file.ends_with("__init__.py") {
+        file.parent().and_then(Path::file_name)
+    } else {
+        file.file_stem()
+    };
+    named.and_then(|name| name.to_str()).unwrap_or_default()
+}
+
+/// `module` が指しうる経路。相対 import は `folder` から数えて root からの経路にする。絶対 import は
+/// 探す場所からの経路のままにする。パッケージの初期化子は確かめない。
+fn module_files(folder: &Path, module: &str) -> Vec<PathBuf> {
+    let name = module.trim_start_matches('.');
+    let base = match module.len() - name.len() {
+        0 => Path::new(""),
+        dots => match folder.ancestors().nth(dots - 1) {
+            Some(base) => base,
+            None => return Vec::new(),
+        },
+    };
+    if name.is_empty() {
+        return vec![base.join("__init__.py")];
+    }
+    let base = base.join(name.replace('.', "/"));
+    vec![base.with_extension("py"), base.join("__init__.py")]
+}
+
+/// ファイルが、モジュールを探す場所 (`sys.path`) を変えうるか。
+pub(super) fn may_change_search_path(root: Node<'_>, source: &[u8]) -> bool {
+    let text = |node: Node<'_>| node.utf8_text(source).unwrap_or_default();
+    memchr::memmem::find(source, b"sys.path").is_some()
+        || walk_preorder(root, Children::Named, |node, _| {
+            let mut cursor = node.walk();
+            if node.kind() == "import_from_statement"
+                && node
+                    .child_by_field_name("module_name")
+                    .is_some_and(|module| text(module) == "sys")
+                && node.named_children(&mut cursor).any(|name| {
+                    name.kind() == "wildcard_import"
+                        || text(name.child_by_field_name("name").unwrap_or(name)) == "path"
+                })
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(Walk::Descend)
+        })
+        .is_break()
 }
 
 impl PythonImportIndex {
