@@ -21,6 +21,7 @@ use super::import_facts::{
     rust_ref_file_symbol_evidence, should_route_rust_ref_low, should_route_ts_importless_ref_low,
 };
 use super::rust_owner_alias::PrivateCall;
+use super::rust_path_owner::{PrivateDeclaration, ReaderSites, ReaderTokens};
 use super::signature::same_top_level_arity;
 use super::test_context::is_ref_in_target_test_context;
 use super::types::{StringPool, SymEntries, TypedCallerMap};
@@ -2139,6 +2140,9 @@ enum CandidateDecision {
     Keep(CallerRoute),
 }
 
+/// 読み直した参照ファイルの中身 (読めなければ `None`)。
+type RustReferenceSource = std::cell::OnceCell<Option<Vec<u8>>>;
+
 /// `finish_file` の間だけ使う、参照ファイル単位の証拠とキャッシュ。
 struct RefFileEvidence<'a> {
     filter_disabled: bool,
@@ -2161,12 +2165,17 @@ struct RefFileEvidence<'a> {
     /// 変更元ごとの、参照ファイルが変更元の非公開の関数を名指せない別のクレートにあるか
     /// ([`ImpactCollector::private_function_unreachable`])。
     rust_private_function_unreachable: HashMap<usize, bool>,
+    /// 変更元と、定数・型・trait のシンボル (関数は全部まとめて `None`) ごとの、依存でつながらない別の
+    /// package の証明 ([`ImpactCollector::separate_package`])。
+    rust_separate_package: HashMap<(usize, Option<u32>), Option<ReaderTokens>>,
+    /// 参照ファイルのマクロと属性の中の位置。
+    rust_reader_sites: std::cell::OnceCell<Option<ReaderSites>>,
     rust_private_constant_unreachable: HashMap<usize, bool>,
     /// 参照ファイルの `define_class!` が objc2 0.6 のものか ([`ImpactCollector::define_class_verified`])。
     rust_define_class: std::cell::OnceCell<bool>,
     outside_parent: HashMap<usize, bool>,
     outside_private_parent: HashMap<(usize, bool), bool>,
-    rust_ref_source: std::cell::OnceCell<Option<Vec<u8>>>,
+    rust_ref_source: RustReferenceSource,
 }
 
 /// 参照 1 件について、変更元に依らない事実。
@@ -2277,6 +2286,74 @@ impl<'a> ImpactCollector<'a> {
             && self
                 .rust_path_owner_project
                 .owner_derive_proved(&self.file_contexts[fc])
+    }
+
+    /// 参照ファイルと変更元 `fc` が、参照元から依存でたどり着けない別々の package でだけコンパイルされるとき
+    /// の、参照ファイルのトークンの行き先 (Issue #833・#845)。`name` は変えた定数・型・trait の名前で、関数は
+    /// `None` にしてファイルの全部をまとめて確かめる。[`Self::private_function_unreachable`] と違い、
+    /// 変更元の package に中身を確かめた `include!` があっても、差分のほかのファイルで関数の本体のマクロの中を
+    /// 直していてもよい。代わりに、旧新で `mod`・`use`・属性の並びが同じことを求める (葉モジュールの証明と同じ)。
+    fn separate_package(
+        &self,
+        fc: usize,
+        name: Option<&str>,
+        evidence: &RustReferenceSource,
+    ) -> Option<ReaderTokens> {
+        let changed = Path::new(&self.file_contexts[fc].new_path);
+        let reader = Path::new(self.path_str);
+        let project = self.rust_path_owner_project;
+        // 同じ package の参照では、index の写しを作らない。
+        if project.enclosing_package(changed)? == project.enclosing_package(reader)? {
+            return None;
+        }
+        project.private_call_project()?;
+        let ctx = &self.file_contexts[fc];
+        // 影響の分析に現れたファイルの参照は、差分で直したとみなされる (`DiffCallerResolution`)。
+        let updated = |file: &Path| {
+            self.file_contexts
+                .iter()
+                .any(|ctx| !ctx.affected.is_empty() && Path::new(&ctx.new_path) == file)
+        };
+        let declaration = match name {
+            None => PrivateDeclaration::Functions {
+                names: &ctx.rust_private_root_functions,
+                restricted: !ctx
+                    .rust_private_root_functions
+                    .is_subset(&ctx.rust_private_root_names),
+            },
+            Some(name) => PrivateDeclaration::Item {
+                name,
+                item: ctx.rust_private_root_items.get(name)?,
+                updated: &updated,
+            },
+        };
+        self.placement_view(evidence)?
+            .separate_packages(changed, declaration, reader)
+    }
+
+    /// 参照ファイルの配置を確かめる木。直接の staged は作業ツリーの参照を読むので、index と同じ内容の
+    /// ファイルに限って index の写しを使う。
+    fn placement_view(
+        &self,
+        evidence: &RustReferenceSource,
+    ) -> Option<&'a super::rust_path_owner::RustPathOwnerProjectProof> {
+        if self.rust_path_owner_enabled {
+            return Some(self.rust_path_owner_project);
+        }
+        let view = self.rust_path_owner_project.private_call_project()?;
+        self.indexed_rust_source_matches(view, self.reference_source(evidence)?)
+            .then_some(view)
+    }
+
+    /// 参照ファイルの中身。走査を終えた後の判定で要るときに、1 度だけ読み直す。
+    fn reference_source<'e>(&self, evidence: &'e RustReferenceSource) -> Option<&'e [u8]> {
+        evidence
+            .get_or_init(|| {
+                crate::engine::bounded_read::read_input_file(
+                    &Path::new(self.dir).join(self.path_str),
+                )
+            })
+            .as_deref()
     }
 
     /// 参照ファイルの `define_class!` が objc2 0.6 のものか: ファイルの裸の `define_class!` が
@@ -2442,6 +2519,8 @@ impl<'a> ImpactCollector<'a> {
             rust_explicit_widening_scope: HashMap::new(),
             rust_private_import_owners: HashMap::new(),
             rust_private_function_unreachable: HashMap::new(),
+            rust_separate_package: HashMap::new(),
+            rust_reader_sites: std::cell::OnceCell::new(),
             rust_private_constant_unreachable: HashMap::new(),
             rust_define_class: std::cell::OnceCell::new(),
             outside_parent: Default::default(),
@@ -2755,17 +2834,23 @@ impl<'a> ImpactCollector<'a> {
                 .or_insert_with(|| self.private_function_unreachable(fc_ix))
             && (e.rust_name_site == super::rust_macro_site::MacroSite::Plain
                 || (e.rust_name_site == super::rust_macro_site::MacroSite::DefineClassBody
-                    && *evidence.rust_define_class.get_or_init(|| {
-                        evidence
-                            .rust_ref_source
-                            .get_or_init(|| {
-                                crate::engine::bounded_read::read_input_file(
-                                    &Path::new(self.dir).join(self.path_str),
-                                )
-                            })
-                            .as_ref()
-                            .is_some_and(|source| self.define_class_verified(source))
-                    })))
+                    && self.in_define_class_body(evidence)))
+        {
+            return None;
+        }
+        let private_item = ctx.rust_private_root_items.contains_key(name);
+        if ctx.lang_id == LangId::Rust
+            && !filter_disabled
+            && !filters::is_same_source_file(self.path_str, source_path)
+            && (private_item || ctx.rust_private_root_functions.contains(name))
+            && let Some(tokens) = *evidence
+                .rust_separate_package
+                .entry((fc_ix, private_item.then_some(e.sym_ix)))
+                .or_insert_with(|| {
+                    let name = private_item.then_some(name.as_str());
+                    self.separate_package(fc_ix, name, &evidence.rust_ref_source)
+                })
+            && self.misses_changed_declaration(e, private_item, tokens, evidence)
         {
             return None;
         }
@@ -2881,6 +2966,60 @@ impl<'a> ImpactCollector<'a> {
                 || private_method_owner_mismatch
                 || private_method_unanchored,
         })
+    }
+
+    /// 参照ファイルの `define_class!` を 1 度だけ確かめる ([`Self::define_class_verified`])。
+    fn in_define_class_body(&self, evidence: &RefFileEvidence<'a>) -> bool {
+        *evidence.rust_define_class.get_or_init(|| {
+            self.reference_source(&evidence.rust_ref_source)
+                .is_some_and(|source| self.define_class_verified(source))
+        })
+    }
+
+    /// 変更した宣言を名指せない package の参照が、マクロや属性を通しても変更した宣言に着かないと言えるか。
+    ///
+    /// 関数の側は、objc2 の `define_class!` のメソッドの本体と、標準のマクロの引数だけを数える (知らないマクロの
+    /// 引数は残す)。トークンが名指せるクレートに入り得るなら、同じ名前の別のマクロが運び得るので、標準の
+    /// マクロであることも確かめる。定数・型・trait の側は、外部の derive を付けた型のフィールドのように、
+    /// 知らないマクロや属性に渡る位置に普通に現れる。トークンが名指せるクレートに入らなければ、それらが何に
+    /// 展開しても着かないので、位置を問わない。
+    fn misses_changed_declaration(
+        &self,
+        e: &RefEventMini,
+        private_item: bool,
+        tokens: ReaderTokens,
+        evidence: &RefFileEvidence<'a>,
+    ) -> bool {
+        use super::rust_macro_site::MacroSite;
+        let position = tree_sitter::Point::new(e.line as usize, e.column as usize);
+        let at_site = |holds: &dyn Fn(&ReaderSites, &[u8]) -> bool| {
+            self.reference_source(&evidence.rust_ref_source)
+                .is_some_and(|source| {
+                    evidence
+                        .rust_reader_sites
+                        .get_or_init(|| ReaderSites::parse(source))
+                        .as_ref()
+                        .is_some_and(|sites| holds(sites, source))
+                })
+        };
+        let view = || self.placement_view(&evidence.rust_ref_source);
+        if private_item {
+            return tokens == ReaderTokens::Stay
+                || at_site(&|sites, source| {
+                    view().is_some_and(|view| sites.in_place(source, position, self.path_str, view))
+                });
+        }
+        match e.rust_name_site {
+            MacroSite::Plain => true,
+            MacroSite::DefineClassBody => self.in_define_class_body(evidence),
+            MacroSite::Unknown => at_site(&|sites, source| match tokens {
+                ReaderTokens::Stay => sites.named(source, position),
+                ReaderTokens::MayTravel => {
+                    view().is_some_and(|view| sites.proved(source, position, self.path_str, view))
+                }
+            }),
+            MacroSite::RuleBody | MacroSite::RuleMacroName => false,
+        }
     }
 
     /// 参照ファイルが変更元の旧 private 宣言のモジュール部分木に入るか (`None` は証明できない)。
@@ -3542,6 +3681,7 @@ mod tests {
             rust_private_root_names: Default::default(),
             rust_private_root_functions: Default::default(),
             rust_crate_functions: Default::default(),
+            rust_private_root_items: Default::default(),
             rust_private_method_owners: Default::default(),
             rust_inherent_method_owners: Default::default(),
             rust_private_types: Default::default(),

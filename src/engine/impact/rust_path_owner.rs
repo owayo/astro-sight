@@ -32,13 +32,15 @@ mod macro_copy;
 mod macro_crate;
 mod nominal;
 mod registry_macros;
+mod separate_package;
 mod tracing_fields;
 mod visibility_names;
 mod workspace_members;
 
 use include_inventory::IncludeInventory;
-pub(super) use macro_copy::MacroCopy;
+pub(super) use macro_copy::{MacroCopy, ReaderSites};
 pub(super) use macro_crate::RuleName;
+pub(super) use separate_package::{PrivateDeclaration, ReaderTokens};
 
 struct FileEvidence {
     types: HashSet<String>,
@@ -311,6 +313,14 @@ pub(super) struct RustPathOwnerProjectProof {
     /// 木の中に `macro_rules!` の定義があったか。片方の結果からもう片方を導けるときは、走査を
     /// やり直さない ([`Self::static_layout`])。
     private_layout: OnceLock<Option<(Vec<PathBuf>, bool, bool)>>,
+    /// `include!` のほかの構文 (`#[path]`・別の package の中を指す Cargo の target) で、別の場所からも
+    /// 読まれるファイルとディレクトリ。配置の走査 ([`enum_owner::static_layout`]) が残す。
+    source_placements: OnceLock<Vec<PathBuf>>,
+    /// 配置の走査が読んだ manifest のディレクトリ (root 相対)。
+    tree_packages: OnceLock<Vec<PathBuf>>,
+    /// 変更元と、定数・型・trait の名前 (関数は全部まとめて `None`) ごとの、変更した宣言を使う所がどれも
+    /// 使うファイルから見えるか ([`Self::uses_visible`])。
+    visible_uses: Mutex<HashMap<(PathBuf, Option<String>), bool>>,
     private_modules: Mutex<HashMap<PathBuf, Option<Arc<PrivateModule>>>>,
     relocation: Mutex<HashMap<PathBuf, bool>>,
     changed_sources_unrelocated: OnceLock<bool>,
@@ -422,6 +432,9 @@ impl RustPathOwnerProjectProof {
             changed_files,
             static_source_layout: OnceLock::new(),
             private_layout: OnceLock::new(),
+            source_placements: OnceLock::new(),
+            tree_packages: OnceLock::new(),
+            visible_uses: Mutex::default(),
             private_modules: Mutex::new(HashMap::new()),
             relocation: Mutex::new(HashMap::new()),
             changed_sources_unrelocated: OnceLock::new(),
@@ -537,9 +550,7 @@ impl RustPathOwnerProjectProof {
             return found.clone();
         }
         let result = (|| {
-            let package = file
-                .ancestors()
-                .find(|ancestor| self.root.join(ancestor).join("Cargo.toml").is_file())?;
+            let package = self.enclosing_package(file)?;
             let manifest = self.alias_cache.manifest(&self.root, package)?;
             let metadata = manifest.get("package")?;
             if metadata.get("autolib").and_then(toml::Value::as_bool) == Some(false)
@@ -549,16 +560,6 @@ impl RustPathOwnerProjectProof {
                     .is_some()
             {
                 return None;
-            }
-            // 入れ子の package では外側の通常の mod から内側のソースに到達し得る。
-            for ancestor in package.ancestors().skip(1) {
-                let manifest = self.root.join(ancestor).join("Cargo.toml");
-                if manifest.exists() {
-                    let value = self.alias_cache.manifest(&self.root, ancestor)?;
-                    if value.get("package").is_some() || value.get("project").is_some() {
-                        return None;
-                    }
-                }
             }
             let src = package.join("src");
             let root_name = file.strip_prefix(&src).ok()?;
@@ -977,32 +978,35 @@ impl RustPathOwnerProjectProof {
     /// どちらかがもう一方の中にある)、たどる package の workspace が root でない、root の外を指す path や
     /// `base` がある、git の依存がある、manifest を読めない・形が違うときは `None`。
     pub(super) fn package_reaches(&self, from: &Path, to: &Path) -> Option<bool> {
+        let closure = self.reachable_packages(from)?;
+        Some(closure.packages.contains(&self.package_identity(to)?))
+    }
+
+    /// [`Self::package_reaches`] の、`from` から path でたどれる package。
+    fn reachable_packages(&self, from: &Path) -> Option<Arc<DependencyClosure>> {
         if !*self
             .dependency_sources_fixed
             .get_or_init(|| self.scan_dependency_sources())
         {
             return None;
         }
-        let closure = {
-            let cached = self
-                .dependency_closures
-                .lock()
-                .expect("dependency closure cache poisoned")
-                .get(from)
-                .cloned();
-            match cached {
-                Some(closure) => closure,
-                None => {
-                    let closure = self.dependency_closure(from).map(Arc::new);
-                    self.dependency_closures
-                        .lock()
-                        .expect("dependency closure cache poisoned")
-                        .insert(from.to_owned(), closure.clone());
-                    closure
-                }
+        let cached = self
+            .dependency_closures
+            .lock()
+            .expect("dependency closure cache poisoned")
+            .get(from)
+            .cloned();
+        match cached {
+            Some(closure) => closure,
+            None => {
+                let closure = self.dependency_closure(from).map(Arc::new);
+                self.dependency_closures
+                    .lock()
+                    .expect("dependency closure cache poisoned")
+                    .insert(from.to_owned(), closure.clone());
+                closure
             }
-        }?;
-        Some(closure.packages.contains(&self.package_identity(to)?))
+        }
     }
 
     /// `directory` (root 相対) の package が proc-macro のクレート (`[lib] proc-macro = true` か、
@@ -1334,11 +1338,16 @@ impl RustPathOwnerProjectProof {
         let Ok(root) = self.root.canonicalize() else {
             return false;
         };
-        let Some(home) = self.cargo_configs.home() else {
-            return false;
+        let apart_from_home = if crate::git_support::is_inside_index_snapshot(&root) {
+            // 元の checkout と `$CARGO_HOME` の位置は、配置の設定で確かめている。
+            self.layout_cargo_settings_known()
+        } else {
+            self.cargo_configs.home().is_some_and(|home| {
+                let home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
+                !home.starts_with(&root) && !root.starts_with(&home)
+            })
         };
-        let home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
-        if home.starts_with(&root) || root.starts_with(&home) {
+        if !apart_from_home {
             return false;
         }
         // root の直下の `.git`・`target` は配置の走査が読まないが、その下のディレクトリから Cargo を
@@ -1346,7 +1355,7 @@ impl RustPathOwnerProjectProof {
         if !self.skipped_cargo_inputs_known(true, |directory| {
             directory
                 .parent()
-                .is_some_and(|parent| self.cargo_configs.keeps_dependency_sources(parent))
+                .is_some_and(|parent| self.keeps_dependency_sources(parent))
         }) {
             return false;
         }
@@ -1373,9 +1382,7 @@ impl RustPathOwnerProjectProof {
                     if name
                         .to_str()
                         .is_none_or(|name| name.eq_ignore_ascii_case(".cargo"))
-                        && !self
-                            .cargo_configs
-                            .keeps_dependency_sources(&self.root.join(&directory))
+                        && !self.keeps_dependency_sources(&directory)
                     {
                         return false;
                     }
@@ -1519,10 +1526,7 @@ impl RustPathOwnerProjectProof {
     /// [`Self::package_reaches`] の、`from` から path でたどれる package (自身を含む) の実体と、
     /// たどった package の registry・git の依存の package 名。
     fn dependency_closure(&self, from: &Path) -> Option<DependencyClosure> {
-        if !self
-            .cargo_configs
-            .keeps_dependency_sources(&self.root.join(from))
-        {
+        if !self.keeps_dependency_sources(from) {
             return None;
         }
         let workspace = self.alias_cache.manifest(&self.root, Path::new(""))?;
@@ -1824,7 +1828,7 @@ impl RustPathOwnerProjectProof {
             return found.clone();
         }
         let result = (|| {
-            let (_, src, modules) = source_module_path_inner(&self.root, file, true)?;
+            let (_, src, modules) = source_module_path_inner(&self.root, file, true, false)?;
             // 全体の証明が標準名の置換も検査した場合は、局所の glob 一律禁止を重ねない。
             let verify_syntax = !self.allows_reexport_paths();
             let mut owner = None;
@@ -1985,6 +1989,30 @@ impl RustPathOwnerProjectProof {
         })
     }
 
+    /// 中身ごと確かめた字面の `include!` の一覧 (木に `include!` が無ければ空)。確かめられない取り込みが
+    /// 木のどこかにあれば `None`。
+    fn verified_includes(&self) -> Option<&IncludeInventory> {
+        self.include_inventory
+            .get_or_init(|| {
+                if scan_no_source_inclusion(&self.root, None) {
+                    return Some(IncludeInventory::default());
+                }
+                let inventory = IncludeInventory::scan(&self.root, self)?;
+                (!inventory.targets.is_empty()
+                    && scan_no_source_inclusion(&self.root, Some(&inventory)))
+                .then_some(inventory)
+            })
+            .as_ref()
+    }
+
+    /// `file` (正規化したパス) の `offset` から始まる `include!` の、中身ごと確かめた取り込み先。
+    fn verified_include(&self, file: &Path, offset: usize) -> Option<PathBuf> {
+        self.verified_includes()?
+            .offsets(file)?
+            .get(&offset)
+            .cloned()
+    }
+
     /// 外部の子を持たない変更元が、別のモジュールにも取り込まれていないことを確かめる。
     pub(super) fn private_source_is_leaf(&self, source_path: &str) -> bool {
         if !self.private_scope_wiring_unchanged || !self.layout_cargo_settings_known() {
@@ -2020,16 +2048,7 @@ impl RustPathOwnerProjectProof {
             if source_has_external_child_module(&source) {
                 return Some(false);
             }
-            let includes = self.include_inventory.get_or_init(|| {
-                if scan_no_source_inclusion(&self.root, None) {
-                    return Some(IncludeInventory::default());
-                }
-                let inventory = IncludeInventory::scan(&self.root, self)?;
-                (!inventory.targets.is_empty()
-                    && scan_no_source_inclusion(&self.root, Some(&inventory)))
-                .then_some(inventory)
-            });
-            Some(includes.as_ref()?.avoids(&absolute))
+            Some(self.verified_includes()?.avoids(&absolute))
         })()
         .unwrap_or(false);
         self.leaf_sources
@@ -5224,13 +5243,28 @@ pub(super) fn source_module_path(
     dir: &Path,
     ref_file: &Path,
 ) -> Option<(PathBuf, PathBuf, Vec<String>)> {
-    source_module_path_inner(dir, ref_file, false)
+    source_module_path_inner(dir, ref_file, false, false)
+}
+
+/// [`source_module_path`] の、ライブラリのモジュールとしての位置だけを見るもの。バイナリなどの target を manifest に
+/// 書いていても、ライブラリの入口が `src/lib.rs` ならモジュールの木は変わらない。edition は呼び出し側が確かめる。
+fn library_module_path(dir: &Path, ref_file: &Path) -> Option<(PathBuf, PathBuf, Vec<String>)> {
+    source_module_path_inner(dir, ref_file, false, true)
+}
+
+/// manifest のライブラリの入口が `src/lib.rs` か (書いていなければ既定の位置)。
+fn library_at_default_root(manifest: &toml::Value) -> bool {
+    manifest
+        .get("lib")
+        .and_then(|lib| lib.get("path"))
+        .is_none_or(|path| path.as_str() == Some("src/lib.rs"))
 }
 
 fn source_module_path_inner(
     dir: &Path,
     ref_file: &Path,
     allow_nested_root_names: bool,
+    library: bool,
 ) -> Option<(PathBuf, PathBuf, Vec<String>)> {
     // 最も近い manifest を、snapshot が書き出さなかった要素で取り違えない (Issue #376)。
     let mut package = None;
@@ -5243,12 +5277,14 @@ fn source_module_path_inner(
     let package = package?;
     let manifest = read_input_text_file(&dir.join(package).join("Cargo.toml"))?;
     let manifest_value = toml::from_str::<toml::Value>(&manifest).ok()?;
-    let edition = manifest_value.get("package")?.get("edition")?.as_str()?;
-    if !matches!(edition, "2018" | "2021" | "2024") {
-        return None;
-    }
     let targets = RustTargets::parse(&manifest, package)?;
-    if !targets.has_package || !targets.roots_complete || targets.has_explicit_roots() {
+    let ordinary = if library {
+        library_at_default_root(&manifest_value)
+    } else {
+        let edition = manifest_value.get("package")?.get("edition")?.as_str()?;
+        matches!(edition, "2018" | "2021" | "2024") && !targets.has_explicit_roots()
+    };
+    if !targets.has_package || !targets.roots_complete || !ordinary {
         return None;
     }
     let src = package.join("src");

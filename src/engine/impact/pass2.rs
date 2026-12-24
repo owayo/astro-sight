@@ -515,6 +515,7 @@ pub(super) fn stream_caller_maps(
                     || !ctx.rust_super_functions.is_empty()
                     || !ctx.rust_private_method_owners.is_empty()
                     || !ctx.rust_private_root_functions.is_empty()
+                    || !ctx.rust_private_root_items.is_empty()
                     || ctx.rust_receiverless_associated_names.contains("new")
             }))
     {
@@ -765,6 +766,7 @@ mod tests {
             rust_private_root_names: Default::default(),
             rust_private_root_functions: Default::default(),
             rust_crate_functions: Default::default(),
+            rust_private_root_items: Default::default(),
             rust_private_method_owners: Default::default(),
             rust_inherent_method_owners: Default::default(),
             rust_private_types: Default::default(),

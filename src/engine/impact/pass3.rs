@@ -217,6 +217,7 @@ mod tests {
             rust_private_root_names: Default::default(),
             rust_private_root_functions: Default::default(),
             rust_crate_functions: Default::default(),
+            rust_private_root_items: Default::default(),
             rust_private_method_owners: Default::default(),
             rust_inherent_method_owners: Default::default(),
             rust_private_types: Default::default(),
