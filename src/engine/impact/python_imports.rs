@@ -118,6 +118,11 @@ impl PythonImportCache {
         ))
     }
 
+    /// `path` に書いた `module` と経路の合うファイルが、ワークスペースにあるか。
+    pub(super) fn has_module(&self, dir: &str, path: &str, module: &str) -> bool {
+        !self.origin(dir, path, module, false).files.is_empty()
+    }
+
     fn workspace(&self, dir: &str) -> Option<&PathBuf> {
         self.workspace
             .get_or_init(|| Path::new(dir).canonicalize().ok())

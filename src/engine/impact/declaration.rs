@@ -430,6 +430,28 @@ impl LazyOldSide {
         Vec::new()
     }
 
+    /// 引数の並びを変えたコンストラクター (Java は [`Self::changed_constructors`])。
+    pub(super) fn constructor_changes(
+        &self,
+        input: &DeclarationChangeInput<'_>,
+    ) -> Vec<super::constructors::Change> {
+        super::constructors::changes(input, || {
+            let old = self.get(input)?;
+            Some((old.tree.root_node(), old.source.as_slice()))
+        })
+    }
+
+    /// `symbol` の参照を、生成の呼び出しと一緒に引数で確かめるか。変更前を復元できなければ、名前で探す。
+    pub(super) fn checks_constructor_arguments(
+        &self,
+        input: &DeclarationChangeInput<'_>,
+        symbol: &Symbol,
+        symbols: &[Symbol],
+    ) -> bool {
+        super::constructors::is_checked_by_arguments(input.lang_id, symbol, symbols)
+            && self.get(input).is_some()
+    }
+
     /// 型名が変更行に現れない場合も、旧新の宣言が一意ならヘッダ全体で伝播を判定する。
     pub(super) fn java_type_changes(
         &self,

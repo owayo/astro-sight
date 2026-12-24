@@ -105,6 +105,7 @@ pub(super) struct Pass2Evidence<'a> {
     pub(super) reexport_moves: &'a super::reexport_move::ReexportMoveIndex,
     pub(super) cargo_graph_enabled: bool,
     pub(super) java_constructors: &'a super::java_constructors::Changes,
+    pub(super) constructors: Vec<super::constructors::Change>,
     pub(super) rust_project: super::rust_path_owner::RustPathOwnerProjectProof,
     pub(super) rust_diff_files: &'a [crate::models::impact::DiffFile],
     pub(super) rust_diff_input: &'a str,
@@ -358,6 +359,7 @@ pub(super) fn stream_caller_maps(
         reexport_moves,
         cargo_graph_enabled,
         java_constructors,
+        constructors,
         rust_project: mut rust_path_owner_project,
         rust_diff_files,
         rust_diff_input,
@@ -564,6 +566,10 @@ pub(super) fn stream_caller_maps(
         Default::default()
     };
     let c_includes = super::c_includes::IncludeIndex::new(&files);
+    let changed_paths = rust_diff_files
+        .iter()
+        .flat_map(|file| [file.old_path.as_str(), file.new_path.as_str()]);
+    let constructors = super::constructors::Index::build(dir, &files, constructors, changed_paths);
     let init_state = || new_worker_state(n_fc, n_sym);
 
     let mut global_maps: Vec<TypedCallerMap> = (0..n_fc).map(|_| new_typed_caller_map()).collect();
@@ -613,6 +619,7 @@ pub(super) fn stream_caller_maps(
                             new_side_is_worktree: options.new_side
                                 == crate::models::impact::DiffNewSide::WorkingTree,
                             java_constructors,
+                            constructors: &constructors,
                             java_types: &java_types,
                             java_sites: Default::default(),
                             go_file: None,

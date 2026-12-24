@@ -1,5 +1,6 @@
 mod c_includes;
 mod collector;
+mod constructors;
 mod declaration;
 mod filters;
 mod import_aliases;
@@ -458,6 +459,7 @@ where
         mut file_contexts,
         search_names: all_symbol_names,
         java_constructors,
+        constructors,
         included_count,
     } = pass1::collect(
         diff_input,
@@ -518,6 +520,7 @@ where
         Pass2Evidence {
             options,
             java_constructors: &java_constructors,
+            constructors,
             reexport_moves: &reexport_moves,
             cargo_graph_enabled,
             rust_project: rust_project.into_inner().unwrap_or_else(build_project),

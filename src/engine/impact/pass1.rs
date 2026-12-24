@@ -30,6 +30,7 @@ use crate::models::symbol::Symbol;
 /// Pass 1 の結果。
 pub(super) struct AffectedSymbolCollection {
     pub(super) java_constructors: super::java_constructors::Changes,
+    pub(super) constructors: Vec<super::constructors::Change>,
     pub(super) file_contexts: Vec<FileContext>,
     /// cross-file 参照検索で探す名前 (`ci_key` 正規化済み)。初出の順で、method の親型は
     /// その名前より先に並ぶ。
@@ -83,6 +84,8 @@ impl Pass1Inputs<'_> {
 /// 変更ファイル 1 つの Pass 1 の結果。
 struct AnalyzedChangedFile {
     constructors: Vec<(String, super::java_constructors::Arity)>,
+    /// Java のほかの言語の、引数の並びを変えたコンストラクター。
+    constructor_changes: Vec<super::constructors::Change>,
     context: FileContext,
     /// 全体の検索名へ登録する (名前, ファイルの中で合意した method の親型)。affected の順。
     registrations: Vec<(String, Option<String>)>,
@@ -145,6 +148,7 @@ pub(super) fn collect<'a>(
     };
     let mut file_contexts = Vec::new();
     let mut java_constructors = super::java_constructors::Changes::new();
+    let mut constructors = Vec::new();
     let mut registry = CrossFileSymbolRegistry::default();
     let mut const_exports = crate::commands::ts_const_rebinding::AddedExports::default();
     for df in diff_files {
@@ -160,6 +164,12 @@ pub(super) fn collect<'a>(
         }
         for owner in analyzed.context.reach.owners() {
             registry.push_name(owner.clone());
+        }
+        for mut change in analyzed.constructor_changes {
+            registry.push_name(change.symbol.clone());
+            registry.push_name(change.name().to_owned());
+            change.context = file_contexts.len();
+            constructors.push(change);
         }
         registry.register(analyzed.registrations);
         file_contexts.push(analyzed.context);
@@ -189,6 +199,7 @@ pub(super) fn collect<'a>(
     AffectedSymbolCollection {
         file_contexts,
         java_constructors,
+        constructors,
         search_names: registry.names,
         included_count: registry.included.len(),
     }
@@ -954,7 +965,9 @@ fn analyze_changed_file(
         .iter()
         .zip(&originals)
         .map(|(sym, original)| {
-            if lang_id == LangId::Java && sym.kind == "method" {
+            if lang_id == LangId::Java && sym.kind == "method"
+                || old_side.checks_constructor_arguments(&declaration_input, original, &syms)
+            {
                 return None;
             }
             (derived_declarations.contains(&declaration_key(original))
@@ -1100,8 +1113,26 @@ fn analyze_changed_file(
         })
         .map(|symbol| symbol.name.clone())
         .collect();
+    let mut constructor_changes = old_side.constructor_changes(&declaration_input);
+    constructor_changes
+        .retain(|change| !is_in_test_context(root, &source, &change.range, lang_id, &df.new_path));
+    // 本体の最後の行を消した変更は、残ったクラスの範囲と重ならない。
+    for change in &constructor_changes {
+        if !affected.iter().any(|symbol| symbol.name == change.symbol) {
+            let kind = syms.iter().find(|symbol| symbol.name == change.symbol);
+            let kind = kind.map_or("class", |symbol| symbol_kind_str(symbol.kind));
+            affected.push(AffectedSymbol {
+                qualified_name: None,
+                change_evidence: Some(syntax_evidence.get(&change.symbol, kind, lang_id)),
+                name: change.symbol.clone(),
+                kind: kind.to_owned(),
+                change_type: "modified".to_owned(),
+            });
+        }
+    }
     Some(AnalyzedChangedFile {
         constructors: old_side.changed_constructors(&declaration_input),
+        constructor_changes,
         context: FileContext {
             rebound_const_callers: HashMap::new(),
             new_path: df.new_path.clone(),
