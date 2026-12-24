@@ -1029,7 +1029,28 @@ Python の関数定義を、無条件の明示的なローカル `from ... impor
 
 別のモジュールで `total = 7` と代入してから `assert total == 7` と書いた場合、その `total` は当該モジュールの整数を指す。`api.total` の呼び出し側が改名に追随していれば、この整数の読み取りだけで `api.rm` にはならない。旧名を取り込む `from api import total` が残れば、削除は引き続き `api.rm` に入る。
 
-`getattr(target, name)` のように名前が実行時に決まる式は、どの関数を引くのか分からないので、消した関数をすべて `api.rm` に残す。ただし、受け手が外部モジュールだと確かめられる式は、名前がリテラルでも変数でも数えない。`math` や `os` は、消した関数を持たないからだ。対象は `getattr`・`hasattr`・`setattr`・`delattr`、`monkeypatch.setattr(os, name, value)`、`patch.object(os, name)`、`vars(math)[name]`、`math.__dict__[name]` である。
+`getattr(target, name)` のように名前が実行時に決まる式は、どの関数を引くのか分からないので、消した関数をすべて `api.rm` に残す。ただし、次の式は消した関数を指せないので、参照に数えない。
+
+- **名前の一部が文字列で決まっていて、関数の名前と合わない式**: `getattr(target, f"on_{event}")` と `getattr(target, "on_" + event)` は、`on_close` の参照には数え、`settle` の参照には数えない。読むのは f-string と `+` の連結だけで、`"on_%s" % event`・`"on_{}".format(event)`・`f"{name}"` は、どの関数も指しうる式として数える。`attrgetter(f"on_{event}")` も、`event` が `.` を含むと別の属性まで読むので、どの関数も指しうる。
+- **点でつないだ名前になりえない `patch` の対象**: `mock.patch` は `ledger.settle` の形の文字列を受け取るので、`client.patch(f"/items/{item}")` や `@router.patch(f"/{PREFIX}/items")` は数えない。文字列の決まっている部分に `/` や `?` のような記号があり、その記号を名前に含む Python のファイルもフォルダも workspace に無いときに限る。`mock.patch(f"ledger.{name}")` は数える。`mock.patch` は `pkg:ledger.settle` の形も受け取るので、記号が `:` だけのときも数える。
+- **`mock` ではない外部モジュールの `patch`**: `requests.patch(url)` は、受け手がモジュール直下の `import requests` (`import requests as r` も同じ) の束縛で、同名のファイルもフォルダも workspace に無ければ数えない。名前に `mock`・`test`・`fudge`・`dingus` を含むモジュールは、`mock.patch` と同じ関数を持ちうるので数える。受け手が引数の `client.patch(url)` は、`mocker.patch(target)` と区別できないので数える。
+- **メソッドの `self`・`cls` から引く式**: `getattr(self, name)` や `setattr(self, key, value)` は、後に述べる条件で数えない。
+- **自分のモジュールから引く式**: `getattr(sys.modules[__name__], name)` は、`globals()[name]` と同じく、そのファイルから消した関数の参照にだけ数える。消した関数のモジュールから今も import しているファイルでは、変更前にその関数も import していたかもしれないので、参照に数える。`__name__` を束縛し直すファイルでは、どの関数も指しうる式として数える。
+- **外部モジュールから引く式**: `getattr(math, name)` は、名前がリテラルでも変数でも数えない。`math` や `os` は、消した関数を持たないからだ。
+
+受け手による 3 つの規則の対象は、`getattr`・`hasattr`・`setattr`・`delattr`、`monkeypatch.setattr(os, name, value)`、`patch.object(os, name)`、`vars(math)[name]`、`math.__dict__[name]` である。
+
+`self`・`cls` とみなすのは、クラスの本体に直接書いた `def` の最初の位置引数に限る。`@staticmethod` の付いた関数と、メソッドの中のどこかで同じ名前を束縛し直す場合 (代入・`for`・`with ... as`・入れ子の関数の引数など) は除く。`getattr(self.target, name)` のような属性の連鎖は数える。
+
+インスタンスの属性に関数を入れる処理は、ふつう関数を名指しするか、モジュールから名前で引くので、その行を参照に数えられる。モジュールそのものを渡す処理では、どちらの式も残らない。そのため、workspace に次の式が 1 つでもあれば、`self`・`cls` から引く式も数える。
+
+- 消した関数のモジュールを値として渡す式 (`vars(ledger)`・`load(ledger)`・`ledger.__dict__`・`ledger.py` の中の `globals()` など)。そのモジュールを含むパッケージと、そのモジュールから import しているモジュール (ほかのモジュールの `import *` を通すものも含む) も、変更前に関数を再公開していたかもしれないので同じ扱いにする。`ledger.opening()` や `getattr(ledger, "LIMIT")` は、モジュールを渡さない。
+- 実行時に選んだモジュールを値として渡す式 (`load(import_module(name))`・`module = sys.modules[name]` など) と、名前空間を渡してコードを実行する `exec(code, namespace)`。
+- クラスのインスタンスがモジュールになりうる式。識別子 `ModuleType`、`class Lazy(type(sys))` のように基底クラスを式で決めるクラス (`namedtuple(...)` は除く)、`__class__` への代入が当たる。
+
+初めの 2 つの式は、関数を別のモジュールへ移すこともできる。どちらかがあれば、`sys.modules[__name__]` から引く式も数える。
+
+関数の定義に付けたデコレータが関数を登録し、別の処理が `setattr(self, name, func)` で属性に移す場合は、見つけられない。
 
 外部モジュールとみなす受け手は、モジュール直下の `import math` や `import numpy as np` で束縛し、ほかで束縛し直さない名前に限る。関数の引数、`from X import y` で取り込んだ値、`os.path` のような属性の連鎖から引く式は参照に数える。モジュールが外部にあることは、次の条件で確かめる。
 
@@ -1050,12 +1071,12 @@ Python の関数定義を、無条件の明示的なローカル `from ... impor
 | 欄 | 内容 |
 |---|---|
 | `observed` | 見つけた位置の数 (同じ行の同じ種類は 1 件) |
-| `complete` | Python のファイルをすべて調べたか。`dynamic` が 5 件以上集まって残りのファイルを調べなかった場合と、読み取りや解析に失敗した場合は `false` |
+| `complete` | Python のファイルをすべて調べたか。どの関数も指しうる位置が 5 件以上集まって残りのファイルを調べなかった場合と、読み取りや解析に失敗した場合は `false` |
 | `omitted` | 見つけた位置のうち、`sites` に載せなかった数 |
 | `sites` | 先頭の 5 件。`literal` を先に、それぞれパスと行の順に並べる。`line` は 0 始まり |
-| `sites[].kind` | `literal` は、文字列リテラルがその関数の名前を指すもの。`dynamic` は、名前が実行時に決まるもの。`__all__` に残った名前は `literal`、組み立てを決められない `__all__` は `dynamic` になる |
+| `sites[].kind` | `literal` は、文字列リテラルがその関数の名前を指すもの。`dynamic` は、名前の全部か一部が実行時に決まるもの。`__all__` に残った名前は `literal`、組み立てを決められない `__all__` は `dynamic` になる |
 
-`globals()[name]` と `__all__` は、`import *` の無いファイルなら同じファイルの関数だけに届くので、そのファイルから消した関数にだけ添える。識別子の参照が残って `api.rm` に入る関数には付かない。その参照は `refs` で調べる。staged snapshot を作れず、作業ツリーが index と異なる場合も付かない。
+`globals()[name]` と `__all__` は、`import *` の無いファイルなら同じファイルの関数だけに届くので、そのファイルから消した関数にだけ添える。`sys.modules[__name__]` から引く式も、上に挙げた場合を除いて同じである。識別子の参照が残って `api.rm` に入る関数には付かない。その参照は `refs` で調べる。staged snapshot を作れず、作業ツリーが index と異なる場合も付かない。
 
 ### Python の受け手が未解決なメンバー削除
 

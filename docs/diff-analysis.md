@@ -1025,9 +1025,30 @@ The same check applies when a function is renamed. For example, after `total` be
 
 In another module, `total = 7` followed by `assert total == 7` reads that module’s own integer. Once callers of `api.total` have migrated to the new name, the integer read alone does not keep the removal in `api.rm`. An unchanged `from api import total` still keeps the removal blocking.
 
-An expression whose name is only known at run time, such as `getattr(target, name)`, could reach any function, so it keeps every removed function in `api.rm`. Lookups on a receiver proven to be an external module are not counted, whether the name is a literal or a variable, because modules such as `math` and `os` do not hold the removed function. This covers `getattr`, `hasattr`, `setattr`, `delattr`, `monkeypatch.setattr(os, name, value)`, `patch.object(os, name)`, `vars(math)[name]`, and `math.__dict__[name]`.
+An expression whose name is only known at run time, such as `getattr(target, name)`, could reach any function, so it keeps every removed function in `api.rm`. The following expressions cannot reach the removed function and are not counted:
 
-The receiver must be a name bound by a module-level `import math` or `import numpy as np` and not rebound anywhere else. Lookups on function parameters, values imported with `from X import y`, and attribute chains such as `os.path` are counted. The module is treated as external under these conditions:
+- **A partly written name that does not fit the function**: `getattr(target, f"on_{event}")` and `getattr(target, "on_" + event)` count for `on_close` but not for `settle`. Only f-strings and `+` concatenation are read. `"on_%s" % event`, `"on_{}".format(event)`, and `f"{name}"` can name any function. So can `attrgetter(f"on_{event}")`, because a `.` in `event` reads further attributes.
+- **A `patch` target that cannot be a dotted name**: `mock.patch` takes a string such as `ledger.settle`, so `client.patch(f"/items/{item}")` and `@router.patch(f"/{PREFIX}/items")` are not counted. This applies when the written part of the string contains a symbol such as `/` or `?` and no Python file or directory in the workspace has that symbol in its name. `mock.patch(f"ledger.{name}")` is counted. So is a string whose only symbol is `:`, because `mock.patch` also accepts the form `pkg:ledger.settle`.
+- **`patch` of an external module other than `mock`**: `requests.patch(url)` is not counted when the receiver is bound by a module-level `import requests` (or `import requests as r`) and no file or directory in the workspace has that name. A module whose name contains `mock`, `test`, `fudge`, or `dingus` may provide the same function as `mock.patch`, so it is counted. `client.patch(url)` on a parameter looks the same as `mocker.patch(target)`, so it is counted too.
+- **Lookups on a method's `self` or `cls`**: `getattr(self, name)` and `setattr(self, key, value)` are not counted under the conditions described below.
+- **Lookups on the file's own module**: `getattr(sys.modules[__name__], name)`, like `globals()[name]`, counts only for functions removed from that file. A file that still imports from the removed function's module may have imported that function too before the change, so the lookup is counted there. In a file that rebinds `__name__`, it can reach any function.
+- **Lookups on an external module**: `getattr(math, name)` is not counted, whether the name is a literal or a variable, because modules such as `math` and `os` do not hold the removed function.
+
+The three rules about receivers cover `getattr`, `hasattr`, `setattr`, `delattr`, `monkeypatch.setattr(os, name, value)`, `patch.object(os, name)`, `vars(math)[name]`, and `math.__dict__[name]`.
+
+`self` or `cls` means the first positional parameter of a `def` written directly in a class body. Functions decorated with `@staticmethod` are excluded, and so are methods that rebind the same name anywhere inside them, for example by assignment, `for`, `with ... as`, or a parameter of a nested function. Attribute chains such as `getattr(self.target, name)` are counted.
+
+Code that stores a function in an instance attribute normally names the function or looks it up on the module, and that line is counted. Neither expression remains when the module itself is passed around. Lookups on `self` and `cls` are therefore counted when the workspace contains any of the following:
+
+- An expression that passes the removed function's module as a value, such as `vars(ledger)`, `load(ledger)`, `ledger.__dict__`, or `globals()` inside `ledger.py`. Packages that contain the module and modules that import from it, directly or through another module's `import *`, are treated the same way, because they may have re-exported the function before the change. `ledger.opening()` and `getattr(ledger, "LIMIT")` do not pass the module.
+- An expression that passes a module chosen at run time, such as `load(import_module(name))` or `module = sys.modules[name]`, or `exec(code, namespace)`, which runs code in a given namespace.
+- An expression that may turn an instance into a module: the identifier `ModuleType`, a class whose base is computed as in `class Lazy(type(sys))` (except `namedtuple(...)`), or an assignment to `__class__`.
+
+The first two can also move the function into another module. When either is present, lookups on `sys.modules[__name__]` are counted as well.
+
+One case is not detected: a decorator on the function registers it, and other code copies it into an attribute with `setattr(self, name, func)`.
+
+For the external module rule, the receiver must be a name bound by a module-level `import math` or `import numpy as np` and not rebound anywhere else. Lookups on function parameters, values imported with `from X import y`, and attribute chains such as `os.path` are counted. The module is treated as external under these conditions:
 
 - Standard library modules (public modules present in every Python version from 3.9 to 3.14, except `builtins`): no module, package, or directory with the same name exists in the caller's directory, its ancestors up to the workspace root, or `src`. Packaging configuration such as `pyproject.toml` may be present.
 - Other modules such as `numpy`: in addition, the checked directories contain no `pyproject.toml`, `setup.cfg`, or `setup.py`, and nothing anywhere in the workspace can be loaded under that name: neither a file (including extension modules, stubs, and symlinks) nor a directory that contains Python files (including the path leading to the workspace). Packaging configuration in another directory that may assign the name also prevents the proof. The identifiers `sys`, `chdir`, `fchdir`, and `import_module` in the calling file prevent the proof because they can change the search path.
@@ -1046,12 +1067,12 @@ A function kept in `api.rm` because of a name in a string carries the responsibl
 | Field | Meaning |
 |---|---|
 | `observed` | Number of positions found (lookups of the same kind on one line count once) |
-| `complete` | Whether every Python file was examined. `false` when five or more `dynamic` positions ended the scan before the remaining files, or when a source could not be read or parsed |
+| `complete` | Whether every Python file was examined. `false` when five or more positions that can reach any function ended the scan before the remaining files, or when a source could not be read or parsed |
 | `omitted` | Number of found positions not listed in `sites` |
 | `sites` | The first five positions, `literal` before `dynamic`, each ordered by path and line. `line` is zero-based |
-| `sites[].kind` | `literal` when a string literal names the function, `dynamic` when the name is only known at run time. A name left in `__all__` is `literal`; an `__all__` whose contents cannot be determined is `dynamic` |
+| `sites[].kind` | `literal` when a string literal names the function, `dynamic` when all or part of the name is only known at run time. A name left in `__all__` is `literal`; an `__all__` whose contents cannot be determined is `dynamic` |
 
-`globals()[name]` and `__all__` reach only functions in the same file unless that file uses `import *`, so they are listed only for functions removed from that file. Functions kept in `api.rm` because identifier references remain have no `name_lookups`; use `refs` to find those references. The field is also omitted when a staged snapshot cannot be created and the working tree differs from the index.
+`globals()[name]` and `__all__` reach only functions in the same file unless that file uses `import *`, so they are listed only for functions removed from that file. The same holds for lookups on `sys.modules[__name__]`, except in the cases described above. Functions kept in `api.rm` because identifier references remain have no `name_lookups`; use `refs` to find those references. The field is also omitted when a staged snapshot cannot be created and the working tree differs from the index.
 
 ### Python member removals with unresolved receivers
 

@@ -854,3 +854,82 @@ fn python_name_lookup_lines_come_from_the_reviewed_snapshot() {
         one_lookup("relay.py", 3, "dynamic")
     );
 }
+
+const LEDGER_NEW: &str = "def opening():\n    return 0\n";
+const SELF_MENU: &str =
+    "class Menu:\n    def run(self, name):\n        return getattr(self, name)()\n";
+
+/// HTTP の PATCH、`self` の属性、名前の一部が合わない式、自分のモジュールから引く式は、消した関数を
+/// 指さない (Issue #835)。
+#[test]
+fn python_removed_function_ignores_name_lookups_that_cannot_reach_it() {
+    let repo = edited_repo(&[("ledger.py", LEDGER_OLD)], &[("ledger.py", LEDGER_NEW)]);
+    assert_eq!(settle_lookups(&repo, &[]), None, "no menu.py");
+    for menu in [
+        "def rename(client, item, name):\n    return client.patch(\"/items/1\", json={\"name\": name})\n",
+        "def rename(client, item, name):\n    return client.patch(f\"/items/{item}\", json={\"name\": name})\n",
+        "import requests\n\n\ndef rename(url, name):\n    return requests.patch(url, json={\"name\": name})\n",
+        SELF_MENU,
+        "class Menu:\n    def __init__(self, **options):\n        for key, value in options.items():\n            setattr(self, key, value)\n",
+        "def fire(target, event):\n    return getattr(target, f\"on_{event}\")()\n",
+        "def fire(target, event):\n    return getattr(target, \"on_\" + event)()\n",
+        "import sys\n\n\ndef pick(name):\n    return getattr(sys.modules[__name__], name)\n",
+        "def pick(name):\n    return globals()[name]\n",
+    ] {
+        commit_files(&repo, &[("menu.py", menu)]);
+        assert_eq!(settle_lookups(&repo, &[]), None, "{menu}");
+    }
+}
+
+/// 受け手や名前が分からない式と、別のファイルの式を合わせると届きうる式は、今までどおり残す。
+#[test]
+fn python_removed_function_keeps_name_lookups_that_can_reach_it() {
+    let repo = edited_repo(&[("ledger.py", LEDGER_OLD)], &[("ledger.py", LEDGER_NEW)]);
+    let requests = "import requests\n\n\ndef rename(url, name):\n    return requests.patch(url, json={\"name\": name})\n";
+    for (menu, line, other) in [
+        (
+            "def fire(target, name):\n    return getattr(target, name)()\n",
+            1,
+            None,
+        ),
+        (
+            "def fire(target, verb):\n    return getattr(target, f\"{verb}tle\")()\n",
+            1,
+            None,
+        ),
+        (
+            "from unittest import mock\n\n\ndef stub(name):\n    return mock.patch(f\"ledger.{name}\")\n",
+            4,
+            None,
+        ),
+        (
+            SELF_MENU,
+            2,
+            Some((
+                "wire.py",
+                "import ledger\n\n\ndef attach(menu):\n    menu.__dict__.update(vars(ledger))\n",
+            )),
+        ),
+        (
+            SELF_MENU,
+            2,
+            Some((
+                "wire.py",
+                "import types\n\n\nclass Lazy(types.ModuleType):\n    pass\n",
+            )),
+        ),
+        (
+            requests,
+            4,
+            Some(("tools/requests.py", "from unittest.mock import patch\n")),
+        ),
+    ] {
+        let files: Vec<_> = [("menu.py", menu)].into_iter().chain(other).collect();
+        commit_files(&repo, &files);
+        assert_eq!(
+            settle_lookups(&repo, &[]),
+            one_lookup("menu.py", line, "dynamic"),
+            "{menu}\n{other:?}"
+        );
+    }
+}
