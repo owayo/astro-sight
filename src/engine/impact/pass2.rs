@@ -85,8 +85,8 @@ pub(super) struct StreamCallerMaps {
 struct SymIndexes {
     /// sym_ix → そのシンボルを cross-file 検索対象に含めた FileContext の index 列。
     sym_to_fc: Vec<Vec<u32>>,
-    /// sym_ix → 親型の sym_ix (method のみ、参照ファイルの型名照合用)。
-    parent_ix_by_sym: Vec<Option<usize>>,
+    /// FileContext ごとの、sym_ix → 親型の sym_ix (method のみ、参照ファイルの型名照合用)。
+    method_parents: Vec<HashMap<u32, usize>>,
 }
 
 /// Pass 2 の走査開始前に 1 度だけ用意する構築物。いずれか 1 つでも構築に失敗したら
@@ -122,7 +122,7 @@ fn all_file_contexts_case_insensitive(file_contexts: &[FileContext]) -> bool {
             .all(|fc| fc.lang_id.is_case_insensitive())
 }
 
-/// `sym_to_fc` / `parent_ix_by_sym` を構築する。
+/// `sym_to_fc` / `method_parents` を構築する。
 ///
 /// `sym_to_fc` は per-file の `cross_file_symbol_keys` だけを信頼して構築する。
 ///
@@ -134,7 +134,6 @@ fn all_file_contexts_case_insensitive(file_contexts: &[FileContext]) -> bool {
 fn build_sym_indexes(
     file_contexts: &[FileContext],
     sym_ix: &HashMap<String, usize>,
-    method_parent_types: &HashMap<String, String>,
     n_sym: usize,
 ) -> SymIndexes {
     let mut sym_to_fc: Vec<Vec<u32>> = vec![Vec::new(); n_sym];
@@ -150,16 +149,21 @@ fn build_sym_indexes(
         }
     }
 
-    let mut parent_ix_by_sym: Vec<Option<usize>> = vec![None; n_sym];
-    for (sym_key, parent_key) in method_parent_types {
-        if let (Some(&ix), Some(&pix)) = (sym_ix.get(sym_key), sym_ix.get(parent_key)) {
-            parent_ix_by_sym[ix] = Some(pix);
-        }
-    }
+    let method_parents = file_contexts
+        .iter()
+        .map(|ctx| {
+            ctx.method_parent_types
+                .iter()
+                .filter_map(|(name, parent)| {
+                    Some((*sym_ix.get(name)? as u32, *sym_ix.get(parent)?))
+                })
+                .collect()
+        })
+        .collect();
 
     SymIndexes {
         sym_to_fc,
-        parent_ix_by_sym,
+        method_parents,
     }
 }
 
@@ -338,7 +342,6 @@ pub(super) fn stream_caller_maps(
     file_contexts: &mut [FileContext],
     all_symbol_names: &[String],
     sym_ix: &HashMap<String, usize>,
-    method_parent_types: &HashMap<String, String>,
     dir: &Path,
     evidence: Pass2Evidence<'_>,
 ) -> Result<StreamCallerMaps> {
@@ -401,8 +404,8 @@ pub(super) fn stream_caller_maps(
 
     let SymIndexes {
         sym_to_fc,
-        parent_ix_by_sym,
-    } = build_sym_indexes(file_contexts, sym_ix, method_parent_types, n_sym);
+        method_parents,
+    } = build_sym_indexes(file_contexts, sym_ix, n_sym);
 
     let objects = file_contexts
         .iter()
@@ -632,7 +635,7 @@ pub(super) fn stream_caller_maps(
                             sym_to_fc: &sym_to_fc,
                             file_contexts,
                             all_symbol_names,
-                            parent_ix_by_sym: &parent_ix_by_sym,
+                            method_parents: &method_parents,
                             pool: &string_pool,
                             path_str: display_path_str,
                             source_path_str: path_str,
@@ -753,6 +756,7 @@ mod tests {
             hunks: Vec::new(),
             call_edges: Vec::new(),
             cross_file_symbol_keys: std::collections::HashSet::new(),
+            method_parent_types: Default::default(),
             affected_name_by_cikey: HashMap::new(),
             object_member_changes: HashMap::new(),
             jsx_prop_changes: HashMap::new(),

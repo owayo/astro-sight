@@ -31,8 +31,6 @@ pub(super) struct AffectedSymbolCollection {
     /// cross-file 参照検索で探す名前 (`ci_key` 正規化済み)。初出の順で、method の親型は
     /// その名前より先に並ぶ。
     pub(super) search_names: Vec<String>,
-    /// 名前 → method の親型。ファイルの中で同名の収録シンボルの親型が 1 つに決まる名前だけ。
-    pub(super) method_parent_types: HashMap<String, String>,
     /// cross-file 検索に載せたシンボルの名前の数 (ログ用)。
     pub(super) included_count: usize,
 }
@@ -94,7 +92,6 @@ struct CrossFileSymbolRegistry {
     names: Vec<String>,
     /// `names` の重複の確認用。
     seen: HashSet<String>,
-    method_parent_types: HashMap<String, String>,
     /// cross-file 検索に載せたシンボルの名前 (ログの件数用)。
     included: HashSet<String>,
 }
@@ -112,7 +109,6 @@ impl CrossFileSymbolRegistry {
         for (key, parent) in registrations {
             self.included.insert(key.clone());
             if let Some(parent) = parent {
-                self.method_parent_types.insert(key.clone(), parent.clone());
                 self.push_name(parent);
             }
             self.push_name(key);
@@ -188,7 +184,6 @@ pub(super) fn collect<'a>(
         file_contexts,
         java_constructors,
         search_names: registry.names,
-        method_parent_types: registry.method_parent_types,
         included_count: registry.included.len(),
     }
 }
@@ -972,6 +967,10 @@ fn analyze_changed_file(
         .collect();
     let (cross_file_symbol_keys, registrations) =
         cross_file_registrations(lang_id, &affected, &included_parents);
+    let method_parent_types = registrations
+        .iter()
+        .filter_map(|(key, parent)| Some((key.clone(), parent.clone()?)))
+        .collect();
 
     let hunks = df
         .hunks
@@ -1126,6 +1125,7 @@ fn analyze_changed_file(
             hunks,
             call_edges,
             cross_file_symbol_keys,
+            method_parent_types,
             affected_name_by_cikey,
             object_member_changes,
             jsx_prop_changes,
@@ -1791,9 +1791,9 @@ fn rust_private_symbols_of_changes(
 /// よい名前の集合と、全体へ登録する (名前, 合意した method の親型) の並び (affected の順)。
 ///
 /// 収録は同名シンボルでも他の `FileContext` と独立に判定する (グローバルな登録済みの名前で
-/// 省いてはいけない)。`method_parent_types` は名前だけを鍵にするので、同じファイルで同名の収録
-/// シンボルの親型が 1 つに決まる場合だけ登録する。親型の無い同名シンボル (自由関数) や別の型の
-/// 同名メソッドが混ざる場合は、どれかの親型で呼び出し元を絞ると取り違えるため登録しない。
+/// 省いてはいけない)。親型は名前だけを鍵にして引くので、同じファイルで同名の収録シンボルの親型が
+/// 1 つに決まる場合だけ登録する。親型の無い同名シンボル (自由関数) や別の型の同名メソッドが混ざる
+/// 場合は、どれかの親型で呼び出し元を絞ると取り違えるため登録しない。
 fn cross_file_registrations(
     lang_id: LangId,
     affected: &[AffectedSymbol],

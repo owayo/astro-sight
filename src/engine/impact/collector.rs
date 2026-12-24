@@ -486,7 +486,8 @@ pub(super) struct ImpactCollector<'a> {
     pub(super) sym_to_fc: &'a [Vec<u32>],
     pub(super) file_contexts: &'a [FileContext],
     pub(super) all_symbol_names: &'a [String],
-    pub(super) parent_ix_by_sym: &'a [Option<usize>],
+    /// 変更元ごとの、method の sym_ix → 親型の sym_ix。
+    pub(super) method_parents: &'a [HashMap<u32, usize>],
     pub(super) pool: &'a std::sync::Mutex<StringPool>,
     /// 出力・map key 用の workspace 相対 path。
     pub(super) path_str: &'a str,
@@ -2176,8 +2177,6 @@ struct RefFileEvidence<'a> {
 /// 参照 1 件について、変更元に依らない事実。
 struct EventFacts {
     python_owner: Option<String>,
-    has_parent_type: bool,
-    parent_in_this_file: bool,
     base_route_low: bool,
 }
 
@@ -2524,9 +2523,15 @@ impl<'a> ImpactCollector<'a> {
         }
     }
 
+    /// 変更元 `fc_ix` の、参照 `e` と同じ名前の宣言が method なら、親型の名前がこのファイルに出るか。
+    /// method でないか、親型が 1 つに決まらなければ `None`。
+    fn parent_type_in_this_file(&self, e: &RefEventMini, fc_ix: usize) -> Option<bool> {
+        let parent = *self.method_parents[fc_ix].get(&e.sym_ix)?;
+        Some(self.ref_hit.get(parent).copied().unwrap_or(false))
+    }
+
     /// 参照 1 件について、変更元に依らない事実を求める。
     fn event_facts(&self, e: &RefEventMini, filter_disabled: bool) -> EventFacts {
-        let sym_ix_usize = e.sym_ix as usize;
         let python_owner = (e.python_import_owner_id != u32::MAX).then(|| {
             self.pool
                 .lock()
@@ -2534,16 +2539,9 @@ impl<'a> ImpactCollector<'a> {
                 .get(e.python_import_owner_id)
                 .to_owned()
         });
-        let has_parent_type = self.parent_ix_by_sym[sym_ix_usize].is_some();
-        let parent_in_this_file = self.parent_ix_by_sym[sym_ix_usize]
-            .and_then(|pix| self.ref_hit.get(pix))
-            .copied()
-            .unwrap_or(false);
         let base_route_low = !filter_disabled && is_low_confidence_caller(e, self.all_symbol_names);
         EventFacts {
             python_owner,
-            has_parent_type,
-            parent_in_this_file,
             base_route_low,
         }
     }
@@ -2567,10 +2565,10 @@ impl<'a> ImpactCollector<'a> {
         {
             return CandidateDecision::Exclude;
         }
-        let Some(scope) = self.private_scope_evidence(e, facts, fc_ix, evidence) else {
+        let Some(scope) = self.private_scope_evidence(e, fc_ix, evidence) else {
             return CandidateDecision::Exclude;
         };
-        if self.excluded_by_reference_site(e, facts, fc_ix, scope.private_method_candidate) {
+        if self.excluded_by_reference_site(e, fc_ix, scope.private_method_candidate) {
             return CandidateDecision::Exclude;
         }
         CandidateDecision::Keep(self.route(e, facts, fc_ix, &scope, evidence.filter_disabled))
@@ -2725,7 +2723,6 @@ impl<'a> ImpactCollector<'a> {
     fn private_scope_evidence(
         &self,
         e: &RefEventMini,
-        facts: &EventFacts,
         fc_ix: usize,
         evidence: &mut RefFileEvidence<'a>,
     ) -> Option<ScopeEvidence> {
@@ -2934,8 +2931,7 @@ impl<'a> ImpactCollector<'a> {
                 });
         let private_method_unanchored = private_method_candidate
             && !e.rust_attribute_call
-            && facts.has_parent_type
-            && !facts.parent_in_this_file
+            && self.parent_type_in_this_file(e, fc_ix) == Some(false)
             && e.rust_explicit_method_owner_id == u32::MAX;
         let mut private_method_scope_uncertain = false;
         if private_method_candidate && !filters::is_same_source_file(self.path_str, source_path) {
@@ -3034,7 +3030,6 @@ impl<'a> ImpactCollector<'a> {
     fn excluded_by_reference_site(
         &mut self,
         e: &RefEventMini,
-        facts: &EventFacts,
         fc_ix: usize,
         private_method_candidate: bool,
     ) -> bool {
@@ -3064,8 +3059,7 @@ impl<'a> ImpactCollector<'a> {
         // C++ は auto・factory・型別名で所有型の名前を書かずに呼べる。
         if ctx.lang_id != LangId::Python
             && ctx.lang_id != LangId::Cpp
-            && facts.has_parent_type
-            && !facts.parent_in_this_file
+            && self.parent_type_in_this_file(e, fc_ix) == Some(false)
             && !private_method_candidate
             && !e.rust_attribute_call
         {
@@ -3121,6 +3115,7 @@ impl<'a> ImpactCollector<'a> {
             CallerRoute::Low
         } else {
             let bound_method = e.rust_private_call_target == PrivateCall::Changed(fc_ix as u32);
+            let has_parent_type = self.parent_type_in_this_file(e, fc_ix).is_some();
             let mut route = RouteDecisionContext {
                 filter_disabled,
                 js_signature_sites_trusted: self.new_side_is_worktree,
@@ -3139,7 +3134,7 @@ impl<'a> ImpactCollector<'a> {
                 e,
                 ctx,
                 sym_key_canonical,
-                facts.has_parent_type || bound_method,
+                has_parent_type || bound_method,
                 facts.base_route_low && !bound_method,
                 member_unchanged,
             );
@@ -3669,6 +3664,7 @@ mod tests {
             hunks: Vec::new(),
             call_edges: Vec::new(),
             cross_file_symbol_keys: Default::default(),
+            method_parent_types: Default::default(),
             affected_name_by_cikey: Default::default(),
             object_member_changes: Default::default(),
             jsx_prop_changes: Default::default(),
