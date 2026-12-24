@@ -42,7 +42,8 @@ pub(crate) fn is_in_test_context(
 
 /// ファイルパスからテストファイルかどうかを判定する。
 pub(crate) fn is_test_file_path(path: &str) -> bool {
-    let filename = path.rsplit('/').next().unwrap_or(path);
+    // 実ファイルのパスは OS の区切りで渡る。
+    let filename = path.rsplit(std::path::is_separator).next().unwrap_or(path);
     let filename_lower = filename.to_lowercase();
 
     // Go: *_test.go
@@ -476,6 +477,39 @@ mod tests {
     fn is_test_file_path_normal() {
         assert!(!is_test_file_path("src/main.rs"));
         assert!(!is_test_file_path("lib/handler.py"));
+    }
+
+    // ディレクトリの名前では判定しない
+    #[test]
+    fn is_test_file_path_ignores_directories() {
+        for path in [
+            "demo.test.app/src/main.py",
+            "demo.spec.app/main.ts",
+            "test_data/conftest.py/main.py",
+        ] {
+            assert!(!is_test_file_path(path), "{path}");
+        }
+    }
+
+    // Windows の実ファイルのパスは `\` 区切り
+    #[cfg(windows)]
+    #[test]
+    fn is_test_file_path_splits_backslashes() {
+        for path in [
+            r"C:\work\tests\test_main.py",
+            r"C:\work\tests\conftest.py",
+            r"C:\work\src\app.spec.ts",
+            r"C:\work/tests\test_main.py",
+        ] {
+            assert!(is_test_file_path(path), "{path}");
+        }
+        for path in [
+            r"C:\work\demo.test.app\src\main.py",
+            r"C:\work\demo.spec.app\main.ts",
+            r"C:\work\test_data\main.py",
+        ] {
+            assert!(!is_test_file_path(path), "{path}");
+        }
     }
 
     /// 修正前の祖先の辿り方 (`Node::parent` を 1 段ずつ。浅い入力で比べるためだけに残す)。
