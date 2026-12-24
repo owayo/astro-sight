@@ -1,7 +1,7 @@
 //! impact streaming Pass で使うフィルタ群。
 //!
 //! ここにまとめる理由:
-//!   - import 文判定などは `&str` を受け取って `bool` を返すだけの純粋関数で、state を持たない。
+//!   - import の判定などは、構文木や行の文字列を受け取って結果を返すだけで、state を持たない。
 //!   - Pass 2 / Pass 3 の両方から呼ばれる共通ユーティリティ。
 //!   - テストを同居させておくと import 文の言語別バリエーションを追加しやすい。
 //!
@@ -15,6 +15,7 @@ use crate::models::impact::{AffectedSymbol, SignatureChange};
 use crate::models::symbol::Symbol;
 
 use super::declaration;
+use super::import_facts::lang_is_ts_family;
 use super::signature::is_symbol_in_changed_lines;
 use super::test_context::is_in_test_context;
 
@@ -347,101 +348,218 @@ pub(super) fn is_same_source_file(ref_path: &str, source_path: &str) -> bool {
     ref_path == source_path
 }
 
-/// 参照のある文が import/re-export 文か (`import_context_at` の結果)。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ImportContext {
-    NotImport,
-    Import,
-    /// `= require(` / `require(` の規則だけで import と判定した文。行のテキストに require が
-    /// あるだけなので、同じ文の実際の呼び出し (`require('./a').foo(1)`) まで含んでしまう。
-    /// JS/TS では AST で CommonJS の束縛位置かを確かめ直す (`is_commonjs_require_binding`)。
-    RequireOnly,
-}
-
-/// 参照のコンテキスト行が import/re-export 文かどうかを判定する (require の規則だけで
-/// 当たる文も import とみなす。テストで規則を確かめるための入口)。
-#[cfg(test)]
-fn is_import_context(context: Option<&str>) -> bool {
-    context.is_some_and(|ctx| import_context_kind(ctx.trim()) != ImportContext::NotImport)
-}
-
-fn import_context_kind(ctx: &str) -> ImportContext {
-    if is_import_statement_text(ctx) {
-        ImportContext::Import
-    } else if ctx.contains("= require(") || ctx.starts_with("require(") {
-        // JS/TS: const { X } = require('...'), require('...')
-        ImportContext::RequireOnly
-    } else {
-        ImportContext::NotImport
+/// import・再公開の宣言になりうるノードの種別。名前を取り込む宣言だけを並べる
+/// (PHP の `require` / `include` の引数はパスを組み立てる式で、中の名前は普通の利用なので入れない)。
+fn import_node_kinds(lang: LangId) -> &'static [&'static str] {
+    match lang {
+        LangId::Rust => &["use_declaration"],
+        LangId::Javascript => &["import_statement", "export_statement"],
+        LangId::Typescript | LangId::Tsx => {
+            &["import_statement", "import_alias", "export_statement"]
+        }
+        LangId::C => &["preproc_include"],
+        // C++20 の `import name;` には専用のノードが無く、宣言か式文として読まれる。
+        LangId::Cpp => &["preproc_include", "declaration", "expression_statement"],
+        LangId::Python => &[
+            "import_statement",
+            "import_from_statement",
+            "future_import_statement",
+        ],
+        LangId::Go | LangId::Java | LangId::Swift => &["import_declaration"],
+        LangId::Kotlin => &["import_header"],
+        // トレイトの `use` は `use_declaration`、クロージャの `use` は `anonymous_function_use_clause`。
+        LangId::Php => &["namespace_use_declaration"],
+        LangId::CSharp => &["using_directive"],
+        LangId::Bash => &["command"],
+        LangId::Ruby => &["call"],
+        LangId::Zig => &["variable_declaration", "using_namespace_declaration"],
+        // lexer-only 言語は AST を持たない。
+        LangId::Xojo => &[],
     }
 }
 
-/// require 以外の規則で import/re-export 文と言えるか。
-fn is_import_statement_text(ctx: &str) -> bool {
-    // JS/TS: import { X } from '...', import X from '...'
-    if ctx.starts_with("import ") || ctx.starts_with("import{") {
-        return true;
+/// `import_node_kinds` のノードのうち、取り込む名前が並ぶ範囲を返す (import でなければ空)。
+fn import_ranges(node: tree_sitter::Node<'_>, source: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let whole = |is_import: bool| is_import.then(|| node.byte_range()).into_iter().collect();
+    match node.kind() {
+        "export_statement" => whole(
+            node.child_by_field_name("source").is_some()
+                || node
+                    .named_children(&mut node.walk())
+                    .any(|child| child.kind() == "export_clause"),
+        ),
+        // C# の `using A = B;` は型の別名の宣言。`A` での利用は名前で探せないので、この行を利用として残す。
+        "using_directive" => whole(node.child_by_field_name("name").is_none()),
+        "declaration" | "expression_statement" => whole(is_cpp_module_import(node, source)),
+        "call" => whole(is_ruby_require(node, source)),
+        "command" => bash_sourced_file(node, source)
+            .map(|file| file.byte_range())
+            .into_iter()
+            .collect(),
+        "variable_declaration" | "using_namespace_declaration" => zig_import_ranges(node, source),
+        _ => whole(true),
     }
-    // JS/TS: export { X } from '...', export * from '...'
-    if (ctx.starts_with("export ") || ctx.starts_with("export{"))
-        && (ctx.contains(" from ") || ctx.contains(" from\"") || ctx.contains(" from'"))
+}
+
+/// C++20 のモジュールの `import name;` / `import <header>;` か。
+fn is_cpp_module_import(statement: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    source[statement.byte_range()]
+        .strip_prefix(b"import")
+        .is_some_and(|rest| {
+            let name = rest.trim_ascii_start();
+            name.len() < rest.len()
+                && name
+                    .first()
+                    .is_some_and(|byte| byte.is_ascii_alphabetic() || b"_<\"".contains(byte))
+                && !name.iter().any(|byte| b"=({".contains(byte))
+        })
+}
+
+/// Ruby の `require 'x'` / `require_relative 'x'` か。引数が文字列 1 つのときだけで、パスを式で組み立てる形や
+/// 自作の `require :name, String` は含めない。
+fn is_ruby_require(call: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    call.child_by_field_name("method").is_some_and(|method| {
+        matches!(
+            &source[method.byte_range()],
+            b"require" | b"require_relative"
+        )
+    }) && call.child_by_field_name("receiver").is_none()
+        && call
+            .child_by_field_name("arguments")
+            .filter(|arguments| arguments.named_child_count() == 1)
+            .and_then(|arguments| arguments.named_child(0))
+            .is_some_and(|path| {
+                path.kind() == "string"
+                    && path
+                        .named_children(&mut path.walk())
+                        .all(|part| part.kind() != "interpolation")
+            })
+}
+
+/// Bash の `source x` / `. x` が読み込むファイルの名前。コマンド置換で組み立てたパスと、ファイルに渡す
+/// 引数は含めない。
+fn bash_sourced_file<'a>(
+    command: tree_sitter::Node<'a>,
+    source: &[u8],
+) -> Option<tree_sitter::Node<'a>> {
+    let name = command.child_by_field_name("name")?;
+    let file = command.child_by_field_name("argument")?;
+    (matches!(&source[name.byte_range()], b"source" | b".") && file.kind() == "word")
+        .then_some(file)
+}
+
+/// Zig の宣言がそのまま束縛する `@import("x.zig").a` の範囲。取り込み先を選ぶ `if` / `switch` の枝も含む。
+/// 呼び出し・型の注釈・代入・ほかの式の中の `@import("x.zig").a` は、取り込みではなく利用。
+fn zig_import_ranges(
+    declaration: tree_sitter::Node<'_>,
+    source: &[u8],
+) -> Vec<std::ops::Range<usize>> {
+    // `_ = ...` は値を捨てるだけなので、束縛と同じに扱う。
+    let binds = declaration.children(&mut declaration.walk()).any(|child| {
+        matches!(child.kind(), "const" | "var" | "usingnamespace")
+            || source[child.byte_range()] == *b"_"
+    });
+    if !binds || declaration.child_by_field_name("type").is_some() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut pending: Vec<_> = last_operand(declaration).into_iter().collect();
+    while let Some(value) = pending.pop() {
+        let mut cursor = value.walk();
+        match value.kind() {
+            "if_expression" => {
+                let condition = value.child_by_field_name("condition");
+                pending.extend(
+                    value
+                        .named_children(&mut cursor)
+                        .filter(|branch| Some(*branch) != condition),
+                );
+            }
+            "switch_expression" => pending.extend(
+                value
+                    .named_children(&mut cursor)
+                    .filter(|case| case.kind() == "switch_case")
+                    .filter_map(last_operand),
+            ),
+            _ if is_zig_import(value, source) => ranges.push(value.byte_range()),
+            _ => {}
+        }
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges
+}
+
+/// `@import("x.zig")` か、そこから名前だけをたどる `@import("x.zig").a.b` か。
+fn is_zig_import(mut value: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    while value.kind() == "field_expression"
+        && let Some(object) = value.child_by_field_name("object")
     {
-        return true;
+        value = object;
     }
-    // JS/TS: import 済みシンボルを公開し直す barrel 形式
-    if is_js_ts_export_clause(ctx) {
-        return true;
-    }
-    // Python: from module import X
-    if ctx.starts_with("from ") && ctx.contains(" import ") {
-        return true;
-    }
-    // Rust: use crate::..., pub use ...
-    if ctx.starts_with("use ") || ctx.starts_with("pub use ") {
-        return true;
-    }
-    // Go: import "..."
-    // Go は個別シンボルを import しないため通常は該当しないが念のため
-    if ctx.starts_with("import (") || ctx.starts_with("import \"") {
-        return true;
-    }
-    // Ruby: require, require_relative
-    if ctx.starts_with("require ") || ctx.starts_with("require_relative ") {
-        return true;
-    }
-    // C/C++: #include "..." / #include <...>
-    if ctx.starts_with("#include ") {
-        return true;
-    }
-    // C#: using System; / using static ...
-    // "using var" / "using (" はリソース管理（import ではない）
-    if ctx.starts_with("using ")
-        && ctx.ends_with(';')
-        && !ctx.starts_with("using var ")
-        && !ctx.starts_with("using (")
-    {
-        return true;
-    }
-    // Zig: const std = @import("std");
-    if ctx.contains("@import(") {
-        return true;
-    }
-    // Java/Kotlin/Swift/PHP: すでにカバー済み
-    // ("import " / "use " で捕捉)
-    false
+    value.kind() == "builtin_function"
+        && value
+            .named_child(0)
+            .is_some_and(|name| source[name.byte_range()] == *b"@import")
 }
 
-/// 同一行に複数文がある場合、参照列を含む文だけで import/re-export 文脈を判定する。
-pub(super) fn import_context_at(context: Option<&str>, column: usize) -> ImportContext {
-    let Some(ctx) = context else {
-        return ImportContext::NotImport;
-    };
-    import_context_kind(statement_segment_at_column(ctx, column).trim())
+/// コメントを除いた最後の名前付きの子 (宣言の右辺や `switch` の枝の値)。
+fn last_operand(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|child| !child.is_extra())
+        .last()
 }
 
-/// Rust / JS / TS の import の宣言の範囲。参照ごとの祖先走査を避け、ファイルごとに一度作る。
+/// 構文エラーのあるファイルで、参照のある文が import と言えるかを行の文字列から判定する。見るのはその言語の
+/// 書き方だけ。Rust と JS / TS は、構文木で確かめられなければ import とみなさない。
+fn is_import_text(lang: LangId, statement: &str) -> bool {
+    match lang {
+        LangId::Rust | LangId::Javascript | LangId::Typescript | LangId::Tsx => false,
+        LangId::Python => {
+            statement.starts_with("import ")
+                || (statement.starts_with("from ") && statement.contains(" import "))
+        }
+        LangId::Go | LangId::Java | LangId::Kotlin | LangId::Swift => {
+            statement.starts_with("import ")
+        }
+        LangId::C => statement.starts_with("#include "),
+        LangId::Cpp => statement.starts_with("#include ") || statement.starts_with("import "),
+        // `use (` はクロージャの変数の受け渡し。
+        LangId::Php => statement.starts_with("use ") && !statement.starts_with("use ("),
+        // `using var a = ...` / `using (...)` は資源の管理、`using A = B` は型の別名。
+        LangId::CSharp => statement.starts_with("using ") && !statement.contains(['=', '(']),
+        // パスが文字列だけの `require` に限る。
+        LangId::Ruby => statement
+            .strip_prefix("require_relative")
+            .or_else(|| statement.strip_prefix("require"))
+            .map(|path| path.trim_matches([' ', '(', ')']))
+            .is_some_and(|path| {
+                ['\'', '"'].into_iter().any(|quote| {
+                    path.strip_prefix(quote)
+                        .and_then(|rest| rest.strip_suffix(quote))
+                        .is_some_and(|name| !name.contains(quote) && !name.contains("#{"))
+                })
+            }),
+        // `@import("x.zig").a` の前に呼び出しがあるか、後に何か続けば、取り込んだ名前をその場で使っている。
+        LangId::Zig => statement
+            .split_once("@import(")
+            .filter(|(head, _)| !head.contains('('))
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .is_some_and(|(_, names)| {
+                names
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_'))
+            }),
+        LangId::Bash | LangId::Xojo => false,
+    }
+}
+
+/// import・再公開の宣言の範囲。参照ごとの祖先走査を避け、ファイルごとに一度作る。
 #[derive(Default)]
 pub(super) struct ImportSpans {
+    lang: Option<LangId>,
+    /// 構文エラーがあり、宣言の範囲を証明できない。
+    has_error: bool,
     spans: Vec<std::ops::Range<usize>>,
     escaped_names: HashSet<String>,
 }
@@ -451,49 +569,29 @@ impl ImportSpans {
         while let Some(parent) = node.parent() {
             node = parent;
         }
-        if node.has_error() {
-            return Self::default();
+        let mut index = Self {
+            lang: Some(lang),
+            has_error: node.has_error(),
+            ..Self::default()
+        };
+        if index.has_error {
+            return index;
         }
-        let mut index = Self::default();
-        let check_escapes = matches!(lang, LangId::Javascript | LangId::Typescript | LangId::Tsx)
-            && source.contains(&b'\\');
+        let kinds = import_node_kinds(lang);
+        let check_escapes = lang_is_ts_family(lang) && source.contains(&b'\\');
         let _ = crate::engine::tree_walk::walk_preorder(
             node,
             crate::engine::tree_walk::Children::Named,
             |node, _| {
-                let is_import = match lang {
-                    LangId::Rust => node.kind() == "use_declaration",
-                    LangId::Javascript | LangId::Typescript | LangId::Tsx => {
-                        node.kind() == "import_statement"
-                            || (matches!(lang, LangId::Typescript | LangId::Tsx)
-                                && node.kind() == "import_alias")
-                            || (node.kind() == "export_statement"
-                                && (node.child_by_field_name("source").is_some() || {
-                                    let mut cursor = node.walk();
-                                    node.named_children(&mut cursor)
-                                        .any(|child| child.kind() == "export_clause")
-                                }))
-                    }
-                    LangId::C
-                    | LangId::Cpp
-                    | LangId::Python
-                    | LangId::Go
-                    | LangId::Php
-                    | LangId::Java
-                    | LangId::Kotlin
-                    | LangId::Swift
-                    | LangId::CSharp
-                    | LangId::Bash
-                    | LangId::Ruby
-                    | LangId::Zig
-                    | LangId::Xojo => false,
-                };
-                if is_import {
-                    index.spans.push(node.byte_range());
-                    if !check_escapes || node.kind() == "import_statement" {
-                        return std::ops::ControlFlow::Continue(
-                            crate::engine::tree_walk::Walk::Skip,
-                        );
+                if kinds.contains(&node.kind()) {
+                    let ranges = import_ranges(node, source);
+                    if !ranges.is_empty() {
+                        index.spans.extend(ranges);
+                        if !check_escapes || node.kind() == "import_statement" {
+                            return std::ops::ControlFlow::Continue(
+                                crate::engine::tree_walk::Walk::Skip,
+                            );
+                        }
                     }
                 }
                 // refs は元の綴りで探すため、import の外で escape された名前は追跡を証明できない。
@@ -512,7 +610,24 @@ impl ImportSpans {
         index
     }
 
-    pub(super) fn contains(&self, node: tree_sitter::Node<'_>) -> bool {
+    /// 参照が import・再公開の宣言にあるか。`line` (前後の空白を除いた行) と `column` は、構文エラーの
+    /// あるファイルでだけ使う。
+    pub(super) fn is_import(
+        &self,
+        node: tree_sitter::Node<'_>,
+        source: &[u8],
+        line: &str,
+        column: usize,
+    ) -> bool {
+        self.contains(node)
+            || self.lang.is_some_and(|lang| {
+                (lang_is_ts_family(lang) && is_commonjs_require_binding(node, source))
+                    || (self.has_error
+                        && is_import_text(lang, statement_segment_at_column(line, column).trim()))
+            })
+    }
+
+    fn contains(&self, node: tree_sitter::Node<'_>) -> bool {
         self.spans
             .partition_point(|span| span.start <= node.start_byte())
             .checked_sub(1)
@@ -556,7 +671,7 @@ impl ImportSpans {
 /// それ以外 (`require('./a').foo(1)` の呼び出し、同じ宣言の別の declarator、代入式
 /// `x = require('./a').foo`、`require('./a').sub` の分割代入など) は import と証明しない
 /// (呼び出し元として blocking 側に残す)。callee は素の `require` 識別子に限る。
-pub(super) fn is_commonjs_require_binding(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+fn is_commonjs_require_binding(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
     let is_field = |parent: tree_sitter::Node<'_>, field: &str, child: tree_sitter::Node<'_>| {
         parent
             .child_by_field_name(field)
@@ -639,20 +754,6 @@ fn statement_segment_at_column(ctx: &str, column: usize) -> &str {
     let start = ctx[..col].rfind(';').map_or(0, |ix| ix + 1);
     let end = ctx[col..].find(';').map_or(ctx.len(), |ix| col + ix);
     &ctx[start..end]
-}
-
-fn is_js_ts_export_clause(ctx: &str) -> bool {
-    let Some(rest) = ctx.strip_prefix("export") else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    if rest.starts_with('{') {
-        return true;
-    }
-    if let Some(type_rest) = rest.strip_prefix("type") {
-        return type_rest.trim_start().starts_with('{');
-    }
-    false
 }
 
 #[cfg(test)]
@@ -1156,58 +1257,156 @@ mod tests {
         assert!(!is_same_source_file("test_main.rs", "main.rs"));
     }
 
-    // --- is_import_context ---
+    // --- ImportSpans ---
 
-    #[test]
-    fn import_context_ts_import() {
-        assert!(is_import_context(Some(
-            "import { useCommitStore } from '../stores'"
-        )));
-        assert!(is_import_context(Some(
-            "import useCommitStore from '../stores'"
-        )));
-        assert!(is_import_context(Some(
-            "import{ useCommitStore } from '../stores'"
-        )));
+    /// `source` に出る `name` を前から順に調べ、それぞれを import とみなすかを返す。
+    fn import_flags(lang: LangId, source: &str, name: &str) -> Vec<bool> {
+        let bytes = source.as_bytes();
+        let tree = crate::engine::parser::parse_source(bytes, lang).expect("parse");
+        let root = tree.root_node();
+        let spans = ImportSpans::build(root, lang, bytes);
+        let index = crate::engine::refs::LineIndex::new(bytes);
+        source
+            .match_indices(name)
+            .map(|(start, _)| {
+                let node = root
+                    .descendant_for_byte_range(start, start + name.len())
+                    .expect("node");
+                let point = node.start_position();
+                let line = crate::engine::refs::TrimmedLine::new(bytes, &index, point.row);
+                spans.is_import(node, bytes, &line.context(), line.column(point.column))
+            })
+            .collect()
     }
 
     #[test]
-    fn import_context_ts_reexport() {
-        assert!(is_import_context(Some(
-            "export { useCommitStore } from '../stores'"
-        )));
-        assert!(is_import_context(Some(
-            "export{ useCommitStore } from './commitStore'"
-        )));
-        assert!(is_import_context(Some("export { useCommitStore };")));
-        assert!(is_import_context(Some("export{ useCommitStore };")));
-        assert!(is_import_context(Some("export type { CommitStore };")));
-    }
-
-    #[test]
-    fn import_span_node_kinds_exist_in_supported_grammars() {
-        for lang in [
-            LangId::Rust,
-            LangId::Javascript,
-            LangId::Typescript,
-            LangId::Tsx,
-        ] {
-            let kinds = if lang == LangId::Rust {
-                &["use_declaration"][..]
-            } else if lang == LangId::Javascript {
-                &["import_statement", "export_statement", "export_clause"][..]
-            } else {
-                &[
-                    "import_statement",
-                    "import_alias",
-                    "export_statement",
-                    "export_clause",
-                ][..]
-            };
-            for kind in kinds {
+    fn import_node_kinds_exist_in_every_grammar() {
+        for &lang in LangId::ALL_TREE_SITTER {
+            for kind in import_node_kinds(lang) {
                 tree_sitter::Query::new(&lang.ts_language(), &format!("({kind}) @node"))
                     .unwrap_or_else(|error| panic!("{lang}: {kind}: {error}"));
             }
+        }
+    }
+
+    /// 名前を取り込む位置だけを import とみなす。`require(...)` などの引数・パスを組み立てる式・条件・型の
+    /// 中の名前と、import ではない `use` / `using` の名前は利用のまま。
+    #[test]
+    fn import_spans_cover_only_the_imported_names_of_each_language() {
+        let cases: &[(LangId, &str, &str, &[bool])] = &[
+            (
+                LangId::Rust,
+                "convert",
+                "use crate::convert;\npub use crate::convert;\nfn f() { require(convert(1)); }\n",
+                &[true, true, false],
+            ),
+            (
+                LangId::Javascript,
+                "convert",
+                "import convert from './a';\nimport{ convert } from './a';\nconst { convert } = require('./a');\nconst x = require(convert(1));\nrequire('./a').convert(1);\n",
+                &[true, true, true, false, false],
+            ),
+            (
+                LangId::Typescript,
+                "convert",
+                "import convert = require('./a');\nexport { convert } from './a';\nexport{ convert };\nexport type { convert };\nexport const x = convert();\nexport function convert() {}\nexport type convert = {};\n",
+                &[true, true, true, true, false, false, false],
+            ),
+            (
+                LangId::Python,
+                "convert",
+                "import convert\nfrom rates import convert; convert(1)\nfrom rates import (\n    convert as other,\n)\nif True: from rates import convert\nx = require(convert(1))\nrequire(convert(1))\n",
+                &[true, true, false, true, true, false, false],
+            ),
+            (
+                LangId::Java,
+                "convert",
+                "import static demo.Rates.convert;\nimport static demo\n    .convert\n    .*;\nclass A { int a = require(Rates.convert(1)); }\n",
+                &[true, true, false],
+            ),
+            (
+                LangId::Kotlin,
+                "convert",
+                "import demo.convert; import demo.convert as other\nfun f() {\n    require(convert(1) > 0)\n}\n",
+                &[true, true, false],
+            ),
+            (
+                LangId::Swift,
+                "convert",
+                "import func Demo.convert; let a = convert(1)\n@testable import convert\nlet b = require(convert(1))\n",
+                &[true, false, true, false],
+            ),
+            (
+                LangId::Go,
+                "convert",
+                "package app\nimport (\n\t\"os\"\n\tconvert \"example.com/rates\"\n)\nfunc f() { require(convert.Do(1)) }\n",
+                &[true, false],
+            ),
+            (
+                LangId::Php,
+                "convert",
+                "<?php\nuse function Demo\\convert;\nuse Demo\\{\n    convert as other,\n    rate\n};\nrequire convert('a');\ninclude_once(convert('a'));\nclass A { use convert; }\n$f = function () use ($convert) { return 1; };\n",
+                &[true, true, false, false, false, false],
+            ),
+            (
+                LangId::CSharp,
+                "convert",
+                "global using static Demo.convert;\nusing Demo.convert;\nusing Other = Demo.convert;\nclass A { void F() { using var a = convert(1); using (convert(1)) { } using S b = convert(1); } }\n",
+                &[true, true, false, false, false, false],
+            ),
+            (
+                LangId::C,
+                "convert",
+                "#include convert\nvoid f(void) { require(convert(1)); }\n",
+                &[true, false],
+            ),
+            (
+                LangId::Cpp,
+                "convert",
+                "#include convert\nimport convert;\nimport <convert>;\nimport x = convert(1);\nvoid f() { auto y = require(convert(1)); }\n",
+                &[true, true, true, false, false],
+            ),
+            (
+                LangId::Ruby,
+                "convert",
+                "require 'x' if convert(1)\nrequire convert(1)\nrequire_relative \"#{convert(1)}/x\"\nuse Rack::Thing, convert(1)\n",
+                &[false, false, false, false],
+            ),
+            (
+                LangId::Ruby,
+                "require",
+                "require 'json'\nx = require('json')\nrequire File.join('a')\nrequire :name, String\nobj.require 'a'\n",
+                &[true, true, false, false, false],
+            ),
+            // `load` の参照が見つかるのは自作の `load` を変えたときだけなので、呼び出しのまま残す。
+            (LangId::Ruby, "load", "load 'tasks/x.rake'\n", &[false]),
+            (
+                LangId::Bash,
+                "convert",
+                "source convert\n. convert\nsource ./lib.sh convert\nsource \"$(convert a)\"\nimport convert\n",
+                &[true, true, false, false, false],
+            ),
+            (
+                LangId::Zig,
+                "convert",
+                "const a = @import(\"x.zig\").convert;\nusingnamespace @import(\"x.zig\").convert.b;\nconst b = if (c) @import(\"x.zig\").convert else @import(\"y.zig\").convert;\nconst d = switch (k) {\n    .a => @import(\"x.zig\").convert,\n    else => @import(\"y.zig\").convert,\n};\n",
+                &[true, true, true, true, true, true],
+            ),
+            (
+                LangId::Zig,
+                "convert",
+                "const a = @import(\"x.zig\").convert(1);\nconst b: T = @import(\"x.zig\").convert;\nconst c = &@import(\"x.zig\").convert;\nconst d = if (@import(\"x.zig\").convert) 1 else 2;\nfn e(p: @import(\"x.zig\").convert) void {\n    f = @import(\"x.zig\").convert;\n    _ = @import(\"x.zig\").convert;\n}\n",
+                &[false, false, false, false, false, false, true],
+            ),
+        ];
+        for (lang, name, source, expected) in cases {
+            let tree = crate::engine::parser::parse_source(source.as_bytes(), *lang).unwrap();
+            assert!(!tree.root_node().has_error(), "{lang}: {source}");
+            assert_eq!(
+                import_flags(*lang, source, name),
+                *expected,
+                "{lang}: {source}"
+            );
         }
     }
 
@@ -1262,73 +1461,76 @@ mod tests {
         }
     }
 
+    /// 構文エラーのあるファイルで使う文字列の規則は、その言語の書き方にだけ当たる。
     #[test]
-    fn import_spans_do_not_prove_imports_in_parse_errors() {
-        for (lang, source) in [
-            (LangId::Rust, "use crate::helper; fn run( {"),
+    fn import_text_rules_apply_only_to_their_own_language() {
+        use LangId::{C, CSharp, Cpp, Go, Java, Kotlin, Php, Python, Ruby, Swift, Zig};
+        let cases: &[(&str, &[LangId])] = &[
+            (
+                "import demo.convert",
+                &[Cpp, Python, Go, Java, Kotlin, Swift],
+            ),
+            ("from rates import convert", &[Python]),
+            ("use Demo\\convert", &[Php]),
+            ("use ($convert) { return 1", &[]),
+            ("#include convert", &[C, Cpp]),
+            ("using Demo.Convert", &[CSharp]),
+            ("using Other = Demo.Convert", &[]),
+            ("using (Convert(1))", &[]),
+            ("require 'convert'", &[Ruby]),
+            ("require_relative(\"convert\")", &[Ruby]),
+            ("require \"#{convert(1)}/x\"", &[]),
+            ("require 'x' if convert('y')", &[]),
+            ("require convert(1)", &[]),
+            ("require(convert(1))", &[]),
+            ("x = require(convert(1))", &[]),
+            ("const a = @import(\"x.zig\").convert", &[Zig]),
+            ("const a = @import(\"x.zig\").convert(1)", &[]),
+            ("const a = convert(@import(\"x.zig\").b)", &[]),
+            ("const a: @import(\"x.zig\").convert = b", &[]),
+        ];
+        for (statement, expected) in cases {
+            let langs = LangId::ALL_TREE_SITTER.iter().copied();
+            let actual: Vec<_> = langs
+                .chain([LangId::Xojo])
+                .filter(|&lang| is_import_text(lang, statement))
+                .collect();
+            assert_eq!(actual, *expected, "{statement}");
+        }
+    }
+
+    /// 構文エラーのあるファイルでは、参照の列を含む文だけを行の文字列で判定する。Rust と JS / TS は
+    /// import と証明しない。
+    #[test]
+    fn import_spans_fall_back_to_the_statement_text_in_parse_errors() {
+        let cases: &[(LangId, &str, &[bool])] = &[
+            (
+                LangId::Kotlin,
+                "import demo.helper; val x = helper(1)\nfun f() { require(helper(1)) }\nfun run( {",
+                &[true, false, false],
+            ),
+            (
+                LangId::Python,
+                "from rates import (\n    helper,\n)\nfrom rates import helper\ndef run(:",
+                &[false, true],
+            ),
+            (
+                LangId::CSharp,
+                "using Demo.helper;\nclass A { void F() { using var a = helper(1); require(helper(1)); } void run( {",
+                &[true, false, false],
+            ),
+            (LangId::Rust, "use crate::helper; fn run( {", &[false]),
             (
                 LangId::Typescript,
                 "import { helper } from './api'; function run( {",
+                &[false],
             ),
-        ] {
-            let tree = crate::engine::parser::parse_source(source.as_bytes(), lang).unwrap();
+        ];
+        for (lang, source, expected) in cases {
+            let tree = crate::engine::parser::parse_source(source.as_bytes(), *lang).unwrap();
             assert!(tree.root_node().has_error(), "{source}");
-            let start = source.find("helper").unwrap();
-            let node = tree
-                .root_node()
-                .descendant_for_byte_range(start, start + 6)
-                .unwrap();
-            assert!(
-                !ImportSpans::build(node, lang, source.as_bytes()).contains(node),
-                "{source}"
-            );
+            assert_eq!(import_flags(*lang, source, "helper"), *expected, "{source}");
         }
-    }
-
-    #[test]
-    fn import_context_at_uses_statement_containing_column() {
-        let line = "export { useCommitStore }; export const value = useCommitStore();";
-        let reexport_col = line.find("useCommitStore").expect("re-export ref");
-        let call_col = line.rfind("useCommitStore").expect("call ref");
-
-        assert_eq!(
-            import_context_at(Some(line), reexport_col),
-            ImportContext::Import
-        );
-        assert_eq!(
-            import_context_at(Some(line), call_col),
-            ImportContext::NotImport
-        );
-    }
-
-    /// `= require(` / `require(` の規則だけで import と判定した文は `RequireOnly` として区別する
-    /// (呼び出し側が JS/TS では AST で束縛位置かを確かめ直す)。他の規則に当たる文は従来どおり。
-    #[test]
-    fn import_context_distinguishes_require_only_statements() {
-        for line in [
-            "const { foo } = require('./a');",
-            "const value = require('./a').foo(1);",
-            "require('./a').foo(1);",
-        ] {
-            assert_eq!(
-                import_context_at(Some(line), line.find("foo").unwrap()),
-                ImportContext::RequireOnly,
-                "{line}"
-            );
-            assert!(is_import_context(Some(line)), "{line}");
-        }
-        for line in ["import foo = require('./a');", "import { foo } from './a';"] {
-            assert_eq!(
-                import_context_at(Some(line), line.find("foo").unwrap()),
-                ImportContext::Import,
-                "{line}"
-            );
-        }
-        // Ruby の require (括弧なし) は従来どおり import。
-        assert_eq!(
-            import_context_at(Some("require 'commit_store'"), 0),
-            ImportContext::Import
-        );
     }
 
     /// JS/TS の参照ノードが CommonJS の束縛位置か。束縛パターン内でも既定値・computed key の
@@ -1379,73 +1581,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn import_context_rust_use() {
-        assert!(is_import_context(Some("use crate::stores::commit_store;")));
-        assert!(is_import_context(Some(
-            "pub use crate::stores::commit_store;"
-        )));
-    }
-
-    #[test]
-    fn import_context_python_from() {
-        assert!(is_import_context(Some("from stores import commit_store")));
-    }
-
-    #[test]
-    fn import_context_ruby_require() {
-        assert!(is_import_context(Some("require 'commit_store'")));
-        assert!(is_import_context(Some(
-            "require_relative 'stores/commit_store'"
-        )));
-    }
-
-    #[test]
-    fn import_context_non_import() {
-        assert!(!is_import_context(Some("const result = useCommitStore();")));
-        assert!(!is_import_context(Some("useCommitStore.getState()")));
-        assert!(!is_import_context(Some("fn main() {")));
-        assert!(!is_import_context(None));
-    }
-
-    #[test]
-    fn import_context_ts_export_declarations_are_not_reexports() {
-        assert!(!is_import_context(Some(
-            "export const useCommitStore = create()"
-        )));
-        assert!(!is_import_context(Some("export function foo() {")));
-        assert!(!is_import_context(Some("export type CommitStore = {}")));
-    }
-
-    #[test]
-    fn import_context_c_include() {
-        assert!(is_import_context(Some("#include \"header.h\"")));
-        assert!(is_import_context(Some("#include <stdio.h>")));
-    }
-
-    #[test]
-    fn import_context_csharp_using() {
-        assert!(is_import_context(Some("using System;")));
-        assert!(is_import_context(Some("using static System.Math;")));
-        assert!(!is_import_context(Some(
-            "using var stream = new FileStream();"
-        )));
-    }
-
-    #[test]
-    fn import_context_zig_import() {
-        assert!(is_import_context(Some("const std = @import(\"std\");")));
-    }
-
-    #[test]
-    fn import_context_php_use() {
-        assert!(is_import_context(Some("use App\\Models\\User;")));
-    }
-
-    #[test]
-    fn import_context_swift_import() {
-        assert!(is_import_context(Some("import Foundation")));
     }
 }

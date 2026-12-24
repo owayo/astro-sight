@@ -837,27 +837,22 @@ impl ImpactCollector<'_> {
             None => (node, source, rust_owner_index),
         };
 
-        // import の範囲は AST で確かめる。文字列・コメントの `; use` / `; import` では降格しない。
+        // import の範囲は構文木で確かめる。文字列・コメントの `; use` / `; import` や、`require(...)` の引数の
+        // 呼び出しでは降格しない。識別子のノードが無い参照 (シンボルやマクロの本体の中の名前) も import ではない。
         // 標準マクロの写しに対応した参照は、写しで確かめた `use` の結果を使う。
         let is_import = match rust_macro_site {
             Some((_, _, in_use)) => in_use,
-            None if self.ref_lang == Some(LangId::Rust)
-                || self.ref_lang.is_some_and(lang_is_ts_family) =>
-            {
-                node.is_some_and(|node| {
-                    self.import_spans
-                        .get_or_init(|| {
-                            filters::ImportSpans::build(node, self.ref_lang.unwrap(), source)
-                        })
-                        .contains(node)
-                        || (self.ref_lang.is_some_and(lang_is_ts_family)
-                            && filters::is_commonjs_require_binding(node, source))
-                })
-            }
-            None => match filters::import_context_at(Some(context), context_column) {
-                filters::ImportContext::NotImport => false,
-                filters::ImportContext::Import | filters::ImportContext::RequireOnly => true,
-            },
+            None => node.is_some_and(|node| {
+                self.import_spans
+                    .get_or_init(|| {
+                        // 拡張子の無いスクリプトの言語は shebang で決まる。
+                        self.ref_lang
+                            .or_else(|| LangId::from_shebang_source(source))
+                            .map(|lang| filters::ImportSpans::build(node, lang, source))
+                            .unwrap_or_default()
+                    })
+                    .is_import(node, source, context, context_column)
+            }),
         };
         let unproven_module_ref = is_import
             && self.ref_lang.is_some_and(lang_is_ts_family)

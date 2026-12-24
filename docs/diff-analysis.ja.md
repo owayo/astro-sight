@@ -173,6 +173,8 @@ Rust の自由関数 `imports` を変更したとき、`debug!(imports = result.
 - `low_confidence_callers`: owner（メソッドが属するクラスや型）を確定できない汎用名や、直接 import の証拠がない TS/Rust の同名参照
 - `informational_callers`: 名前と引数個数が変わっていないシンボルへの関数値参照や、名前が変わっていない modified シンボルの import 行。blocking 対象にしない
 
+import かどうかは構文木で決める。折り返した import や、`import a; convert(1)` のようにほかの文と並ぶ行も、名前ごとに見分ける。構文エラーのあるファイルでは、その言語の import の書き方に合う行だけを import とみなす (Rust・JavaScript・TypeScript の import 文は `impacted_callers` に残す)。Kotlin の `require(convert(1) > 0)`、PHP の `require convert('a')`、Zig の `@import("rates.zig").convert(1)` のように、名前をその場で使う参照は `impacted_callers` に残る。C# の `using Alias = Demo.Rates;` も、`Alias` での利用を名前で探せないので `impacted_callers` に残す。
+
 Rust では、`#[cfg(test)]` のインラインモジュール直下にある非公開の `use super::*;` は、親の名前をそのテストモジュールに取り込みます。ファイル中で同名の参照に対する根拠がこの glob だけの場合、`context` と `review` は、次の両方を確認できたときにモジュール外の参照を `low_confidence_callers` に分類します。
 
 - 参照の位置が自由関数を指しえない。たとえば、受け手の後ろのフィールド名、呼び出しを伴わないフィールド参照の基部 (`run.id` の `run`)、パターンの束縛が該当します。二項演算の左辺 (`&&` と `||` は両辺)、`*`・`-`・`!`・`?`・`.await` の対象、添字を取る値、代入の左辺も調べます。標準と確認できたマクロの引数には、書き換えた構文木で同じ判定を適用します。裸の関数呼び出し、値として渡す関数、関数の値に対するメソッド呼び出し、未確認のマクロの引数、属性マクロが書き換えうる項目の参照は blocking のままです。
