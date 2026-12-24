@@ -8,7 +8,7 @@ use tree_sitter::Node;
 
 use crate::engine::bash_trap_refs::bash_trap_handler_ref_segments;
 use crate::engine::phpunit_refs::phpunit_metadata_ref_segments;
-use crate::engine::tree_walk::{Children, Walk, walk_preorder};
+use crate::engine::tree_walk::{self, Children, Walk, walk_preorder};
 use crate::language::{LangId, normalize_identifier};
 use crate::models::reference::{RefConfidence, RefKind, SymbolReference};
 
@@ -26,7 +26,7 @@ use super::definition::rust::{
 use super::definition::{is_definition_context, is_identifier_kind, is_ignored_identifier_context};
 use super::line_index::{LineIndex, TrimmedLine};
 use super::role::{
-    RefUsageRole, classify_method_ref_confidence, classify_ref_usage_role,
+    PhpReceiverCache, RefUsageRole, classify_method_ref_confidence, classify_ref_usage_role,
     is_rust_macro_invocation_callee,
 };
 
@@ -240,6 +240,7 @@ pub(crate) enum HitOrigin<'tree> {
 pub(crate) struct RawRefHit<'idx, 'tree> {
     matches: MatchSet<'idx>,
     origin: HitOrigin<'tree>,
+    /// identifier ノードの祖先 (根から親まで)。文字列セグメント由来では空。
     ancestors: &'idx [Node<'tree>],
     line: usize,
     column: usize,
@@ -262,6 +263,7 @@ pub(crate) struct RefEnvironment<'a> {
     js_occurrence_index: std::cell::OnceCell<crate::engine::js_occurrence::JsOccurrenceIndex>,
     bash_declaration_cache: BashDeclarationCache,
     bash_declarations: Vec<crate::engine::bash_parse_recovery::UnparsedBashDeclaration>,
+    php_receivers: PhpReceiverCache,
 }
 
 impl<'a> RefEnvironment<'a> {
@@ -440,15 +442,12 @@ impl<V: RefVisitor> RawRefSink for VisitorAdapter<'_, V> {
                     ) =>
             {
                 let index = env.js_occurrence_index.get_or_init(|| {
-                    let mut root = node;
-                    while let Some(parent) = root.parent() {
-                        root = parent;
-                    }
+                    let root = hit.ancestors.first().copied().unwrap_or(node);
                     crate::engine::js_occurrence::JsOccurrenceIndex::new(root, env.source)
                 });
                 node.utf8_text(env.source)
                     .ok()
-                    .map(|name| index.classify(node, env.source, name))
+                    .map(|name| index.classify_under(node, hit.ancestors, env.source, name))
                     .unwrap_or(crate::engine::js_occurrence::JsSignatureSite::Unknown)
             }
             _ => crate::engine::js_occurrence::JsSignatureSite::Unknown,
@@ -460,7 +459,7 @@ impl<V: RefVisitor> RawRefSink for VisitorAdapter<'_, V> {
                     crate::engine::python_scope::PythonScopeIndex::build(node, env.source)
                 })
                 .as_ref()
-                .map(|index| index.resolve(node, env.source))
+                .map(|index| index.resolve(node, hit.ancestors, env.source))
                 .unwrap_or_default(),
             HitOrigin::Identifier(node) if env.lang_id == LangId::Rust && !hit.is_def => env
                 .rust_scope_index
@@ -474,7 +473,13 @@ impl<V: RefVisitor> RawRefSink for VisitorAdapter<'_, V> {
         // synthetic (文字列セグメント) は参照源が決めた確信度 / false / Other。
         let (confidence, rust_macro_callee, usage) = match hit.origin {
             HitOrigin::Identifier(node) => (
-                classify_method_ref_confidence(node, env.source, env.lang_id, hit.is_def),
+                classify_method_ref_confidence(
+                    node,
+                    env.source,
+                    env.lang_id,
+                    hit.is_def,
+                    &env.php_receivers,
+                ),
                 is_rust_macro_invocation_callee(node, env.lang_id),
                 classify_ref_usage_role(node, env.lang_id),
             ),
@@ -735,7 +740,7 @@ fn visit_ref_node<M: RefMatcher, S: RawRefSink>(
     // (5) PHP callable array `[Foo::class, 'method']` / `[$this, 'method']` など。
     //     確信度は第1要素 (受け手) に応じて直接呼び出しと同じにする。
     if let Some((method, row, col, confidence)) =
-        php_callable_array_method_segment(node, source, lang_id)
+        php_callable_array_method_segment(node, source, lang_id, &env.php_receivers)
     {
         emit_synthetic_hit(method, row, col, confidence, matcher, sink, env);
     }
@@ -757,7 +762,7 @@ fn visit_ref_node<M: RefMatcher, S: RawRefSink>(
     }
 }
 
-/// 共通の前順走査で全ノードを判定し、Rust では根からの祖先列を持ち回す。
+/// 共通の前順走査で全ノードを判定し、根からの祖先列を持ち回す。
 /// `Node::parent` の反復による深さの 2 乗の再探索を避け、保持量は深さに比例する。
 /// 部分木の外の祖先も最初に補い、部分木を起点とする場合の判定を維持する。
 fn walk_refs<M: RefMatcher, S: RawRefSink>(
@@ -767,25 +772,12 @@ fn walk_refs<M: RefMatcher, S: RawRefSink>(
     env: &RefEnvironment<'_>,
     definition_kinds: &[&str],
 ) {
-    let rust = env.lang_id == LangId::Rust;
-    let mut ancestors = Vec::new();
-    if rust {
-        let mut parent = root.parent();
-        while let Some(node) = parent {
-            ancestors.push(node);
-            parent = node.parent();
-        }
-        ancestors.reverse();
-    }
+    let mut ancestors = tree_walk::ancestors(root);
     let outer_depth = ancestors.len();
     let _: std::ops::ControlFlow<()> = walk_preorder(root, Children::All, |node, depth| {
-        if rust {
-            ancestors.truncate(outer_depth + depth);
-        }
+        ancestors.truncate(outer_depth + depth);
         visit_ref_node(node, &ancestors, matcher, sink, env, definition_kinds);
-        if rust {
-            ancestors.push(node);
-        }
+        ancestors.push(node);
         std::ops::ControlFlow::Continue(Walk::Descend)
     });
 }
@@ -818,6 +810,7 @@ pub(crate) fn run_ref_walk<M: RefMatcher, S: RawRefSink>(
         } else {
             Vec::new()
         },
+        php_receivers: PhpReceiverCache::default(),
     };
     walk_refs(root, matcher, sink, &env, definition_kinds);
 }

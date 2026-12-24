@@ -147,6 +147,12 @@ filter = 'binary_id(astro-sight::integration) & (test(=integration::deep_nesting
 priority = 100
 threads-required = 2
 
+# 1 つのファイルに数千の呼び出しが並ぶ入力を、期限付きで解析する。
+[[profile.default.overrides]]
+filter = 'binary_id(astro-sight::integration) & test(/^integration::deep_nesting::(context_lists|review_checks)_thousands_/)'
+priority = 50
+threads-required = 2
+
 # 名前付きフィールドを反復するクロージャを、8 通りの Git 差分で比較する。
 [[profile.default.overrides]]
 filter = 'test(=commands::api_changes::rust_opaque_return::tests::iterator_closure_distinguishes_inherent_methods_of_named_field_elements)'

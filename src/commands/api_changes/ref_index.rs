@@ -1337,6 +1337,7 @@ fn resolve_ref_shadow_binding(
         bare,
         r.line,
         r.column,
+        &parsed.js_bindings,
     )
 }
 
@@ -1384,6 +1385,7 @@ pub(super) struct ParsedRefFile {
     pub(super) tree: tree_sitter::Tree,
     pub(super) lang_id: crate::language::LangId,
     js_occurrences: std::cell::OnceCell<crate::engine::js_occurrence::JsOccurrenceIndex>,
+    js_bindings: super::js_ts_shadow::ReferenceBindings,
     escaped_identifiers: std::cell::OnceCell<bool>,
 }
 
@@ -1463,6 +1465,7 @@ fn parse_ref_file(dir: &str, ref_path: &str) -> Option<ParsedRefFile> {
         tree,
         lang_id: lang,
         js_occurrences: std::cell::OnceCell::new(),
+        js_bindings: Default::default(),
         escaped_identifiers: std::cell::OnceCell::new(),
     })
 }
@@ -2330,6 +2333,7 @@ mod tests {
             tree,
             lang_id: lang,
             js_occurrences: std::cell::OnceCell::new(),
+            js_bindings: Default::default(),
             escaped_identifiers: std::cell::OnceCell::new(),
         };
         let node = ref_name_node(&parsed, bare, line, column)?;
@@ -2447,6 +2451,7 @@ mod tests {
             tree,
             lang_id: LangId::Tsx,
             js_occurrences: std::cell::OnceCell::new(),
+            js_bindings: Default::default(),
             escaped_identifiers: std::cell::OnceCell::new(),
         };
         let node = ref_name_node(&parsed, "ScheduleItem", line, column).expect("node");

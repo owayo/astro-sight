@@ -12,6 +12,10 @@
 //! 証明できない binding (変数 / parameter / import / class 等) はすべて
 //! `OtherOrAmbiguous` に倒し、除外しない (fail-closed: 誤って closed に倒さない)。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
+
 use tree_sitter::Node;
 
 use crate::language::LangId;
@@ -29,8 +33,54 @@ pub(crate) enum LocalResolution {
     OtherOrAmbiguous,
 }
 
-/// `source` / `tree` は参照ファイルの内容とパース結果 (呼び出し側でキャッシュ)。
-/// `(line, column)` は参照の 0-indexed 位置。
+/// 1 つの構文木の中で覚える、(スコープ, 名前) ごとの束縛の解決。
+///
+/// 参照ごとにスコープの中の宣言を調べ直すと、1 つのファイルに呼び出しが並ぶとき、参照の数の
+/// 2 乗の時間がかかる。Node::id は同じ Tree 内でのみ有効なので、構文木と同じ寿命で持つ。
+#[derive(Default)]
+pub(crate) struct ReferenceBindings {
+    /// 参照が [`LocalResolution::SameFileFunction`] になるバイト範囲 (ならなければ空)。
+    same_file_function: RefCell<HashMap<(usize, String), Range<usize>>>,
+}
+
+impl ReferenceBindings {
+    /// lexical scope chain を内側から外側へ辿り、最初に同名 binding を持つ scope で判定する。
+    fn same_file_function(
+        &self,
+        node: Node<'_>,
+        source: &[u8],
+        name: &str,
+        has_error: bool,
+    ) -> Range<usize> {
+        let mut known = self.same_file_function.borrow_mut();
+        let mut searched = Vec::new();
+        let mut cur = node;
+        let range = loop {
+            let Some(scope) = enclosing_scope(cur) else {
+                break 0..0;
+            };
+            let key = (scope.id(), name.to_owned());
+            if let Some(range) = known.get(&key) {
+                break range.clone();
+            }
+            searched.push(key);
+            match find_binding_in_scope(scope, source, name, Namespace::Value) {
+                Some(ScopeBinding::FunctionDeclaration) => break 0..source.len(),
+                Some(ScopeBinding::Variable(declaration)) if !has_error => {
+                    break local_callable::stable_reference_range(declaration, source, name)
+                        .unwrap_or_default();
+                }
+                Some(_) => break 0..0,
+                None => cur = scope,
+            }
+        };
+        known.extend(searched.into_iter().map(|key| (key, range.clone())));
+        range
+    }
+}
+
+/// `source` / `tree` は参照ファイルの内容とパース結果 (呼び出し側でキャッシュ)、`bindings` は
+/// その `tree` で覚えた解決。`(line, column)` は参照の 0-indexed 位置。
 pub(crate) fn resolve_reference_binding(
     tree: &tree_sitter::Tree,
     source: &[u8],
@@ -38,6 +88,7 @@ pub(crate) fn resolve_reference_binding(
     name: &str,
     line: usize,
     column: usize,
+    bindings: &ReferenceBindings,
 ) -> LocalResolution {
     if !matches!(lang, LangId::Javascript | LangId::Typescript | LangId::Tsx) {
         return LocalResolution::OtherOrAmbiguous;
@@ -60,16 +111,11 @@ pub(crate) fn resolve_reference_binding(
         return LocalResolution::OtherOrAmbiguous;
     }
 
-    // lexical scope chain を内側から外側へ辿り、最初に同名 binding を持つ scope で判定する。
-    match resolve_scope_binding(node, source, name, Namespace::Value) {
-        Some(ScopeBinding::FunctionDeclaration) => LocalResolution::SameFileFunction,
-        Some(ScopeBinding::Variable(declaration))
-            if !tree.root_node().has_error()
-                && local_callable::is_stable_local_callable(node, declaration, source, name) =>
-        {
-            LocalResolution::SameFileFunction
-        }
-        _ => LocalResolution::OtherOrAmbiguous,
+    let range = bindings.same_file_function(node, source, name, tree.root_node().has_error());
+    if range.start <= node.start_byte() && node.end_byte() <= range.end {
+        LocalResolution::SameFileFunction
+    } else {
+        LocalResolution::OtherOrAmbiguous
     }
 }
 
@@ -503,7 +549,88 @@ mod tests {
             name,
             line,
             column,
+            &ReferenceBindings::default(),
         )
+    }
+
+    /// 1 つの構文木で覚えた解決を使い回しても、参照ごとにスコープを調べた結果と一致する
+    /// (スコープごと・名前ごとに分け、関数値の束縛は初期化の後の参照だけを証明する)。
+    #[test]
+    fn shared_reference_bindings_match_separate_resolutions() {
+        let src = "import { run } from './a';
+function top() { return run(top); }
+export function outer(run: number, top2: number) {
+    top();
+    const local = () => 1;
+    local(); run(1);
+    { const local = 2; local; const inner = () => local(); }
+    [1].forEach(() => { local(); top(); top2; early(); });
+    early();
+    const early = function () { return early(); };
+    early();
+    return function top() { return top(); };
+}
+for (const top of []) { top; }
+class C { top() { top(); local(); this.top(); } }
+local(); early();
+";
+        let mut proven = 0;
+        for text in [src.to_owned(), format!("{src}const broken = ;\n")] {
+            let source = text.as_bytes();
+            let tree = parser::parse_source(source, LangId::Typescript).unwrap();
+            let mut names = Vec::new();
+            let _: std::ops::ControlFlow<()> = crate::engine::tree_walk::walk_preorder(
+                tree.root_node(),
+                crate::engine::tree_walk::Children::Named,
+                |node, _| {
+                    if node.kind() == "identifier" {
+                        names.push(node);
+                    }
+                    std::ops::ControlFlow::Continue(crate::engine::tree_walk::Walk::Descend)
+                },
+            );
+            // 覚える順を変えても同じになる。
+            let shared = ReferenceBindings::default();
+            for node in names.iter().chain(names.iter().rev()) {
+                let name = node.utf8_text(source).unwrap();
+                let at = node.start_position();
+                let resolve = |bindings: &ReferenceBindings| {
+                    resolve_reference_binding(
+                        &tree,
+                        source,
+                        LangId::Typescript,
+                        name,
+                        at.row,
+                        at.column,
+                        bindings,
+                    )
+                };
+                let property = node
+                    .parent()
+                    .is_some_and(|p| p.kind() == "member_expression")
+                    && node.prev_sibling().is_some();
+                let expected = match resolve_scope_binding(*node, source, name, Namespace::Value) {
+                    _ if property => false,
+                    Some(ScopeBinding::FunctionDeclaration) => true,
+                    Some(ScopeBinding::Variable(declaration)) => {
+                        !tree.root_node().has_error()
+                            && local_callable::stable_reference_range(declaration, source, name)
+                                .is_some_and(|range| {
+                                    range.start <= node.start_byte() && node.end_byte() <= range.end
+                                })
+                    }
+                    _ => false,
+                };
+                assert_eq!(
+                    resolve(&shared) == LocalResolution::SameFileFunction,
+                    expected,
+                    "{name} {at:?}"
+                );
+                assert_eq!(resolve(&shared), resolve(&ReferenceBindings::default()));
+                proven += usize::from(expected);
+            }
+        }
+        assert!(proven > 0);
     }
 
     /// ネストした callback 内の呼び出しでも、scope chain を外へ辿って同一ファイルの

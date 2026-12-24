@@ -6,6 +6,9 @@
 //! のマクロの本体・proc-macro の出力) へ運ばれ得るので、展開の規則を確かめたマクロの、確かめた位置
 //! だけを除く。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use tree_sitter::Node;
 
 /// 参照の位置の、名前を解決する場所の分類。
@@ -29,8 +32,31 @@ pub(super) enum MacroSite {
     Unknown,
 }
 
+/// 内側の属性 ([`inner_attributes_safe`]) の、スコープごとの結果。
+///
+/// 参照ごとに囲むスコープの子を全部見ると、1 つの関数に参照が並ぶファイルで参照の数の 2 乗の
+/// 時間がかかる (Issue #838)。Node::id は同じ木の中でだけ区別できるので、参照ファイル 1 つの
+/// 構文木を調べる間だけ使う。
+#[derive(Default)]
+pub(super) struct ScopeAttributes(RefCell<HashMap<usize, bool>>);
+
+impl ScopeAttributes {
+    fn inner_safe(&self, scope: Node<'_>, source: &[u8]) -> bool {
+        let known = self.0.borrow().get(&scope.id()).copied();
+        known.unwrap_or_else(|| {
+            let safe = inner_attributes_safe(scope, source);
+            self.0.borrow_mut().insert(scope.id(), safe);
+            safe
+        })
+    }
+}
+
 /// `identifier` (参照の識別子) の位置の分類。
-pub(super) fn macro_site(identifier: Node<'_>, source: &[u8]) -> MacroSite {
+pub(super) fn macro_site(
+    identifier: Node<'_>,
+    source: &[u8],
+    attributes: &ScopeAttributes,
+) -> MacroSite {
     let mut site = MacroSite::Plain;
     let mut current = identifier;
     if identifier
@@ -59,7 +85,7 @@ pub(super) fn macro_site(identifier: Node<'_>, source: &[u8]) -> MacroSite {
             | "inner_attribute_item" => return MacroSite::Unknown,
             _ => {}
         }
-        if !inner_attributes_safe(parent, source) {
+        if !attributes.inner_safe(parent, source) {
             return MacroSite::Unknown;
         }
         current = parent;
@@ -841,7 +867,7 @@ mod tests {
             .descendant_for_byte_range(offset, offset + needle.len())
             .unwrap();
         assert_eq!(node.utf8_text(source.as_bytes()).unwrap(), needle);
-        macro_site(node, source.as_bytes())
+        macro_site(node, source.as_bytes(), &ScopeAttributes::default())
     }
 
     #[test]
@@ -856,6 +882,7 @@ mod tests {
         let root = tree.root_node();
         assert!(!root.has_error());
         let index = OpaqueAttributeScopes::build(root, source.as_bytes());
+        let attributes = ScopeAttributes::default();
         for (name, expected) in [
             ("outer", true),
             ("inner", true),
@@ -869,7 +896,7 @@ mod tests {
                 .unwrap();
             assert_eq!(index.contains(node), expected, "{name}");
             assert_eq!(
-                macro_site(node, source.as_bytes()) != MacroSite::Plain,
+                macro_site(node, source.as_bytes(), &attributes) != MacroSite::Plain,
                 expected,
                 "{name}"
             );

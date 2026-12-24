@@ -1,5 +1,6 @@
 //! Conservative Rust owner resolution through stable import and re-export chains.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -250,6 +251,30 @@ fn may_bind_rust_name(candidate: &str, name: &str) -> bool {
     !candidate.is_ascii() || candidate.strip_prefix("r#").unwrap_or(candidate) == name
 }
 
+/// 参照を囲むスコープが、取り込んだ名前を束縛し直し得るかの、(スコープ, 名前空間, 名前) ごとの結果。
+///
+/// 参照ごとにスコープの中を辿ると、1 つの関数に呼び出しが並ぶファイルで参照の数の 2 乗の時間が
+/// かかる (Issue #838)。Node::id は生きている木の中でだけ区別できるので、参照ファイル 1 つの構文木
+/// (とそのマクロの写し) を調べる間だけ使う。
+#[derive(Default)]
+pub(super) struct ScopeRebinds(RefCell<HashMap<(usize, Namespace, String), bool>>);
+
+impl ScopeRebinds {
+    fn can_rebind(&self, scope: Node<'_>, source: &[u8], namespace: Namespace, name: &str) -> bool {
+        let key = (scope.id(), namespace, name.to_owned());
+        if let Some(&found) = self.0.borrow().get(&key) {
+            return found;
+        }
+        let found = has_attribute_prefix(scope)
+            || match namespace {
+                Namespace::Type => scope_can_rebind_name(scope, source, name),
+                Namespace::Function => scope_can_rebind_import_name(scope, source, name),
+            };
+        self.0.borrow_mut().insert(key, found);
+        found
+    }
+}
+
 pub(super) fn owner(
     node: Node<'_>,
     source: &[u8],
@@ -257,6 +282,7 @@ pub(super) fn owner(
     ref_path: &str,
     project: &RustPathOwnerProjectProof,
     namespace: Namespace,
+    rebinds: &ScopeRebinds,
 ) -> Option<PathBuf> {
     if !project.allows_reexport_paths() || !matches!(node.kind(), "identifier" | "type_identifier")
     {
@@ -345,11 +371,7 @@ pub(super) fn owner(
                 parent.kind(),
                 "function_item" | "closure_expression" | "block"
             ) || (namespace == Namespace::Function && parent.kind() == "match_arm"))
-                && (has_attribute_prefix(parent)
-                    || match namespace {
-                        Namespace::Type => scope_can_rebind_name(parent, source, name),
-                        Namespace::Function => scope_can_rebind_import_name(parent, source, name),
-                    })
+                && rebinds.can_rebind(parent, source, namespace, name)
             {
                 return None;
             }

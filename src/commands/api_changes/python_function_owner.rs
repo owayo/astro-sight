@@ -20,6 +20,7 @@ use crate::engine::impact::PythonImportIndex;
 use crate::engine::lexical_binding::LexicalBinding;
 use crate::engine::parser;
 use crate::engine::python_scope::PythonScopeIndex;
+use crate::engine::tree_walk::ancestors;
 use crate::language::LangId;
 use crate::models::reference::{RefKind, SymbolReference};
 
@@ -81,7 +82,8 @@ impl FileBindings {
             .get_or_init(|| PythonScopeIndex::build(self.file.tree.root_node(), &self.file.source))
             .as_ref()
             .is_some_and(|scopes| {
-                scopes.resolve(node, &self.file.source) == LexicalBinding::FunctionLocal
+                scopes.resolve(node, &ancestors(node), &self.file.source)
+                    == LexicalBinding::FunctionLocal
             })
     }
 }

@@ -951,7 +951,7 @@ fn direct_call_arity(identifier: Node<'_>) -> Option<usize> {
 
 /// 除外した JS の同名の出現が、一意なローカル関数の宣言と直接呼び出しだけか。
 fn unrelated_local_function(file: &RemovalFile, name: &str, nodes: &[Node<'_>]) -> bool {
-    use crate::engine::js_scope::{LocalResolution, resolve_reference_binding};
+    use crate::engine::js_scope::{LocalResolution, ReferenceBindings, resolve_reference_binding};
 
     let source = &file.source;
     let Some((function, _)) = unique_function_declaration(file.tree.root_node(), source, name)
@@ -961,6 +961,7 @@ fn unrelated_local_function(file: &RemovalFile, name: &str, nodes: &[Node<'_>]) 
     let Some(declaration) = function.child_by_field_name("name") else {
         return false;
     };
+    let bindings = ReferenceBindings::default();
     nodes.iter().all(|node| {
         if !matches!(
             node.kind(),
@@ -984,6 +985,7 @@ fn unrelated_local_function(file: &RemovalFile, name: &str, nodes: &[Node<'_>]) 
                 name,
                 position.row,
                 position.column,
+                &bindings,
             ) == LocalResolution::SameFileFunction
     })
 }

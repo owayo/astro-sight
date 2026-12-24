@@ -1,39 +1,35 @@
 //! 閉包判定で別の関数だと証明できる、関数内の直接関数値 (Issue #162)。
 
+use std::ops::Range;
+
 use tree_sitter::Node;
 
 use super::pattern_binds_name;
 
-pub(super) fn is_stable_local_callable(
-    reference: Node<'_>,
+/// `declaration` が書換えのない直接関数値の束縛なら、その束縛だと証明できる参照のバイト範囲
+/// (初期化の後から、宣言のある block の終わりまで)。
+pub(super) fn stable_reference_range(
     declaration: Node<'_>,
     source: &[u8],
     name: &str,
-) -> bool {
-    let Some(mut value) = declaration.child_by_field_name("value") else {
-        return false;
-    };
+) -> Option<Range<usize>> {
+    let mut value = declaration.child_by_field_name("value")?;
     while value.kind() == "parenthesized_expression" && value.named_child_count() == 1 {
         value = value.named_child(0).unwrap();
     }
     if !matches!(value.kind(), "arrow_function" | "function_expression") {
-        return false;
+        return None;
     }
-    let Some(statement) = declaration.parent().filter(|parent| {
+    let statement = declaration.parent().filter(|parent| {
         matches!(
             parent.kind(),
             "lexical_declaration" | "variable_declaration"
         )
-    }) else {
-        return false;
-    };
+    })?;
     // ファイル直下・ループ初期化子・条件付き var の持出しは広げない。
-    let Some(block) = statement.parent().filter(|n| n.kind() == "statement_block") else {
-        return false;
-    };
-    if reference.start_byte() < declaration.end_byte() || reference.end_byte() > block.end_byte() {
-        return false; // 初期化より前の参照や自己参照は証明しない。
-    }
+    let block = statement
+        .parent()
+        .filter(|n| n.kind() == "statement_block")?;
     let mut owner = block;
     loop {
         if matches!(
@@ -42,21 +38,18 @@ pub(super) fn is_stable_local_callable(
         ) {
             break;
         }
-        let Some(parent) = owner.parent().filter(|n| n.kind() != "program") else {
-            return false;
-        };
-        owner = parent;
+        owner = owner.parent().filter(|n| n.kind() != "program")?;
     }
     // エスケープされた同名識別子による書換えを、表記の違いで見落とさない。
     if source[owner.byte_range()].contains(&b'\\') {
-        return false;
+        return None;
     }
     let mut pending = vec![owner];
     let mut visited = 0;
     while let Some(node) = pending.pop() {
         visited += 1;
         if visited > 100_000 || node.kind() == "with_statement" {
-            return false;
+            return None;
         }
         let binding = match node.kind() {
             "variable_declarator" if node.id() != declaration.id() => {
@@ -74,16 +67,17 @@ pub(super) fn is_stable_local_callable(
             _ => None,
         };
         if binding.is_some_and(|binding| pattern_binds_name(binding, source, name)) {
-            return false;
+            return None;
         }
         if node.kind() == "identifier" && node.utf8_text(source).ok() == Some("eval") {
-            return false;
+            return None;
         }
         // 内側の closure からの書込みも対象。別束縛の書込みも安全側に保留する。
         let mut cursor = node.walk();
         pending.extend(node.named_children(&mut cursor));
     }
-    true
+    // 初期化より前の参照や自己参照は証明しない。
+    Some(declaration.end_byte()..block.end_byte())
 }
 
 #[cfg(test)]

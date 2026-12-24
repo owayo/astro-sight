@@ -6,6 +6,7 @@
 
 use tree_sitter::Node;
 
+use crate::engine::refs::role::{PhpReceiverCache, php_receiver_confidence};
 use crate::language::LangId;
 use crate::models::reference::RefConfidence;
 
@@ -196,6 +197,7 @@ pub(crate) fn php_callable_array_method_segment<'a>(
     node: Node<'_>,
     source: &'a [u8],
     lang_id: LangId,
+    receivers: &PhpReceiverCache,
 ) -> Option<(&'a str, usize, usize, RefConfidence)> {
     if lang_id != LangId::Php || node.kind() != "array_creation_expression" {
         return None;
@@ -209,7 +211,7 @@ pub(crate) fn php_callable_array_method_segment<'a>(
         return None;
     }
     let target = php_array_element_value(elements[0])?;
-    let confidence = php_callable_target_confidence(target, source)?;
+    let confidence = php_callable_target_confidence(target, source, receivers)?;
 
     // 第2要素: string / encapsed_string literal
     let str_node = php_array_element_value(elements[1])?;
@@ -246,7 +248,11 @@ fn php_array_element_value(element: Node<'_>) -> Option<Node<'_>> {
 ///   `X::CONST` は定数の値が指すクラスが分からないので BareNameOnly。
 /// - それ以外の式は `$x->m()` の受け手と同じ判定 (`$this` は InferredOwner、型の手掛かりの
 ///   ある変数は InferredOwner、ほかは BareNameOnly)。
-fn php_callable_target_confidence(target: Node<'_>, source: &[u8]) -> Option<RefConfidence> {
+fn php_callable_target_confidence(
+    target: Node<'_>,
+    source: &[u8],
+    receivers: &PhpReceiverCache,
+) -> Option<RefConfidence> {
     match target.kind() {
         "integer" | "float" | "boolean" | "null" | "array_creation_expression" => None,
         "string" | "encapsed_string" => target
@@ -266,9 +272,7 @@ fn php_callable_target_confidence(target: Node<'_>, source: &[u8]) -> Option<Ref
                 RefConfidence::BareNameOnly
             })
         }
-        _ => Some(crate::engine::refs::role::php_receiver_confidence(
-            target, source,
-        )),
+        _ => Some(php_receiver_confidence(target, source, receivers)),
     }
 }
 

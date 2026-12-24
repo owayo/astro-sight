@@ -107,20 +107,36 @@ impl JsOccurrenceIndex {
     }
 
     pub(crate) fn classify(&self, node: Node<'_>, source: &[u8], name: &str) -> JsSignatureSite {
+        if self.invalid {
+            return JsSignatureSite::Unknown;
+        }
+        // 上限より深い位置は証明しないので、それより外側の祖先は引かない。
+        let mut ancestors: Vec<_> = std::iter::successors(node.parent(), Node::parent)
+            .take(MAX_PARENTS + 2)
+            .collect();
+        ancestors.reverse();
+        self.classify_under(node, &ancestors, source, name)
+    }
+
+    /// [`Self::classify`] の、`node` の祖先の列 (外側から親まで) を呼び出し元が持っているときの形
+    /// (`Node::parent` は木の根から下り直すので、祖先の列を持つ走査は渡す)。
+    pub(crate) fn classify_under(
+        &self,
+        node: Node<'_>,
+        ancestors: &[Node<'_>],
+        source: &[u8],
+        name: &str,
+    ) -> JsSignatureSite {
         use JsSignatureSite::{InsensitiveParamUse, NonReference, Unknown};
         if self.invalid || node.utf8_text(source).ok() != Some(name) {
             return Unknown;
         }
-        let Some(function) = enclosing_function_without_ambient(node) else {
-            return if primitive_property(node, source) {
-                NonReference
-            } else {
-                Unknown
-            };
-        };
-        if primitive_property(node, source) {
+        if primitive_property(node, ancestors, source) {
             return NonReference;
         }
+        let Some(function) = enclosing_function_without_ambient(node, ancestors) else {
+            return Unknown;
+        };
         if !self.strict_file
             || !matches!(
                 node.kind(),
@@ -132,10 +148,13 @@ impl JsOccurrenceIndex {
         let key = (function.id(), name.to_owned());
         let cached = self.parameter_uses.borrow().get(&key).copied();
         let insensitive = cached.unwrap_or_else(|| {
-            let proof = matches!(
-                resolve_binding_scope(node, source, name, Namespace::Value),
-                Some((scope, ScopeBinding::Other)) if scope.id() == function.id()
-            ) && insensitive_parameter(function, source, name);
+            // 引数を先に確かめる。束縛の解決から始めると、引数に無い名前では関数ごとに外側の
+            // 宣言を全部調べ、関数の数の 2 乗の時間がかかる。
+            let proof = insensitive_parameter(function, source, name)
+                && matches!(
+                    resolve_binding_scope(node, source, name, Namespace::Value),
+                    Some((scope, ScopeBinding::Other)) if scope.id() == function.id()
+                );
             self.parameter_uses.borrow_mut().insert(key, proof);
             proof
         });
@@ -184,30 +203,32 @@ fn file_is_strict(root: Node<'_>, source: &[u8]) -> bool {
     false
 }
 
-/// 最寄りの関数を見つけても、ambient の祖先があれば証明しない。
-fn enclosing_function_without_ambient(node: Node<'_>) -> Option<Node<'_>> {
-    let mut current = node;
-    let mut nearest = None;
-    for _ in 0..MAX_PARENTS {
-        if matches!(
-            current.kind(),
-            "ambient_declaration" | "internal_module" | "module"
-        ) {
-            return None;
-        }
-        if nearest.is_none() && FUNCTION_KINDS.contains(&current.kind()) {
-            nearest = Some(current);
-        }
-        let Some(parent) = current.parent() else {
-            return nearest;
-        };
-        current = parent;
-    }
-    None
+fn is_ambient(node: &Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "ambient_declaration" | "internal_module" | "module"
+    )
 }
 
-fn primitive_property(node: Node<'_>, source: &[u8]) -> bool {
-    let Some(property) = node.parent().filter(|p| p.kind() == "property_signature") else {
+/// 最寄りの関数を見つけても、ambient の祖先があれば証明しない。根まで [`MAX_PARENTS`] 個の
+/// ノードで着かない深さも証明しない。
+fn enclosing_function_without_ambient<'tree>(
+    node: Node<'tree>,
+    ancestors: &[Node<'tree>],
+) -> Option<Node<'tree>> {
+    if ancestors.len() >= MAX_PARENTS || is_ambient(&node) || ancestors.iter().any(is_ambient) {
+        return None;
+    }
+    std::iter::once(node)
+        .chain(ancestors.iter().rev().copied())
+        .find(|n| FUNCTION_KINDS.contains(&n.kind()))
+}
+
+fn primitive_property(node: Node<'_>, ancestors: &[Node<'_>], source: &[u8]) -> bool {
+    let Some(property) = ancestors
+        .last()
+        .filter(|p| p.kind() == "property_signature")
+    else {
         return false;
     };
     if property.child_by_field_name("name").map(|n| n.id()) != Some(node.id())
@@ -216,20 +237,7 @@ fn primitive_property(node: Node<'_>, source: &[u8]) -> bool {
         return false;
     }
     // 宣言ファイルや declare module の契約へこの証拠を適用しない。
-    let mut current = property;
-    for _ in 0..MAX_PARENTS {
-        if matches!(
-            current.kind(),
-            "ambient_declaration" | "internal_module" | "module"
-        ) {
-            return false;
-        }
-        match current.parent() {
-            Some(parent) => current = parent,
-            None => break,
-        }
-    }
-    if current.parent().is_some() {
+    if ancestors.len() > MAX_PARENTS + 1 || ancestors.iter().any(is_ambient) {
         return false;
     }
     let Some(annotation) = property.child_by_field_name("type") else {
@@ -757,6 +765,102 @@ mod tests {
                 assert_eq!(site(source, lang), JsSignatureSite::Unknown, "{source}");
             }
         }
+    }
+
+    /// 祖先の列で見る判定は、祖先を `Node::parent` で 1 段ずつ辿る修正前の判定と、上限の前後の
+    /// 深さを含む全ノードで一致する。
+    #[test]
+    fn ancestor_path_matches_parent_walk_around_the_limit() {
+        fn climbing_function(node: Node<'_>) -> Option<Node<'_>> {
+            let mut current = node;
+            let mut nearest = None;
+            for _ in 0..MAX_PARENTS {
+                if is_ambient(&current) {
+                    return None;
+                }
+                if nearest.is_none() && FUNCTION_KINDS.contains(&current.kind()) {
+                    nearest = Some(current);
+                }
+                let Some(parent) = current.parent() else {
+                    return nearest;
+                };
+                current = parent;
+            }
+            None
+        }
+        fn climbs_out_of_ambient(property: Node<'_>) -> bool {
+            let mut current = property;
+            for _ in 0..MAX_PARENTS {
+                if is_ambient(&current) {
+                    return false;
+                }
+                match current.parent() {
+                    Some(parent) => current = parent,
+                    None => break,
+                }
+            }
+            current.parent().is_none()
+        }
+
+        let (mut functions, mut properties, mut beyond) = (0, 0, 0);
+        let property = format!(
+            "{}isOpen: boolean{}",
+            "isOpen: boolean; a: { ".repeat(45),
+            " }".repeat(45)
+        );
+        let calls = format!("{}isOpen{}", "f(isOpen, ".repeat(66), ")".repeat(66));
+        let body = format!(
+            "interface P {{ {property} }} function g(isOpen: boolean) {{ return {calls}; }}"
+        );
+        // 包む段数を変えて、どの深さにも引数と型のメンバーを置く。
+        for (open, close) in [
+            ("", ""),
+            ("{ ", " }"),
+            ("{ { ", " } }"),
+            ("namespace N { ", " }"),
+        ] {
+            let source = format!("{open}{body}{close}");
+            let source = source.as_bytes();
+            let tree = parser::parse_source(source, LangId::Typescript).unwrap();
+            let root = tree.root_node();
+            assert!(!root.has_error());
+            let index = JsOccurrenceIndex::new(root, source);
+            let mut check = |node: Node<'_>, ancestors: &[Node<'_>]| {
+                let function = enclosing_function_without_ambient(node, ancestors);
+                assert_eq!(
+                    function.map(|n| n.id()),
+                    climbing_function(node).map(|n| n.id()),
+                    "{} {:?}",
+                    node.kind(),
+                    node.byte_range()
+                );
+                functions += usize::from(function.is_some());
+                if node.utf8_text(source) != Ok("isOpen") {
+                    return;
+                }
+                let site = index.classify(node, source, "isOpen");
+                let given = index.classify_under(node, ancestors, source, "isOpen");
+                assert_eq!(given, site);
+                let parent = ancestors.last().copied();
+                if let Some(property) = parent.filter(|n| n.kind() == "property_signature") {
+                    let expected = climbs_out_of_ambient(property);
+                    assert_eq!(site == JsSignatureSite::NonReference, expected);
+                    properties += usize::from(expected);
+                    beyond += usize::from(!expected && ancestors.len() > MAX_PARENTS);
+                }
+            };
+            let mut ancestors = Vec::new();
+            let _: ControlFlow<()> = walk_preorder(root, Children::All, |node, depth| {
+                ancestors.truncate(depth);
+                // 修正前の辿り方は深さの 2 乗の時間がかかるので、浅い所と上限の前後だけを比べる。
+                if depth < 12 || (MAX_PARENTS - 3..MAX_PARENTS + 6).contains(&depth) {
+                    check(node, &ancestors);
+                }
+                ancestors.push(node);
+                ControlFlow::Continue(Walk::Descend)
+            });
+        }
+        assert!(functions > 0 && properties > 0 && beyond > 0);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use anyhow::Result;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::path::PathBuf;
 
 use crate::cache::store::CacheStore;
 use crate::error::{AstroError, ErrorCode};
@@ -262,18 +264,32 @@ impl ChangedFileSet {
 
     /// `caller_path` が変更ファイル集合に含まれるかを判定する。相対パスは `dir` 基準で
     /// 絶対化し、canonicalize 成功時は canonical 集合だけ、失敗時は文字列集合だけを参照する。
+    #[cfg(test)]
     pub(crate) fn contains_caller(&self, dir: &str, caller_path: &str) -> bool {
-        let caller_abs = if std::path::Path::new(caller_path).is_relative() {
-            std::path::Path::new(dir)
-                .join(caller_path)
-                .to_string_lossy()
-                .to_string()
-        } else {
-            caller_path.to_string()
-        };
-        match std::fs::canonicalize(&caller_abs) {
-            Ok(canon) => self.canonical.contains(&canon),
-            Err(_) => self.abs_strs.contains(&caller_abs),
+        self.contains(&CallerFile::locate(dir, caller_path))
+    }
+
+    fn contains(&self, caller: &CallerFile) -> bool {
+        match caller {
+            CallerFile::Canonical(path) => self.canonical.contains(path),
+            CallerFile::Absolute(path) => self.abs_strs.contains(path),
+        }
+    }
+}
+
+/// 呼び出し側のファイルを変更ファイルと突き合わせるときのキー。
+enum CallerFile {
+    Canonical(PathBuf),
+    /// canonicalize できなかったファイルの絶対パス。
+    Absolute(String),
+}
+
+impl CallerFile {
+    fn locate(dir: &str, caller_path: &str) -> Self {
+        let abs = absolute_path_string(dir, caller_path);
+        match std::fs::canonicalize(&abs) {
+            Ok(canonical) => Self::Canonical(canonical),
+            Err(_) => Self::Absolute(abs),
         }
     }
 }
@@ -295,6 +311,9 @@ pub(crate) struct DiffCallerResolution {
     /// 呼び出し側を canonicalize できれば canonical、できなければ絶対パス文字列で引く。
     changed_lines_canonical: std::collections::HashMap<std::path::PathBuf, HashSet<usize>>,
     changed_lines_abs: std::collections::HashMap<String, HashSet<usize>>,
+    /// 呼び出し側のパスごとの照合キー。1 つのファイルに呼び出しが並ぶとき、呼び出しの数だけ
+    /// ファイルシステムに問い合わせない。
+    callers: RefCell<HashMap<String, CallerFile>>,
 }
 
 impl DiffCallerResolution {
@@ -340,18 +359,23 @@ impl DiffCallerResolution {
             affected_files: ChangedFileSet::build(dir, affected_paths),
             changed_lines_canonical,
             changed_lines_abs,
+            callers: RefCell::default(),
         }
     }
 
     /// `caller_path` の `line` (0-indexed) にある呼び出しが diff 内で解決済みか。
+    /// `dir` は `build` に渡したものと同じ。
     pub(crate) fn is_resolved(&self, dir: &str, caller_path: &str, line: usize) -> bool {
-        if self.affected_files.contains_caller(dir, caller_path) {
+        let mut callers = self.callers.borrow_mut();
+        let caller = callers
+            .entry(caller_path.to_owned())
+            .or_insert_with(|| CallerFile::locate(dir, caller_path));
+        if self.affected_files.contains(caller) {
             return true;
         }
-        let abs = absolute_path_string(dir, caller_path);
-        let lines = match std::fs::canonicalize(&abs) {
-            Ok(canonical) => self.changed_lines_canonical.get(&canonical),
-            Err(_) => self.changed_lines_abs.get(&abs),
+        let lines = match caller {
+            CallerFile::Canonical(path) => self.changed_lines_canonical.get(path),
+            CallerFile::Absolute(path) => self.changed_lines_abs.get(path),
         };
         lines.is_some_and(|lines| lines.contains(&line))
     }

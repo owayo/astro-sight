@@ -23,9 +23,9 @@ use super::import_facts::{
 use super::rust_owner_alias::PrivateCall;
 use super::rust_path_owner::{PrivateDeclaration, ReaderSites, ReaderTokens};
 use super::signature::same_top_level_arity;
-use super::test_context::is_ref_in_target_test_context;
+use super::test_context::TestRegions;
 use super::types::{StringPool, SymEntries, TypedCallerMap};
-use super::{FileContext, ParsedFile, ci_key, filters, lang_compat_group};
+use super::{FileContext, ci_key, filters, lang_compat_group};
 
 /// per-worker の中間状態。per-file バッファ (`ref_hit` / `ref_events` / `def_events`) は
 /// `finish_file` / `reset_buffers` で再利用されるため、巨大ファイルでも再割当ては発生しない。
@@ -37,7 +37,6 @@ pub(super) struct WorkerState {
     pub(super) local_low_maps: Vec<TypedCallerMap>,
     /// import-only など blocking にはしない情報提供 caller の振り分け先。
     pub(super) local_informational_maps: Vec<TypedCallerMap>,
-    pub(super) target_cache: LruCache<String, Option<ParsedFile>>,
     /// TS/TSX/JS の名前衝突 false positive 抑制用 (Issue
     /// 2026-06-05-multi-attachment-conversations-fp 対応)。ref file ごとの import specifier
     /// basename 集合をキャッシュする。fail-closed: 構築失敗時は `None` を格納し、その ref は
@@ -449,6 +448,8 @@ pub(super) struct ImpactCollector<'a> {
     pub(super) rust_opaque_attributes:
         std::cell::OnceCell<super::rust_macro_site::OpaqueAttributeScopes>,
     pub(super) rust_path_owner: std::cell::OnceCell<super::rust_path_owner::RustPathOwnerIndex>,
+    pub(super) rust_scope_rebinds: super::rust_reexport_owner::ScopeRebinds,
+    pub(super) rust_scope_attributes: super::rust_macro_site::ScopeAttributes,
     /// 標準のマクロの呼び出しを普通の式に書き換えた写し (`rust_path_owner::MacroCopy`)。
     /// 引数の中の参照の所有元の証明だけに使う。
     pub(super) rust_macro_copy: std::cell::OnceCell<Option<super::rust_path_owner::MacroCopy>>,
@@ -501,7 +502,8 @@ pub(super) struct ImpactCollector<'a> {
     pub(super) local_low_maps: &'a mut [TypedCallerMap],
     /// import-only など情報提供 caller の振り分け先。
     pub(super) local_informational_maps: &'a mut [TypedCallerMap],
-    pub(super) target_cache: &'a mut LruCache<String, Option<ParsedFile>>,
+    /// 参照ファイルのテストコンテキストの範囲。
+    pub(super) test_regions: std::cell::OnceCell<TestRegions>,
 
     pub(super) ref_hit: &'a mut [bool],
     pub(super) ref_events: &'a mut Vec<RefEventMini>,
@@ -1234,7 +1236,7 @@ impl ImpactCollector<'_> {
             (Some(node), _)
                 if self.ref_lang == Some(LangId::Rust) && rust_private_function_candidate =>
             {
-                super::rust_macro_site::macro_site(node, source)
+                super::rust_macro_site::macro_site(node, source, &self.rust_scope_attributes)
             }
             (Some(_), _) if self.ref_lang == Some(LangId::Rust) => {
                 super::rust_macro_site::MacroSite::Unknown
@@ -1370,6 +1372,7 @@ impl ImpactCollector<'_> {
                                     self.path_str,
                                     self.rust_path_owner_project,
                                     super::rust_reexport_owner::Namespace::Type,
+                                    &self.rust_scope_rebinds,
                                 )
                             })
                             .flatten()
@@ -1385,6 +1388,7 @@ impl ImpactCollector<'_> {
                         self.path_str,
                         self.rust_path_owner_project,
                         super::rust_reexport_owner::Namespace::Function,
+                        &self.rust_scope_rebinds,
                     )
                 };
                 index
@@ -3096,7 +3100,7 @@ impl<'a> ImpactCollector<'a> {
     /// 参照の位置から caller にならないと分かるか (変更元と同じファイル、言語の系統が違う、
     /// 親型の参照がこのファイルに無い、テストの中)。
     fn excluded_by_reference_site(
-        &mut self,
+        &self,
         e: &RefEventMini,
         fc_ix: usize,
         private_method_candidate: bool,
@@ -3133,12 +3137,9 @@ impl<'a> ImpactCollector<'a> {
         {
             return true;
         }
-        is_ref_in_target_test_context(
-            self.source_path_str,
-            e.line as usize,
-            e.column as usize,
-            self.target_cache,
-        )
+        self.test_regions
+            .get_or_init(|| TestRegions::read(self.source_path_str))
+            .contains(tree_sitter::Point::new(e.line as usize, e.column as usize))
     }
 
     /// 除外しなかった候補の振り分け先。外側の優先順位 (可視性拡大の informational →
