@@ -103,12 +103,12 @@ fn impact_python_from_import_alias_reports_the_call_and_preserves_refs() {
         .unwrap();
     assert!(impact.status.success(), "{impact:?}");
 
+    // 値として使う行は載り、複数行の import は情報扱いのまま変わらない。
     repo.write("runner.py", runner.replace("(calculate)(1)", "calculate"));
     let context = repo.run_json("context", &["--git"]);
-    assert!(
-        callers(&context, "producer.py").contains(&("runner.py".into(), 1)),
-        "{context}"
-    );
+    let rows = callers(&context, "producer.py");
+    assert!(rows.contains(&("runner.py".into(), 5)), "{context}");
+    assert!(!rows.contains(&("runner.py".into(), 1)), "{context}");
 }
 
 #[test]
@@ -572,6 +572,90 @@ fn impact_python_alias_call_follows_the_modules_that_pass_the_function_on() {
 }
 
 #[test]
+fn impact_python_alias_used_as_a_value_is_reported_like_the_plain_name() {
+    // `NAME` を読む行に `# use` を付ける。
+    let bodies = [
+        "print(NAME(100))  # use\n",
+        "print(list(map(NAME, [100, 250])))  # use\n",
+        "print(sorted([100, 250], key=NAME))  # use\n",
+        "from functools import partial\n\nprint(partial(NAME)(100))  # use\n",
+        "def report(amounts, apply=NAME):  # use\n    return [apply(amount) for amount in amounts]\n",
+        "taxed = NAME  # use\nprint(taxed(100))\n",
+        "HANDLERS = {\"tax\": NAME}  # use\n",
+        "def pick():\n    return NAME  # use\n",
+        "@NAME  # use\ndef report():\n    pass\n",
+        "def report(rate: NAME):  # use\n    return rate\n",
+        // 1 行で 2 回使っても、1 回だけ載る。
+        "print(NAME(100), NAME)  # use\n",
+    ];
+    let repo = TestRepo::new();
+    repo.write("rates.py", RATES);
+    let mut expected = Vec::new();
+    for (index, body) in bodies.iter().enumerate() {
+        for (name, item) in [("convert", "convert"), ("with_tax", "convert as with_tax")] {
+            let path = format!("{name}{index}.py");
+            let content = format!("from rates import {item}\n\n{}", body.replace("NAME", name));
+            let line = content
+                .lines()
+                .position(|line| line.ends_with("# use"))
+                .unwrap();
+            repo.write(&path, content);
+            expected.push(format!("{path}:{} [convert]", line + 1));
+        }
+    }
+    repo.init_git();
+    repo.commit_all("base");
+    add_parameter(&repo, "rates.py");
+    expected.sort();
+    assert_eq!(unresolved(&repo), (Some(1), expected));
+}
+
+#[test]
+fn impact_python_alias_that_does_not_read_the_changed_function_is_not_reported() {
+    let import = "from rates import convert as with_tax";
+    let repo = TestRepo::new();
+    repo.write("rates.py", RATES);
+    repo.write("other.py", RATES);
+    for (index, (import, body)) in [
+        (import, "print(\"ready\")\n"),
+        // 別のモジュールの同名の関数。
+        (
+            "from other import convert as with_tax",
+            "HANDLERS = {\"tax\": with_tax}\n",
+        ),
+        // 別の束縛に隠れた名前。
+        (
+            import,
+            "def report(amounts, with_tax):\n    return list(map(with_tax, amounts))\n",
+        ),
+        (
+            import,
+            "def report(amounts):\n    with_tax = print\n    return list(map(with_tax, amounts))\n",
+        ),
+        (import, "with_tax = print\nHANDLERS = {\"tax\": with_tax}\n"),
+        (
+            import,
+            "def with_tax(amount):\n    return amount\n\n\nHANDLERS = {\"tax\": with_tax}\n",
+        ),
+        // 変数を指さない名前。
+        (
+            import,
+            "def report(book):\n    return map(book.with_tax, book.amounts(with_tax=1))\n",
+        ),
+        (import, "__all__ = [\"with_tax\"]\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        repo.write(format!("daily{index}.py"), format!("{import}\n\n{body}"));
+    }
+    repo.init_git();
+    repo.commit_all("base");
+    add_parameter(&repo, "rates.py");
+    assert_eq!(unresolved(&repo), (Some(0), vec![]));
+}
+
+#[test]
 fn impact_python_alias_call_is_the_same_in_review_and_the_index() {
     let repo = TestRepo::new();
     let shop = format!("from .prices import convert\n\n{VERSIONED}");
@@ -593,6 +677,11 @@ fn impact_python_alias_call_is_the_same_in_review_and_the_index() {
     ] {
         write_with_parents(&repo, path, alias_report(module));
     }
+    // 別名を値として使うファイル。
+    repo.write(
+        "tools/by_value.py",
+        "from rates import convert as with_tax\n\nHANDLERS = [with_tax]\n",
+    );
     repo.init_git();
     repo.commit_all("base");
     let occurrences = || {
@@ -611,6 +700,7 @@ fn impact_python_alias_call_is_the_same_in_review_and_the_index() {
     let expected = [
         "shop/daily.py:5 [convert]",
         "shop_report.py:5 [convert]",
+        "tools/by_value.py:3 [convert]",
         "tools/daily.py:5 [convert]",
     ];
     for args in [&["--git"][..], &["--git", "--staged"][..]] {
