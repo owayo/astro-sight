@@ -6,11 +6,11 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use tree_sitter::Node;
+use tree_sitter::{Node, Point};
 
 use super::ref_index::{
     ApiClosureCaches, ApiRefIndex, ParsedRefFile, ReferenceOwner, parsed_ref_file_shared,
@@ -39,6 +39,8 @@ struct FileBindings {
     /// 実体のパス。
     path: PathBuf,
     imports: Option<PythonImportIndex>,
+    /// ファイル自身の変数と、呼び出しの引数の名前の位置。
+    own_names: HashSet<Point>,
     scopes: OnceCell<Option<PythonScopeIndex>>,
 }
 
@@ -68,6 +70,7 @@ impl FileBindings {
         Some(Self {
             path: Path::new(dir).join(path).canonicalize().ok()?,
             imports,
+            own_names: PythonImportIndex::own_names(file.tree.root_node(), &file.source, names),
             scopes: OnceCell::new(),
             file,
         })
@@ -255,7 +258,9 @@ impl ChangedFunction {
                 return Some(ReferenceOwner::Other);
             }
         }
-        if bindings.is_function_local(node) {
+        if bindings.is_function_local(node)
+            || !in_changed_file && bindings.own_names.contains(&node.start_position())
+        {
             return Some(ReferenceOwner::Other);
         }
         (in_changed_file

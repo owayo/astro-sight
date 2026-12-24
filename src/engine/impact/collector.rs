@@ -128,6 +128,8 @@ pub(super) struct RefEventMini {
     pub(super) python_import_owner_id: u32,
     pub(super) python_attribute_write: bool,
     pub(super) python_non_method_site: bool,
+    /// 参照のあるファイル自身の変数か、呼び出しの引数の名前。モジュール直下の関数を指さない。
+    pub(super) python_own_name: bool,
     /// Rust type path structurally resolved to a local declaration file.
     pub(super) rust_owner_path_id: u32,
     pub(super) rust_owner_is_free_function: bool,
@@ -619,6 +621,9 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
         if self.ref_events.is_empty() {
             return;
         }
+        if lang == LangId::Python {
+            self.mark_python_own_names(root, source);
+        }
         if self.ref_events.iter().any(|e| e.member_path_id != u32::MAX) {
             let mut owners = HashMap::new();
             super::ts_const_aliases::visit(
@@ -679,6 +684,28 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
 }
 
 impl ImpactCollector<'_> {
+    /// 変えたモジュール直下の関数と同じ名前の参照に、ファイル自身の変数か引数の名前かの印を付ける。
+    fn mark_python_own_names(&mut self, root: tree_sitter::Node<'_>, source: &[u8]) {
+        let names_function = |event: &RefEventMini| {
+            let symbol = event.sym_ix as usize;
+            self.sym_to_fc[symbol].iter().any(|&fc| {
+                self.file_contexts[fc as usize]
+                    .python_modified_module_function_names
+                    .contains(&self.all_symbol_names[symbol])
+            })
+        };
+        // 直接の staged 解析は参照を作業ツリーから読むので、index の新しい証拠にしない。
+        if !self.new_side_is_worktree || !self.ref_events.iter().any(names_function) {
+            return;
+        }
+        let own =
+            super::python_imports::PythonImportIndex::own_names(root, source, self.changed_names);
+        for event in self.ref_events.iter_mut() {
+            let point = tree_sitter::Point::new(event.line as usize, event.column as usize);
+            event.python_own_name = own.contains(&point);
+        }
+    }
+
     fn collect_alias_ref(
         &mut self,
         node: tree_sitter::Node<'_>,
@@ -1870,6 +1897,7 @@ impl ImpactCollector<'_> {
                     .get()
                     .is_some_and(|index| index.is_some())
                 && node.is_some_and(super::python_imports::attribute_is_plain_write),
+            python_own_name: false,
             js_signature_site,
             sym_ix,
             line: line as u32,
@@ -2146,6 +2174,8 @@ struct RefFileEvidence<'a> {
     rust_cargo_unreachable: Vec<bool>,
     /// 変更元ごとの Python ソースの実体パス (symlink を解決済み)。
     python_source_paths: &'a [Option<String>],
+    /// 変更元 × シンボルごとの [`ImpactCollector::python_function_only`]。
+    python_functions: HashMap<(usize, u32), bool>,
     rust_owner_paths: HashMap<u32, Option<PathBuf>>,
     /// 変更元ごとに、参照ファイルが旧 private 宣言のモジュール部分木に入るか。
     /// `None` は証明できないことを表し、`Some(false)` とは区別する。
@@ -2507,6 +2537,7 @@ impl<'a> ImpactCollector<'a> {
             filter_disabled,
             rust_cargo_unreachable,
             python_source_paths,
+            python_functions: HashMap::new(),
             rust_owner_paths: HashMap::new(),
             rust_private_scope: HashMap::new(),
             rust_private_widening_child: HashMap::new(),
@@ -2589,6 +2620,14 @@ impl<'a> ImpactCollector<'a> {
         let name = &all_symbol_names[e.sym_ix as usize];
         let filter_disabled = evidence.filter_disabled;
         if ctx.lang_id == LangId::Python && e.python_non_method_site {
+            return true;
+        }
+        if e.python_own_name
+            && *evidence
+                .python_functions
+                .entry((fc_ix, e.sym_ix))
+                .or_insert_with(|| self.python_function_only(ctx, name))
+        {
             return true;
         }
         if ctx.lang_id == LangId::Rust
@@ -2716,6 +2755,35 @@ impl<'a> ImpactCollector<'a> {
             }
         }
         evidence.rust_cargo_unreachable.get(fc_ix) == Some(&true)
+    }
+
+    /// Python の変更元で、`name` の変更がモジュール直下の関数だけか。
+    ///
+    /// クラスの変数の変更は affected に出ないので、旧新とも同名の束縛がその関数だけか、差分がクラスに
+    /// 触れていないことを求める。型スタブは、宣言した関数を実装のファイルが自分の変数として読むので除く。
+    fn python_function_only(&self, context: &FileContext, name: &str) -> bool {
+        let path = &context.new_path;
+        let is_stub = camino::Utf8Path::new(path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pyi"));
+        let changes_only_functions = || {
+            context
+                .affected
+                .iter()
+                .filter(|symbol| symbol.name == name)
+                .all(|symbol| {
+                    symbol.kind == "function"
+                        && symbol.change_type == "modified"
+                        && symbol.qualified_name.is_none()
+                })
+        };
+        !is_stub
+            && (context.python_modified_direct_function_names.contains(name)
+                || context.python_modified_module_function_names.contains(name)
+                    && changes_only_functions()
+                    && !self
+                        .python_import_cache
+                        .edits_class(self.dir, path, &context.hunks))
     }
 
     /// Rust の private 宣言のスコープの証拠。参照が旧 private 部分木の外・葉モジュールの外・
@@ -3283,6 +3351,7 @@ mod tests {
             python_import_owner_id: u32::MAX,
             python_attribute_write: false,
             python_non_method_site: false,
+            python_own_name: false,
             rust_owner_path_id: u32::MAX,
             rust_owner_is_free_function: false,
             rust_non_function_path: false,
