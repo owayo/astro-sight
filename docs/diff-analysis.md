@@ -1037,7 +1037,11 @@ For an attribute call such as `u.total()`, `review` resolves `u` in the scope co
 
 ### Python module functions accessed by name
 
-When a module-level function is removed, `review` also checks uses of its name in Python strings. A remaining `globals()["total"]`, `getattr(module, "total")` or `mock.patch("pkg.module.total")` can keep the removal in `api.rm` and make the hook exit with status 1. Ordinary dictionary keys and log messages can still produce `api.rm_dead`. If the scan cannot read or parse a source, or exceeds 2 MiB per file or 64 MiB in total, it keeps the remaining candidates blocking and reports the reason in `truncations`.
+When a module-level function is removed, `review` also checks uses of its name in Python strings. A remaining `globals()["total"]`, `globals().get("total")`, `getattr(module, "total")` or `mock.patch("pkg.module.total")` can keep the removal in `api.rm` and make the hook exit with status 1. Ordinary dictionary keys and log messages can still produce `api.rm_dead`. If the scan cannot read or parse a source, or exceeds 2 MiB per file or 64 MiB in total, it keeps the remaining candidates blocking and reports the reason in `truncations`.
+
+Reads of a namespace dictionary (`globals()`, `vars(module)`, `module.__dict__`) include calls to `get`, `pop`, `setdefault`, and `__getitem__` as well as `[name]`. Copies such as `dict(globals())`, `{**globals()}`, `globals().copy()`, and `globals() | extra` are treated like the original. A dictionary stored in a variable, as in `names = globals()`, is followed within the file, so `names[name]` and `names.get(name)` count too. Only `globals()` and the dictionary of an imported module are followed this way. A dictionary such as `args = vars(parser.parse_args())` is not known to belong to a module that holds functions, so it is not counted. Neither is an expression that lists every function without naming one, such as `globals().items()`.
+
+Code passed to `eval` or `exec` is checked too. When the code is a string literal, the names in it count as references. Code that is only known at run time can call any function of the file that runs it, so functions removed from that file stay in `api.rm`. Calls that pass a namespace other than `globals()` or a module dictionary, such as `eval(text, {"x": 1})`, are not counted.
 
 The same check applies when a function is renamed. For example, after `total` becomes `sum_values`, a direct caller can use the new name while `mock.patch("tools.util.total")` still fails with `AttributeError`. Review reports the old name in `api.rm` even when it also lists the rename in `rename_candidates`.
 
@@ -1052,7 +1056,7 @@ An expression whose name is only known at run time, such as `getattr(target, nam
 - **Lookups on the file's own module**: `getattr(sys.modules[__name__], name)`, like `globals()[name]`, counts only for functions removed from that file. A file that still imports from the removed function's module may have imported that function too before the change, so the lookup is counted there. In a file that rebinds `__name__`, it can reach any function.
 - **Lookups on an external module**: `getattr(math, name)` is not counted, whether the name is a literal or a variable, because modules such as `math` and `os` do not hold the removed function.
 
-The three rules about receivers cover `getattr`, `hasattr`, `setattr`, `delattr`, `monkeypatch.setattr(os, name, value)`, `patch.object(os, name)`, `vars(math)[name]`, and `math.__dict__[name]`.
+The three rules about receivers cover `getattr`, `hasattr`, `setattr`, `delattr`, `monkeypatch.setattr(os, name, value)`, `patch.object(os, name)`, `vars(math)[name]`, `math.__dict__[name]`, and `vars(math).get(name)`.
 
 `self` or `cls` means the first positional parameter of a `def` written directly in a class body. Functions decorated with `@staticmethod` are excluded, and so are methods that rebind the same name anywhere inside them, for example by assignment, `for`, `with ... as`, or a parameter of a nested function. Attribute chains such as `getattr(self.target, name)` are counted.
 
@@ -1090,7 +1094,7 @@ A function kept in `api.rm` because of a name in a string carries the responsibl
 | `sites` | The first five positions, `literal` before `dynamic`, each ordered by path and line. `line` is zero-based |
 | `sites[].kind` | `literal` when a string literal names the function, `dynamic` when all or part of the name is only known at run time. A name left in `__all__` is `literal`; an `__all__` whose contents cannot be determined is `dynamic` |
 
-`globals()[name]` and `__all__` reach only functions in the same file unless that file uses `import *`, so they are listed only for functions removed from that file. The same holds for lookups on `sys.modules[__name__]`, except in the cases described above. Functions kept in `api.rm` because identifier references remain have no `name_lookups`; use `refs` to find those references. The field is also omitted when a staged snapshot cannot be created and the working tree differs from the index.
+`globals()[name]`, `globals().get(name)`, `eval(text)`, and `__all__` reach only functions in the same file unless that file uses `import *`, so they are listed only for functions removed from that file. The same holds for lookups on `sys.modules[__name__]`, except in the cases described above. Functions kept in `api.rm` because identifier references remain have no `name_lookups`; use `refs` to find those references. The field is also omitted when a staged snapshot cannot be created and the working tree differs from the index.
 
 ### Python member removals with unresolved receivers
 

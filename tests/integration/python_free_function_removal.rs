@@ -933,3 +933,49 @@ fn python_removed_function_keeps_name_lookups_that_can_reach_it() {
         );
     }
 }
+
+/// 名前空間の辞書は、`get` などのメソッド・辞書を入れた変数・`eval` からも名前で引ける (Issue #846)。
+/// 別のファイルの名前空間を引く式と、普通の辞書の `get` は、消した関数を指さない。
+#[test]
+fn python_removed_function_counts_every_read_of_its_namespace() {
+    let lines = LEDGER_NEW.lines().count();
+    for (pick, line, kind) in [
+        (
+            "\n\ndef pick(name):\n    return globals().get(f\"set{name}\")\n",
+            3,
+            "dynamic",
+        ),
+        (
+            "\n\ndef pick():\n    return globals().get(\"settle\")\n",
+            3,
+            "literal",
+        ),
+        (
+            "\n\nnames = globals()\n\n\ndef pick(name):\n    return names.get(name)\n",
+            6,
+            "dynamic",
+        ),
+        (
+            "\n\ndef pick(name):\n    return eval(f\"{name}([])\")\n",
+            3,
+            "dynamic",
+        ),
+    ] {
+        let before = format!("{LEDGER_OLD}{pick}");
+        let after = format!("{LEDGER_NEW}{pick}");
+        let repo = edited_repo(&[("ledger.py", &before)], &[("ledger.py", &after)]);
+        let expected = one_lookup("ledger.py", lines + line, kind);
+        assert_eq!(settle_lookups(&repo, &[]), expected, "{pick}");
+        repo.git(["add", "-A"]);
+        assert_eq!(settle_lookups(&repo, &["--staged"]), expected, "{pick}");
+    }
+    let repo = edited_repo(&[("ledger.py", LEDGER_OLD)], &[("ledger.py", LEDGER_NEW)]);
+    for menu in [
+        "def pick(name):\n    return globals().get(name)\n",
+        "HANDLERS = {\"settle\": print}\n\n\ndef pick(name):\n    return HANDLERS.get(name) or HANDLERS.get(\"settle\")\n",
+        "import argparse\n\nargs = vars(argparse.ArgumentParser().parse_args())\n\n\ndef pick(name):\n    return args.get(name)\n",
+    ] {
+        commit_files(&repo, &[("menu.py", menu)]);
+        assert_eq!(settle_lookups(&repo, &[]), None, "{menu}");
+    }
+}

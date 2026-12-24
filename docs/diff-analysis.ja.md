@@ -1041,7 +1041,11 @@ Python の関数定義を、無条件の明示的なローカル `from ... impor
 
 ### Python の関数名を文字列で参照する場合
 
-モジュール直下の関数を削除すると、`review` は Python の文字列を介した名前の参照も調べる。`globals()["total"]`、`getattr(module, "total")`、`mock.patch("pkg.module.total")` などが残ると、削除は `api.rm` に入り、hook は終了コード 1 を返す。通常の辞書キーやログに同じ文字列があるだけなら `api.rm_dead` にできる。ソースの読み取りや解析が失敗した場合、または1ファイル 2 MiB・合計 64 MiB の上限を超えた場合は、未確認の候補を blocking に残し、理由を `truncations` に出す。
+モジュール直下の関数を削除すると、`review` は Python の文字列を介した名前の参照も調べる。`globals()["total"]`、`globals().get("total")`、`getattr(module, "total")`、`mock.patch("pkg.module.total")` などが残ると、削除は `api.rm` に入り、hook は終了コード 1 を返す。通常の辞書キーやログに同じ文字列があるだけなら `api.rm_dead` にできる。ソースの読み取りや解析が失敗した場合、または1ファイル 2 MiB・合計 64 MiB の上限を超えた場合は、未確認の候補を blocking に残し、理由を `truncations` に出す。
+
+名前空間の辞書 (`globals()`・`vars(module)`・`module.__dict__`) から引く式は、`[名前]` のほか、`get`・`pop`・`setdefault`・`__getitem__` の呼び出しも調べる。`dict(globals())`・`{**globals()}`・`globals().copy()`・`globals() | extra` のように写した辞書も、同じに扱う。`names = globals()` のように変数に入れた辞書は、同じファイルの `names[名前]` と `names.get(名前)` も調べる。変数で追うのは、`globals()` と、import したモジュールの辞書だけになる。`args = vars(parser.parse_args())` のような辞書は、関数を持つモジュールとは分からないので数えない。`globals().items()` のように全部の関数を並べる式も、名前を指さないので数えない。
+
+`eval`・`exec` に渡したコードも調べる。コードが文字列リテラルなら、その中の名前を参照に数える。実行時に決まるコードは、書いたファイルの関数をどれも呼びうるので、そのファイルから消した関数を `api.rm` に残す。`eval(text, {"x": 1})` のように、`globals()` などではない名前空間を渡す式は数えない。
 
 関数を改名した場合も同じ参照を調べる。たとえば `total` を `sum_values` に改名して直接の呼び出しを直しても、`mock.patch("tools.util.total")` は旧名を探して `AttributeError` になる。`review` は改名を `rename_candidates` に記録した場合も、残った参照が指す旧名を `api.rm` に出す。
 
@@ -1056,7 +1060,7 @@ Python の関数定義を、無条件の明示的なローカル `from ... impor
 - **自分のモジュールから引く式**: `getattr(sys.modules[__name__], name)` は、`globals()[name]` と同じく、そのファイルから消した関数の参照にだけ数える。消した関数のモジュールから今も import しているファイルでは、変更前にその関数も import していたかもしれないので、参照に数える。`__name__` を束縛し直すファイルでは、どの関数も指しうる式として数える。
 - **外部モジュールから引く式**: `getattr(math, name)` は、名前がリテラルでも変数でも数えない。`math` や `os` は、消した関数を持たないからだ。
 
-受け手による 3 つの規則の対象は、`getattr`・`hasattr`・`setattr`・`delattr`、`monkeypatch.setattr(os, name, value)`、`patch.object(os, name)`、`vars(math)[name]`、`math.__dict__[name]` である。
+受け手による 3 つの規則の対象は、`getattr`・`hasattr`・`setattr`・`delattr`、`monkeypatch.setattr(os, name, value)`、`patch.object(os, name)`、`vars(math)[name]`、`math.__dict__[name]`、`vars(math).get(name)` である。
 
 `self`・`cls` とみなすのは、クラスの本体に直接書いた `def` の最初の位置引数に限る。`@staticmethod` の付いた関数と、メソッドの中のどこかで同じ名前を束縛し直す場合 (代入・`for`・`with ... as`・入れ子の関数の引数など) は除く。`getattr(self.target, name)` のような属性の連鎖は数える。
 
@@ -1094,7 +1098,7 @@ Python の関数定義を、無条件の明示的なローカル `from ... impor
 | `sites` | 先頭の 5 件。`literal` を先に、それぞれパスと行の順に並べる。`line` は 0 始まり |
 | `sites[].kind` | `literal` は、文字列リテラルがその関数の名前を指すもの。`dynamic` は、名前の全部か一部が実行時に決まるもの。`__all__` に残った名前は `literal`、組み立てを決められない `__all__` は `dynamic` になる |
 
-`globals()[name]` と `__all__` は、`import *` の無いファイルなら同じファイルの関数だけに届くので、そのファイルから消した関数にだけ添える。`sys.modules[__name__]` から引く式も、上に挙げた場合を除いて同じである。識別子の参照が残って `api.rm` に入る関数には付かない。その参照は `refs` で調べる。staged snapshot を作れず、作業ツリーが index と異なる場合も付かない。
+`globals()[name]`・`globals().get(name)`・`eval(text)` と `__all__` は、`import *` の無いファイルなら同じファイルの関数だけに届くので、そのファイルから消した関数にだけ添える。`sys.modules[__name__]` から引く式も、上に挙げた場合を除いて同じである。識別子の参照が残って `api.rm` に入る関数には付かない。その参照は `refs` で調べる。staged snapshot を作れず、作業ツリーが index と異なる場合も付かない。
 
 ### Python の受け手が未解決なメンバー削除
 

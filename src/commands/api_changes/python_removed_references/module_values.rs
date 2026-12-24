@@ -93,6 +93,14 @@ impl<'a> ModuleNames<'a> {
         }
     }
 
+    /// `node` が、import で束縛した名前か。
+    pub(super) fn binds(&self, node: Node<'_>, source: &[u8]) -> bool {
+        node.kind() == "identifier"
+            && node
+                .utf8_text(source)
+                .is_ok_and(|name| !self.targets(name).is_empty())
+    }
+
     /// `name` が指しうるもの。
     fn targets(&self, name: &str) -> Vec<Module> {
         match self.imported.get(name) {
