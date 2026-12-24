@@ -120,7 +120,7 @@ struct Names {
 }
 
 /// 名前で引く式が届く関数の範囲。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Reach<'a> {
     Any,
     /// そのファイルの関数だけ。
@@ -377,6 +377,8 @@ impl Uses {
             self.declarations.insert(file.to_owned(), defs);
         }
         let mut aliases: HashMap<&str, HashSet<Operation>> = HashMap::new();
+        // 変数に入れた、名前空間の辞書を表しうる式。import を読み終えてから、辞書かどうかを決める。
+        let mut stored = Vec::new();
         let mut bound_modules = ModuleNames::new(path);
         let mut wildcard_import = false;
         let mut dunder_all_line = None;
@@ -428,6 +430,7 @@ impl Uses {
             {
                 aliases.entry(alias).or_default().insert(op);
             }
+            stored.extend(stored_value(node, source));
             ControlFlow::Continue(Walk::Descend)
         });
         if let ControlFlow::Break(reason) = checked {
@@ -452,6 +455,13 @@ impl Uses {
             replaces_modules,
             changes_search_path,
         };
+        let mut tables = Tables {
+            aliases,
+            variables: HashMap::new(),
+        };
+        for (name, value) in stored {
+            tables.store(name, value, &caller, &bound_modules);
+        }
         let metadata = if check_typing_bindings {
             typing_metadata(root, source)
         } else {
@@ -505,15 +515,25 @@ impl Uses {
                                 .child_by_field_name("object")
                                 .and_then(|n| leaf_name(n, source))
                                 .is_some_and(|n| {
-                                    operations(n, &aliases).any(|op| op == Operation::Patch)
+                                    tables.operations(n).any(|op| op == Operation::Patch)
                                 });
-                        for op in operations(name, &aliases)
+                        for op in tables
+                            .operations(name)
                             .chain(patches_object.then_some(Operation::Attribute))
                         {
                             if matches!(op, Operation::Attribute | Operation::SetDelete) {
                                 lookup_receivers.extend(receiver_id(first_argument(args)));
                             }
                             self.call(&caller, op, function, args);
+                        }
+                        if matches!(name, "get" | "pop" | "setdefault" | "__getitem__")
+                            && let Some(table) = ungroup(function).child_by_field_name("object")
+                            && let Some(key) = first_argument(args)
+                        {
+                            self.read(&caller, &tables, table, key, &mut lookup_receivers);
+                        }
+                        if runs_code(function, source) {
+                            self.run(&caller, &tables, args);
                         }
                     }
                 }
@@ -522,34 +542,7 @@ impl Uses {
                         node.child_by_field_name("value"),
                         node.child_by_field_name("subscript"),
                     ) {
-                        let value = ungroup(value);
-                        if value.kind() == "attribute"
-                            && field_text(value, "attribute", source) == Some("__dict__")
-                        {
-                            let object = value.child_by_field_name("object");
-                            lookup_receivers.extend(receiver_id(object));
-                            self.observe(&caller, key, Form::Member(caller.receiver(object)));
-                        } else if value.kind() == "call"
-                            && let Some(name) = value
-                                .child_by_field_name("function")
-                                .and_then(|n| leaf_name(n, source))
-                        {
-                            for op in operations(name, &aliases) {
-                                let form = match op {
-                                    Operation::Globals => Form::Name(own),
-                                    Operation::Vars => {
-                                        let object = value
-                                            .child_by_field_name("arguments")
-                                            .and_then(first_argument);
-                                        lookup_receivers.extend(receiver_id(object));
-                                        Form::Member(caller.receiver(object))
-                                    }
-                                    _ => continue,
-                                };
-                                lookup_receivers.insert(value.id());
-                                self.observe(&caller, key, form);
-                            }
-                        }
+                        self.read(&caller, &tables, value, key, &mut lookup_receivers);
                     }
                 }
                 _ => {}
@@ -631,11 +624,62 @@ impl Uses {
         }
     }
 
+    /// 名前空間の辞書 `table` から `key` で引く式を数える。
+    fn read(
+        &mut self,
+        caller: &Caller<'_>,
+        tables: &Tables<'_>,
+        table: Node<'_>,
+        key: Node<'_>,
+        lookup_receivers: &mut HashSet<usize>,
+    ) {
+        let table = ungroup(table);
+        for (_, owner) in tables.resolve(table, caller) {
+            lookup_receivers.insert(table.id());
+            lookup_receivers.extend(receiver_id(owner));
+        }
+        for form in tables.forms(table, caller) {
+            self.observe(caller, key, form);
+        }
+    }
+
+    /// `eval`・`exec` で実行するコードが呼びうる関数を数える。名前空間を渡さなければ、呼び出したファイルの
+    /// 名前を使う。渡した名前空間が `globals()` などの辞書でなければ、関数を入れる式の側で数える。
+    fn run(&mut self, caller: &Caller<'_>, tables: &Tables<'_>, args: Node<'_>) {
+        let mut cursor = args.walk();
+        let mut values = args.named_children(&mut cursor).filter(|n| !n.is_extra());
+        let Some(code) = values.next().map(ungroup) else {
+            return;
+        };
+        let namespace = values.find_map(|arg| match arg.kind() {
+            "keyword_argument" => (field_text(arg, "name", caller.source) == Some("globals"))
+                .then(|| arg.child_by_field_name("value"))
+                .flatten(),
+            _ => Some(arg),
+        });
+        let forms = namespace.map_or_else(
+            || vec![Form::Name(caller.own)],
+            |namespace| tables.forms(namespace, caller),
+        );
+        let is_written = matches!(LookupName::of(code, caller.source), LookupName::Literal(_));
+        for form in forms {
+            if is_written {
+                self.observe(caller, code, Form::Annotation);
+            } else {
+                let at = &site(caller.file, code.start_position().row);
+                self.observe_name(caller, &LookupName::Any, at, form);
+            }
+        }
+    }
+
     /// `expr` の値を名前にして引く式を数える。
     fn observe(&mut self, caller: &Caller<'_>, expr: Node<'_>, form: Form<'_>) {
         let expr = ungroup(expr);
         let at = &site(caller.file, expr.start_position().row);
-        let name = &LookupName::of(expr, caller.source);
+        self.observe_name(caller, &LookupName::of(expr, caller.source), at, form);
+    }
+
+    fn observe_name(&mut self, caller: &Caller<'_>, name: &LookupName, at: &Site, form: Form<'_>) {
         match (form, name) {
             (Form::Name(reach), _) => self.record_lookup(reach, name, at),
             (Form::Member(Receiver::Module(module)), _) => {
@@ -819,7 +863,7 @@ struct Caller<'a> {
 }
 
 /// 名前で引く式の受け手。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Receiver<'a> {
     /// import したモジュールの完全な名前。
     Module(&'a str),
@@ -934,16 +978,145 @@ impl Operation {
     }
 }
 
-fn operations<'a>(
-    name: &str,
-    aliases: &'a HashMap<&str, HashSet<Operation>>,
-) -> impl Iterator<Item = Operation> + 'a {
-    Operation::named(name)
-        .into_iter()
-        .chain(aliases.get(name).into_iter().flatten().copied())
+/// 走査中のファイルで、名前空間の辞書 (`globals()`・`vars(x)`・`x.__dict__`) を表す式を見分けるための情報。
+struct Tables<'a> {
+    /// import で付けた別名が指しうる操作。
+    aliases: HashMap<&'a str, HashSet<Operation>>,
+    /// 辞書を入れた変数 (`names = globals()`) から引く名前の届く範囲。スコープは区別しない。
+    variables: HashMap<&'a str, Vec<Form<'a>>>,
 }
 
-#[derive(Clone, Copy)]
+impl<'a> Tables<'a> {
+    fn operations(&self, name: &str) -> impl Iterator<Item = Operation> + '_ {
+        Operation::named(name)
+            .into_iter()
+            .chain(self.aliases.get(name).into_iter().flatten().copied())
+    }
+
+    /// `name = value` の `value` が、モジュールの名前空間の辞書なら覚える。`args = vars(parser.parse_args())` の
+    /// ように、モジュールとは分からないものの辞書は除く。
+    fn store(
+        &mut self,
+        name: &'a str,
+        value: Node<'_>,
+        caller: &Caller<'a>,
+        modules: &ModuleNames<'_>,
+    ) {
+        for (form, owner) in self.resolve(value, caller) {
+            let is_unknown = matches!(form, Form::Member(Receiver::Unknown))
+                && owner
+                    .map(ungroup)
+                    .is_some_and(|owner| !modules.binds(owner, caller.source));
+            if !is_unknown {
+                let forms = self.variables.entry(name).or_default();
+                if !forms.contains(&form) {
+                    forms.push(form);
+                }
+            }
+        }
+    }
+
+    /// 辞書 `table` から引く名前の届く範囲。
+    fn forms(&self, table: Node<'_>, caller: &Caller<'a>) -> Vec<Form<'a>> {
+        let resolved = self.resolve(table, caller).into_iter();
+        resolved.map(|(form, _)| form).collect()
+    }
+
+    /// 辞書 `table` から引く名前の届く範囲と、`table` に書いた `vars(x)`・`x.__dict__` の `x`。
+    /// `dict(globals())` のように写した辞書は、元の辞書と同じに扱う。
+    fn resolve<'tree>(
+        &self,
+        table: Node<'tree>,
+        caller: &Caller<'a>,
+    ) -> Vec<(Form<'a>, Option<Node<'tree>>)> {
+        let source = caller.source;
+        let member = |owner| (Form::Member(caller.receiver(owner)), owner);
+        let mut found = Vec::new();
+        let mut pending = vec![table];
+        while let Some(table) = pending.pop().map(ungroup) {
+            match table.kind() {
+                "identifier" => {
+                    let name = table.utf8_text(source).unwrap_or_default();
+                    let forms = self.variables.get(name).into_iter().flatten();
+                    found.extend(forms.map(|form| (*form, None)));
+                }
+                "attribute" if field_text(table, "attribute", source) == Some("__dict__") => {
+                    found.push(member(table.child_by_field_name("object")));
+                }
+                "binary_operator" if field_text(table, "operator", source) == Some("|") => {
+                    pending.extend(table.child_by_field_name("left"));
+                    pending.extend(table.child_by_field_name("right"));
+                }
+                "dictionary" => pending.extend(splat_values(table)),
+                "call" => {
+                    let Some(function) = table.child_by_field_name("function").map(ungroup) else {
+                        continue;
+                    };
+                    let args = table.child_by_field_name("arguments");
+                    let argument = args.and_then(first_argument);
+                    let name = leaf_name(function, source).unwrap_or_default();
+                    match name {
+                        "dict" => {
+                            pending.extend(argument);
+                            pending.extend(args.into_iter().flat_map(splat_values));
+                        }
+                        "copy" => {
+                            pending.extend(function.child_by_field_name("object"));
+                            pending.extend(argument);
+                        }
+                        _ => {}
+                    }
+                    for op in self.operations(name) {
+                        match op {
+                            Operation::Globals => found.push((Form::Name(caller.own), None)),
+                            Operation::Vars => found.push(member(argument)),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+}
+
+/// `node` の直下に書いた `**value` の `value`。
+fn splat_values(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|item| item.kind() == "dictionary_splat")
+        .filter_map(|item| item.named_child(0))
+        .collect()
+}
+
+/// `name = value` の形で変数に入れた、辞書を表しうる式。
+fn stored_value<'a, 'tree>(node: Node<'tree>, source: &'a [u8]) -> Option<(&'a str, Node<'tree>)> {
+    let (name, value) = match node.kind() {
+        "assignment" => ("left", "right"),
+        "named_expression" | "default_parameter" | "typed_default_parameter" => ("name", "value"),
+        _ => return None,
+    };
+    let name = node.child_by_field_name(name)?;
+    let value = ungroup(node.child_by_field_name(value)?);
+    let may_be_table = matches!(
+        value.kind(),
+        "attribute" | "binary_operator" | "call" | "dictionary"
+    );
+    (name.kind() == "identifier" && may_be_table)
+        .then(|| Some((name.utf8_text(source).ok()?, value)))
+        .flatten()
+}
+
+/// 渡したコードを実行する組み込み関数か。`model.eval()` のようなメソッドは数えない。
+fn runs_code(function: Node<'_>, source: &[u8]) -> bool {
+    let function = ungroup(function);
+    let is_builtin = function.kind() == "identifier"
+        || field_text(function, "object", source) == Some("builtins");
+    is_builtin && matches!(leaf_name(function, source), Some("eval" | "exec"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Form<'a> {
     Name(Reach<'a>),
     Member(Receiver<'a>),
@@ -1252,6 +1425,9 @@ mod tests {
             "import os\nfrom unittest import mock\nmock.patch.object(os, name)",
             "import math\nvars(math)[kind]",
             "import math\nmath.__dict__[kind]",
+            "import math\nvars(math).get(kind)",
+            "import math\nmath.__dict__.get('total')",
+            "import math\nnames = vars(math)\nnames[kind]",
             // 探索先の変更は、標準ライブラリでない名前の証明だけを止める。
             "import sys\nimport logging\nsys.path.insert(0, 'lib')\ngetattr(logging, level)",
             "import numpy as np\ngetattr(np, kind)",
@@ -1503,6 +1679,119 @@ mod tests {
         }
     }
 
+    /// 自分のファイルの名前空間は、辞書のメソッド・辞書を入れた変数・`eval` からも名前で引ける。
+    #[test]
+    fn own_namespaces_are_read_by_methods_variables_and_evaluated_code() {
+        for (source, kind) in [
+            ("import os\nglobals().get(name)", "dynamic"),
+            ("import os\nglobals().get('total', None)", "literal"),
+            ("import os\n(globals().get)(f'to{name}')", "dynamic"),
+            ("import os\nglobals().get(*names)", "dynamic"),
+            ("import os\nglobals().pop('total')", "literal"),
+            ("import os\nglobals().setdefault(name, None)", "dynamic"),
+            ("import os\nglobals().__getitem__(name)", "dynamic"),
+            (
+                "from builtins import globals as scope\nscope().get(name)",
+                "dynamic",
+            ),
+            (
+                "import sys\nsys.modules[__name__].__dict__.get(name)",
+                "dynamic",
+            ),
+            (
+                "import sys\nvars(sys.modules[__name__]).get('total')",
+                "literal",
+            ),
+            ("names = globals()\nnames[name]", "dynamic"),
+            ("names: dict = (globals())\nnames.get('total')", "literal"),
+            ("if names := globals():\n    names.get(name)", "dynamic"),
+            (
+                "def pick(name, names=globals()):\n    return names[name]",
+                "dynamic",
+            ),
+            (
+                "def pick(name, names: dict = globals()):\n    return names[name]",
+                "dynamic",
+            ),
+            ("import os\neval(name)", "dynamic"),
+            ("import os\neval(f'to{name}(1)')", "dynamic"),
+            ("import builtins\nbuiltins.eval(name)", "dynamic"),
+            ("import os\nexec(compile(text, path, 'exec'))", "dynamic"),
+            ("import os\nexec(text, globals())", "dynamic"),
+            ("import os\neval(name, globals=globals())", "dynamic"),
+            ("names = globals()\neval(name, names)", "dynamic"),
+            ("import os\ndict(globals(), x=1).get(name)", "dynamic"),
+            ("import os\ndict(x=1, **globals())['total']", "literal"),
+            ("import os\nglobals().copy()[name]", "dynamic"),
+            ("import copy\ncopy.copy(globals())[name]", "dynamic"),
+            ("import os\n(extra | globals()).get(name)", "dynamic"),
+            ("import os\neval(text, {**globals(), 'x': 1})", "dynamic"),
+            (
+                "names = {**globals(), 'x': 1}\nexec(text, names)",
+                "dynamic",
+            ),
+            (
+                "names = globals().copy(); copied = dict(names)\ncopied[name]",
+                "dynamic",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            write_files(tmp.path(), &[("pkg/api.py", source), ("pkg/other.py", "")]);
+            let removed = [("pkg/api.py", "total"), ("pkg/other.py", "total")];
+            let (kept, _) = retained(tmp.path(), &removed, &[]);
+            let expected = format!("1/1: pkg/api.py:1 {kind}");
+            assert_eq!(kept, [Some(expected), None], "{source}");
+        }
+    }
+
+    /// 実行するコードに書いた名前は、import したモジュールの関数も指しうる。
+    #[test]
+    fn names_written_in_evaluated_code_are_counted() {
+        for (source, settle, opening) in [
+            ("eval('settle(1)')", true, false),
+            ("exec('import ledger; ledger.opening()')", false, true),
+            ("eval('settle' + '(1)', globals())", true, false),
+            ("eval('unsettled')", false, false),
+            ("eval('settle', {'settle': 1})", false, false),
+        ] {
+            let site = |kept: bool| kept.then(|| "1/1: menu.py:0 literal".to_owned());
+            assert_eq!(
+                ledger_lookups(&[("menu.py", source)]),
+                [site(settle), site(opening)],
+                "{source}"
+            );
+        }
+    }
+
+    /// 普通の辞書・名前空間を渡した `eval`・同名のメソッドは、消した関数を引かない。
+    #[test]
+    fn ordinary_dictionaries_and_methods_do_not_read_namespaces() {
+        for source in [
+            "{'settle': run}.get('settle')",
+            "handlers.get('settle')",
+            "handlers = dict()\nhandlers.get(name)\nhandlers['settle']",
+            "args = vars(parser.parse_args())\nargs[name]\nargs.get('settle')",
+            "options = args.__dict__\noptions[name]",
+            "options = {**vars(args), 'x': 1}\noptions[name]",
+            "options = dict(x=1) | {'settle': 2}\noptions[name]",
+            "names = globals()\nitems.get(name)",
+            "globals().get('close')",
+            "globals().get(name)",
+            "eval(name)",
+            "eval(name, {'x': 1})",
+            "exec(text, scope)",
+            "eval()",
+            "model.eval(name)",
+            "import ast\nast.literal_eval(name)",
+        ] {
+            assert_eq!(
+                ledger_lookups(&[("menu.py", source)]),
+                [None, None],
+                "{source}"
+            );
+        }
+    }
+
     /// `ledger.py` から `settle` と `opening` を消したときの、それぞれに添える位置。
     fn ledger_lookups(files: &[(&str, &str)]) -> [Option<String>; 2] {
         let tmp = tempfile::tempdir().unwrap();
@@ -1540,6 +1829,19 @@ mod tests {
             ("mock.patch.object(x, attribute=f'set{y}')", true, false),
             ("vars(x)[f'set{y}']", true, false),
             ("x.__dict__['set' + y]", true, false),
+            ("vars(x).get(f'set{y}')", true, false),
+            ("x.__dict__.pop('open' + y, None)", false, true),
+            ("{**vars(x), 'a': 1}[f'set{y}']", true, false),
+            (
+                "import ledger; names = vars(ledger); names['open' + y]",
+                false,
+                true,
+            ),
+            (
+                "from . import ledger; names = ledger.__dict__; names.get(f'set{y}')",
+                true,
+                false,
+            ),
             ("methodcaller(f'set{y}')(x)", true, false),
         ] {
             assert_menu_reaches(source, [settle, opening]);
@@ -1723,6 +2025,8 @@ mod tests {
             "import ledger\nMenu().__dict__.update(vars(ledger))",
             "import ledger\nMenu.run(ledger, name)",
             "from ledger import *\nMenu().__dict__.update(globals())",
+            // 変数に入れた辞書は、名前で引いた後でも別の所へ渡せる。
+            "from ledger import *\ndef read(): return names.get('LIMIT')\nnames = globals()",
             "import importlib\nload(importlib.import_module(name))",
         ] {
             for path in ["a.py", "z.py"] {
@@ -1742,6 +2046,7 @@ mod tests {
     fn instances_that_cannot_hold_the_removed_function_are_not_counted() {
         for other in [
             "import ledger\nledger.opening()\ngetattr(ledger, 'LIMIT')",
+            "import ledger\nvars(ledger).get('LIMIT')\nledger.__dict__.get('LIMIT')",
             "import config\nload(config)",
             "import sys\nsys.modules['config'] = stub",
             "class Point(namedtuple('Point', 'x y')): pass",
