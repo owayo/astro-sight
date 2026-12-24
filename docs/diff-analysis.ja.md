@@ -125,9 +125,9 @@ Python でも、既存の同一パスのファイル 1 つだけを変更し、�
 
 Python の呼び出し元は、別ファイルに同名宣言があることや、参照ファイルに所有クラス名が無いことだけでは捨てない。一意で再束縛の無い局所関数、文字列リテラルのメンバー、root/alias の束縛が安定した厳密な import 先の外部 module 名前空間の呼び出しを区別する。module の証明では、参照ファイルのディレクトリから workspace root までの各祖先と、標準の workspace `src` root に、同名のローカルソース・bytecode・native module・package が無いことを調べる。観測した import path・cwd の変更、import hook、反射的なアクセス、再束縛があれば証明しない。観測した workspace 内の名前空間の帰属を調べるもので、外部依存を実行・解析したり、任意の実行時の別名を否定したりはしない。標準ライブラリの module (Python 3.9〜3.14 のどの版にもある公開名。`builtins` を除く) は packaging 設定では置き換わらない。`myapp/logging.py` のような同名のファイルがほかのディレクトリにあっても、`logging` は標準ライブラリを指すとみなし、ここまでの条件で証明する。ほかの module は、`sys.path` や pytest の `pythonpath` に足したディレクトリからも読まれるので、workspace のどこにも、その名前で読まれうるファイルが無いことも求める。`import a.b` なら `a` と `a.b` の両方を調べる。数えるファイルは[絶対 import の解決](#python-の-import-束縛)と同じで、拡張 module・スタブ・大文字小文字だけが違うファイル・symlink も含む。ファイルの一覧を作れないとき、確認するディレクトリに `pyproject.toml`・`setup.cfg`・`setup.py` があるとき、ほかのディレクトリの packaging 設定がその名前を付けうるときは証明しない。packaging 設定の独自 root は解決しない。リテラルと局所関数の証明は引き続き使える。不明な受け手とローカル module の別名は blocking に残す。証明は参照ファイルごとにソース 1 MiB、確認する root のディレクトリエントリ合計 4096 件までとし、照合・解析の失敗も参照を消す根拠にしない。直接の staged impact は呼び出し元を作業ツリーから読むため、この追加の束縛証明を使わない。staged review は index snapshot を使う。
 
-Python で `from producer import total as calculate` と書くと、`producer.total` のシグネチャ変更に対して `impacted_callers` は `calculate` を読む行を示す。`calculate(1)` のような呼び出しのほか、`map(calculate, prices)` のように値として使う行も載る。既定値、代入の右辺、辞書の値、`return`、デコレーター、型注釈も同じ。`calculate` を束縛するだけの代入先と引数、`obj.calculate` と `f(calculate=1)` の名前、`del calculate` は、読む行に数えない。import の宣言行は、別名をどう使っても `informational_callers` に載る。複数行に分けて書いた import も同じ。`refs --name total` と `refs --name calculate` はそれぞれ指定した綴りの出現を返す。
+Python で `from producer import total as calculate` と書くと、`producer.total` のシグネチャ変更に対して `impacted_callers` は `calculate` を読む行を示す。`calculate(1)` のような呼び出しのほか、`map(calculate, prices)` のように値として使う行も載る。既定値、代入の右辺、辞書の値、`return`、デコレーター、型注釈も同じ。`calculate` を束縛するだけの代入先と引数、`obj.calculate` と `f(calculate=1)` の名前、`del calculate` は、読む行に数えない。`from rates import Rates as R` のように取り込んだクラスも、`class Rates(Base):` の行を変えると、`R()`・`class Report(R)`・型注釈の `R` を読む行が載る。クラスのメソッドだけを変えたときは載せない。import の宣言行は、別名をどう使っても `informational_callers` に載る。複数行に分けて書いた import も同じ。`refs --name total` と `refs --name calculate` はそれぞれ指定した綴りの出現を返す。
 
-別名を読む行を影響先から外すのは、変更した関数を指さないと分かるときに限る。次の点を確かめ、決められなければ載せる。
+別名を読む行を影響先から外すのは、変更した関数かクラスを指さないと分かるときに限る。次の点を確かめ、決められなければ載せる。
 
 - 変更した関数をモジュールから import できるか。ファイル直下の関数なら、デコレーターが付いていても、`if` や `try` の中で定義していても、同名の変数や `globals()` などの操作が同じファイルにあっても対象にする。同名のメソッドだけ、または関数の中で定義した関数だけを変えたときは載せない。
 - import に書いたモジュールが、変更したファイルを指しうるか。1 つのファイルに解決できなければ、モジュール名を、変更したファイルの経路の末尾と比べる。`from rates import convert as c` は `tools/rates.py` と、`from shop.rates import convert as c` は `shop/rates.py` や `services/a/shop/rates.py` と合う。相対 import の経路は、参照ファイルの位置から数える。変更したファイルが複数合えば、それぞれの影響先に載せる。
@@ -173,7 +173,7 @@ Rust の自由関数 `imports` を変更したとき、`debug!(imports = result.
 - `low_confidence_callers`: owner（メソッドが属するクラスや型）を確定できない汎用名や、直接 import の証拠がない TS/Rust の同名参照
 - `informational_callers`: 名前と引数個数が変わっていないシンボルへの関数値参照や、名前が変わっていない modified シンボルの import 行。blocking 対象にしない
 
-import かどうかは構文木で決める。折り返した import や、`import a; convert(1)` のようにほかの文と並ぶ行も、名前ごとに見分ける。構文エラーのあるファイルでは、その言語の import の書き方に合う行だけを import とみなす (Rust・JavaScript・TypeScript の import 文は `impacted_callers` に残す)。Kotlin の `require(convert(1) > 0)`、PHP の `require convert('a')`、Zig の `@import("rates.zig").convert(1)` のように、名前をその場で使う参照は `impacted_callers` に残る。C# の `using Alias = Demo.Rates;` も、`Alias` での利用を名前で探せないので `impacted_callers` に残す。
+import かどうかは構文木で決める。折り返した import や、`import a; convert(1)` のようにほかの文と並ぶ行も、名前ごとに見分ける。構文エラーのあるファイルでは、その言語の import の書き方に合う行だけを import とみなす (Rust・JavaScript・TypeScript の import 文と、[別名を付けた import](#別名を付けた-import) は `impacted_callers` に残す)。Kotlin の `require(convert(1) > 0)`、PHP の `require convert('a')`、Zig の `@import("rates.zig").convert(1)` のように、名前をその場で使う参照は `impacted_callers` に残る。C# の `using Alias = Demo.Rates;` も、`Alias` での利用を名前で探せないので `impacted_callers` に残す。
 
 Rust では、`#[cfg(test)]` のインラインモジュール直下にある非公開の `use super::*;` は、親の名前をそのテストモジュールに取り込みます。ファイル中で同名の参照に対する根拠がこの glob だけの場合、`context` と `review` は、次の両方を確認できたときにモジュール外の参照を `low_confidence_callers` に分類します。
 
@@ -214,6 +214,44 @@ Swift の関数やメソッドを変えたときは、引数のラベル、enum 
 Swift と PHP のメソッドは、公開かどうかによらず、所有する型の名前が現れるファイルだけを探す。Python のメソッドは受け手の型によらず載せる。ただし `__init__` のような特殊メソッドは、どのクラスにもあって名前では区別できないので、影響先を探さない。公開 API でない Python の関数やメソッドの末尾に省略できる引数を足しただけなら、呼び出しは `informational_callers` に載る。
 
 C / C++ のソース（`.c`・`.cc`・`.cpp`・`.cxx`）に書いた `static` 関数を変えても、別のソースにある同名の `static` 関数の呼び出しは載らない。`#include "rates.c"` のようにソースを取り込むファイルがあれば、そのファイルと、一緒に取り込まれるファイルの参照は載せる。取り込みはファイルの名前だけで辿る。`#include CONFIG_HEADER` のようなマクロの取り込みは先が分からないので、取り込まれうるヘッダーの参照も残す。関数に `static` を付けた変更では、変更前に見えていた別のファイルの呼び出しも載せる。
+
+### 別名を付けた import
+
+`import demo.convert as conv` のように別名で取り込んだ宣言を変えると、別名を使う行が、元の名前 `convert` の影響先になる。`refs --name convert` は書いてある綴りの出現を返すので、別名の行は出ない。
+
+| 言語 | 別名の付け方 | 影響先になる行 | 影響先にしない import |
+|---|---|---|---|
+| JavaScript・TypeScript | `import { convert as conv } from "./rates"` | 別名を読む行 | 相対パスの先が、変えたファイルでも、その再公開でもない ([TypeScript の named import の別名](#typescript-の-named-import-の別名)) |
+| Python の関数とクラス | `from rates import convert as conv` | 別名を読む行 | 変えたファイルを読まないと分かる (前に挙げた `calculate` の例の 5 項目) |
+| Kotlin の関数・クラス・`object` | `import demo.convert as conv` | 関数は `conv(1)` と `::conv`。`fun Int.convert(...)` のように受け手の型があれば、`price.conv(1)` と `price conv 1` も含む。型は、名前を書いたすべての位置 | 変えたファイルの `package` と、宣言を囲む型の名前に、import の経路が合わない |
+| PHP の関数と、クラス・インターフェース・トレイト・enum | `use function Demo\convert as conv;`、`use Demo\Rates as R;`、`use Demo\{Rates as R};` | 関数は `conv(1)` と `conv(...)`。型は `new R`・`R::make()`・型宣言・属性など | 名前空間が違う。または、`use function` で型を、`use` で関数を取り込んでいる |
+| Zig の `pub` の宣言 | `const conv = @import("rates.zig").convert;` | 別名を読む行 | `@import` をたどると、別のファイルの宣言に着く |
+| Rust | `use crate::rates::convert as conv;` | `use` の行 | 標準のクレートか、registry の依存から取り込んでいる |
+| C# | `using R = Demo.Rates;` | `using` の行 | なし |
+
+別名を付ける import の行は `informational_callers` に入る。別名を使う行が 1 つも無ければ、`impact` は終了コード 0 を返す。ただし、構文エラーのあるファイルでは使う行を見落としうるので、変えた宣言を取り込みうる import の行を `impacted_callers` に入れる。Rust と C# では別名を使う行を探さないので、別名を付ける行が `impacted_callers` に残る。
+
+別名と同じ綴りでも、メンバー (`book.conv`)、名前付き引数 (`report(conv = 1)`)、宣言した名前は影響先にしない。
+
+Kotlin の import は、次の規則で変えた宣言と比べる。Java で宣言したクラスと static メソッドの別名も同じ。
+
+- ファイル直下の関数と型は、`package` の直後に名前を書いた経路とだけ合う。`package demo` の `convert` を変えても、`demo.web.convert` と `other.convert` の別名は影響先にしない。
+- `object` のメンバーと入れ子の型は、`demo.Registry.lookup` のように、囲む型の名前まで合うときに限る。
+- クラスのメンバーは、そのクラスを継いだ `object` の名前で取り込める。`package` の後ろに名前が続き、利用する側のファイルにクラスの名前も書いてあれば、合うとみなす。
+- `fun <R> first(x: R)` の `R` は型引数なので、`import demo.Rates as R` があっても影響先にしない。
+- 同じ名前の引数やローカル変数に関数を入れて `conv(1)` と呼ぶ行は、型しだいで取り込んだ関数を呼ぶことになるので、影響先に残す。
+
+PHP では、名前空間と、関数・型の名前の大文字と小文字を区別しない。別名は、書いた `namespace` の中でだけ探す。
+
+Zig では、`pub const convert = @import("rates.zig").convert;` のように値をそのまま渡すファイルの先もたどる。`@import("shop")` のようなモジュール名は、同じフォルダか外側のフォルダの `build.zig` に書いた `.zig` のファイルから調べ、`build.zig` が無ければ影響先に残す。
+
+PHP の定数と Kotlin のプロパティは、別名の有無によらず変更の検出の対象に入らない。
+
+次の形は追わないので、使う行は影響先に出ない。
+
+- Kotlin の `typealias Rates = demo.internal.Rates` を、別名を付けて取り込む。
+- Zig の `pub const conv = @import("rates.zig").convert;` や、Python の `from rates import convert as conv` で名前を変えた宣言を、別のファイルから新しい名前で使う。
+- `package` か `namespace` の名前も同じ差分で変え、利用する側には古い名前の import が残っている。
 
 ### Cargo のビルド条件を指定して Rust のメソッドとローカル変数を確かめる
 
