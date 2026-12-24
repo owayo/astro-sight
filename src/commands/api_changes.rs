@@ -174,6 +174,14 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
     // 全 modified シンボル横断で共有する。per-symbol の git diff 起動 + tree-sitter parse を
     // unique file 単位に削減 (#perf N+1 改善)。
     let mut closure_caches = crate::commands::api_changes::ref_index::ApiClosureCaches::default();
+    // 走査で見つからない差分のファイルも、Python のモジュールの候補に数える (Issue #827)。
+    closure_caches.python_classes.namespaces =
+        crate::engine::impact::PythonNamespaceCache::with_changed_files(
+            diff_files
+                .iter()
+                .chain(renames)
+                .flat_map(|file| [file.old_path.as_str(), file.new_path.as_str()]),
+        );
     // 省略可能引数・props の削除の証明が在庫の外のファイルを 1 回で読めるように、照合する語
     // (変えた関数の名前と、変えた TS 系のファイルを指す名前) を先に渡す (Issue #208)。
     closure_caches.optional_removal =

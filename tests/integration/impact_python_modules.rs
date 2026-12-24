@@ -489,3 +489,200 @@ fn staged_opaque_entries_keep_python_module_callers() {
         assert_eq!(hook_impacts(&repo, &["--staged"]), expected, "{path:?}");
     }
 }
+
+/// 呼び出す側のフォルダからも root からも見えないモジュールは、`sys.path` や pytest の設定で読まれうる
+/// (Issue #827)。
+#[test]
+fn impact_python_keeps_callers_of_modules_outside_their_own_directories() {
+    let main = "import sys\n\nsys.path.insert(0, \"tools\")\n\nfrom jobs.daily import summary\n";
+    let module = caller("import invoice", "invoice.total(lines)");
+    let name = caller("from invoice import total", "total(lines)");
+    let mut wrong = Vec::new();
+    for (changed, path, text, config) in [
+        (
+            "tools/invoice.py",
+            "jobs/daily.py",
+            &module,
+            ("main.py", main),
+        ),
+        (
+            "tools/invoice/__init__.py",
+            "jobs/daily.py",
+            &module,
+            ("main.py", main),
+        ),
+        (
+            "tools/invoice.py",
+            "tests/invoice_helper.py",
+            &module,
+            ("pytest.ini", "[pytest]\npythonpath = tools\n"),
+        ),
+        // 前から残っていた形。
+        (
+            "tools/invoice.py",
+            "jobs/daily.py",
+            &name,
+            ("main.py", main),
+        ),
+        (
+            "tools/invoice.py",
+            "tools/daily.py",
+            &module,
+            ("notes.txt", ""),
+        ),
+        (
+            "tools/invoice.py",
+            "jobs/daily.py",
+            &module,
+            ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+        ),
+    ] {
+        let repo = repo_with(&[(changed, INVOICE), (path, text.as_str()), config]);
+        repo.write(changed, CHANGED_INVOICE);
+        let found = unresolved(&repo, &[]);
+        if found != (Some(1), vec![row(path)]) {
+            wrong.push((changed, path, config.0, found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// 同じ名前で読まれうるものが workspace のどこかにあれば残し、無ければ外部のモジュールとみなす。
+#[test]
+fn impact_python_external_modules_have_no_candidate_in_the_workspace() {
+    // git が移動と見分けられるように、変えない行を足す。
+    let rest = "\n\ndef discount(prices, rate):\n    lowest = min(prices)\n    highest = max(prices)\n    return (highest - lowest) * rate\n";
+    let moved = format!("{INVOICE}{rest}");
+    let kept = [
+        ("alias", "import invoice as i", "i.total(lines)"),
+        ("dotted", "import shop.entry", "shop.entry.total(lines)"),
+        ("extension", "import native", "native.total(lines)"),
+        ("ignored", "import ledger", "ledger.total(lines)"),
+        ("moved", "import notes", "notes.total(lines)"),
+        // 配布の設定が `libs/money/src` に付ける名前。
+        ("remapped", "import billing", "billing.total(lines)"),
+        ("stub", "import typed", "typed.total(lines)"),
+    ];
+    let external = [
+        // 同じ名前のものは、ignore された仮想環境にだけある。
+        ("library", "import numpy", "numpy.total(lines)"),
+        (
+            "dotted_library",
+            "import scipy.stats",
+            "scipy.stats.total(lines)",
+        ),
+        // 標準ライブラリの名前は、別の場所の同名のファイルに左右されない。
+        ("standard", "import logging", "logging.total(lines)"),
+        // 同じ名前のディレクトリに、Python のファイルが無い。
+        ("data", "import tables", "tables.total(lines)"),
+    ];
+    let mut files: Vec<(String, String)> = [
+        (".gitignore", "/generated/\n/venv/\n"),
+        ("tools/invoice.py", INVOICE),
+        ("libs/shop/entry.py", INVOICE),
+        ("libs/money/src/__init__.py", INVOICE),
+        (
+            "libs/money/setup.py",
+            "setup(package_dir={'billing': 'src'}, install_requires=['numpy'])\n",
+        ),
+        ("tools/notes.py", &moved),
+        ("tools/native.pyd", ""),
+        ("typings/typed.pyi", "def total(prices): ...\n"),
+        ("myapp/logging.py", ""),
+        ("assets/tables/rows.csv", ""),
+    ]
+    .map(|(path, text)| (path.to_owned(), text.to_owned()))
+    .to_vec();
+    for (name, import, call) in kept.iter().chain(&external) {
+        files.push((format!("jobs/{name}.py"), caller(import, call)));
+    }
+    let repo = repo_with(&files);
+    write_all(
+        &repo,
+        &[
+            ("generated/ledger.py", INVOICE),
+            ("venv/numpy/__init__.py", ""),
+        ],
+    );
+    repo.git(["add", "--force", "generated/ledger.py"]);
+    repo.git(["commit", "-m", "tracked but ignored", "-q"]);
+    for path in [
+        "tools/invoice.py",
+        "libs/shop/entry.py",
+        "libs/money/src/__init__.py",
+        "generated/ledger.py",
+    ] {
+        repo.write(path, CHANGED_INVOICE);
+    }
+    repo.git(["mv", "tools/notes.py", "tools/memo.py"]);
+    repo.write("tools/memo.py", format!("{CHANGED_INVOICE}{rest}"));
+
+    let expected: Vec<_> = kept
+        .iter()
+        .map(|(name, ..)| row(&format!("jobs/{name}.py")))
+        .collect();
+    // 変更したファイルごとに載る行を、1 つにまとめる。
+    let unique = |mut rows: Vec<String>| {
+        rows.dedup();
+        rows
+    };
+    let (code, rows) = unresolved(&repo, &[]);
+    assert_eq!((code, unique(rows)), (Some(1), expected.clone()));
+    assert_eq!(unique(hook_impacts(&repo, &[])), expected);
+    repo.stage_all();
+    assert_eq!(unique(hook_impacts(&repo, &["--staged"])), expected);
+}
+
+/// `api.mod` の判定も、別のフォルダのモジュールを通した呼び出しを、変えたメソッドと無関係とみなさない。
+#[test]
+fn api_changes_keep_method_callers_through_modules_in_other_directories() {
+    let invoice = |parameters: &str, arguments: &str| {
+        format!(
+            "class Invoice:\n    def total(self, {parameters}):\n        return 0\n\n\ndef summary(prices):\n    invoice = Invoice()\n    return invoice.total({arguments})\n"
+        )
+    };
+    // モジュールをインスタンスに置き換えると、モジュールの属性がメソッドになる。
+    let instance =
+        "import sys\n\nfrom invoice import Invoice\n\nsys.modules[__name__] = Invoice()\n";
+    let repo = repo_with(&[
+        (".gitignore", "/generated/\n"),
+        ("tools/invoice.py", &invoice("prices", "prices")),
+        ("tools/ledger.py", instance),
+    ]);
+    write_all(&repo, &[("generated/vault.py", instance)]);
+    repo.git(["add", "--force", "generated/vault.py"]);
+    repo.create_dir_all("jobs");
+    for (module, kept) in [
+        ("ledger", true),
+        // 走査で見つからない差分のファイル。
+        ("vault", true),
+        ("numpy", false),
+    ] {
+        repo.write("tools/invoice.py", invoice("prices", "prices"));
+        repo.write("generated/vault.py", instance);
+        repo.write(
+            "jobs/daily.py",
+            caller(
+                &format!("import {module}"),
+                &format!("{module}.total(lines)"),
+            ),
+        );
+        repo.commit_all(module);
+        repo.write("tools/invoice.py", invoice("prices, tax", "prices, 1"));
+        repo.write("generated/vault.py", format!("# Vault\n{instance}"));
+        for args in [&["--git"][..], &["--git", "--staged"]] {
+            if args.contains(&"--staged") {
+                repo.stage_all();
+            }
+            let review = repo.run_json("review", args);
+            let modified: Vec<_> = review["api_changes"]["modified"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|change| change["name"].as_str().unwrap())
+                .collect();
+            let expected: &[&str] = if kept { &["Invoice.total"] } else { &[] };
+            assert_eq!(modified, expected, "{module} {args:?}: {review}");
+        }
+    }
+}

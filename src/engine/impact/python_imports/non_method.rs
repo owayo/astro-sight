@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use tree_sitter::Node;
 
+use super::modules::ModuleResolver;
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
+use crate::language::LangId;
 
 mod stdlib;
 
@@ -26,13 +28,16 @@ struct LiteralBinding {
 }
 
 struct Module {
+    name: String,
     binding: String,
     receiver: String,
     after: usize,
 }
 
+/// 1 回の解析で使い回す、import の名前が workspace の中を指しうるかの証拠。
 #[derive(Default)]
 pub(crate) struct NamespaceCache {
+    pub(super) modules: ModuleResolver,
     directories: Mutex<HashMap<PathBuf, Option<Arc<DirectoryShadows>>>>,
     source_roots: Mutex<HashMap<PathBuf, Arc<SourceRoot>>>,
     snapshot_namespaces: Mutex<HashMap<PathBuf, bool>>,
@@ -52,6 +57,30 @@ struct DirectoryShadows {
 }
 
 impl NamespaceCache {
+    /// 差分のファイルの経路 (消した・移したファイルは変更前の経路も) を、モジュールの候補に数える。渡さない
+    /// `default()` では、隠しディレクトリや ignore されたファイルと、消えた経路を候補に数えない。
+    pub(crate) fn with_changed_files<'a>(paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let changed = paths
+            .into_iter()
+            .filter(|path| {
+                LangId::from_path(camino::Utf8Path::new(path))
+                    .is_ok_and(|lang| lang == LangId::Python)
+            })
+            .map(PathBuf::from)
+            .collect();
+        Self {
+            modules: ModuleResolver::new(changed),
+            ..Self::default()
+        }
+    }
+
+    /// workspace のどこかに、`name` のモジュールかパッケージがありうるか。初期化子の無いパッケージも数える。
+    pub(crate) fn may_define_module(&self, workspace: &Path, name: &str) -> bool {
+        workspace
+            .to_str()
+            .is_none_or(|dir| self.modules.may_define(dir, workspace, name))
+    }
+
     fn snapshot_namespaces_are_visible(&self, workspace: &Path) -> bool {
         *self
             .snapshot_namespaces
@@ -114,10 +143,16 @@ impl<'a> ImportRoots<'a> {
         }
     }
 
-    /// `import` 文の `module` が、workspace の外のモジュールを指すと証明できるか。配布の設定は標準
-    /// ライブラリを置き換えられないので、設定があっても、標準ライブラリは同名の import 元が無ければ
-    /// 証明する。
-    pub(crate) fn proves_external(&self, module: &str) -> bool {
+    /// `import` 文の `module` が、workspace の外のモジュールを指すと証明できるか。
+    ///
+    /// 標準ライブラリは配布の設定では置き換わらず、`myapp/logging.py` のような別の場所の同名のファイルにも、
+    /// ふつうは隠れない。呼び出し側から見える場所に同名の import 元が無ければ証明する。ほかのモジュールは、
+    /// `sys.path` に入るディレクトリが分からないので、workspace のどこにも無いことまで確かめる。
+    ///
+    /// `attribute` は、モジュールから引く属性。初期化子の無いパッケージは子のモジュールだけを属性に持つので、
+    /// その名前の子が無ければ証明する。属性が分からないときは `None` を渡し、パッケージでないことを
+    /// [`NamespaceCache::may_define_module`] で確かめる。
+    pub(crate) fn proves_external(&self, module: &str, attribute: Option<&str>) -> bool {
         let first = module.split('.').next().unwrap_or(module);
         if first.is_empty()
             || !first
@@ -127,24 +162,30 @@ impl<'a> ImportRoots<'a> {
             return false;
         }
         let name = first.to_ascii_lowercase();
+        let is_standard = is_standard_library(first);
         self.directories
             .get_or_init(|| shadow_roots(self.workspace, self.path, self.cache))
             .as_ref()
             .is_some_and(|directories| {
                 directories.iter().all(|directory| {
-                    !directory.roots.contains(&name)
-                        && (!directory.packaging || is_standard_library(first))
+                    !directory.roots.contains(&name) && (!directory.packaging || is_standard)
                 })
             })
+            && (is_standard
+                || self.workspace.to_str().is_some_and(|dir| {
+                    let modules = &self.cache.modules;
+                    modules.is_absent(dir, self.workspace, module, attribute)
+                }))
     }
 }
 
+/// 対象のメソッドを呼ばないと証明した呼び出しの、関数名の識別子。モジュールの証明は workspace の走査が
+/// 要りうるので、`is_target` の名前を呼ぶときだけ行う。
 pub(crate) fn sites(
     root: Node<'_>,
     source: &[u8],
-    workspace: &Path,
-    path: &Path,
-    cache: &NamespaceCache,
+    import_roots: &ImportRoots<'_>,
+    is_target: impl Fn(&str) -> bool,
 ) -> HashSet<usize> {
     if source.len() > 1024 * 1024 || root.has_error() {
         return HashSet::new();
@@ -240,7 +281,6 @@ pub(crate) fn sites(
         return HashSet::new();
     }
     let mut modules = Vec::new();
-    let import_roots = ImportRoots::new(workspace, path, cache);
     let mut cursor = root.walk();
     for statement in root
         .named_children(&mut cursor)
@@ -259,16 +299,16 @@ pub(crate) fn sites(
             let Some(module) = module.and_then(|node| node.utf8_text(source).ok()) else {
                 continue;
             };
-            let Some(first) = module.split('.').next() else {
+            let Some(binding) =
+                super::bound_name(imported).and_then(|node| node.utf8_text(source).ok())
+            else {
                 continue;
             };
-            if !import_roots.proves_external(module) {
-                continue;
-            }
             let alias = alias.and_then(|node| node.utf8_text(source).ok());
             ignored.insert(imported.id());
             modules.push(Module {
-                binding: alias.unwrap_or(first).to_owned(),
+                name: module.to_owned(),
+                binding: binding.to_owned(),
                 receiver: alias.unwrap_or(module).to_owned(),
                 after: statement.end_byte(),
             });
@@ -339,6 +379,10 @@ pub(crate) fn sites(
                 module.after < call.start_byte()
                     && !blocked.contains(&module.binding)
                     && counts.get(module.binding.as_str()) == Some(&1)
+                    && member.utf8_text(source).is_ok_and(|member| {
+                        is_target(member)
+                            && import_roots.proves_external(&module.name, Some(member))
+                    })
             }) {
                 sites.insert(member.id());
             }
@@ -466,7 +510,99 @@ fn read_directory(path: &Path) -> Option<DirectoryShadows> {
 mod tests {
     use super::*;
     use crate::engine::parser;
-    use crate::language::LangId;
+
+    /// `path` に置いたファイルの、対象のメソッドを呼ばないと証明した呼び出し。どの名前も対象にする。
+    fn sites(
+        root: Node<'_>,
+        source: &[u8],
+        workspace: &Path,
+        path: &Path,
+        cache: &NamespaceCache,
+    ) -> HashSet<usize> {
+        let import_roots = ImportRoots::new(workspace, path, cache);
+        super::sites(root, source, &import_roots, |_| true)
+    }
+
+    /// 標準ライブラリの名前は呼び出し側から見える場所だけ、ほかの名前は workspace の全体で、同名のモジュールが
+    /// 無いことを確かめる。
+    #[test]
+    fn python_namespace_checks_the_whole_workspace_for_other_modules() {
+        for (file, source, proven) in [
+            ("tools/rates.py", "import rates\nrates.convert(1)\n", 0),
+            ("tools/rates.py", "import rates as r\nr.convert(1)\n", 0),
+            (
+                "libs/shop/rates.py",
+                "import shop.rates\nshop.rates.convert(1)\n",
+                0,
+            ),
+            (
+                "libs/shop/rates.py",
+                "import shop.rates as r\nr.convert(1)\n",
+                0,
+            ),
+            (
+                "tools/rates/convert.py",
+                "import rates\nrates.convert(1)\n",
+                0,
+            ),
+            ("keep.txt", "import __main__\n__main__.convert(1)\n", 0),
+            ("tools/fees.py", "import rates\nrates.convert(1)\n", 1),
+            (
+                "tools/fees.py",
+                "import shop.rates\nshop.rates.convert(1)\n",
+                1,
+            ),
+            (
+                "tools/logging.py",
+                "import logging\nlogging.convert(1)\n",
+                1,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = dir.path().canonicalize().unwrap();
+            let file = workspace.join(file);
+            std::fs::create_dir(workspace.join("jobs")).unwrap();
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "").unwrap();
+            let tree = parser::parse_source(source.as_bytes(), LangId::Python).unwrap();
+            let found = sites(
+                tree.root_node(),
+                source.as_bytes(),
+                &workspace,
+                &workspace.join("jobs/caller.py"),
+                &NamespaceCache::default(),
+            );
+            assert_eq!(found.len(), proven, "{}: {source}", file.display());
+        }
+    }
+
+    /// workspace の走査は、標準ライブラリでないモジュールから対象の名前を呼ぶときに、1 度だけ行う。
+    #[test]
+    fn python_namespace_walks_the_workspace_once_for_a_target_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        for directory in ["jobs", "tools"] {
+            std::fs::create_dir(workspace.join(directory)).unwrap();
+        }
+        let path = workspace.join("jobs/caller.py");
+        let cache = NamespaceCache::default();
+        let import_roots = ImportRoots::new(&workspace, &path, &cache);
+        let proven = |source: &str| {
+            let tree = parser::parse_source(source.as_bytes(), LangId::Python).unwrap();
+            super::sites(tree.root_node(), source.as_bytes(), &import_roots, |name| {
+                name == "convert"
+            })
+            .len()
+        };
+        assert_eq!(proven("import rates\nrates.load(1)\n"), 0);
+        assert_eq!(proven("import logging\nlogging.convert(1)\n"), 1);
+        // まだ走査していないので、ここで足したファイルが見える。
+        std::fs::write(workspace.join("tools/rates.py"), "").unwrap();
+        assert_eq!(proven("import rates\nrates.convert(1)\n"), 0);
+        // 走査した後に足したファイルは見ない。
+        std::fs::write(workspace.join("tools/fees.py"), "").unwrap();
+        assert_eq!(proven("import fees\nfees.convert(1)\n"), 1);
+    }
 
     #[test]
     fn python_namespace_snapshot_failure_is_cached_for_one_query() {
@@ -782,6 +918,7 @@ mod tests {
             "import helper\nhelper.join = method\nhelper.join(value)\n",
             "import helper\nimport other as helper\nhelper.join(value)\n",
             "import helper\ndef use(helper):\n    return helper.join(value)\n",
+            "def join(part):\n    return part\nimport join . helper\njoin(value)\n",
             "import helper\nfrom library import *\nhelper.join(value)\n",
             "import helper\nexec(code)\nhelper.join(value)\n",
             "import helper\nvalue: list[exec(code)]\nhelper.join(value)\n",

@@ -35,9 +35,8 @@ pub(super) struct PythonImportCache {
     workspace: OnceLock<Option<PathBuf>>,
     packages: Mutex<HashMap<PathBuf, bool>>,
     absolute_modules: Mutex<HashMap<String, Option<String>>>,
-    modules: modules::ModuleResolver,
     owners: Mutex<HashMap<PathBuf, Option<HashSet<String>>>>,
-    namespace_directories: non_method::NamespaceCache,
+    namespaces: non_method::NamespaceCache,
     pub(super) source_paths: OnceLock<Vec<Option<String>>>,
     /// 走査した Python ファイル。モジュールとしての最後の名前で引く。
     files: Option<HashMap<String, Vec<String>>>,
@@ -48,24 +47,15 @@ pub(super) struct PythonImportCache {
 }
 
 impl PythonImportCache {
-    /// `files` は走査したワークスペースのファイル、`changed` は差分のファイルの経路 (消した・移したファイルは
-    /// 変更前の経路も)。渡さない `default()` では、隠しディレクトリや ignore されたファイルと、消えた経路を
-    /// モジュールの候補に数えない。
+    /// `files` は走査したワークスペースのファイル、`changed` は差分のファイルの経路
+    /// ([`non_method::NamespaceCache::with_changed_files`])。
     pub(super) fn new<'a>(
         dir: &Path,
         files: &[PathBuf],
         changed: impl IntoIterator<Item = &'a str>,
     ) -> Self {
-        let changed = changed
-            .into_iter()
-            .filter(|path| {
-                LangId::from_path(camino::Utf8Path::new(path))
-                    .is_ok_and(|lang| lang == LangId::Python)
-            })
-            .map(PathBuf::from)
-            .collect();
         Self {
-            modules: modules::ModuleResolver::new(changed),
+            namespaces: non_method::NamespaceCache::with_changed_files(changed),
             files: Some(files_by_module(dir, files)),
             ..Self::default()
         }
@@ -310,9 +300,8 @@ impl PythonImportIndex {
             non_method::sites(
                 root,
                 source,
-                workspace,
-                &ref_path,
-                &cache.namespace_directories,
+                &non_method::ImportRoots::new(workspace, &ref_path, &cache.namespaces),
+                |name| changed_names.contains_key(name),
             )
         } else {
             HashSet::new()
@@ -653,7 +642,7 @@ impl<'a> FileProof<'a> {
     fn is_submodule_variable(&self, name: &str) -> bool {
         self.path.ends_with("__init__.py")
             && self.path.parent().is_none_or(|directory| {
-                self.cache.modules.has_submodule(
+                self.cache.namespaces.modules.has_submodule(
                     self.dir,
                     self.workspace,
                     directory,
@@ -706,7 +695,7 @@ impl<'a> FileProof<'a> {
             if *dynamic {
                 return None;
             }
-            self.cache.modules.resolve(
+            self.cache.namespaces.modules.resolve(
                 self.dir,
                 self.workspace,
                 self.path.parent()?,

@@ -2,7 +2,7 @@
 //!
 //! どのディレクトリが `sys.path` に入るかは分からないので、その名前で読まれうるファイルが 1 つだけの
 //! ときに決める。どこから探しても、ワークスペースの中で見つかるならそのファイルになり、外で見つかるなら
-//! 変更した関数ではない。
+//! 変更した関数ではない。1 つも無い名前は、ワークスペースの外のモジュールを指す。
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -21,6 +21,7 @@ pub(super) struct ModuleResolver {
     changed: Vec<PathBuf>,
     inventory: OnceLock<Option<ModuleInventory>>,
     resolved: Mutex<HashMap<String, Option<PathBuf>>>,
+    absent: Mutex<HashMap<(String, Option<String>), bool>>,
     siblings: Mutex<HashMap<PathBuf, Option<Arc<Siblings>>>>,
 }
 
@@ -79,6 +80,41 @@ impl ModuleResolver {
             || self
                 .inventory(dir, workspace)
                 .is_none_or(|inventory| inventory.links.contains(&name))
+    }
+
+    /// `module` とその途中のパッケージも、`module` の子のモジュール `attribute` も、ワークスペースの中から
+    /// 読まれえないか。一覧を作れないときと、照合できない名前のときは偽。
+    pub(super) fn is_absent(
+        &self,
+        dir: &str,
+        workspace: &Path,
+        module: &str,
+        attribute: Option<&str>,
+    ) -> bool {
+        let parts: Vec<_> = module.split('.').collect();
+        if !parts.iter().all(|part| is_module_name(part)) {
+            return false;
+        }
+        *self
+            .absent
+            .lock()
+            .expect("Python module cache poisoned")
+            .entry((module.to_owned(), attribute.map(str::to_owned)))
+            .or_insert_with(|| {
+                self.inventory(dir, workspace)
+                    .is_some_and(|inventory| inventory.lacks(&parts, attribute))
+            })
+    }
+
+    /// ワークスペースのどこかに、`name` のモジュールかパッケージがありうるか。初期化子の無いパッケージと、root の
+    /// 外側のディレクトリも数える。一覧を作れなければ真。
+    pub(super) fn may_define(&self, dir: &str, workspace: &Path, name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        self.inventory(dir, workspace).is_none_or(|inventory| {
+            inventory.files.contains_key(&name)
+                || inventory.links.contains(&name)
+                || inventory.package_directories().contains(&name)
+        })
     }
 
     fn inventory(&self, dir: &str, workspace: &Path) -> Option<&ModuleInventory> {
@@ -160,6 +196,7 @@ struct ModuleInventory {
     files: HashMap<String, Vec<PathBuf>>,
     /// symlink の名前 (小文字)。先にある項目は一覧に無い。
     links: HashSet<String>,
+    package_directories: OnceLock<HashSet<String>>,
     configs: Vec<PathBuf>,
     remapping_configs: OnceLock<Option<Vec<parser::SourceBuf>>>,
 }
@@ -209,6 +246,7 @@ impl ModuleInventory {
             outer: names_from_inside(root).map(str::to_owned).collect(),
             files: HashMap::new(),
             links: HashSet::new(),
+            package_directories: OnceLock::new(),
             configs,
             remapping_configs: OnceLock::new(),
         };
@@ -268,12 +306,42 @@ impl ModuleInventory {
             && self.matches(path, parts, |name, part| name == part)
     }
 
-    /// モジュール `parts` の候補が 1 つだけなら、そのファイル。
-    fn resolve(&self, parts: &[&str], mut is_inert: impl FnMut(&Path) -> bool) -> Option<PathBuf> {
-        if parts
+    /// `parts` のどれかと同じ名前の symlink があるか。
+    fn may_be_linked(&self, parts: &[&str]) -> bool {
+        parts
             .iter()
             .any(|part| self.links.contains(&part.to_ascii_lowercase()))
-        {
+    }
+
+    /// `module` とその途中のパッケージの候補も、`module` の子のモジュール `attribute` の候補も無いか。
+    fn lacks(&self, module: &[&str], attribute: Option<&str>) -> bool {
+        let absent = |parts: &[&str]| self.candidates(parts).next().is_none();
+        !self.may_be_linked(module)
+            && (1..=module.len()).all(|end| absent(&module[..end]))
+            && attribute.is_none_or(|attribute| absent(&[module, &[attribute]].concat()))
+            // 配布の設定で付けた名前は、ファイルの経路に現れない。
+            && self.remapping_configs().is_some_and(|configs| {
+                !configs.iter().any(|text| assigns_package(text, module[0]))
+            })
+    }
+
+    /// 下にモジュールのあるディレクトリの名前 (小文字)。root とその外側も数える。
+    fn package_directories(&self) -> &HashSet<String> {
+        self.package_directories.get_or_init(|| {
+            self.files
+                .values()
+                .flatten()
+                .filter_map(|path| path.parent())
+                .flat_map(names_from_inside)
+                .chain(self.outer.iter().map(String::as_str))
+                .map(str::to_ascii_lowercase)
+                .collect()
+        })
+    }
+
+    /// モジュール `parts` の候補が 1 つだけなら、そのファイル。
+    fn resolve(&self, parts: &[&str], mut is_inert: impl FnMut(&Path) -> bool) -> Option<PathBuf> {
+        if self.may_be_linked(parts) {
             return None;
         }
         let mut candidates = self.candidates(parts);
@@ -313,16 +381,22 @@ impl ModuleInventory {
         file.starts_with(&self.root).then_some(file)
     }
 
+    /// パッケージのディレクトリやファイルを付け替えうる配布の設定。読めないものがあれば `None`。
+    fn remapping_configs(&self) -> Option<&[parser::SourceBuf]> {
+        self.remapping_configs
+            .get_or_init(|| {
+                self.configs
+                    .iter()
+                    .map(|path| parser::read_file(camino::Utf8Path::from_path(path)?).ok())
+                    .filter(|text| text.as_ref().is_none_or(|text| remaps_packages(text)))
+                    .collect()
+            })
+            .as_deref()
+    }
+
     /// 配布の設定がパッケージの置き場所を付け替えて、`last` で終わるモジュールを別のファイルにしうるか。
     fn may_be_remapped(&self, last: &str) -> bool {
-        let configs = self.remapping_configs.get_or_init(|| {
-            self.configs
-                .iter()
-                .map(|path| parser::read_file(camino::Utf8Path::from_path(path)?).ok())
-                .filter(|text| text.as_ref().is_none_or(|text| remaps_packages(text)))
-                .collect()
-        });
-        let Some(configs) = configs else {
+        let Some(configs) = self.remapping_configs() else {
             return true;
         };
         // 付け替えてもファイル名は変わらないので、同じ名前のファイルがほかに無ければ影響しない。
@@ -349,6 +423,31 @@ fn remaps_packages(text: &[u8]) -> bool {
         .any(|word| contains(text, word))
         // `[tool.uv.sources]` は依存の取得元で、配置を変えない。
         || contains(text, "hatch") && count("sources") > count("uv.sources")
+}
+
+/// 配布の設定 `text` が、`name` で始まる名前にディレクトリやファイルを割り当てうるか。`'shop': 'src'` や
+/// `"src" = "shop"` のような対応の片側に現れる名前を数え、依存の一覧などに現れるだけの名前は数えない。
+fn assigns_package(text: &[u8], name: &str) -> bool {
+    let is_name = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    let is_filler = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\'' | b'"');
+    memchr::memmem::find_iter(text, name.as_bytes()).any(|start| {
+        let (before, after) = (&text[..start], &text[start + name.len()..]);
+        if before.last().is_some_and(is_name) || after.first().is_some_and(is_name) {
+            return false;
+        }
+        let before = before.iter().rev().find(|byte| !is_filler(byte));
+        let mut after = after
+            .iter()
+            .skip_while(|byte| is_name(byte) || **byte == b'.')
+            .skip_while(|byte| is_filler(byte));
+        matches!(before, Some(b'=' | b':'))
+            || match after.next() {
+                Some(b':') => true,
+                // `shop==1.0` は、依存の版。
+                Some(b'=') => after.next() != Some(&b'='),
+                _ => false,
+            }
+    })
 }
 
 /// `path` のディレクトリの名前を、内側から並べる。
@@ -726,6 +825,198 @@ mod tests {
         assert_eq!(found, None);
     }
 
+    fn is_absent_with(
+        resolver: &ModuleResolver,
+        dir: &Path,
+        module: &str,
+        attribute: Option<&str>,
+    ) -> bool {
+        let root = dir.canonicalize().unwrap();
+        resolver.is_absent(dir.to_str().unwrap(), &root, module, attribute)
+    }
+
+    fn is_absent(files: &[(&str, &str)], module: &str, attribute: Option<&str>) -> bool {
+        is_absent_with(
+            &ModuleResolver::default(),
+            workspace(files).path(),
+            module,
+            attribute,
+        )
+    }
+
+    #[test]
+    fn a_module_is_absent_only_when_no_file_can_be_loaded_under_its_name() {
+        for (path, module, absent) in [
+            ("tools/receipt.py", "receipt", false),
+            ("tools/receipt/__init__.py", "receipt", false),
+            ("tools/receipt.pyi", "receipt", false),
+            ("tools/receipt.pyw", "receipt", false),
+            ("tools/receipt.pyc", "receipt", false),
+            ("tools/receipt.pyx", "receipt", false),
+            ("tools/receipt.pyd", "receipt", false),
+            (
+                "tools/receipt.cpython-312-x86_64-linux-gnu.so",
+                "receipt",
+                false,
+            ),
+            ("tools/Receipt.PY", "receipt", false),
+            // 途中のパッケージと、名前の全体。
+            ("libs/shop.py", "shop.receipt", false),
+            ("libs/shop/__init__.py", "shop.receipt", false),
+            ("libs/shop/receipt.py", "shop.receipt", false),
+            ("libs/shop/receipt/__init__.py", "shop.receipt.entry", false),
+            ("libs/other/receipt.py", "shop.receipt", true),
+            ("tools/receipts.py", "receipt", true),
+            ("tools/receipt.json", "receipt", true),
+            ("tools/receipt.test.py", "receipt", true),
+            // 照合できない名前。
+            ("keep.txt", "receipt ", false),
+            ("keep.txt", "店", false),
+            ("keep.txt", "__main__", false),
+            ("keep.txt", "", false),
+        ] {
+            assert_eq!(
+                is_absent(&[(path, "")], module, Some("total")),
+                absent,
+                "{path} {module}"
+            );
+        }
+    }
+
+    /// 初期化子の無いパッケージは、子のモジュールだけを属性に持つ。子のモジュールは、自身を関数に差し替えうる。
+    #[test]
+    fn packages_without_an_initializer_provide_only_their_submodules() {
+        for (path, submodule_is_absent, defined) in [
+            ("tools/receipt/total.py", false, true),
+            ("tools/receipt/note.py", true, true),
+            ("tools/receipt/parts/note.py", true, true),
+            ("tools/receipt/data.txt", true, false),
+            ("tools/note.py", true, false),
+        ] {
+            let dir = workspace(&[(path, "")]);
+            let resolver = ModuleResolver::default();
+            let root = dir.path().canonicalize().unwrap();
+            assert_eq!(
+                is_absent_with(&resolver, dir.path(), "receipt", Some("total")),
+                submodule_is_absent,
+                "{path}"
+            );
+            assert_eq!(
+                resolver.may_define(dir.path().to_str().unwrap(), &root, "Receipt"),
+                defined,
+                "{path}"
+            );
+        }
+        // root の外側のディレクトリも、パッケージでありうる。
+        let dir = workspace(&[("shop/receipt.py", DEFINITION)]);
+        let shop = dir.path().join("shop").canonicalize().unwrap();
+        let resolver = ModuleResolver::default();
+        assert!(!is_absent_with(&resolver, &shop, "shop.receipt", None));
+        assert!(!is_absent_with(&resolver, &shop, "shop", Some("receipt")));
+        assert!(is_absent_with(&resolver, &shop, "shop.note", Some("total")));
+        for (name, defined) in [("shop", true), ("receipt", true), ("other", false)] {
+            assert_eq!(
+                resolver.may_define(shop.to_str().unwrap(), &shop, name),
+                defined,
+                "{name}"
+            );
+        }
+    }
+
+    /// 一覧に現れない置き場所がありうるときは、無いとは言わない。
+    #[test]
+    fn modules_that_the_list_may_miss_are_not_absent() {
+        for (path, text, absent) in [
+            (
+                "libs/setup.py",
+                "setup(package_dir={'receipt': 'src'})\n",
+                false,
+            ),
+            (
+                "libs/setup.cfg",
+                "[options]\npackage_dir =\n    receipt.api = src\n",
+                false,
+            ),
+            (
+                "libs/pyproject.toml",
+                "[tool.setuptools]\npackage-dir = {receipt = \"src\"}\n",
+                false,
+            ),
+            (
+                "libs/pyproject.toml",
+                "[tool.hatch.build.targets.wheel.force-include]\n\"src\" = \"receipt/api\"\n",
+                false,
+            ),
+            // 依存の一覧に現れるだけの名前。
+            (
+                "libs/setup.py",
+                "import receipt\nsetup(package_dir={'': 'src'}, install_requires=['receipt', 'receipt==1'], include_dirs=[receipt.path()])\n",
+                true,
+            ),
+            (
+                "libs/setup.cfg",
+                "[options]\npackage_dir =\n    = src\ninstall_requires =\n    receipt\n    receipt==1\n",
+                true,
+            ),
+            (
+                "libs/pyproject.toml",
+                "[tool.setuptools]\npackage-dir = {\"\" = \"src\"}\n[project]\nname = \"receipt-api\"\ndependencies = [\"receipt>=1\"]\n",
+                true,
+            ),
+            // 置き場所を付け替えない設定。
+            ("pyproject.toml", "[project]\nname = \"receipt\"\n", true),
+        ] {
+            assert_eq!(
+                is_absent(&[(path, text)], "receipt", Some("total")),
+                absent,
+                "{path}: {text}"
+            );
+        }
+        for (entry, absent) in [
+            (
+                r#"{"path":"docs/note","kind":"symlink","target":"unknown"}"#,
+                true,
+            ),
+            (
+                r#"{"path":"libs/receipt","kind":"symlink","target":"unknown"}"#,
+                false,
+            ),
+            (
+                r#"{"path":"libs/receipt/__init__.py","kind":"symlink","target":"unknown"}"#,
+                false,
+            ),
+            (r#"{"path":"vendor/lib","kind":"gitlink"}"#, false),
+        ] {
+            let snapshot = workspace(&[]);
+            crate::git_support::fake_snapshot_record(snapshot.path(), entry);
+            assert_eq!(
+                is_absent_with(
+                    &ModuleResolver::default(),
+                    snapshot.path(),
+                    "receipt",
+                    Some("total")
+                ),
+                absent,
+                "{entry}"
+            );
+        }
+        let dir = workspace(&[(".github/scripts/receipt.py", DEFINITION)]);
+        for (changed, absent) in [
+            (vec![], true),
+            (vec![".github/scripts/receipt.py".into()], false),
+            // 消えた変更前の経路。
+            (vec!["tools/receipt/__init__.py".into()], false),
+        ] {
+            let resolver = ModuleResolver::new(changed);
+            assert_eq!(
+                is_absent_with(&resolver, dir.path(), "receipt", Some("total")),
+                absent,
+                "{:?}",
+                resolver.changed
+            );
+        }
+    }
+
     /// 走査は、要るときに 1 度だけ行う。
     #[test]
     fn the_workspace_is_walked_once_per_resolver() {
@@ -737,6 +1028,7 @@ mod tests {
         let resolver = ModuleResolver::default();
         let resolved = |module: &str| resolve_with(&resolver, dir.path(), "", module);
         assert_eq!(resolved("os. path"), None);
+        assert!(!is_absent_with(&resolver, dir.path(), "os. path", None));
         assert!(resolver.inventory.get().is_none());
         assert!(resolved("shop.receipt").is_some());
         // 後から増えたファイルは、同じ解析の中では見ない。
@@ -744,10 +1036,13 @@ mod tests {
             std::fs::create_dir_all(dir.path().join("other/shop")).unwrap();
             std::fs::write(dir.path().join(format!("other/shop/{name}.py")), "").unwrap();
         }
+        std::fs::write(dir.path().join("other/late.py"), "").unwrap();
         assert!(resolved("shop.receipt").is_some());
         assert!(resolved("shop.note").is_some());
+        assert!(is_absent_with(&resolver, dir.path(), "late", None));
         let fresh = ModuleResolver::default();
         assert_eq!(resolve_with(&fresh, dir.path(), "", "shop.receipt"), None);
         assert_eq!(resolve_with(&fresh, dir.path(), "", "shop.note"), None);
+        assert!(!is_absent_with(&fresh, dir.path(), "late", None));
     }
 }
