@@ -369,3 +369,131 @@ fn impact_python_attribute_write_proof_preserves_reads_and_non_root_changes() {
         );
     }
 }
+
+const INVOICE: &str = "def total(prices):\n    return sum(prices)\n";
+const CHANGED_INVOICE: &str = "def total(prices, tax):\n    return sum(prices) + tax\n";
+const RECEIPT: &str = "def total(lines):\n    return len(lines)\n\n\ndef summary(lines):\n    return total(lines)\n\n\n";
+const ANNOTATED: &str =
+    "def names(lines) -> list[str]:\n    return [str(line) for line in lines]\n";
+
+/// `impact --git` の終了コードと、未解決に挙がった行 (`receipt.py:6 [total]` の形)。
+fn unresolved(repo: &TestRepo) -> (Option<i32>, Vec<String>) {
+    let output = cargo_bin()
+        .args(["impact", "--dir"])
+        .arg(repo.root())
+        .arg("--git")
+        .output()
+        .unwrap();
+    let mut rows: Vec<_> = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("→ ").map(str::to_owned))
+        .collect();
+    rows.sort();
+    (output.status.code(), rows)
+}
+
+#[test]
+fn impact_python_syntax_that_binds_other_names_keeps_the_proof() {
+    let tails = [
+        ANNOTATED,
+        "def names(lines: list[int]):\n    return lines\n",
+        "ITEMS: list[int] = []\n",
+        "class Box:\n    items: dict[str, int]\n",
+        "def names(lines):\n    out: list[int] = list(lines)\n    return out\n",
+        "def names(model):\n    return model.eval()\n",
+        "def names(lines):\n    if (size := len(lines)) > 3:\n        return size\n    return 0\n",
+        "def names(lines):\n    match lines:\n        case 0:\n            return 1\n    return 0\n",
+    ];
+    let importer = |module: &str| {
+        format!(
+            "from {module} import total\n\n\ndef summary(lines):\n    return total(lines)\n\n\n"
+        )
+    };
+    let repo = TestRepo::new();
+    repo.write("invoice.py", INVOICE);
+    for (index, tail) in tails.iter().enumerate() {
+        repo.write(format!("local{index}.py"), format!("{RECEIPT}{tail}"));
+    }
+    // 相対 import では、呼ぶ側と取り込まれる側のどちらに注釈があってもよい。
+    repo.create_dir_all("shop");
+    repo.write("shop/__init__.py", "");
+    repo.write("shop/receipt.py", RECEIPT);
+    repo.write("shop/report.py", importer(".receipt") + ANNOTATED);
+    repo.write("shop/annotated.py", format!("{RECEIPT}{ANNOTATED}"));
+    repo.write("shop/usage.py", importer(".annotated"));
+    repo.init_git();
+    repo.commit_all("base");
+    repo.write("invoice.py", CHANGED_INVOICE);
+    assert_eq!(unresolved(&repo), (Some(0), vec![]));
+    let review = repo.run_json("review", &["--git"]);
+    assert!(
+        callers(&review["impact"], "invoice.py").is_empty(),
+        "{review}"
+    );
+
+    // 変更した関数を import して呼ぶ行は、同じ構文があっても残る。
+    repo.write("invoice.py", INVOICE);
+    for (index, tail) in tails.iter().enumerate() {
+        repo.write(format!("real{index}.py"), importer("invoice") + tail);
+    }
+    repo.commit_all("import the changed function");
+    repo.write("invoice.py", CHANGED_INVOICE);
+    let expected = (0..tails.len())
+        .map(|index| format!("real{index}.py:5 [total]"))
+        .collect();
+    assert_eq!(unresolved(&repo), (Some(1), expected));
+}
+
+#[test]
+fn impact_python_alias_call_survives_annotations_in_the_changed_file() {
+    let repo = TestRepo::new();
+    repo.write("invoice.py", format!("{INVOICE}\n\n{ANNOTATED}"));
+    repo.write(
+        "report.py",
+        "from invoice import total as t\n\n\ndef summary(lines):\n    return t(lines)\n",
+    );
+    repo.init_git();
+    repo.commit_all("base");
+    repo.write("invoice.py", format!("{CHANGED_INVOICE}\n\n{ANNOTATED}"));
+    assert_eq!(
+        unresolved(&repo),
+        (Some(1), vec!["report.py:5 [total]".to_owned()])
+    );
+}
+
+#[test]
+fn impact_python_syntax_that_can_rebind_the_name_keeps_the_caller() {
+    let tails = [
+        "def first[T](items: T) -> T:\n    return items\n",
+        "if (total := other):\n    pass\n",
+        "match other:\n    case total:\n        pass\n",
+        "match other:\n    case {\"k\": total}:\n        pass\n",
+        "match other:\n    case Point(x=total):\n        pass\n",
+        "match other:\n    case [*total]:\n        pass\n",
+        "match other:\n    case (1 | 2) as total:\n        pass\n",
+        "match other:\n    case {**total}:\n        pass\n",
+        "builtins.exec(\"total = other\")\n",
+        "import builtins as b\n\nb.exec(\"total = other\")\n",
+        "__builtins__[\"exec\"](\"total = other\")\n",
+        "x: list[exec(\"total = other\")]\n",
+        "exec \"total = other\"\n",
+        "monkeypatch.setattr(module, \"total\", other)\n",
+        "import importlib\n\nimportlib.__import__(\"builtins\").exec(\"total = other\")\n",
+    ];
+    let repo = TestRepo::new();
+    repo.write("invoice.py", INVOICE);
+    for (index, tail) in tails.iter().enumerate() {
+        repo.write(format!("local{index}.py"), format!("{RECEIPT}{tail}"));
+    }
+    repo.init_git();
+    repo.commit_all("base");
+    repo.write("invoice.py", CHANGED_INVOICE);
+    let (code, rows) = unresolved(&repo);
+    assert_eq!(code, Some(1));
+    let excluded: Vec<_> = tails
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !rows.contains(&format!("local{index}.py:6 [total]")))
+        .collect();
+    assert!(excluded.is_empty(), "{excluded:?}: {rows:?}");
+}

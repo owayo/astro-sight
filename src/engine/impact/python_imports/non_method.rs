@@ -137,13 +137,6 @@ pub(crate) fn sites(
         {
             return ControlFlow::Break(());
         }
-        if node.kind() == "type_parameter"
-            && ancestors
-                .last()
-                .is_some_and(|parent| parent.kind() == "generic_type")
-        {
-            ignored.insert(node.id());
-        }
         if node.kind() == "function_definition"
             && let Some(parent) = ancestors.last()
         {
@@ -662,6 +655,30 @@ mod tests {
     }
 
     #[test]
+    fn python_non_method_sites_ignore_syntax_that_binds_other_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        for tail in [
+            "def find(root: Optional[helper.Path]) -> list[str]: pass\n",
+            "model.eval()\ntrain(vars=True)\n",
+            "if (size := len(value)): pass\n",
+            "match value:\n    case 0 | Point(x=[first, *_]): pass\n",
+        ] {
+            let source = format!("import helper\n{tail}helper.join(value)\n");
+            let tree = parser::parse_source(source.as_bytes(), LangId::Python).unwrap();
+            assert!(!tree.root_node().has_error(), "{source}");
+            let result = sites(
+                tree.root_node(),
+                source.as_bytes(),
+                &workspace,
+                &workspace.join("caller.py"),
+                &NamespaceCache::default(),
+            );
+            assert_eq!(result.len(), 1, "{source}");
+        }
+    }
+
+    #[test]
     fn python_non_method_sites_keep_dynamic_or_shadowed_bindings_unproven() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().canonicalize().unwrap();
@@ -675,6 +692,12 @@ mod tests {
             "import helper\nvalue: list[exec(code)]\nhelper.join(value)\n",
             "import helper\nvalue: list[globals()]\nhelper.join(value)\n",
             "import helper\n__builtins__[\"exec\"](code)\nhelper.join(value)\n",
+            "import helper\nimport builtins as b\nb.exec(code)\nhelper.join(value)\n",
+            "import helper\nexec code\nhelper.join(value)\n",
+            "import helper\ndef first[helper](item): pass\nhelper.join(value)\n",
+            "import helper\nif (helper := other): pass\nhelper.join(value)\n",
+            "import helper\nvalue: list[(helper := other)]\nhelper.join(value)\n",
+            "import helper\nmatch value:\n    case [*helper]: pass\nhelper.join(value)\n",
             "import sys\nsys.path.insert(0, \"src\")\nimport helper\nhelper.join(value)\n",
             "import sys as s\ns.path.append(\"src\")\nimport helper\nhelper.join(value)\n",
             "from sys import path as paths\npaths.insert(0, \"src\")\nimport helper\nhelper.join(value)\n",
@@ -765,8 +788,6 @@ mod tests {
             "function_definition",
             "module",
             "block",
-            "type_parameter",
-            "generic_type",
             "call",
             "import_statement",
             "aliased_import",
