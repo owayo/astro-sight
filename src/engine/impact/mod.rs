@@ -243,6 +243,9 @@ struct FileContext {
     js_modified_direct_function_names: HashSet<String>,
     /// 旧新とも一意な Python の通常直下関数。属性の単純代入は読み出しではない。
     python_modified_direct_function_names: HashSet<String>,
+    /// 変更した Python の関数のうち、モジュールから import できるもの (メソッドと関数の中の関数を除く)。
+    /// 装飾・条件付きの定義・同名の束縛の有無は見ない。
+    python_modified_module_function_names: HashSet<String>,
     /// 旧新の宣言で互換性を証明した名前。cross-file / same-file の caller を informational に残す。
     compatible_signature_keys: HashSet<String>,
     hunks: Vec<HunkInfo>,

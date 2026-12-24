@@ -151,6 +151,502 @@ fn impact_python_import_alias_uses_the_evaluation_scope_of_expressions() {
     assert_eq!(rows, [2, 3, 4, 5, 8, 10, 13], "{context}");
 }
 
+const RATES: &str = "def convert(amount):\n    return amount * 110 // 100\n";
+const VERSIONED: &str = "__version__ = \"1.0\"\n";
+
+/// `module` の `convert` を別名で取り込んで呼ぶファイル。
+fn alias_report(module: &str) -> String {
+    format!(
+        "from {module} import convert as with_tax\n\n\ndef report(amount):\n    return with_tax(amount)\n"
+    )
+}
+
+fn write_with_parents(repo: &TestRepo, path: &str, content: impl AsRef<[u8]>) {
+    repo.create_dir_all(std::path::Path::new(path).parent().unwrap());
+    repo.write(path, content);
+}
+
+/// `convert` に必須の引数を足す。
+fn add_parameter(repo: &TestRepo, path: &str) {
+    let content = std::fs::read_to_string(repo.path(path)).unwrap();
+    repo.write(path, content.replace("(amount)", "(amount, percent)"));
+}
+
+/// 別名で呼ぶファイルと内容、変えるとその `with_tax(amount)` の行が載るファイル。
+type AliasUser<'a> = (&'a str, String, &'a [&'a str]);
+
+/// `changed` をまとめて変え、別名の呼び出しの行が `users` のとおりに載るかを確かめる。
+fn assert_alias_callers(repo: &TestRepo, changed: &[&str], users: &[AliasUser<'_>]) {
+    for (user, content, _) in users {
+        write_with_parents(repo, user, content);
+    }
+    repo.init_git();
+    repo.commit_all("base");
+    for path in changed {
+        add_parameter(repo, path);
+    }
+    let context = repo.run_json("context", &["--git"]);
+    for path in changed {
+        let mut expected: Vec<_> = users
+            .iter()
+            .filter(|(_, _, sources)| sources.contains(path))
+            .flat_map(|(user, content, _)| {
+                let calls = content.lines().enumerate();
+                calls
+                    .filter(|(_, line)| line.contains("with_tax(amount)"))
+                    .map(|(line, _)| (user.to_string(), line as u64))
+            })
+            .collect();
+        expected.sort();
+        let mut actual = callers(&context, path);
+        actual.retain(|(caller, _)| users.iter().any(|(user, ..)| user == caller));
+        actual.sort();
+        assert_eq!(actual, expected, "{path}");
+    }
+}
+
+#[test]
+fn impact_python_alias_call_is_reported_wherever_the_changed_module_lives() {
+    let repo = TestRepo::new();
+    for (path, content) in [
+        ("shop/__init__.py", ""),
+        ("store/__init__.py", VERSIONED),
+        ("store/web/__init__.py", ""),
+        ("services/a/depot/__init__.py", VERSIONED),
+    ] {
+        write_with_parents(&repo, path, content);
+    }
+    // 変更するファイルと、それを別名で取り込んで呼ぶファイル。
+    let layouts: [(&str, &[(&str, &str)]); 7] = [
+        ("fees.py", &[("fee_report.py", "fees")]),
+        // スクリプトを並べたフォルダ。
+        ("tools/rates.py", &[("tools/daily.py", "rates")]),
+        (
+            "shop/prices.py",
+            &[
+                ("shop/daily.py", ".prices"),
+                ("shop_report.py", "shop.prices"),
+            ],
+        ),
+        // __init__.py に処理のあるパッケージ。
+        (
+            "store/stock.py",
+            &[
+                ("store/daily.py", ".stock"),
+                ("store/web/daily.py", "..stock"),
+                ("store_report.py", "store.stock"),
+            ],
+        ),
+        // __init__.py の無いパッケージ。
+        (
+            "market/quotes.py",
+            &[
+                ("market/daily.py", ".quotes"),
+                ("market_report.py", "market.quotes"),
+            ],
+        ),
+        // root でも src でもないフォルダのパッケージ。
+        (
+            "services/a/depot/goods.py",
+            &[
+                ("jobs/daily.py", "depot.goods"),
+                ("services/a/daily.py", "depot.goods"),
+            ],
+        ),
+        // __init__.py が持つ関数。
+        (
+            "kiosk/__init__.py",
+            &[("kiosk/daily.py", "."), ("kiosk_report.py", "kiosk")],
+        ),
+    ];
+    for (changed, users) in layouts {
+        write_with_parents(&repo, changed, RATES);
+        for (user, module) in users {
+            write_with_parents(&repo, user, alias_report(module));
+        }
+    }
+    repo.init_git();
+    repo.commit_all("base");
+    for (changed, users) in layouts {
+        add_parameter(&repo, changed);
+        let expected = users
+            .iter()
+            .map(|(user, _)| format!("{user}:5 [convert]"))
+            .collect();
+        assert_eq!(unresolved(&repo), (Some(1), expected), "{changed}");
+        repo.write(changed, RATES);
+    }
+}
+
+#[test]
+fn impact_python_alias_call_is_dropped_only_when_another_module_is_read() {
+    let repo = TestRepo::new();
+    for path in [
+        "depot/__init__.py",
+        "kit/shop/__init__.py",
+        "pack/__init__.py",
+        "services/a/shop/__init__.py",
+        "web/shop/__init__.py",
+    ] {
+        write_with_parents(&repo, path, "");
+    }
+    let changed = [
+        "batch/costs.py",
+        "costs.py",
+        "depot/goods.py",
+        "fees.py",
+        "jobs/costs.py",
+        "jobs/fees.py",
+        "pack/fees.py",
+        "services/a/depot/goods.py",
+        "services/a/shop/rates.py",
+        "src/costs.py",
+        "tools/rates.py",
+    ];
+    for path in changed.into_iter().chain([
+        "pack/rates.py",
+        "services/b/shop/rates.py",
+        "tools/myrates.py",
+        "tools/old/rates.py",
+        "tools/other.py",
+        "web/rates.py",
+        "web/shop/rates.py",
+    ]) {
+        write_with_parents(&repo, path, RATES);
+    }
+    let rates = &["services/a/shop/rates.py", "tools/rates.py"][..];
+    let after = |setup: &str, module: &str| format!("{setup}\n{}", alias_report(module));
+    let users: [AliasUser<'_>; 23] = [
+        ("tools/daily.py", alias_report("rates"), &["tools/rates.py"]),
+        (
+            "tools/multiline.py",
+            alias_report("rates").replace("convert as with_tax", "(\n    convert as with_tax,\n)"),
+            &["tools/rates.py"],
+        ),
+        // 経路の合わないモジュール。
+        ("tools/by_other.py", alias_report("other"), &[]),
+        ("tools/by_longer_name.py", alias_report("myrates"), &[]),
+        (
+            "tools/by_deeper_path.py",
+            alias_report("tools.old.rates"),
+            &[],
+        ),
+        ("web/by_relative.py", alias_report(".rates"), &[]),
+        // 隣のモジュールを先に読む。
+        ("web/daily.py", alias_report("rates"), &[]),
+        ("web/by_package.py", alias_report("shop.rates"), &[]),
+        (
+            "web/by_arguments.py",
+            after("from sys import argv\n", "rates"),
+            &[],
+        ),
+        // 探す場所を変えるファイルは、隣も root も読むとは限らない。
+        (
+            "web/by_search_path.py",
+            after("import sys\n\nsys.path.insert(0, \"tools\")\n", "rates"),
+            rates,
+        ),
+        (
+            "web/by_imported_path.py",
+            after(
+                "from sys import (\n    argv,\n    path as places,\n)\n\nplaces.insert(0, argv[1])\n",
+                "rates",
+            ),
+            rates,
+        ),
+        (
+            "web/by_star.py",
+            after("from sys import *\n\npath.insert(0, \"tools\")\n", "rates"),
+            rates,
+        ),
+        (
+            "batch/by_search_path.py",
+            after("import sys\n\nsys.path.insert(0, \"pack\")\n", "fees"),
+            &["fees.py", "jobs/fees.py", "pack/fees.py"],
+        ),
+        // パッケージの中のファイル、隣のパッケージに `rates` が無いとき、隣が namespace package のとき。
+        ("pack/daily.py", alias_report("rates"), rates),
+        (
+            "kit/daily.py",
+            alias_report("shop.rates"),
+            &["services/a/shop/rates.py"],
+        ),
+        (
+            "services/b/daily.py",
+            alias_report("shop.rates"),
+            &["services/a/shop/rates.py"],
+        ),
+        // root にもある。隣のものも、スクリプトとして実行すれば読む。
+        ("batch/fee_report.py", alias_report("fees"), &["fees.py"]),
+        (
+            "jobs/fee_report.py",
+            alias_report("fees"),
+            &["fees.py", "jobs/fees.py"],
+        ),
+        (
+            "pack/fee_report.py",
+            alias_report("fees"),
+            &["fees.py", "pack/fees.py"],
+        ),
+        (
+            "batch/goods_report.py",
+            alias_report("depot.goods"),
+            &["depot/goods.py"],
+        ),
+        (
+            "services/a/goods_report.py",
+            alias_report("depot.goods"),
+            &["depot/goods.py", "services/a/depot/goods.py"],
+        ),
+        // root と `src` の両方にある。
+        (
+            "jobs/cost_report.py",
+            alias_report("costs"),
+            &["costs.py", "jobs/costs.py", "src/costs.py"],
+        ),
+        (
+            "cost_report.py",
+            alias_report("costs"),
+            &["costs.py", "src/costs.py"],
+        ),
+    ];
+    assert_alias_callers(&repo, &changed, &users);
+}
+
+#[test]
+fn impact_python_alias_call_needs_no_plain_unique_definition() {
+    let indented: String = RATES.lines().map(|line| format!("    {line}\n")).collect();
+    let after = |tail: &str| format!("{RATES}\n\n{tail}");
+    // `convert` を変えるファイル。どれも `from ... import convert` で取り込める。
+    let reported = [
+        after("def show(args):\n    print(vars(args))\n"),
+        after("def names():\n    return sorted(globals())\n"),
+        after("def fill(row, key, value):\n    setattr(row, key, value)\n"),
+        after("class Rate:\n    def label(self):\n        return self.__class__.__name__\n"),
+        after("class Rate:\n    def dump(self):\n        return dict(self.__dict__)\n"),
+        after("class Rate:\n    def __getattr__(self, name):\n        return name\n"),
+        after("def first[T](items: list[T]) -> T:\n    return items[0]\n"),
+        after("def other():\n    convert = 1\n    return convert\n"),
+        after("class Rate:\n    def convert(self, price):\n        return price\n"),
+        format!("from typing import *\n\n\n{RATES}"),
+        format!("import functools\n\n\n@functools.lru_cache\n{RATES}"),
+        format!("import sys\n\nif sys.version_info:\n{indented}"),
+        format!("try:\n{indented}except ImportError:\n    convert = None\n"),
+        format!("with open(__file__) as source:\n{indented}"),
+    ];
+    // 同名のほかの定義だけを変えるファイル。`(price)` に引数を足す。
+    let dropped = [
+        "class Rate:\n    def convert(self, price):\n        return price\n",
+        "def outer():\n    def convert(price):\n        return price\n\n    return convert\n",
+        "def unrelated(price):\n    return price\n",
+    ]
+    .map(after);
+    let repo = TestRepo::new();
+    let changed: Vec<_> = reported
+        .iter()
+        .map(|content| (content, "amount", true))
+        .chain(dropped.iter().map(|content| (content, "price", false)))
+        .collect();
+    for (index, (content, ..)) in changed.iter().enumerate() {
+        repo.write(format!("rates{index}.py"), content);
+        repo.write(
+            format!("daily{index}.py"),
+            alias_report(&format!("rates{index}")),
+        );
+    }
+    repo.init_git();
+    repo.commit_all("base");
+    for (index, (content, parameter, _)) in changed.iter().enumerate() {
+        repo.write(
+            format!("rates{index}.py"),
+            content.replace(&format!("{parameter})"), &format!("{parameter}, percent)")),
+        );
+    }
+    let context = repo.run_json("context", &["--git"]);
+    let wrong: Vec<_> = changed
+        .iter()
+        .enumerate()
+        .filter(|(index, (.., reported))| {
+            let user = format!("daily{index}.py");
+            let rows = callers(&context, &format!("rates{index}.py"));
+            let aliases: Vec<_> = rows
+                .iter()
+                .filter(|(path, _)| path.starts_with("daily"))
+                .collect();
+            aliases != reported.then_some(&(user, 4)).as_slice()
+        })
+        .map(|(_, (content, ..))| content)
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn impact_python_alias_call_is_kept_when_the_import_may_not_run() {
+    let repo = TestRepo::new();
+    repo.write("rates.py", RATES);
+    let using =
+        |binding: &str| format!("{binding}\n\ndef report(amount):\n    return with_tax(amount)\n");
+    let import = "from rates import convert as with_tax\n";
+    let users: [AliasUser<'_>; 7] = [
+        (
+            "try_both.py",
+            using(&format!(
+                "try:\n    from fast_rates import convert as with_tax\nexcept ImportError:\n    {import}"
+            )),
+            &["rates.py"],
+        ),
+        (
+            "try_none.py",
+            using(&format!(
+                "try:\n    {import}except ImportError:\n    with_tax = None\n"
+            )),
+            &["rates.py"],
+        ),
+        (
+            "if_block.py",
+            using(&format!(
+                "import sys\n\nif sys.version_info >= (3, 8):\n    {import}"
+            )),
+            &["rates.py"],
+        ),
+        (
+            "rebound.py",
+            using(&format!("{import}with_tax = print\n")),
+            &["rates.py"],
+        ),
+        // 別のスコープの束縛に隠れている。
+        (
+            "parameter.py",
+            format!("{import}\n\ndef report(amount, with_tax):\n    return with_tax(amount)\n"),
+            &[],
+        ),
+        (
+            "local.py",
+            format!(
+                "{import}\n\ndef report(amount):\n    with_tax = print\n    return with_tax(amount)\n"
+            ),
+            &[],
+        ),
+        (
+            "inner.py",
+            format!(
+                "{import}\n\ndef report(amount):\n    def with_tax(value):\n        return value\n\n    return with_tax(amount)\n"
+            ),
+            &[],
+        ),
+    ];
+    assert_alias_callers(&repo, &["rates.py"], &users);
+}
+
+#[test]
+fn impact_python_alias_call_follows_the_modules_that_pass_the_function_on() {
+    let repo = TestRepo::new();
+    let importing = |module: &str| format!("from {module} import convert\n");
+    for (path, content) in [
+        ("api.py", importing("rates")),
+        ("front.py", importing("api")),
+        ("other.py", RATES.into()),
+        ("outside.py", importing("fast_rates")),
+        ("rates.py", RATES.into()),
+        ("shop/__init__.py", importing(".prices")),
+        ("shop/prices.py", RATES.into()),
+        ("store/__init__.py", "from .stock import *\n".into()),
+        ("store/stock.py", RATES.into()),
+    ] {
+        write_with_parents(&repo, path, content);
+    }
+    let users: [AliasUser<'_>; 6] = [
+        ("by_package.py", alias_report("shop"), &["shop/prices.py"]),
+        ("by_star.py", alias_report("store"), &["store/stock.py"]),
+        ("by_module.py", alias_report("api"), &["rates.py"]),
+        ("by_two_modules.py", alias_report("front"), &["rates.py"]),
+        // 自分で定義しているモジュールと、外部のパッケージから取り込むモジュール。
+        ("by_other.py", alias_report("other"), &[]),
+        ("by_outside.py", alias_report("outside"), &[]),
+    ];
+    assert_alias_callers(
+        &repo,
+        &["rates.py", "shop/prices.py", "store/stock.py"],
+        &users,
+    );
+}
+
+#[test]
+fn impact_python_alias_call_is_the_same_in_review_and_the_index() {
+    let repo = TestRepo::new();
+    let shop = format!("from .prices import convert\n\n{VERSIONED}");
+    for (path, content) in [
+        ("shop/__init__.py", shop.as_str()),
+        ("shop/prices.py", RATES),
+        ("tools/other.py", RATES),
+        ("tools/rates.py", RATES),
+        ("web/rates.py", RATES),
+    ] {
+        write_with_parents(&repo, path, content);
+    }
+    for (path, module) in [
+        ("shop/daily.py", ".prices"),
+        ("shop_report.py", "shop"),
+        ("tools/by_other.py", "other"),
+        ("tools/daily.py", "rates"),
+        ("web/daily.py", "rates"),
+    ] {
+        write_with_parents(&repo, path, alias_report(module));
+    }
+    repo.init_git();
+    repo.commit_all("base");
+    let occurrences = || {
+        let refs = repo.run_json("refs", &["--name", "convert"]);
+        refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| ["path", "ln", "col", "kind"].map(|key| row[key].clone()))
+            .collect::<Vec<_>>()
+    };
+    let before = occurrences();
+    add_parameter(&repo, "shop/prices.py");
+    add_parameter(&repo, "tools/rates.py");
+    assert_eq!(occurrences(), before);
+    let expected = [
+        "shop/daily.py:5 [convert]",
+        "shop_report.py:5 [convert]",
+        "tools/daily.py:5 [convert]",
+    ];
+    for args in [&["--git"][..], &["--git", "--staged"][..]] {
+        if args.contains(&"--staged") {
+            repo.stage_all();
+        }
+        let (code, rows) = unresolved_with(&repo, args);
+        assert_eq!(code, Some(1), "{args:?}");
+        assert_eq!(rows, expected, "{args:?}");
+        let output = cargo_bin()
+            .args(["review", "--hook", "--dir"])
+            .arg(repo.root())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let hook: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        let mut rows: Vec<_> = hook["impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|change| change["refs"].as_array().unwrap())
+            .map(|row| {
+                format!(
+                    "{}:{} [{}]",
+                    row["p"].as_str().unwrap(),
+                    row["ln"].as_u64().unwrap() + 1,
+                    row["s"][0].as_str().unwrap()
+                )
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(rows, expected, "{args:?}: {hook}");
+    }
+}
+
 #[test]
 fn namespace_lookup_keeps_same_named_local_callers_in_worktree_and_index() {
     let repo = TestRepo::new();
@@ -378,10 +874,14 @@ const ANNOTATED: &str =
 
 /// `impact --git` の終了コードと、未解決に挙がった行 (`receipt.py:6 [total]` の形)。
 fn unresolved(repo: &TestRepo) -> (Option<i32>, Vec<String>) {
+    unresolved_with(repo, &["--git"])
+}
+
+fn unresolved_with(repo: &TestRepo, args: &[&str]) -> (Option<i32>, Vec<String>) {
     let output = cargo_bin()
         .args(["impact", "--dir"])
         .arg(repo.root())
-        .arg("--git")
+        .args(args)
         .output()
         .unwrap();
     let mut rows: Vec<_> = String::from_utf8_lossy(&output.stderr)

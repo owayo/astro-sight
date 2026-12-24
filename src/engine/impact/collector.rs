@@ -579,18 +579,32 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
             let cache = self.python_import_cache;
             let (dir, path) = (self.dir, self.path_str);
             let mut lines = None;
+            let search_path = std::cell::LazyCell::new(|| {
+                super::python_imports::may_change_search_path(root, source)
+            });
             let import_sites = super::python_imports::aliases::visit_calls(
                 root,
                 source,
                 |module, remote| {
-                    let symbol = *names.get(remote)?;
-                    let owner = cache.alias_source(dir, path, module)?;
-                    let fc = sym_to_fc[symbol].iter().copied().find(|&fc| {
-                        let ctx = &contexts[fc as usize];
-                        ctx.new_path == owner
-                            && ctx.python_modified_direct_function_names.contains(remote)
-                    })?;
-                    Some((fc, symbol as u32))
+                    if !names.contains_key(remote) {
+                        return Vec::new();
+                    }
+                    cache.alias_owners(dir, path, module, remote, *search_path, |name| {
+                        let Some(&symbol) = names.get(name) else {
+                            return Vec::new();
+                        };
+                        let changed = sym_to_fc[symbol].iter().filter_map(|&fc| {
+                            let ctx = &contexts[fc as usize];
+                            ctx.python_modified_module_function_names
+                                .contains(name)
+                                .then_some(super::python_imports::reexports::ChangedFunction {
+                                    owner: fc,
+                                    symbol: symbol as u32,
+                                    file: &ctx.new_path,
+                                })
+                        });
+                        changed.collect()
+                    })
                 },
                 |node, fc, sym| self.collect_alias_ref(node, source, &mut lines, fc, sym),
             );
@@ -3505,6 +3519,7 @@ mod tests {
         FileContext {
             rebound_const_callers: Default::default(),
             python_modified_direct_function_names: Default::default(),
+            python_modified_module_function_names: Default::default(),
             js_modified_direct_function_names: Default::default(),
             new_path: "src/changed.rs".to_string(),
             lang_id: LangId::Rust,

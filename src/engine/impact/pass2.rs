@@ -466,7 +466,9 @@ pub(super) fn stream_caller_maps(
 
     // 全 chunk を通して 1 つの StringPool を共有する。workers=1 なら lock 競合は発生しない。
     let string_pool = std::sync::Mutex::new(StringPool::new());
-    let python_import_cache = super::python_imports::PythonImportCache::with_changed_files(
+    let python_import_cache = super::python_imports::PythonImportCache::new(
+        dir,
+        &files,
         rust_diff_files
             .iter()
             .flat_map(|file| [file.old_path.as_str(), file.new_path.as_str()]),
@@ -740,6 +742,7 @@ mod tests {
         FileContext {
             rebound_const_callers: Default::default(),
             python_modified_direct_function_names: Default::default(),
+            python_modified_module_function_names: Default::default(),
             js_modified_direct_function_names: Default::default(),
             new_path: new_path.to_string(),
             lang_id,
