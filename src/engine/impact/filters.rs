@@ -17,6 +17,7 @@ use crate::models::symbol::Symbol;
 use super::declaration;
 use super::import_facts::lang_is_ts_family;
 use super::signature::is_symbol_in_changed_lines;
+use super::symbol_reach::{self, Visibility};
 use super::test_context::is_in_test_context;
 
 /// Pass 1 の cross-file 収録判定に必要な per-file 定数をまとめた借用コンテキスト。
@@ -53,7 +54,7 @@ impl CrossFileFilterContext<'_> {
     /// 1. impl ブロックの型名をスキップ（API に影響しない）
     /// 2. テストコンテキスト内のシンボルをスキップ
     /// 3. ボディのみの変更（シグネチャ変更なし）の関数/メソッドをスキップ
-    /// 4. エクスポートされていないシンボルをスキップ
+    /// 4. 別のファイルから見えないシンボルをスキップ
     /// 5. 変更された diff 行にシンボル名が出現しない場合スキップ
     ///
     /// `original` は `sym` を作った元のシンボル。判定はすべてこのシンボルで行う
@@ -144,7 +145,7 @@ impl CrossFileFilterContext<'_> {
         {
             return false;
         }
-        // 4. エクスポートされていないシンボルをスキップ
+        // 4. 別のファイルから見えないシンボルをスキップ
         if !overlapping.is_some_and(|s| {
             (self.lang_id == LangId::Rust && declaration::is_rust_file_root_symbol(self.root, s))
                 || (self.lang_id == LangId::Rust
@@ -154,12 +155,8 @@ impl CrossFileFilterContext<'_> {
                 || self
                     .rust_visible_inherent_methods
                     .contains(&(s.range.start.line, s.range.start.column))
-                || symbols::is_symbol_exported(
-                    self.root,
-                    self.source,
-                    self.lang_id,
-                    s.identity_range(),
-                )
+                || symbol_reach::visibility(self.root, self.source, self.lang_id, s)
+                    != Visibility::File
         }) {
             return false;
         }

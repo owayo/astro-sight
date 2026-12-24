@@ -182,6 +182,10 @@ pub(crate) struct RefVisitEvent<'a> {
 /// Rust attribute 文字列内参照の場合も、ヒットしたすべての sym_ix について
 /// 1 回ずつ `on_ref` が呼ばれる。
 pub(crate) trait RefVisitor {
+    /// 番号 `sym_ix` の名前を、このファイルで探すか。探す名前が無いファイルは構文解析もしない。
+    fn wants(&self, _sym_ix: usize) -> bool {
+        true
+    }
     fn needs_alias_scan(&self, _lang: LangId, _source: &[u8]) -> bool {
         false
     }

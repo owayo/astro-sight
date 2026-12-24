@@ -5,7 +5,7 @@
 //! その場で `TypedCallerMap` にフィルタ適用して流す。worker local state は `CHUNK_SIZE` 件
 //! ずつに区切って rayon fold/reduce で処理し、各 chunk の終了時に global accumulator へ
 //! merge → chunk state を drop することで RSS ピークを抑える。
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::Path;
 
@@ -87,6 +87,8 @@ struct SymIndexes {
     sym_to_fc: Vec<Vec<u32>>,
     /// FileContext ごとの、sym_ix → 親型の sym_ix (method のみ、参照ファイルの型名照合用)。
     method_parents: Vec<HashMap<u32, usize>>,
+    /// method の所有型の sym_ix。変更元の言語や場所で絞らずに探す名前。
+    owner_names: HashSet<usize>,
 }
 
 /// Pass 2 の走査開始前に 1 度だけ用意する構築物。いずれか 1 つでも構築に失敗したら
@@ -160,10 +162,16 @@ fn build_sym_indexes(
                 .collect()
         })
         .collect();
+    let owner_names = file_contexts
+        .iter()
+        .flat_map(|ctx| ctx.method_parent_types.values().chain(ctx.reach.owners()))
+        .filter_map(|owner| sym_ix.get(owner).copied())
+        .collect();
 
     SymIndexes {
         sym_to_fc,
         method_parents,
+        owner_names,
     }
 }
 
@@ -404,7 +412,14 @@ pub(super) fn stream_caller_maps(
     let SymIndexes {
         sym_to_fc,
         method_parents,
+        mut owner_names,
     } = build_sym_indexes(file_contexts, sym_ix, n_sym);
+    // Java のコンストラクターの呼び出しも、クラスの名前のあるファイルを読んで探す。
+    owner_names.extend(
+        java_constructors
+            .keys()
+            .filter_map(|class| sym_ix.get(class).copied()),
+    );
 
     let objects = file_contexts
         .iter()
@@ -547,6 +562,7 @@ pub(super) fn stream_caller_maps(
     } else {
         Default::default()
     };
+    let c_includes = super::c_includes::IncludeIndex::new(&files);
     let init_state = || new_worker_state(n_fc, n_sym);
 
     let mut global_maps: Vec<TypedCallerMap> = (0..n_fc).map(|_| new_typed_caller_map()).collect();
@@ -597,6 +613,9 @@ pub(super) fn stream_caller_maps(
                             java_constructors,
                             java_types: &java_types,
                             java_sites: Default::default(),
+                            go_file: None,
+                            swift_non_functions: Default::default(),
+                            c_includes: &c_includes,
                             jsx_shapes: Vec::new(),
                             jsx_parse_clean: std::cell::OnceCell::new(),
                             import_spans: std::cell::OnceCell::new(),
@@ -636,6 +655,7 @@ pub(super) fn stream_caller_maps(
                             file_contexts,
                             all_symbol_names,
                             method_parents: &method_parents,
+                            owner_names: &owner_names,
                             pool: &string_pool,
                             path_str: display_path_str,
                             source_path_str: path_str,
@@ -757,6 +777,7 @@ mod tests {
             call_edges: Vec::new(),
             cross_file_symbol_keys: std::collections::HashSet::new(),
             method_parent_types: Default::default(),
+            reach: Default::default(),
             affected_name_by_cikey: HashMap::new(),
             object_member_changes: HashMap::new(),
             jsx_prop_changes: HashMap::new(),
