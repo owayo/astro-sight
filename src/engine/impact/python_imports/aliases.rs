@@ -1,4 +1,4 @@
-//! from-import の別名を直接呼ぶ位置を、取り込みうる変更した関数に帰属させる。
+//! from-import の別名を読む位置を、取り込みうる変更した関数に帰属させる。
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use tree_sitter::Node;
 
 use super::normalized;
-use crate::engine::python_scope::{self, collect_targets, parameter_target};
+use crate::engine::python_scope::{self, parameter_target};
 use crate::engine::tree_walk::{Children, Walk, any_node, walk_preorder};
 
 /// 変更した関数を取り込みうる、別名の import。
@@ -46,8 +46,18 @@ struct Scope<'a> {
 struct Site {
     start: usize,
     block: Option<usize>,
-    /// 同じスコープで囲む、最も外側のループの範囲。
-    repeats: Option<(usize, usize)>,
+    /// ここまでに済む束縛が届きうる。ふつうは `start`、ループの中なら最も外側のループの終わり、後で
+    /// 評価しうる型の中ならファイルの終わり。
+    until: usize,
+}
+
+/// `outer` で実行するスコープの中の `site` で読む名前を、スコープの外で探す位置。
+fn outside(site: Option<Site>, outer: Option<Site>) -> Option<Site> {
+    let (site, outer) = (site?, outer?);
+    Some(Site {
+        until: outer.until.max(site.until),
+        ..outer
+    })
 }
 
 /// 引数や内包表記の変数の束縛。スコープの中の文より先に済む。
@@ -60,22 +70,26 @@ fn first_binding<'a>() -> Binding<'a> {
     }
 }
 
-struct Call<'a, 'tree> {
-    callee: Node<'tree>,
+/// 別名を読む識別子。
+struct AliasRead<'a, 'tree> {
+    node: Node<'tree>,
     name: &'a str,
     scope: usize,
     site: Site,
 }
 
-fn direct_callee(node: Node<'_>) -> Option<Node<'_>> {
-    let mut callee = node.child_by_field_name("function")?;
-    while callee.kind() == "parenthesized_expression" {
-        let mut cursor = callee.walk();
-        callee = callee
-            .named_children(&mut cursor)
-            .find(|child| !child.is_extra())?;
-    }
-    (callee.kind() == "identifier").then_some(callee)
+/// `case` のパターンが束縛する名前。`case Rate():` と `case rates.RATE:` は、束縛せずに読む。
+fn captured(pattern: Node<'_>) -> Option<Node<'_>> {
+    let index = match pattern.kind() {
+        "case_pattern" | "splat_pattern" => 0,
+        // `1 as with_tax` と `amount=with_tax`。
+        "as_pattern" | "keyword_pattern" => 1,
+        _ => return None,
+    };
+    pattern.named_child(index).filter(|name| {
+        name.kind() == "identifier"
+            || (name.kind() == "dotted_name" && name.named_child_count() == 1)
+    })
 }
 
 fn imported_aliases(
@@ -119,62 +133,7 @@ fn imported_aliases(
     imports
 }
 
-/// 複数行 import を情報扱いにする前に、別名の値がコールバックなどへ渡る例を外す。
-fn multiline_import_sites(
-    root: Node<'_>,
-    source: &[u8],
-    imports: &HashMap<usize, Import>,
-) -> HashSet<(u32, u32)> {
-    let names: HashSet<_> = imports
-        .values()
-        .filter(|import| import.multiline_site.is_some())
-        .map(|import| import.local.as_str())
-        .collect();
-    if names.is_empty() {
-        return HashSet::new();
-    }
-    let mut handled = HashSet::new();
-    let mut value_uses = HashSet::new();
-    let _ = walk_preorder(root, Children::Named, |node, _| {
-        if handled.remove(&node.id()) {
-            return ControlFlow::Continue(Walk::Skip);
-        }
-        match node.kind() {
-            "import_statement" | "import_from_statement" => {
-                return ControlFlow::Continue(Walk::Skip);
-            }
-            "call" => handled.extend(direct_callee(node).map(|n| n.id())),
-            "function_definition" | "class_definition" | "keyword_argument" => {
-                handled.extend(node.child_by_field_name("name").map(|n| n.id()));
-            }
-            "attribute" => handled.extend(node.child_by_field_name("attribute").map(|n| n.id())),
-            "parameters" | "lambda_parameters" => {
-                let mut cursor = node.walk();
-                handled.extend(
-                    node.named_children(&mut cursor)
-                        .filter_map(parameter_target)
-                        .map(|n| n.id()),
-                );
-            }
-            "identifier" => {
-                if let Ok(name) = node.utf8_text(source)
-                    && let Some(name) = names.get(&*normalized(name))
-                {
-                    value_uses.insert(*name);
-                }
-            }
-            _ => {}
-        }
-        ControlFlow::<(), _>::Continue(Walk::Descend)
-    });
-    imports
-        .values()
-        .filter(|import| !value_uses.contains(import.local.as_str()))
-        .filter_map(|import| import.multiline_site)
-        .collect()
-}
-
-/// 別名を束縛する文と、別名を直接呼ぶ位置を、字句スコープごとに集める。
+/// 別名を束縛する文と、別名を読む位置を、字句スコープごとに集める。
 struct Scan<'a, 'tree> {
     source: &'a [u8],
     imports: &'a HashMap<usize, Import>,
@@ -182,7 +141,9 @@ struct Scan<'a, 'tree> {
     scopes: Vec<Scope<'a>>,
     /// ブロックから、同じスコープでそれを囲むブロックへ。
     blocks: HashMap<usize, Option<usize>>,
-    calls: Vec<Call<'a, 'tree>>,
+    reads: Vec<AliasRead<'a, 'tree>>,
+    /// 値を読まない識別子。束縛するか消すだけの名前と、変数を指さない名前。
+    unread: HashSet<usize>,
 }
 
 impl<'a, 'tree> Scan<'a, 'tree> {
@@ -193,7 +154,8 @@ impl<'a, 'tree> Scan<'a, 'tree> {
             names: imports.values().map(|i| i.local.as_str()).collect(),
             scopes: Vec::new(),
             blocks: HashMap::new(),
-            calls: Vec::new(),
+            reads: Vec::new(),
+            unread: HashSet::new(),
         }
     }
 
@@ -203,14 +165,31 @@ impl<'a, 'tree> Scan<'a, 'tree> {
         self.names.get(&*name).copied()
     }
 
+    /// `target` への代入が束縛する別名。`rates[with_tax]` と `with_tax.rate` への代入は、束縛せずに読む。
+    fn targets(&self, target: Node<'_>) -> Vec<(usize, &'a str)> {
+        let mut found = Vec::new();
+        let _ = walk_preorder(target, Children::Named, |node, _| {
+            match node.kind() {
+                "attribute" | "subscript" | "ERROR" => return ControlFlow::Continue(Walk::Skip),
+                "identifier" => found.extend(self.alias(node).map(|name| (node.id(), name))),
+                _ => {}
+            }
+            ControlFlow::<(), _>::Continue(Walk::Descend)
+        });
+        found
+    }
+
+    /// 属性の名前のように、変数を指さない名前を記録する。
+    fn ignore<'n>(&mut self, labels: impl IntoIterator<Item = Node<'n>>) {
+        self.unread
+            .extend(labels.into_iter().map(|label| label.id()));
+    }
+
     /// `target` に現れる別名を、`binding` の束縛として記録する。
     fn bind(&mut self, scope: usize, target: Node<'_>, binding: impl Fn(&str) -> Binding<'a>) {
-        let mut targets = HashSet::new();
-        collect_targets(target, self.source, &mut targets);
-        for target in &targets {
-            if let Some(&name) = self.names.get(&*normalized(target)) {
-                self.record(scope, name, binding(name));
-            }
+        for (id, name) in self.targets(target) {
+            self.unread.insert(id);
+            self.record(scope, name, binding(name));
         }
     }
 
@@ -254,8 +233,12 @@ impl<'a, 'tree> Scan<'a, 'tree> {
     fn statement(&mut self, mut scope: usize, node: Node<'_>, mut block: Option<usize>) {
         let kind = node.kind();
         let mut end = Some(node.end_byte());
+        let value = || node.child_by_field_name("right");
         let target = match kind {
-            "assignment" | "augmented_assignment" => node.child_by_field_name("left"),
+            // 右辺の無い `(with_tax): int` は束縛しない (PEP 526)。
+            "assignment" | "augmented_assignment" => node
+                .child_by_field_name("left")
+                .filter(|left| left.kind() == "identifier" || value().is_some()),
             // 繰り返しの変数は、本体に入るたびに束縛する。
             "for_statement" => {
                 let left = node.child_by_field_name("left");
@@ -263,7 +246,7 @@ impl<'a, 'tree> Scan<'a, 'tree> {
                 end = left.map(|left| left.end_byte());
                 left
             }
-            "as_pattern" => node.child_by_field_name("alias"),
+            "as_pattern" => node.child_by_field_name("alias").or_else(|| captured(node)),
             // 内包表記の中の代入式は、内包表記を囲む関数かモジュールの名前を束縛する。
             "named_expression" => {
                 while self.scopes[scope].is_comprehension
@@ -274,13 +257,12 @@ impl<'a, 'tree> Scan<'a, 'tree> {
                 }
                 node.child_by_field_name("name")
             }
-            _ => None,
+            _ => captured(node),
         };
         let Some(target) = target else {
             return;
         };
         let source = self.source;
-        let value = node.child_by_field_name("right");
         self.bind(scope, target, |name| Binding {
             import: None,
             end,
@@ -288,7 +270,7 @@ impl<'a, 'tree> Scan<'a, 'tree> {
             replaces: match kind {
                 "for_statement" => true,
                 // `with_tax = cached(with_tax)` は、取り込んだ関数を包んでいるだけのことがある。
-                "assignment" => value.is_some_and(|value| {
+                "assignment" => value().is_some_and(|value| {
                     !any_node(value, Children::Named, |node| {
                         node.kind() == "identifier"
                             && node
@@ -302,6 +284,59 @@ impl<'a, 'tree> Scan<'a, 'tree> {
                 _ => false,
             },
         });
+        // `with_tax += 1` は、束縛する前に読む。
+        if kind == "augmented_assignment" {
+            for (id, _) in self.targets(target) {
+                self.unread.remove(&id);
+            }
+        }
+    }
+
+    /// `node` が別名を読むか束縛するなら記録する。
+    fn visit(&mut self, scope: usize, node: Node<'tree>, site: Site) {
+        let kind = node.kind();
+        match kind {
+            "identifier" => {
+                if let Some(name) = self.alias(node) {
+                    self.reads.push(AliasRead {
+                        node,
+                        name,
+                        scope,
+                        site,
+                    });
+                }
+            }
+            "attribute" => self.ignore(node.child_by_field_name("attribute")),
+            "keyword_argument" => self.ignore(node.child_by_field_name("name")),
+            // `case rates.with_tax:` の、点の後ろの名前。
+            "dotted_name" => {
+                let mut cursor = node.walk();
+                self.ignore(node.named_children(&mut cursor).skip(1));
+            }
+            "delete_statement" => {
+                let names = self.targets(node);
+                self.unread.extend(names.iter().map(|&(id, _)| id));
+            }
+            "global_statement" | "nonlocal_statement" => {
+                for (id, name) in self.targets(node) {
+                    self.unread.insert(id);
+                    if scope != 0 {
+                        let global = kind == "global_statement";
+                        self.scopes[scope].outer.insert(name, global);
+                    }
+                }
+            }
+            "for_in_clause" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    self.bind(scope, left, |_| first_binding());
+                }
+            }
+            "keyword_pattern" => {
+                self.ignore(node.named_child(0));
+                self.statement(scope, node, site.block);
+            }
+            _ => self.statement(scope, node, site.block),
+        }
     }
 
     fn run(&mut self, root: Node<'tree>) {
@@ -333,7 +368,7 @@ impl<'a, 'tree> Scan<'a, 'tree> {
                     .child_by_field_name("right")
             };
             let mut cursor = declaration.walk();
-            let (nodes, outside) = if is_comprehension {
+            let (nodes, evaluated_outside) = if is_comprehension {
                 (
                     declaration.named_children(&mut cursor).collect::<Vec<_>>(),
                     first_iterable(declaration),
@@ -356,14 +391,16 @@ impl<'a, 'tree> Scan<'a, 'tree> {
                     while loops.last().is_some_and(|&(start, _)| start >= depth) {
                         loops.pop();
                     }
+                    let start = node.start_byte();
                     let site = Site {
-                        start: node.start_byte(),
+                        start,
                         block: blocks.last().map_or(outer.block, |&(_, id)| Some(id)),
-                        repeats: outer
-                            .repeats
-                            .or_else(|| loops.first().map(|&(_, range)| range)),
+                        until: loops
+                            .last()
+                            .map_or(outer.until, |&(_, until)| until)
+                            .max(start),
                     };
-                    if Some(node) == outside {
+                    if Some(node) == evaluated_outside {
                         return ControlFlow::Continue(Walk::Skip);
                     }
                     match node.kind() {
@@ -372,8 +409,10 @@ impl<'a, 'tree> Scan<'a, 'tree> {
                             blocks.push((depth, node.id()));
                         }
                         "for_statement" | "while_statement" => {
-                            loops.push((depth, (node.start_byte(), node.end_byte())));
+                            loops.push((depth, site.until.max(node.end_byte())));
                         }
+                        // 型注釈 (Python 3.14) と `type` 文の右辺は、後で評価する。
+                        "type" => loops.push((depth, usize::MAX)),
                         _ => {}
                     }
                     match node.kind() {
@@ -403,36 +442,8 @@ impl<'a, 'tree> Scan<'a, 'tree> {
                             self.import(index, node, site.block);
                             return ControlFlow::Continue(Walk::Skip);
                         }
-                        kind => {
-                            match kind {
-                                "global_statement" | "nonlocal_statement" if index != 0 => {
-                                    let mut cursor = node.walk();
-                                    for name in node.named_children(&mut cursor) {
-                                        if let Some(name) = self.alias(name) {
-                                            let global = kind == "global_statement";
-                                            self.scopes[index].outer.insert(name, global);
-                                        }
-                                    }
-                                }
-                                "for_in_clause" => {
-                                    if let Some(left) = node.child_by_field_name("left") {
-                                        self.bind(index, left, |_| first_binding());
-                                    }
-                                }
-                                "call" => {
-                                    if let Some(callee) = direct_callee(node)
-                                        && let Some(name) = self.alias(callee)
-                                    {
-                                        self.calls.push(Call {
-                                            callee,
-                                            name,
-                                            scope: index,
-                                            site,
-                                        });
-                                    }
-                                }
-                                _ => self.statement(index, node, site.block),
-                            }
+                        _ => {
+                            self.visit(index, node, site);
                             return ControlFlow::<(), _>::Continue(Walk::Descend);
                         }
                     }
@@ -444,7 +455,7 @@ impl<'a, 'tree> Scan<'a, 'tree> {
                     let site = runs_here.then_some(site);
                     // メソッドや内包表記は class の名前空間を閉じ込めない。
                     pending.push(if is_class {
-                        (node, parent, site.and(declared_at))
+                        (node, parent, outside(site, declared_at))
                     } else {
                         (node, Some(index), site)
                     });
@@ -452,29 +463,29 @@ impl<'a, 'tree> Scan<'a, 'tree> {
                 });
             }
         }
+        // 識別子が読む位置にあるかは、囲む文と、引数を束縛する関数を調べ終えてから決まる。
+        let Self { reads, unread, .. } = self;
+        reads.retain(|read| !unread.contains(&read.node.id()));
     }
 
-    /// 呼び出しの時点で別名が指しうる import。無関係な束縛に隠れていると分かれば空になる。
-    fn reaching(&self, call: &Call<'a, 'tree>) -> Vec<&'a Import> {
+    /// 読む時点で別名が指しうる import。無関係な束縛に隠れていると分かれば空になる。
+    fn reaching(&self, read: &AliasRead<'a, 'tree>) -> Vec<&'a Import> {
         let mut found = Vec::new();
-        let mut current = Some(call.scope);
-        let mut site = Some(call.site);
+        let mut current = Some(read.scope);
+        let mut site = Some(read.site);
         while let Some(here) = current {
             let scope = &self.scopes[here];
-            if let Some(&global) = scope.outer.get(call.name) {
+            if let Some(&global) = scope.outer.get(read.name) {
                 current = if global { Some(0) } else { scope.parent };
                 site = None;
                 continue;
             }
-            if let Some(bindings) = scope.bindings.get(call.name) {
+            let outer_site = outside(site, scope.site);
+            if let Some(bindings) = scope.bindings.get(read.name) {
                 let last = site.and_then(|site| self.last_replacement(bindings, site));
                 let reaches = |binding: &&Binding<'a>| match (site, binding.end) {
                     (Some(site), Some(end)) => {
-                        last.is_none_or(|last| end >= last)
-                            && (end <= site.start
-                                || site
-                                    .repeats
-                                    .is_some_and(|(from, to)| from <= end && end <= to))
+                        last.is_none_or(|last| end >= last) && end <= site.until
                     }
                     _ => true,
                 };
@@ -484,11 +495,11 @@ impl<'a, 'tree> Scan<'a, 'tree> {
                     break;
                 }
                 // class の本体で束縛する名前は、束縛する前ならモジュールから読む (囲む関数は見ない)。
-                site = site.and(scope.site).filter(|_| scope.parent == Some(0));
+                site = outer_site.filter(|_| scope.parent == Some(0));
                 current = Some(0);
                 continue;
             }
-            site = site.and(scope.site);
+            site = outer_site;
             current = scope.parent;
         }
         found
@@ -516,9 +527,9 @@ impl<'a, 'tree> Scan<'a, 'tree> {
     }
 }
 
-/// 別名を直接呼ぶ位置ごとに、取り込みうる変更した関数を `emit` に渡す。`resolve` は、モジュールと名前から
-/// その関数を返す。戻り値は、情報扱いにできる複数行 import の位置。
-pub(in crate::engine::impact) fn visit_calls<'tree>(
+/// 別名を読む位置ごとに、取り込みうる変更した関数を `emit` に渡す。`resolve` は、モジュールと名前から
+/// その関数を返す。戻り値は、情報扱いにできる複数行 import の位置 (別名を使う行は `emit` に渡す)。
+pub(in crate::engine::impact) fn visit_reads<'tree>(
     root: Node<'tree>,
     source: &[u8],
     mut resolve: impl FnMut(&str, &str) -> Vec<(u32, u32)>,
@@ -533,19 +544,22 @@ pub(in crate::engine::impact) fn visit_calls<'tree>(
     }
     let mut scan = Scan::new(source, &imports);
     scan.run(root);
-    for call in &scan.calls {
+    for read in &scan.reads {
         let mut owners: Vec<_> = scan
-            .reaching(call)
+            .reaching(read)
             .into_iter()
             .flat_map(|import| import.owners.iter().copied())
             .collect();
         owners.sort_unstable();
         owners.dedup();
         for (owner, symbol) in owners {
-            emit(call.callee, owner, symbol);
+            emit(read.node, owner, symbol);
         }
     }
-    multiline_import_sites(root, source, &imports)
+    imports
+        .values()
+        .filter_map(|import| import.multiline_site)
+        .collect()
 }
 
 #[cfg(test)]
@@ -554,11 +568,11 @@ mod tests {
     use crate::engine::parser;
     use crate::language::LangId;
 
-    /// `rates.convert` だけを変えたとき、`# hit` を付けた行の呼び出しだけが載るか。
+    /// `rates.convert` だけを変えたとき、`# hit` を付けた行だけが載るか。
     fn assert_hits(source: &str) {
         let tree = parser::parse_source(source.as_bytes(), LangId::Python).unwrap();
         let mut actual = Vec::new();
-        visit_calls(
+        visit_reads(
             tree.root_node(),
             source.as_bytes(),
             |module, name| match (module, name) {
@@ -568,6 +582,7 @@ mod tests {
             |node, _, _| actual.push(node.start_position().row),
         );
         actual.sort_unstable();
+        actual.dedup();
         let expected: Vec<_> = source
             .lines()
             .enumerate()
@@ -585,11 +600,11 @@ mod tests {
             // 条件付きの import。ブロックの外の関数と、後の文から呼ぶ。
             "try:\n    from fast import convert as tax\nexcept ImportError:\n    from rates import convert as tax\ntax(1)  # hit\ndef run():\n    return tax(1)  # hit\n",
             "try:\n    from rates import convert as tax\nexcept ImportError:\n    def tax(amount):\n        return amount\ntax(1)  # hit\n",
-            "tax = None\nif fast:\n    from rates import convert as tax\nif tax:\n    tax(1)  # hit\n",
+            "tax = None\nif fast:\n    from rates import convert as tax\nif tax:  # hit\n    tax(1)  # hit\n",
             "def run(tax=None):\n    if tax is None:\n        from rates import convert as tax\n    return tax(1)  # hit\n",
             "for name in names:\n    if ready:\n        tax(1)  # hit\n    from rates import convert as tax\n    ready = True\n",
             // 取り込んだ関数を包むか、束縛しないことのある文。
-            "from rates import convert as tax\ntax = cached(tax)\ntax(1)  # hit\n",
+            "from rates import convert as tax\ntax = cached(tax)  # hit\ntax(1)  # hit\n",
             "from rates import convert as tax\ntax: object\ntax(1)  # hit\n",
             "from rates import convert as tax\nfast and (tax := other)\ntax(1)  # hit\n",
             "from rates import convert as tax\n[(fast and (tax := other)) or tax(1) for fast in modes]  # hit\n",
@@ -639,5 +654,112 @@ mod tests {
         assert_hits(&format!("tax = other\n{IMPORT}tax(1)  # hit\n"));
         // ループの外では、後の import は前の呼び出しに届かない。
         assert_hits(&format!("tax(1)\n{IMPORT}"));
+    }
+
+    #[test]
+    fn python_alias_values_are_read_wherever_an_expression_uses_them() {
+        for line in [
+            // 渡す・残す・返す値。
+            "print(list(map(tax, amounts)))",
+            "print(sorted(amounts, key=tax))",
+            "print(partial(tax)(100))",
+            "print(tax(100), tax)",
+            "first = taxed = tax",
+            "taxed: object = tax",
+            "HANDLERS = {'tax': tax}",
+            "def pick(): return tax",
+            "pick = lambda: tax",
+            "values = [tax for _ in amounts]",
+            "values = (amount for amount in tax)",
+            "text = f'{amount:{tax}}'",
+            // 関数と class の外側で評価する式。
+            "def report(amounts, apply=tax): pass",
+            "def report(amounts, *, apply: object = tax): pass",
+            "pick = lambda amount, apply=tax: apply",
+            "class Report(Base, metaclass=tax): pass",
+            // 属性の受け手と添字。代入先や消す式の中でも読む。
+            "tax.cache_clear()",
+            "tax.rate = 10",
+            "rates[tax] = 10",
+            "del rates[tax], tax.rate",
+            "tax += 1",
+            // 型の中。
+            "rate: Annotated[int, tax] = 10",
+            "def report(rate: tax): pass",
+            "def report(amount) -> tax: pass",
+            "type Rate = tax",
+        ] {
+            assert_hits(&format!("{IMPORT}{line}  # hit\n"));
+        }
+        for tail in [
+            "@tax  # hit\ndef report(): pass\n",
+            "@app.get(handlers=[tax])  # hit\nclass Report: pass\n",
+            "class Report:\n    apply = staticmethod(tax)  # hit\n    def run(self):\n        return tax  # hit\n",
+            "match amount:\n    case tax.RATE:  # hit\n        pass\n    case tax():  # hit\n        pass\n    case 1 if tax:  # hit\n        pass\n",
+        ] {
+            assert_hits(&format!("{IMPORT}{tail}"));
+        }
+    }
+
+    #[test]
+    fn python_alias_names_that_are_not_read_are_skipped() {
+        for tail in [
+            // 変数を指さない名前。
+            "report.tax(report.tax)\n",
+            "report.tax = 10\n",
+            "report(tax=1)\n",
+            "class Report(tax=1): pass\n",
+            "__all__ = ['tax']\n",
+            // 束縛する名前と、宣言するか消すだけの名前。
+            "tax = 10\n",
+            "tax: int\n",
+            "first, (*tax, [tax]) = amounts\n",
+            "for tax, first in amounts: pass\n",
+            "with opened() as (tax, [*tax]): pass\n",
+            "print(tax := 10)\n",
+            "values = [1 for tax in amounts]\n",
+            "def tax(tax, *args, **kwargs): pass\n",
+            "def report(amount, /, tax: int = 1, *, first=1): pass\n",
+            "def report(*tax): pass\n",
+            "pick = lambda first, **tax: first\n",
+            "class tax: pass\n",
+            "from other import tax\n",
+            "global tax\ndel tax, first\n",
+            // `case` のパターン。
+            "match amount:\n    case [tax, 1] | [1, tax]: pass\n    case [1, *tax] | {'k': 1, **tax}: pass\n    case Rate(tax=1) | rates.tax: pass\n    case Rate(amount=tax) | (1 as tax): pass\n",
+        ] {
+            assert_hits(&format!("{IMPORT}{tail}"));
+        }
+    }
+
+    #[test]
+    fn python_alias_values_follow_the_same_scopes_as_calls() {
+        for tail in [
+            // 隠れているもの。
+            "tax = other\nprint(map(tax, amounts))\n",
+            "def tax(amount): pass\nHANDLERS = [tax]\n",
+            "def report(tax, amounts):\n    return map(tax, amounts)\n",
+            "def report(amounts):\n    tax = other\n    return map(tax, amounts)\n",
+            "def report(amount):\n    match amount:\n        case tax:\n            return tax\n",
+            "for tax in taxes:\n    print(map(tax, amounts))\n",
+            "print([tax for tax in taxes])\n",
+            "tax = other\ndef report(rate: tax): pass\n",
+            // 束縛する前に評価する値。
+            "tax = cached(tax)  # hit\nHANDLERS = [tax]  # hit\n",
+            "def tax(amount, apply=tax):  # hit\n    return apply(amount)\n",
+            "@cached(tax)  # hit\ndef tax(amount): pass\n",
+            "def report(tax=tax):  # hit\n    return tax\n",
+            "for tax in tax:  # hit\n    print(tax)\n",
+            "with tax as tax:  # hit\n    print(tax)\n",
+            "rates[tax], tax = 1, other  # hit\nHANDLERS = [tax]\n",
+            // 右辺の無い、括弧付きの注釈は束縛しない。
+            "def report(amounts): (tax): object; return map(tax, amounts)  # hit\n",
+        ] {
+            assert_hits(&format!("{IMPORT}{tail}"));
+        }
+        // 型は後で評価することがあるので、後の import も届く。
+        assert_hits(&format!(
+            "def report(rate: tax): pass  # hit\nclass Report:\n    rate: tax  # hit\nHANDLERS = [tax]\n{IMPORT}"
+        ));
     }
 }

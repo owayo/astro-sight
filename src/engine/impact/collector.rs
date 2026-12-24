@@ -582,7 +582,7 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
             let search_path = std::cell::LazyCell::new(|| {
                 super::python_imports::may_change_search_path(root, source)
             });
-            let import_sites = super::python_imports::aliases::visit_calls(
+            let import_sites = super::python_imports::aliases::visit_reads(
                 root,
                 source,
                 |module, remote| {
