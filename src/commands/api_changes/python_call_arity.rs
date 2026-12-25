@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use tree_sitter::Node;
 
-use super::ref_index::{ApiClosureCaches, parsed_ref_file, parsed_ref_file_shared};
+use super::python_names::PythonTree;
+use super::ref_index::{ApiClosureCaches, ParsedRefFile, parsed_ref_file, parsed_ref_file_shared};
+use crate::engine::node_index::NameNodes;
 use crate::models::reference::SymbolReference;
 
 mod attribute_stores;
@@ -20,10 +22,12 @@ mod mock_attributes;
 /// node id はそのファイルのキャッシュ済み解析木に固有なのでファイルをまたいで混ざらない。
 #[derive(Default)]
 pub(crate) struct PythonClassCache {
-    /// (ファイル, 名前) → その名前を束縛するノードの id (解析木全体)
-    bindings: HashMap<(String, String), Rc<Vec<usize>>>,
     /// (ファイル, 関数ノード id, 名前) → 関数の中に引数以外の束縛があるか
     scope_bindings: HashMap<(String, usize, String), bool>,
+    /// (ファイル, クラスの本体のノード id) → 本体の束縛の一覧
+    body_rebindings: HashMap<(String, usize), Rc<Rebindings>>,
+    /// (ファイル, クラスのノード id) → `class_has_dynamic_hooks`
+    dynamic_hooks: HashMap<(String, usize), bool>,
     /// (ファイル, クラス名) → `local_class`
     local_classes: HashMap<(String, String), bool>,
     /// (ファイル, クラス名, メソッド名) → `class_has_direct_method`
@@ -62,7 +66,6 @@ pub(crate) struct PythonClassCache {
 #[cfg(test)]
 #[derive(Default, Debug)]
 pub(super) struct PythonClassCacheStats {
-    pub(super) binding_scans: usize,
     pub(super) local_class_scans: usize,
     pub(super) imported_class_scans: usize,
 }
@@ -71,8 +74,24 @@ pub(super) struct PythonClassCacheStats {
 #[derive(Clone, Copy)]
 struct PyFile<'a> {
     path: &'a str,
-    root: Node<'a>,
-    source: &'a [u8],
+    tree: PythonTree<'a>,
+}
+
+impl<'a> PyFile<'a> {
+    fn new(path: &'a str, file: &'a ParsedRefFile) -> Self {
+        Self {
+            path,
+            tree: file.python_tree(),
+        }
+    }
+}
+
+impl<'a> std::ops::Deref for PyFile<'a> {
+    type Target = PythonTree<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tree
+    }
 }
 
 #[derive(Clone)]
@@ -123,9 +142,20 @@ fn parameter_name<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
 }
 
 fn contains_identifier(node: Node<'_>, source: &[u8], name: &str) -> bool {
+    visit_identifiers(node, source, &mut |bound| bound == Some(name))
+}
+
+/// 束縛する名前を受け取る。None はどの名前も束縛し得る `*`。true を返すと列挙を打ち切る。
+type VisitBound<'v> = dyn FnMut(Option<&str>) -> bool + 'v;
+
+/// `node` の部分木の識別子の字面を `visit` へ渡す。`visit` が打ち切ったら true。
+fn visit_identifiers(node: Node<'_>, source: &[u8], visit: &mut VisitBound<'_>) -> bool {
     let mut stack = vec![node];
     while let Some(current) = stack.pop() {
-        if current.kind() == "identifier" && node_text(current, source) == Some(name) {
+        if current.kind() == "identifier"
+            && let Some(text) = node_text(current, source)
+            && visit(Some(text))
+        {
             return true;
         }
         let mut cursor = current.walk();
@@ -135,6 +165,13 @@ fn contains_identifier(node: Node<'_>, source: &[u8], name: &str) -> bool {
 }
 
 fn import_binds_name(node: Node<'_>, source: &[u8], name: &str) -> bool {
+    visit_import_names(node, source, &mut |bound| {
+        bound.is_none_or(|bound| bound == name)
+    })
+}
+
+/// import 文が束縛する名前を `visit` へ渡す。
+fn visit_import_names(node: Node<'_>, source: &[u8], visit: &mut VisitBound<'_>) -> bool {
     let from_import = node.kind() == "import_from_statement";
     let module = node
         .child_by_field_name("module_name")
@@ -142,44 +179,50 @@ fn import_binds_name(node: Node<'_>, source: &[u8], name: &str) -> bool {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .filter(|child| Some(child.id()) != module)
-        .any(|child| match child.kind() {
-            "wildcard_import" => true,
-            "aliased_import" => child
-                .child_by_field_name("alias")
-                .is_some_and(|alias| node_text(alias, source) == Some(name)),
-            "dotted_name" if from_import => contains_identifier(child, source, name),
-            "dotted_name" => child
-                .named_child(0)
-                .is_some_and(|first| node_text(first, source) == Some(name)),
-            _ => false,
+        .any(|child| {
+            let bound = match child.kind() {
+                "wildcard_import" => return visit(None),
+                "dotted_name" if from_import => return visit_identifiers(child, source, visit),
+                "aliased_import" => child.child_by_field_name("alias"),
+                "dotted_name" => child.named_child(0),
+                _ => None,
+            };
+            bound
+                .and_then(|bound| node_text(bound, source))
+                .is_some_and(|bound| visit(Some(bound)))
         })
 }
 
-/// `node` 自身が `name` を束縛するか (引数は含まない)。
-fn binds_name(node: Node<'_>, source: &[u8], name: &str) -> bool {
-    match node.kind() {
-        "function_definition" | "class_definition" => node
-            .child_by_field_name("name")
-            .is_some_and(|child| contains_identifier(child, source, name)),
+/// `node` 自身が束縛する名前を `visit` へ渡す (引数は含まない)。
+fn visit_bound_names(node: Node<'_>, source: &[u8], visit: &mut VisitBound<'_>) -> bool {
+    let target = match node.kind() {
+        "function_definition" | "class_definition" | "named_expression" => {
+            node.child_by_field_name("name")
+        }
         "assignment"
         | "augmented_assignment"
         | "for_statement"
         | "for_in_clause"
-        | "type_alias_statement" => node
-            .child_by_field_name("left")
-            .is_some_and(|child| contains_identifier(child, source, name)),
-        "named_expression" => node
-            .child_by_field_name("name")
-            .is_some_and(|child| contains_identifier(child, source, name)),
+        | "type_alias_statement" => node.child_by_field_name("left"),
         "as_pattern" => u32::try_from(node.named_child_count().saturating_sub(1))
             .ok()
-            .and_then(|index| node.named_child(index))
-            .is_some_and(|child| contains_identifier(child, source, name)),
-        "import_statement" | "import_from_statement" => import_binds_name(node, source, name),
-        "global_statement" | "nonlocal_statement" => contains_identifier(node, source, name),
-        "delete_statement" | "match_statement" => contains_identifier(node, source, name),
-        _ => false,
-    }
+            .and_then(|index| node.named_child(index)),
+        "import_statement" | "import_from_statement" => {
+            return visit_import_names(node, source, visit);
+        }
+        "global_statement" | "nonlocal_statement" | "delete_statement" | "match_statement" => {
+            Some(node)
+        }
+        _ => None,
+    };
+    target.is_some_and(|target| visit_identifiers(target, source, visit))
+}
+
+/// `node` 自身が `name` を束縛するか (引数は含まない)。
+fn binds_name(node: Node<'_>, source: &[u8], name: &str) -> bool {
+    visit_bound_names(node, source, &mut |bound| {
+        bound.is_none_or(|bound| bound == name)
+    })
 }
 
 fn has_other_binding(root: Node<'_>, function: Node<'_>, source: &[u8], name: &str) -> bool {
@@ -194,41 +237,66 @@ fn has_other_binding(root: Node<'_>, function: Node<'_>, source: &[u8], name: &s
     false
 }
 
-/// ファイル全体で `name` を束縛するノードの id。(ファイル, 名前) ごとに 1 回だけ走査する。
-fn root_binding_ids(file: PyFile<'_>, name: &str, caches: &mut ApiClosureCaches) -> Rc<Vec<usize>> {
-    let cache = &mut caches.python_classes;
-    let key = (file.path.to_owned(), name.to_owned());
-    if let Some(ids) = cache.bindings.get(&key) {
-        return Rc::clone(ids);
-    }
-    #[cfg(test)]
-    {
-        cache.stats.binding_scans += 1;
-    }
-    let mut ids = Vec::new();
-    let mut stack = vec![file.root];
-    while let Some(node) = stack.pop() {
-        if binds_name(node, file.source, name) {
-            ids.push(node.id());
-        }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    let ids = Rc::new(ids);
-    cache.bindings.insert(key, Rc::clone(&ids));
-    ids
+/// 解析木全体の、名前を束縛するノードの一覧 ([`visit_bound_names`])。
+#[derive(Default)]
+pub(super) struct Rebindings {
+    names: NameNodes,
+    /// どの名前も束縛し得る `from m import *`。
+    wildcards: Vec<usize>,
 }
 
-/// `has_other_binding(file.root, except, ..)` と同じ結果を、ファイル単位の束縛一覧から返す。
-fn has_other_root_binding(
+impl Rebindings {
+    pub(super) fn collect(root: Node<'_>, source: &[u8]) -> Self {
+        let mut found = Self::default();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            visit_bound_names(node, source, &mut |bound| {
+                match bound {
+                    Some(name) => found.names.insert(name, node),
+                    None => found.wildcards.push(node.id()),
+                }
+                false
+            });
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        found
+    }
+
+    /// `except` のほかに `name` を束縛するノードがあるか ([`has_other_binding`] をファイル全体に
+    /// 使った結果と同じ)。
+    fn has_other(&self, except: Node<'_>, name: &str) -> bool {
+        self.names
+            .refs(name)
+            .iter()
+            .map(|binding| binding.id())
+            .chain(self.wildcards.iter().copied())
+            .any(|id| id != except.id())
+    }
+
+    /// `name` を束縛するのが 1 つの関数定義だけなら、その定義。`root` は一覧を作った木の根。
+    fn only_definition<'tree>(&self, root: Node<'tree>, name: &str) -> Option<Node<'tree>> {
+        match self.names.refs(name) {
+            [definition] if self.wildcards.is_empty() => definition
+                .resolve(root)
+                .filter(|node| node.kind() == "function_definition"),
+            _ => None,
+        }
+    }
+}
+
+/// クラスの本体 `body` の束縛の一覧。メソッドごとに本体全体を調べ直さない。
+fn body_rebindings(
     file: PyFile<'_>,
-    except: Node<'_>,
-    name: &str,
+    body: Node<'_>,
     caches: &mut ApiClosureCaches,
-) -> bool {
-    root_binding_ids(file, name, caches)
-        .iter()
-        .any(|id| *id != except.id())
+) -> Rc<Rebindings> {
+    let bindings = caches
+        .python_classes
+        .body_rebindings
+        .entry((file.path.to_owned(), body.id()))
+        .or_insert_with(|| Rc::new(Rebindings::collect(body, file.source)));
+    Rc::clone(bindings)
 }
 
 fn is_identifier_attribute_chain(mut node: Node<'_>) -> bool {
@@ -420,18 +488,19 @@ impl CallContract {
     }
 }
 
-fn simple_class_base(root: Node<'_>, class: Node<'_>, source: &[u8]) -> bool {
+fn simple_class_base(tree: PythonTree<'_>, class: Node<'_>) -> bool {
+    let PythonTree { root, source, .. } = tree;
     let Some(bases) = class.child_by_field_name("superclasses") else {
         return true;
     };
     match node_text(bases, source) {
-        Some("(object)") => !has_other_binding(root, class, source, "object"),
+        Some("(object)") => !tree.rebindings().has_other(class, "object"),
         Some("(Protocol)") => {
             let mut cursor = root.walk();
             root.named_children(&mut cursor).any(|node| {
                 node.kind() == "import_from_statement"
                     && node_text(node, source) == Some("from typing import Protocol")
-                    && !has_other_binding(root, node, source, "Protocol")
+                    && !tree.rebindings().has_other(node, "Protocol")
             })
         }
         _ => false,
@@ -555,12 +624,12 @@ fn method_contract_for_target(
     {
         return None;
     }
-    let target = parsed_ref_file(dir, target_path, caches)?;
-    let root = target.tree.root_node();
-    if target.lang_id != crate::language::LangId::Python || root.has_error() {
+    let target = parsed_ref_file_shared(dir, target_path, caches)?;
+    let tree = PyFile::new(target_path, &target);
+    if target.lang_id != crate::language::LangId::Python || tree.root.has_error() {
         return None;
     }
-    let method = super::python_signature::find_python_function_by_name(root, &target.source, name)?;
+    let method = tree.function_named(name)?;
     let body = method
         .parent()
         .filter(|parent| parent.kind() == "block")
@@ -576,17 +645,21 @@ fn method_contract_for_target(
     if class
         .parent()
         .is_none_or(|parent| parent.kind() != "module")
-        || has_other_binding(root, class, &target.source, class_name)
+        || tree.rebindings().has_other(class, class_name)
     {
         return None;
     }
     // 外部基底クラスのフックや属性解決のカスタマイズは、明示的な call だけでは追えない。
-    if !simple_class_base(root, class, &target.source)
-        || class_has_dynamic_hooks(class, &target.source)
+    if !simple_class_base(*tree, class)
+        || *caches
+            .python_classes
+            .dynamic_hooks
+            .entry((target_path.to_owned(), class.id()))
+            .or_insert_with(|| class_has_dynamic_hooks(class, &target.source))
     {
         return None;
     }
-    if has_other_binding(body, method, &target.source, method_name) {
+    if body_rebindings(tree, body, caches).has_other(method, method_name) {
         return None;
     }
     let binding = if let Some(decorated) = method
@@ -603,7 +676,7 @@ fn method_contract_for_target(
         }
         let decorator = decorators[0].named_child(0)?;
         let name = node_text(decorator, &target.source)?;
-        if has_other_binding(root, method, &target.source, name) {
+        if tree.rebindings().has_other(method, name) {
             return None;
         }
         match name {
@@ -716,13 +789,13 @@ fn local_class(file: PyFile<'_>, name: &str, caches: &mut ApiClosureCaches) -> b
     {
         caches.python_classes.stats.local_class_scans += 1;
     }
-    let found = local_class_uncached(file, name, caches);
+    let found = local_class_uncached(file, name);
     caches.python_classes.local_classes.insert(key, found);
     found
 }
 
-fn local_class_uncached(file: PyFile<'_>, name: &str, caches: &mut ApiClosureCaches) -> bool {
-    let PyFile { root, source, .. } = file;
+fn local_class_uncached(file: PyFile<'_>, name: &str) -> bool {
+    let PythonTree { root, source, .. } = *file;
     let mut cursor = root.walk();
     let mut matches = root.named_children(&mut cursor).filter(|node| {
         node.kind() == "class_definition"
@@ -734,8 +807,8 @@ fn local_class_uncached(file: PyFile<'_>, name: &str, caches: &mut ApiClosureCac
         return false;
     };
     matches.next().is_none()
-        && simple_class_base(root, class, source)
-        && !has_other_root_binding(file, class, name, caches)
+        && simple_class_base(*file, class)
+        && !file.rebindings().has_other(class, name)
         && !class_has_dynamic_hooks(class, source)
 }
 
@@ -753,19 +826,17 @@ fn class_has_direct_method(
     if let Some(found) = caches.python_classes.direct_methods.get(&key) {
         return *found;
     }
-    let PyFile { root, source, .. } = file;
     let qualified = format!("{class_name}.{method_name}");
-    let found = super::python_signature::find_python_function_by_name(root, source, &qualified)
-        .is_some_and(|method| {
-            method
-                .parent()
-                .filter(|parent| parent.kind() == "block")
-                .is_some_and(|body| {
-                    body.parent()
-                        .is_some_and(|parent| parent.kind() == "class_definition")
-                        && !has_other_binding(body, method, source, method_name)
-                })
-        });
+    let found = file.function_named(&qualified).is_some_and(|method| {
+        method
+            .parent()
+            .filter(|parent| parent.kind() == "block")
+            .is_some_and(|body| {
+                body.parent()
+                    .is_some_and(|parent| parent.kind() == "class_definition")
+                    && !body_rebindings(file, body, caches).has_other(method, method_name)
+            })
+    });
     caches.python_classes.direct_methods.insert(key, found);
     found
 }
@@ -841,16 +912,16 @@ fn ordinary_direct_method(
     caches: &mut ApiClosureCaches,
 ) -> bool {
     let qualified = format!("{class_name}.{method}");
-    let ordinary =
-        super::python_signature::find_python_function_by_name(file.root, file.source, &qualified)
-            .and_then(|m| m.parent())
-            .filter(|n| n.kind() == "block")
-            .and_then(|n| n.parent())
-            .is_some_and(|class| {
-                class
-                    .child_by_field_name("superclasses")
-                    .is_none_or(|n| node_text(n, file.source) == Some("(object)"))
-            });
+    let ordinary = file
+        .function_named(&qualified)
+        .and_then(|m| m.parent())
+        .filter(|n| n.kind() == "block")
+        .and_then(|n| n.parent())
+        .is_some_and(|class| {
+            class
+                .child_by_field_name("superclasses")
+                .is_none_or(|n| node_text(n, file.source) == Some("(object)"))
+        });
     ordinary && class_has_direct_method(file, class_name, method, caches)
 }
 
@@ -1073,19 +1144,19 @@ fn literal_value(node: Node<'_>) -> bool {
 }
 
 /// 関数の中で定義したクラスの本体に、`method` を直接定義しているか。
-fn nested_class_has_direct_method(class: Node<'_>, source: &[u8], method: &str) -> bool {
+fn nested_class_has_direct_method(
+    class: Node<'_>,
+    file: PyFile<'_>,
+    method: &str,
+    caches: &mut ApiClosureCaches,
+) -> bool {
     let Some(body) = class.child_by_field_name("body") else {
         return false;
     };
-    let mut cursor = body.walk();
-    let definition = body.named_children(&mut cursor).find(|statement| {
-        statement.kind() == "function_definition"
-            && statement
-                .child_by_field_name("name")
-                .and_then(|n| node_text(n, source))
-                == Some(method)
-    });
-    definition.is_some_and(|definition| !has_other_binding(body, definition, source, method))
+    body_rebindings(file, body, caches)
+        .only_definition(file.root, method)
+        .and_then(|definition| definition.parent())
+        .is_some_and(|parent| parent.id() == body.id())
 }
 
 /// `name` をファイル直下の 1 項目だけの `import module` か `import module as name` で束縛し、
@@ -1109,7 +1180,7 @@ fn module_alias_uncached(
     name: &str,
     caches: &mut ApiClosureCaches,
 ) -> Option<String> {
-    let PyFile { root, source, .. } = file;
+    let PythonTree { root, source, .. } = *file;
     if module_lookup_is_dynamic(file, caches) || !alias_only_reads_attributes(root, source, name) {
         return None;
     }
@@ -1143,7 +1214,7 @@ fn module_alias_uncached(
     let (statement, module) = found?;
     // `__main__` のような特殊な名前のモジュールは、ディスク上のファイルではなく実行中のモジュールを指し得る。
     (!module.split('.').any(dunder)
-        && !has_other_root_binding(file, statement, name, caches)
+        && !file.rebindings().has_other(statement, name)
         && !module_imported_elsewhere(root, statement, source, &module))
     .then_some(module)
 }
@@ -1234,7 +1305,7 @@ fn alias_only_reads_attributes(root: Node<'_>, source: &[u8], name: &str) -> boo
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.kind() {
-            // import 文の名前は束縛 (`has_other_root_binding` で数える) かモジュールの経路。
+            // import 文の名前は束縛 (`Rebindings::has_other` で数える) かモジュールの経路。
             "import_statement" | "import_from_statement" => continue,
             "identifier" if node_text(node, source) == Some(name) => {
                 let Some(parent) = node.parent() else {
@@ -1328,11 +1399,7 @@ fn module_class_uncached(
     {
         return false;
     }
-    let module = PyFile {
-        path: &path,
-        root: module_file.tree.root_node(),
-        source: &module_file.source,
-    };
+    let module = PyFile::new(&path, &module_file);
     !module_lookup_is_dynamic(module, caches)
         && local_class(module, name, caches)
         && method.is_none_or(|m| ordinary_direct_method(module, name, m, caches))
@@ -1399,7 +1466,7 @@ fn receiver_has_direct_method(
         ClassOrigin::Module(module) => {
             module_class(dir, module, &receiver.owner, Some(method), caches)
         }
-        ClassOrigin::Nested(class) => nested_class_has_direct_method(*class, file.source, method),
+        ClassOrigin::Nested(class) => nested_class_has_direct_method(*class, file, method, caches),
     }
 }
 
@@ -1536,7 +1603,7 @@ fn local_constructor_binding<'tree>(
         }
         let value = assignment.child_by_field_name("right")?;
         let constructor = value.child_by_field_name("function")?;
-        if value.kind() != "call" || has_other_root_binding(file, assignment, name, caches) {
+        if value.kind() != "call" || file.rebindings().has_other(assignment, name) {
             return None;
         }
         constructor_class(constructor, file, dir, caches)
@@ -1951,11 +2018,7 @@ fn receiver_may_be_rebound(
     let Some(parsed) = parsed_ref_file_shared(dir, &path, caches) else {
         return true;
     };
-    let origin = PyFile {
-        path: &path,
-        root: parsed.tree.root_node(),
-        source: &parsed.source,
-    };
+    let origin = PyFile::new(&path, &parsed);
     (resolved.exact_class() && module_lookup_is_dynamic(origin, caches))
         || attribute_stores::reflective_names(origin, caches)
         || attribute_stores::rebinds_call_target(
@@ -1997,33 +2060,28 @@ fn parameter_class_forwards(
         .indirect_parameter_bindings
         .entry((file.path.to_owned(), class.id()))
         .or_insert_with(|| class_changes_parameter_binding(class, file));
-    *changes_binding || (annotation && !class_defines_method(body, file.source, method))
+    *changes_binding || (annotation && !class_defines_method(body, file, method, caches))
 }
 
 /// クラスの本体 `body` が `method` を 1 つだけ定義する (デコレータ付きを含む) か。本体のほかの束縛で
 /// 名前を書き換えるなら定義とみなさない。
-fn class_defines_method(body: Node<'_>, source: &[u8], method: &str) -> bool {
-    let mut cursor = body.walk();
-    let definitions: Vec<_> = body
-        .named_children(&mut cursor)
-        .filter_map(|statement| {
-            if statement.kind() == "decorated_definition" {
-                statement.child_by_field_name("definition")
+fn class_defines_method(
+    body: Node<'_>,
+    file: PyFile<'_>,
+    method: &str,
+    caches: &mut ApiClosureCaches,
+) -> bool {
+    body_rebindings(file, body, caches)
+        .only_definition(file.root, method)
+        .and_then(|definition| {
+            let parent = definition.parent()?;
+            if parent.kind() == "decorated_definition" {
+                parent.parent()
             } else {
-                Some(statement)
+                Some(parent)
             }
         })
-        .filter(|definition| {
-            definition.kind() == "function_definition"
-                && definition
-                    .child_by_field_name("name")
-                    .is_some_and(|name| node_text(name, source) == Some(method))
-        })
-        .collect();
-    let [definition] = definitions[..] else {
-        return false;
-    };
-    !has_other_binding(body, definition, source, method)
+        .is_some_and(|parent| parent.id() == body.id())
 }
 
 /// `module` の先頭の名前のモジュールかパッケージが、root と `src` の直下以外にもあるか
@@ -2151,11 +2209,7 @@ pub(super) fn definition_belongs_to_method(
     if file.lang_id != crate::language::LangId::Python || file.tree.root_node().has_error() {
         return false;
     }
-    let Some(function) = super::python_signature::find_python_function_by_name(
-        file.tree.root_node(),
-        &file.source,
-        name,
-    ) else {
+    let Some(function) = file.python_tree().function_named(name) else {
         return false;
     };
     function.child_by_field_name("name").is_some_and(|node| {
@@ -2343,7 +2397,7 @@ fn class_import_module(
     if let Some(found) = caches.python_classes.import_modules.get(&key) {
         return found.clone();
     }
-    let found = class_import_module_uncached(file, name, caches);
+    let found = class_import_module_uncached(file, name);
     caches
         .python_classes
         .import_modules
@@ -2352,14 +2406,10 @@ fn class_import_module(
 }
 
 /// `name` をファイル直下の 1 つの from-import の別名の無い項目だけで束縛していれば、そのモジュール名。
-/// `has_other_root_binding` は文を丸ごと除くので、同じ文の中でローカル名が `name` のほかの項目は
+/// `Rebindings::has_other` は文を丸ごと除くので、同じ文の中でローカル名が `name` のほかの項目は
 /// `rebound` として数える。
-fn class_import_module_uncached(
-    file: PyFile<'_>,
-    name: &str,
-    caches: &mut ApiClosureCaches,
-) -> Option<ClassImport> {
-    let PyFile { root, source, .. } = file;
+fn class_import_module_uncached(file: PyFile<'_>, name: &str) -> Option<ClassImport> {
+    let PythonTree { root, source, .. } = *file;
     let mut found = None;
     let mut cursor = root.walk();
     let statements: Vec<_> = root.named_children(&mut cursor).collect();
@@ -2375,7 +2425,7 @@ fn class_import_module_uncached(
         if node.named_children(&mut children).any(|n| {
             n.id() != module.id() && n.kind() == "dotted_name" && node_text(n, source) == Some(name)
         }) {
-            if found.is_some() || has_other_root_binding(file, node, name, caches) {
+            if found.is_some() || file.rebindings().has_other(node, name) {
                 return None;
             }
             found = Some(ClassImport {
@@ -2420,11 +2470,7 @@ pub(super) fn method_reference_owner(
         return MethodCallMatch::Unknown;
     };
     let root = caller.tree.root_node();
-    let caller_file = PyFile {
-        path: &reference.path,
-        root,
-        source: &caller.source,
-    };
+    let caller_file = PyFile::new(&reference.path, &caller);
     if caller.lang_id != crate::language::LangId::Python
         || root.has_error()
         || module_lookup_is_dynamic(caller_file, caches)
@@ -2471,7 +2517,7 @@ pub(super) fn method_reference_owner(
     let module = match origin {
         // 関数の中で定義したクラスは、ファイル直下で定義した変更対象のクラスとは別のクラス。
         ClassOrigin::Nested(class) => {
-            return if nested_class_has_direct_method(class, &caller.source, method_name) {
+            return if nested_class_has_direct_method(class, caller_file, method_name, caches) {
                 MethodCallMatch::Other
             } else {
                 MethodCallMatch::Unknown
@@ -2503,11 +2549,7 @@ pub(super) fn method_reference_owner(
         return MethodCallMatch::Unknown;
     };
     let root = file.tree.root_node();
-    let origin_file = PyFile {
-        path: &origin,
-        root,
-        source: &file.source,
-    };
+    let origin_file = PyFile::new(&origin, &file);
     if root.has_error()
         || module_lookup_is_dynamic(origin_file, caches)
         || !local_class(origin_file, &owner, caches)
@@ -2544,11 +2586,7 @@ fn contract_binding_may_be_replaced(
     let Some(parsed) = parsed_ref_file_shared(dir, target_path, caches) else {
         return true;
     };
-    let target = PyFile {
-        path: target_path,
-        root: parsed.tree.root_node(),
-        source: &parsed.source,
-    };
+    let target = PyFile::new(target_path, &parsed);
     attribute_stores::reflective_names(target, caches)
         || attribute_stores::rebinds_call_target(target, method, class_name, &[], false, caches)
 }
@@ -2575,11 +2613,7 @@ pub(super) fn changed_method_call_matches_signature(
         return MethodCallMatch::Unknown;
     };
     let root = caller.tree.root_node();
-    let caller_file = PyFile {
-        path: &reference.path,
-        root,
-        source: &caller.source,
-    };
+    let caller_file = PyFile::new(&reference.path, &caller);
     if caller.lang_id != crate::language::LangId::Python || root.has_error() {
         return MethodCallMatch::Unknown;
     }
@@ -2707,12 +2741,9 @@ fn contract_for_target(
     if target.lang_id != crate::language::LangId::Python || target.tree.root_node().has_error() {
         return None;
     }
-    let function = super::python_signature::find_python_function_by_name(
-        target.tree.root_node(),
-        &target.source,
-        name,
-    )?;
-    if has_other_binding(target.tree.root_node(), function, &target.source, name) {
+    let tree = target.python_tree();
+    let function = tree.function_named(name)?;
+    if tree.rebindings().has_other(function, name) {
         return None;
     }
     CallContract::from_function(function, &target.source)
@@ -2806,20 +2837,14 @@ pub(super) fn calls_function_of_same_file(
     let Some(parsed) = parsed_ref_file_shared(dir, path, caches) else {
         return false;
     };
-    let file = PyFile {
-        path,
-        root: parsed.tree.root_node(),
-        source: &parsed.source,
-    };
-    let Some(function) =
-        super::python_signature::find_python_function_by_name(file.root, file.source, name)
-    else {
+    let file = PyFile::new(path, &parsed);
+    let Some(function) = file.function_named(name) else {
         return false;
     };
     let after_definition = function.end_byte() <= node.start_byte();
     let before_definition = node.end_byte() <= function.start_byte();
     (after_definition || before_definition && function_with_body(node).is_some())
-        && !has_other_root_binding(file, function, name, caches)
+        && !file.rebindings().has_other(function, name)
         && !shadowed_by_parameter(node, file.source, name)
         && !shadowed_by_lambda_parameter(node, file.source, name)
         && !(mangling_sensitive(name) && inside_class(node))
@@ -2846,7 +2871,7 @@ mod tests {
     use super::*;
 
     /// import したクラスのメソッド呼び出しが多数あっても、クラスの定義ファイルの解析と
-    /// 呼び出し側の解析木全体の走査は (ファイル, 名前) ごとに 1 回だけ行う。参照ごとに定義ファイルを
+    /// 呼び出し側の解析は (ファイル, 名前) ごとに 1 回だけ行う。参照ごとに定義ファイルを
     /// 読み直していたため、参照数 × モジュールの大きさに比例して Stop hook の時間制限を超えていた。
     /// 判定結果は従来どおり (別クラスの同名メソッドは Other、対象クラスは Target)。
     #[test]
@@ -2913,9 +2938,7 @@ mod tests {
         }
         let stats = &caches.python_classes.stats;
         assert!(
-            stats.imported_class_scans <= 3
-                && stats.local_class_scans <= 4
-                && stats.binding_scans <= 6,
+            stats.imported_class_scans <= 3 && stats.local_class_scans <= 4,
             "参照数 ({calls}) に比例して解析し直してはならない: {stats:?}"
         );
     }
@@ -2992,6 +3015,19 @@ mod tests {
                 has_other_binding(tree.root_node(), function, source.as_bytes(), "render"),
                 expected,
                 "{label}: {source}"
+            );
+            let bindings = Rebindings::collect(tree.root_node(), source.as_bytes());
+            assert_eq!(
+                bindings.has_other(function, "render"),
+                expected,
+                "index, {label}: {source}"
+            );
+            assert_eq!(
+                bindings
+                    .only_definition(tree.root_node(), "render")
+                    .map(|definition| definition.id()),
+                (!expected).then_some(function.id()),
+                "definition, {label}: {source}"
             );
         }
     }

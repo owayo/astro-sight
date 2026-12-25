@@ -304,7 +304,7 @@ pub(super) fn local_type_aliases<'tree>(
 }
 
 /// 一意な非ジェネリック宣言の右辺。必要なら継承のない interface の本体も含める。
-pub(super) fn local_type_values<'tree>(
+pub(in crate::commands::api_changes) fn local_type_values<'tree>(
     root: Node<'tree>,
     source: &[u8],
     include_interfaces: bool,

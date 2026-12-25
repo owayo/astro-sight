@@ -84,11 +84,10 @@ pub(crate) fn prove_local_named_property_addition(
     if src.original_old() != src.old || src.original_new() != src.new.as_ref() {
         return None;
     }
-    let (old_tree, new_tree) = src.parse_pair(lang)?;
-    let (old_root, new_root) = (old_tree.root_node(), new_tree.root_node());
-    let resolve = |root, source: &[u8]| {
-        let (function, statement) =
-            removed_params::unique_function_declaration(root, source, site.name)?;
+    let pair = src.js_pair(lang)?;
+    let (old, new) = (pair.old_tree(), pair.new_tree());
+    fn resolve<'t>(tree: JsTree<'t>, name: &str) -> Option<(Node<'t>, Node<'t>, Node<'t>)> {
+        let (function, statement) = removed_params::unique_function_declaration(tree, name)?;
         let param = removed_props::only_parameter(function)?;
         if statement.kind() != "export_statement"
             || param.child_by_field_name("pattern")?.kind() != "object_pattern"
@@ -101,11 +100,11 @@ pub(crate) fn prove_local_named_property_addition(
         if ty.kind() != "type_identifier" {
             return None;
         }
-        let object = removed_props::exclusive_local_object(root, source, ty, true)?;
+        let object = removed_props::exclusive_local_object(tree, ty, true)?;
         Some((function, ty, object))
-    };
-    let (old_fn, old_type, old_object) = resolve(old_root, &src.old)?;
-    let (new_fn, new_type, new_object) = resolve(new_root, &src.new)?;
+    }
+    let (old_fn, old_type, old_object) = resolve(old, site.name)?;
+    let (new_fn, new_type, new_object) = resolve(new, site.name)?;
     if old_type.utf8_text(&src.old).ok()? != new_type.utf8_text(&src.new).ok()? {
         return None;
     }
@@ -135,8 +134,8 @@ pub(crate) fn prove_local_named_property_addition(
     if !type_dependencies::property_dependencies_unchanged(
         site,
         src,
-        old_root,
-        new_root,
+        old.root,
+        new.root,
         cache.evidence(site.dir)?,
         diff_files,
         &type_roots,

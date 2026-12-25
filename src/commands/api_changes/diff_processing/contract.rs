@@ -77,7 +77,7 @@ pub(super) fn decide_signature_change(
             SignatureDecision::Blocking(None)
         };
     }
-    let sources = &mut SignatureSourceCache::with_base_blobs(base_blobs, inputs.strip_internal);
+    let sources = &mut SignatureSourceCache::for_inputs(inputs);
     if let Some(decision) = type_annotation_decision(&site, sources) {
         return decision;
     }
@@ -529,20 +529,10 @@ pub(super) fn closure_or_blocking_decision(
                 crate::language::LangId::Typescript,
                 crate::language::LangId::Tsx,
             ])
-            .and_then(|lang| sources.get(site)?.parse_pair(lang))
-            .is_some_and(|(old, new)| {
-                let Some(pair) = sources.get(site) else {
-                    return false;
-                };
-                crate::engine::js_occurrence::unique_direct_function(
-                    old.root_node(),
-                    &pair.old,
-                    site.name,
-                ) && crate::engine::js_occurrence::unique_direct_function(
-                    new.root_node(),
-                    &pair.new,
-                    site.name,
-                )
+            .and_then(|lang| sources.get(site)?.js_pair(lang))
+            .is_some_and(|pair| {
+                pair.old_tree().has_unique_direct_function(site.name)
+                    && pair.new_tree().has_unique_direct_function(site.name)
             });
     let rust_module_function_change = (site.kind == "function"
         && !site.name.contains('.')
@@ -550,11 +540,7 @@ pub(super) fn closure_or_blocking_decision(
     .then(|| sources.get(site))
     .flatten()
     .and_then(|pair| {
-        let (old, new) = pair.parse_pair(crate::language::LangId::Rust)?;
-        super::rust_ref_sites::ModuleFunctions::from_root(old.root_node(), &pair.old)?
-            .prove(site.name, site.old_sig)?;
-        super::rust_ref_sites::ModuleFunctions::from_root(new.root_node(), &pair.new)?
-            .prove(site.name, site.new_sig)
+        super::rust_ref_sites::prove_pair(pair, site.name, site.old_sig, site.new_sig)
     });
     // 全 cross-file 参照が同一 diff 内で追随済みなら informational
     if is_modified_closed_in_diff(

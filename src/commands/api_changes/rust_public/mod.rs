@@ -137,8 +137,7 @@ pub(crate) fn is_rust_old_symbol_outside_public_api_surface(
     // 場合、ファイルパス由来の module_segments とずれて edge graph seed が誤合致する。
     // 範囲限定 fail-closed: false negative を防ぐため `api.rm` 抑制を諦め symbol を残す
     // (Issue 2026-06-05-rust-api-add-private-module-reexport-edge-graph の codex 指摘)。
-    // inline_mod は symbol 依存のためメモ化対象外 (今回見送り)。
-    if rust_symbol_is_inside_inline_mod(base, dir, old_path, symbol_name) {
+    if context.defines_in_inline_mod(base, dir, old_path, symbol_name) {
         return false;
     }
     // re-export を考慮しない raw private 判定。public-reachable / 判定不能なら api.rm を残す。
@@ -249,7 +248,7 @@ pub(crate) fn is_rust_new_symbol_outside_public_api_surface(
     }
     // symbol が inline `mod_item` 内で定義されている場合、ファイルパス由来の module_segments
     // とずれて edge graph seed が誤合致するため、fail-closed で `api.add` 抑制を諦める。
-    if rust_symbol_is_inside_inline_mod(RustSourceTree::Worktree, dir, new_path, symbol_name) {
+    if context.defines_in_inline_mod(RustSourceTree::Worktree, dir, new_path, symbol_name) {
         return false;
     }
     // raw private 判定 (re-export 考慮なし)。public-reachable / 判定不能なら api.add を残す。
@@ -262,67 +261,45 @@ pub(crate) fn is_rust_new_symbol_outside_public_api_surface(
     !index.exposes_symbol(&private, symbol_name)
 }
 
-/// ファイル AST を walk して `symbol_name` の定義が inline `mod_item` (`mod foo { ... }`)
-/// の中にあるかを判定する。working tree 側。`mod_item` を見つけたら、その body 内に
-/// 同名 identifier の定義 (function_item / struct_item / enum_item / type_alias 等の
-/// name field) があるかを確認する。複数経路に同名がある場合は保守的に true (=fail-closed
-/// 側に倒し抑制しない方向)。検出失敗・parse 失敗・ファイル読み込み失敗時は false。
-/// ファイルソース (`source` 経由) を Rust として parse し、`symbol_name` の定義が inline
-/// `mod_item` body 内にあるかを判定する (リファクタ Step 3: `_at_base` / `_at_worktree` の
-/// 本体統合)。読み込み / parse 失敗時は false (= 抑制しない / shadow なし扱い)。
-pub(crate) fn rust_symbol_is_inside_inline_mod(
+/// ファイルソース (`source` 経由) を Rust として parse し、inline `mod_item` (`mod foo { ... }`) の
+/// body の中で定義した項目の名前を集める (リファクタ Step 3: `_at_base` / `_at_worktree` の本体統合)。
+/// 複数経路に同名がある場合も名前だけで比べ、保守的に中とみなす (= fail-closed 側に倒し抑制しない
+/// 方向)。読み込み / parse 失敗時は空 (= 抑制しない / shadow なし扱い)。
+fn inline_mod_names(
     source: RustSourceTree<'_>,
     dir: &str,
     file_path: &str,
-    symbol_name: &str,
-) -> bool {
+) -> std::collections::HashSet<String> {
     let source_bytes = match source {
-        RustSourceTree::Worktree => {
-            let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
-                return false;
-            };
-            let full = canonical_dir.join(file_path);
-            match std::fs::read(&full) {
-                Ok(s) => s,
-                Err(_) => return false,
-            }
-        }
-        RustSourceTree::Base { blobs } => match blobs.read(file_path) {
-            Some(blob) => blob,
-            None => return false,
-        },
+        RustSourceTree::Worktree => std::fs::canonicalize(dir)
+            .ok()
+            .and_then(|dir| std::fs::read(dir.join(file_path)).ok()),
+        RustSourceTree::Base { blobs } => blobs.read(file_path),
     };
-    rust_source_has_symbol_in_inline_mod(&source_bytes, symbol_name)
+    source_bytes
+        .and_then(|source| {
+            let tree = parser::parse_source(&source, crate::language::LangId::Rust).ok()?;
+            Some(inline_mod_item_names(tree.root_node(), &source, false))
+        })
+        .unwrap_or_default()
 }
 
-/// 共通ロジック: source を Rust として parse し、inline `mod_item` の body 内に
-/// `symbol_name` の定義 (name field が一致する `function_item` / `struct_item` /
-/// `enum_item` / `type_item` / `const_item` / `static_item` / `trait_item` / `mod_item`) が
-/// あるか再帰探索する。
-pub(crate) fn rust_source_has_symbol_in_inline_mod(source: &[u8], symbol_name: &str) -> bool {
-    let bare = bare_name(symbol_name);
-    let tree = match parser::parse_source(source, crate::language::LangId::Rust) {
-        Ok(t) => t,
-        Err(_) => return false,
-    };
-    walk_for_inline_mod_containing(tree.root_node(), source, bare, false)
-}
-
-/// `inside_inline_mod=true` のスコープに symbol 定義があれば true。
+/// `inside_inline_mod=true` のスコープで定義した項目 (name field を持つ `function_item` /
+/// `struct_item` / `enum_item` / `type_item` / `const_item` / `static_item` / `trait_item` /
+/// `mod_item` / `union_item`) の名前。
 /// `mod_item` の body (declaration_list) に入ったら `inside_inline_mod=true` で潜る。
 ///
 /// ファイル全体を辿るので、再帰せず明示スタックで前順に辿る (要素は (ノード, inline mod の
-/// 中か))。最初に見つかった定義で true を返す。
-pub(crate) fn walk_for_inline_mod_containing(
+/// 中か))。
+fn inline_mod_item_names(
     node: tree_sitter::Node<'_>,
     source: &[u8],
-    symbol_name: &str,
     inside_inline_mod: bool,
-) -> bool {
+) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
     let mut stack = vec![(node, inside_inline_mod)];
     while let Some((node, inside_inline_mod)) = stack.pop() {
         let kind = node.kind();
-        // 対象シンボル定義かを判定 (name field を持つ各種 item)
         if inside_inline_mod
             && matches!(
                 kind,
@@ -336,26 +313,32 @@ pub(crate) fn walk_for_inline_mod_containing(
                     | "mod_item"
                     | "union_item"
             )
-            && let Some(name_node) = node.child_by_field_name("name")
-            && name_node.utf8_text(source).map(str::trim) == Ok(symbol_name)
+            && let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|name| name.utf8_text(source).ok())
         {
-            return true;
+            names.insert(name.trim().to_owned());
         }
         // 子 node を walk。`mod_item` の declaration_list (body) に入ったら
         // inside_inline_mod=true で潜る。`mod foo;` (宣言のみ) は body が無いので追加判定なし。
         let mut cursor = node.walk();
-        let start = stack.len();
         stack.extend(node.named_children(&mut cursor).map(|child| {
-            let next_inside = if kind == "mod_item" && child.kind() == "declaration_list" {
-                true
-            } else {
-                inside_inline_mod
-            };
-            (child, next_inside)
+            let inside =
+                inside_inline_mod || (kind == "mod_item" && child.kind() == "declaration_list");
+            (child, inside)
         }));
-        stack[start..].reverse();
     }
-    false
+    names
+}
+
+#[cfg(test)]
+pub(crate) fn walk_for_inline_mod_containing(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    symbol_name: &str,
+    inside_inline_mod: bool,
+) -> bool {
+    inline_mod_item_names(node, source, inside_inline_mod).contains(symbol_name)
 }
 
 /// working tree 側で `file_path` (dir 相対) の private module 情報を構築する。`rust_private_module_info_at_base`
@@ -376,6 +359,8 @@ pub(crate) struct RustPublicApiContext {
     /// `old_path` → base 側 `rust_private_module_info` の結果。`None` (public-reachable /
     /// 判定不能) もキャッシュして再 `git show` + 再 parse を防ぐ。
     private_module_memo: std::collections::HashMap<String, Option<RustPrivateModuleInfo>>,
+    /// (旧い版か, ファイル) → [`inline_mod_names`]。
+    inline_names_memo: std::collections::HashMap<(bool, String), std::collections::HashSet<String>>,
     /// (旧い版か, impl のあるファイル, inline module, impl の対象の型のトークン, 宣言の有る条件の字面) →
     /// inherent impl の項目の公開 API 面 (Issue #315。同じ impl の項目で名前解決を繰り返さない)。
     #[allow(clippy::type_complexity)]
@@ -384,6 +369,21 @@ pub(crate) struct RustPublicApiContext {
 }
 
 impl RustPublicApiContext {
+    /// `symbol_name` の定義が、ファイル `file_path` の inline `mod_item` の中にあるか。
+    fn defines_in_inline_mod(
+        &mut self,
+        source: RustSourceTree<'_>,
+        dir: &str,
+        file_path: &str,
+        symbol_name: &str,
+    ) -> bool {
+        let old = matches!(source, RustSourceTree::Base { .. });
+        self.inline_names_memo
+            .entry((old, file_path.to_owned()))
+            .or_insert_with(|| inline_mod_names(source, dir, file_path))
+            .contains(bare_name(symbol_name))
+    }
+
     /// 宣言を囲む inline module を、その版の lib のファイルと照合して公開経路を調べる。
     fn inline_declaration_is_private(
         &mut self,

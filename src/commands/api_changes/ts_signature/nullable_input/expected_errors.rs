@@ -8,7 +8,7 @@ use super::super::removed_params::{
     InventoryView, checked_nodes, require_clause, unique_function_declaration,
 };
 use crate::commands::api_changes::{
-    static_js_string_text, ts_export_bindings::visit_value_imports,
+    js_names::JsTree, static_js_string_text, ts_export_bindings::visit_value_imports,
 };
 use crate::engine::js_scope::{Namespace, ScopeBinding, resolve_scope_binding};
 use crate::engine::js_string::decoded;
@@ -157,7 +157,8 @@ pub(super) fn affects_widening(
     target: &str,
     name: &str,
 ) -> Option<bool> {
-    for (path, source, root, _) in inventory.parsed() {
+    for (path, tree, _) in inventory.trees() {
+        let JsTree { root, source, .. } = tree;
         if memchr::memmem::find(source, b"@ts-expect-error").is_none() {
             continue;
         }
@@ -188,7 +189,7 @@ pub(super) fn affects_widening(
         if lines.0.is_empty() {
             continue;
         }
-        if path == target && lines.intersects(unique_function_declaration(root, source, name)?.1) {
+        if path == target && lines.intersects(unique_function_declaration(tree, name)?.1) {
             return Some(true);
         }
         for call in nodes.iter().filter(|n| {

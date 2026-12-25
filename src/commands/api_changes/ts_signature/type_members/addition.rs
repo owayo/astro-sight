@@ -28,15 +28,16 @@ pub(crate) fn classify_required_member_addition(
     let Some(src) = sources.get(site) else {
         return RequiredMemberChange::NotApplicable;
     };
-    let Some((old_tree, new_tree)) = src.parse_pair(lang) else {
+    let Some(pair) = src.js_pair(lang) else {
         return RequiredMemberChange::NotApplicable;
     };
-    if old_tree.root_node().has_error() || new_tree.root_node().has_error() {
+    let (old_tree, new_tree) = (pair.old_tree(), pair.new_tree());
+    if old_tree.root.has_error() || new_tree.root.has_error() {
         return RequiredMemberChange::NotApplicable;
     }
     let (Some((old_decl, old_outer)), Some((new_decl, new_outer))) = (
-        unique_type_declaration(old_tree.root_node(), site.name, &src.old),
-        unique_type_declaration(new_tree.root_node(), site.name, &src.new),
+        unique_type_declaration(old_tree, site.name),
+        unique_type_declaration(new_tree, site.name),
     ) else {
         return RequiredMemberChange::NotApplicable;
     };

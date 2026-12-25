@@ -4,7 +4,7 @@ use super::pattern_extension::caller_literal_matches;
 use super::removed_params::{
     OptionalRemovalCache, UseRule, object_properties_match, prove_repository_uses,
 };
-use super::{ApiRefIndex, CompatibleModSite, module_root, ts_union_type_parts};
+use super::{ApiRefIndex, CompatibleModSite, JsTree, module_root, ts_union_type_parts};
 use crate::commands::api_changes::ts_required_members::INHERITED_NAMES;
 use crate::engine::jsx::{caller_shape, jsx_name_opening_tag};
 use std::collections::HashMap;
@@ -165,10 +165,15 @@ pub(super) fn repository_accepts(
 }
 
 impl AddedPropUses<'_> {
-    pub(super) fn matches_inner_name(&self, name: &str, node: Node<'_>) -> bool {
-        self.inner_name
-            .as_ref()
-            .is_some_and(|(inner, range)| *inner == name && range.contains(&node.start_byte()))
+    /// 対象と別の名前を持つ関数式の中の、その名前の出現。`name` と同じ綴りは数えない。
+    pub(super) fn inner_names<'tree>(&self, tree: JsTree<'tree>, name: &str) -> Vec<Node<'tree>> {
+        let Some((inner, range)) = self.inner_name.as_ref().filter(|(inner, _)| *inner != name)
+        else {
+            return Vec::new();
+        };
+        let mut nodes = tree.identifiers_named(inner);
+        nodes.retain(|node| range.contains(&node.start_byte()));
+        nodes
     }
 
     pub(super) fn is_declaration(&self, node: Node<'_>) -> bool {

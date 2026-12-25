@@ -1,6 +1,6 @@
 //! 末尾の省略可能引数・省略可能 props の削除と、リポジトリ内の利用の証拠。
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -16,8 +16,8 @@ use super::repository_audit::{
 use super::source_scan::{Budget, ScanLimits};
 use super::*;
 use crate::commands::api_changes::ref_index::escaped_identifier;
-use crate::commands::api_changes::ts_const_arg::collect_bindings_named;
 use crate::commands::dead_code_default_liveness::static_specifier;
+use crate::engine::node_index::NodeRef;
 use crate::engine::parser::SourceBuf;
 use crate::engine::refs::{FileScanOptions, collect_files_scan};
 use crate::git_support::normalize_workspace_separators;
@@ -33,6 +33,118 @@ pub(super) struct RemovalFile {
     source: SourceBuf,
     tree: tree_sitter::Tree,
     lang: LangId,
+    names: JsNames,
+    facts: OnceCell<Option<ProofFacts>>,
+}
+
+impl RemovalFile {
+    fn js_tree(&self) -> JsTree<'_> {
+        JsTree::new(self.tree.root_node(), &self.source, &self.names)
+    }
+
+    /// 上限の内で読み切れなければ None。
+    fn proof_facts(&self) -> Option<&ProofFacts> {
+        self.facts
+            .get_or_init(|| ProofFacts::collect(self.js_tree()))
+            .as_ref()
+    }
+}
+
+/// [`prove_file`] の検査のうち、対象の名前に依らないもの。対象の宣言ごとに同じファイル全体を
+/// 調べ直さないよう、ファイルごとに 1 度だけ求める。
+struct ProofFacts {
+    /// 名前の照合をすり抜ける識別子・動的な実行・追えないモジュールの読み込みが無い。
+    closed: bool,
+    /// 読めない識別子がある。
+    unreadable: bool,
+    /// JSX の名前空間や factory を作る・差し替える・公開する構文がある。
+    changes_jsx: bool,
+    expects_error: bool,
+    /// モジュールを指定子で指す文・宣言・呼び出し。
+    modules: Vec<NodeRef>,
+}
+
+impl ProofFacts {
+    fn collect(tree: JsTree<'_>) -> Option<Self> {
+        let source = tree.source;
+        let mut facts = Self {
+            closed: true,
+            unreadable: false,
+            changes_jsx: memchr::memmem::find(source, b"JSX").is_some()
+                && declares_jsx_name(tree.root, source),
+            expects_error: false,
+            modules: Vec::new(),
+        };
+        for node in checked_nodes(tree.root)? {
+            // JSX の名前空間や factory を差し替えると、属性を書かない要素の型検査も変わり得る。
+            facts.changes_jsx |= replaces_jsx_environment(node, source);
+            facts.closed &= !escaped_identifier(node, source)
+                && !dynamic_execution_entry(node, source)
+                && facts.closes_dependencies(node, source).is_some();
+            facts.unreadable |= is_name(node) && node.utf8_text(source).is_err();
+            facts.expects_error |= node.kind() == "comment"
+                && node
+                    .utf8_text(source)
+                    .is_ok_and(|text| text.contains("@ts-expect-error"));
+        }
+        Some(facts)
+    }
+
+    /// 依存を閉じられない構文なら None。モジュールを指定子で指すノードは記録する。
+    fn closes_dependencies(&mut self, node: Node<'_>, source: &[u8]) -> Option<()> {
+        match node.kind() {
+            // 動的なモジュール列挙と require の別名化は依存を閉じられない。
+            "meta_property" => {
+                let mut cursor = node.walk();
+                if node
+                    .children(&mut cursor)
+                    .any(|child| child.kind() == "import")
+                {
+                    return None;
+                }
+            }
+            "identifier" if node.utf8_text(source).ok()? == "require" => {
+                let parent = node.parent()?;
+                if parent.kind() != "call_expression"
+                    || parent.child_by_field_name("function")?.id() != node.id()
+                {
+                    return None;
+                }
+            }
+            "import_alias" | "import_require_clause" => return None,
+            // 指定子の無い文は、ほかのモジュールを指さない。
+            "import_statement" | "export_statement" => {
+                if node.child_by_field_name("source").is_some() {
+                    self.modules.push(NodeRef::new(node));
+                }
+            }
+            "internal_module" | "module" => self.modules.push(NodeRef::new(node)),
+            "call_expression" => {
+                let function = node.child_by_field_name("function")?;
+                if function.kind() == "import"
+                    || (function.kind() == "identifier"
+                        && function.utf8_text(source).ok()? == "require")
+                {
+                    self.modules.push(NodeRef::new(node));
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+}
+
+/// 対象の名前と照合する識別子の種類。
+fn is_name(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "identifier"
+            | "type_identifier"
+            | "property_identifier"
+            | "shorthand_property_identifier"
+            | "shorthand_property_identifier_pattern"
+            | "statement_identifier"
+    )
 }
 
 /// 基本の集合の外から在庫に加えたファイル (`dir` 相対のパス → 解析した中身と、確かめるだけで
@@ -91,7 +203,14 @@ fn read_source(path: &Path) -> Option<(RemovalFile, usize)> {
         return None;
     }
     let nodes = visit_proof_nodes(tree.root_node(), |_| {})?;
-    Some((RemovalFile { source, tree, lang }, nodes))
+    let file = RemovalFile {
+        source,
+        tree,
+        lang,
+        names: JsNames::default(),
+        facts: OnceCell::new(),
+    };
+    Some((file, nodes))
 }
 
 /// 基本の集合を、上限の中で全部読んで解析する (この PR の前の在庫と同じ規則)。
@@ -389,15 +508,10 @@ impl<'a> InventoryView<'a> {
         )
     }
 
-    pub(super) fn parsed(&self) -> impl Iterator<Item = (&str, &[u8], Node<'_>, LangId)> {
-        self.files().map(|(path, file)| {
-            (
-                path.as_str(),
-                file.source.as_ref(),
-                file.tree.root_node(),
-                file.lang,
-            )
-        })
+    /// 在庫の各ファイルの `dir` 相対パスと、名前の索引つきの構文木、言語。
+    pub(super) fn trees(&self) -> impl Iterator<Item = (&str, JsTree<'_>, LangId)> {
+        self.files()
+            .map(|(path, file)| (path.as_str(), file.js_tree(), file.lang))
     }
 
     /// `path` (在庫のパス) の `node` の指定子を、この在庫と解析ルートで解く
@@ -682,14 +796,8 @@ pub(crate) fn detect_trailing_optional_params_removed_compatible_mod(
     }
     let lang = site.lang_in(TS_ONLY_LANGS)?;
     let src = sources.get(site)?;
-    let (old_tree, new_tree) = src.parse_pair(lang)?;
-    let new_arity = removal_arity(
-        old_tree.root_node(),
-        &src.old,
-        new_tree.root_node(),
-        &src.new,
-        site.name,
-    )?;
+    let pair = src.js_pair(lang)?;
+    let new_arity = removal_arity(pair.old_tree(), pair.new_tree(), site.name)?;
     let refs = index.refs_for(site.name)?;
     if refs.is_empty() {
         return None;
@@ -708,6 +816,13 @@ pub(crate) fn detect_trailing_optional_params_removed_compatible_mod(
         UseRule::CallArity(new_arity),
     )?;
     Some(site.compatible("trailing_optional_params_removed"))
+}
+
+/// 名前の照合で証明できる構文木か: 上限の内で読み切れ、escape で綴った識別子が無い。
+pub(in crate::commands::api_changes) fn proof_source(root: Node<'_>, source: &[u8]) -> bool {
+    let mut escaped = false;
+    visit_proof_nodes(root, |node| escaped |= escaped_identifier(node, source)).is_some()
+        && !escaped
 }
 
 pub(super) fn checked_nodes(root: Node<'_>) -> Option<Vec<Node<'_>>> {
@@ -766,8 +881,8 @@ fn visit_proof_nodes<'tree>(
 
 /// `name` を束縛する構文の列。`collect_bindings_named` は `name` フィールドを持つノードを広く
 /// 束縛として数えるので、JSX 要素 (`<Panel />` はタグ名の参照で、束縛ではない) だけを除く。
-fn bindings_named<'tree>(root: Node<'tree>, source: &[u8], name: &str) -> Vec<Node<'tree>> {
-    collect_bindings_named(root, source, name)
+fn bindings_named<'tree>(tree: JsTree<'tree>, name: &str) -> Vec<Node<'tree>> {
+    tree.bindings_named(name)
         .into_iter()
         .filter(|node| {
             !matches!(
@@ -779,8 +894,8 @@ fn bindings_named<'tree>(root: Node<'tree>, source: &[u8], name: &str) -> Vec<No
 }
 
 /// 末尾の引数の削除は、戻り値をそのまま使う呼び出しの証拠なので、明示の戻り値型も要求する。
-fn unique_function<'a>(root: Node<'a>, source: &[u8], name: &str) -> Option<(Node<'a>, Node<'a>)> {
-    let (function, statement) = unique_function_declaration(root, source, name)?;
+fn unique_function<'a>(tree: JsTree<'a>, name: &str) -> Option<(Node<'a>, Node<'a>)> {
+    let (function, statement) = unique_function_declaration(tree, name)?;
     (function.child_by_field_name("return_type")?.kind() == "type_annotation")
         .then_some((function, statement))
 }
@@ -789,17 +904,14 @@ fn unique_function<'a>(root: Node<'a>, source: &[u8], name: &str) -> Option<(Nod
 /// 束縛・default export・型パラメータ・`this` 引数・rest 引数が無いとき、宣言とその文を返す。
 /// 戻り値型の有無は問わない (判定器ごとに要否を決める)。
 pub(super) fn unique_function_declaration<'a>(
-    root: Node<'a>,
-    source: &[u8],
+    tree: JsTree<'a>,
     name: &str,
 ) -> Option<(Node<'a>, Node<'a>)> {
-    if checked_nodes(root)?
-        .into_iter()
-        .any(|node| escaped_identifier(node, source))
-    {
+    if !tree.provable() {
         return None;
     }
-    let bindings = bindings_named(root, source, name);
+    let source = tree.source;
+    let bindings = bindings_named(tree, name);
     let [function] = bindings.as_slice() else {
         return None;
     };
@@ -843,15 +955,10 @@ pub(super) fn unique_function_declaration<'a>(
     Some((function, statement))
 }
 
-fn removal_arity(
-    old: Node<'_>,
-    old_source: &[u8],
-    new: Node<'_>,
-    new_source: &[u8],
-    name: &str,
-) -> Option<usize> {
-    let (old_fn, old_statement) = unique_function(old, old_source, name)?;
-    let (new_fn, new_statement) = unique_function(new, new_source, name)?;
+fn removal_arity(old: JsTree<'_>, new: JsTree<'_>, name: &str) -> Option<usize> {
+    let (old_source, new_source) = (old.source, new.source);
+    let (old_fn, old_statement) = unique_function(old, name)?;
+    let (new_fn, new_statement) = unique_function(new, name)?;
     let old_parts = ts_function_signature_parts(old_fn, old_source)?;
     let new_parts = ts_function_signature_parts(new_fn, new_source)?;
     let header = |statement: Node<'_>, function: Node<'_>, source: &[u8]| {
@@ -950,30 +1057,19 @@ fn direct_call_arity(identifier: Node<'_>) -> Option<usize> {
 }
 
 /// 除外した JS の同名の出現が、一意なローカル関数の宣言と直接呼び出しだけか。
-fn unrelated_local_function(file: &RemovalFile, name: &str, nodes: &[Node<'_>]) -> bool {
+fn unrelated_local_function(file: &RemovalFile, name: &str) -> bool {
     use crate::engine::js_scope::{LocalResolution, ReferenceBindings, resolve_reference_binding};
 
     let source = &file.source;
-    let Some((function, _)) = unique_function_declaration(file.tree.root_node(), source, name)
-    else {
+    let Some((function, _)) = unique_function_declaration(file.js_tree(), name) else {
         return false;
     };
     let Some(declaration) = function.child_by_field_name("name") else {
         return false;
     };
     let bindings = ReferenceBindings::default();
-    nodes.iter().all(|node| {
-        if !matches!(
-            node.kind(),
-            "identifier"
-                | "type_identifier"
-                | "property_identifier"
-                | "shorthand_property_identifier"
-                | "shorthand_property_identifier_pattern"
-                | "statement_identifier"
-        ) || node.utf8_text(source).ok() != Some(name)
-            || node.id() == declaration.id()
-        {
+    file.js_tree().identifiers_named(name).iter().all(|node| {
+        if !is_name(*node) || node.id() == declaration.id() {
             return true;
         }
         let position = node.start_position();
@@ -1016,49 +1112,19 @@ fn prove_file(
     } = context;
     let root = file.tree.root_node();
     let source = &file.source;
-    let nodes = checked_nodes(root)?;
+    let facts = file.proof_facts()?;
     let props_rule = matches!(rule, UseRule::PropsWithout { .. } | UseRule::AddedProps(_));
     // 追加キーが受理されると、従来の診断を抑える指示自体が未使用になり得る。
-    let expects_error = matches!(rule, UseRule::AddedProps(_))
-        && nodes.iter().any(|node| {
-            node.kind() == "comment"
-                && node
-                    .utf8_text(source)
-                    .is_ok_and(|text| text.contains("@ts-expect-error"))
-        });
+    let expects_error = matches!(rule, UseRule::AddedProps(_)) && facts.expects_error;
     // JSX の名前空間を作る・公開するファイルは、別名の公開や runtime の差し替えを通して、
     // 属性を書かない要素の型検査も変え得る。
-    if props_rule && declares_jsx_name(root, source) {
+    if !facts.closed || (props_rule && facts.changes_jsx) {
         return None;
     }
     let mut import_names = HashSet::new();
     let mut import_statements = HashSet::new();
-    for node in &nodes {
-        if escaped_identifier(*node, source) || dynamic_execution_entry(*node, source) {
-            return None;
-        }
-        // JSX の名前空間や factory を差し替えると、属性を書かない要素の型検査も変わり得る。
-        if props_rule && replaces_jsx_environment(*node, source) {
-            return None;
-        }
-        // 動的なモジュール列挙と require の別名化は依存を閉じられない。
-        if node.kind() == "meta_property" {
-            let mut cursor = node.walk();
-            if node
-                .children(&mut cursor)
-                .any(|child| child.kind() == "import")
-            {
-                return None;
-            }
-        }
-        if node.kind() == "identifier" && node.utf8_text(source).ok()? == "require" {
-            let parent = node.parent()?;
-            if parent.kind() != "call_expression"
-                || parent.child_by_field_name("function")?.id() != node.id()
-            {
-                return None;
-            }
-        }
+    for module in &facts.modules {
+        let node = module.resolve(root)?;
         match node.kind() {
             "import_statement" | "export_statement" => {
                 let resolved = match node.child_by_field_name("source") {
@@ -1078,7 +1144,7 @@ fn prove_file(
                         // や `file:` の依存は、node_modules の中から対象を別名で再 export し得る。
                         ModuleTarget::NotRelative
                             if node.kind() == "import_statement"
-                                && imports_only_unrelated_names(*node, source, name)
+                                && imports_only_unrelated_names(node, source, name)
                                 && static_specifier(specifier, source).is_some_and(
                                     |specifier| {
                                         packages.is_some_and(|packages| {
@@ -1147,7 +1213,6 @@ fn prove_file(
                     }
                 }
             }
-            "import_alias" | "import_require_clause" => return None,
             "internal_module" | "module" => {
                 // `*` を含む名前 (`"*.svg"` など) はパターンの ambient module で、ファイルに解決
                 // できなかった指定子にだけ当たる。ファイルに解決される対象のモジュールは変えない。
@@ -1159,20 +1224,15 @@ fn prove_file(
                     return None;
                 }
             }
+            // `import(…)` と `require(…)`。
             "call_expression" => {
-                let function = node.child_by_field_name("function")?;
-                if function.kind() == "import"
-                    || (function.kind() == "identifier"
-                        && function.utf8_text(source).ok()? == "require")
-                {
-                    let arguments = node.child_by_field_name("arguments")?;
-                    let mut cursor = arguments.walk();
-                    let first = arguments
-                        .named_children(&mut cursor)
-                        .find(|child| child.kind() != "comment")?;
-                    if inventory.module_target(path, first, source).file()? == target {
-                        return None;
-                    }
+                let arguments = node.child_by_field_name("arguments")?;
+                let mut cursor = arguments.walk();
+                let first = arguments
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind() != "comment")?;
+                if inventory.module_target(path, first, source).file()? == target {
+                    return None;
                 }
             }
             _ => {}
@@ -1181,7 +1241,7 @@ fn prove_file(
     if outside
         && file.lang == LangId::Javascript
         && import_names.is_empty()
-        && unrelated_local_function(file, name, &nodes)
+        && unrelated_local_function(file, name)
     {
         return Some(0);
     }
@@ -1189,12 +1249,12 @@ fn prove_file(
         None
     } else if path == target {
         // 宣言の契約 (戻り値型の要否を含む) は判定器が旧新のソースで確かめ済み。
-        unique_function_declaration(root, source, name)?
+        unique_function_declaration(file.js_tree(), name)?
             .0
             .child_by_field_name("name")
             .map(|node| node.id())
     } else {
-        let bindings = bindings_named(root, source, name);
+        let bindings = bindings_named(file.js_tree(), name);
         if !bindings.is_empty()
             && (import_names.len() != 1
                 || bindings.iter().any(|binding| {
@@ -1209,24 +1269,18 @@ fn prove_file(
         }
         None
     };
+    if facts.unreadable {
+        return None;
+    }
+    let mut occurrences = file.js_tree().identifiers_named(name);
+    if path == target
+        && let UseRule::AddedProps(props) = rule
+    {
+        occurrences.extend(props.inner_names(file.js_tree(), name));
+    }
     let mut uses = 0;
-    for node in nodes {
-        if !matches!(
-            node.kind(),
-            "identifier"
-                | "type_identifier"
-                | "property_identifier"
-                | "shorthand_property_identifier"
-                | "shorthand_property_identifier_pattern"
-                | "statement_identifier"
-        ) {
-            continue;
-        }
-        let spelling = node.utf8_text(source).ok()?;
-        if spelling != name
-            && !(path == target
-                && matches!(rule, UseRule::AddedProps(props) if props.matches_inner_name(spelling, node)))
-        {
+    for node in occurrences {
+        if !is_name(node) {
             continue;
         }
         if !matches!(file.lang, LangId::Typescript | LangId::Tsx) {
@@ -1535,12 +1589,11 @@ mod tests {
                 ),
             ] {
                 let tree = parser::parse_source(new.as_bytes(), lang).unwrap();
+                let names = [JsNames::default(), JsNames::default()];
                 assert_eq!(
                     removal_arity(
-                        old_tree.root_node(),
-                        old.as_bytes(),
-                        tree.root_node(),
-                        new.as_bytes(),
+                        JsTree::new(old_tree.root_node(), old.as_bytes(), &names[0]),
+                        JsTree::new(tree.root_node(), new.as_bytes(), &names[1]),
                         "spacing"
                     )
                     .is_some(),

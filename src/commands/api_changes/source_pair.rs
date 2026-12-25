@@ -5,12 +5,19 @@
 //! `lang_id`) を必要とする。位置引数で渡すと `old_path` / `new_path`、`old_sig` / `new_sig`
 //! のように同型 `&str` が隣接し、取り違えてもコンパイルが通ってしまうため構造体で束ねる。
 
+use std::any::{Any, TypeId};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use crate::engine::parser;
 use crate::engine::parser::SourceBuf;
 use crate::language::LangId;
 use crate::models::review::CompatibleApiModification;
 
 use super::super::git_input::{GitBlobBatch, git_show_blob};
+use super::js_names::{JsNames, JsTree};
+use super::python_names::{PythonNames, PythonTree};
 
 /// api.mod 候補 1 件の現場情報 (互換判定器の共通入力)。
 pub(crate) struct CompatibleModSite<'a> {
@@ -150,7 +157,13 @@ pub(crate) struct OldNewSources {
     original_old: Option<Vec<u8>>,
     /// `publish` で書き換える前の新版。書き換えていなければ None。
     original_new: Option<SourceBuf>,
+    /// 言語ごとの構文木の組 (`old` / `new` の解析結果。解析できなければ None)。
+    trees: RefCell<Vec<(LangId, Option<TreePair>)>>,
+    /// 組の全体を見て求めた値 ([`OldNewSources::fact`])。
+    facts: RefCell<HashMap<(LangId, TypeId), Rc<dyn Any>>>,
 }
+
+type TreePair = (tree_sitter::Tree, tree_sitter::Tree);
 
 impl OldNewSources {
     pub(crate) fn new(old: Vec<u8>, new: SourceBuf) -> Self {
@@ -159,6 +172,8 @@ impl OldNewSources {
             new,
             original_old: None,
             original_new: None,
+            trees: RefCell::default(),
+            facts: RefCell::default(),
         }
     }
 
@@ -188,16 +203,141 @@ impl OldNewSources {
         if let Some(published) = strip_internal.published(new_path, lang, &self.new) {
             self.original_new = Some(std::mem::replace(&mut self.new, SourceBuf::Vec(published)));
         }
+        self.trees.get_mut().clear();
+        self.facts.get_mut().clear();
     }
 
-    /// old / new を同一言語で parse したツリー組を返す。
-    pub(crate) fn parse_pair(
+    /// old / new を同一言語で parse したツリー組を返す。解析は言語ごとに 1 回だけで、返す組は
+    /// 節を共有する複製 (参照カウントだけ)。
+    pub(crate) fn parse_pair(&self, lang: LangId) -> Option<TreePair> {
+        let mut trees = self.trees.borrow_mut();
+        if let Some((_, pair)) = trees.iter().find(|(parsed, _)| *parsed == lang) {
+            return pair.clone();
+        }
+        let pair = parser::parse_source(&self.old, lang)
+            .ok()
+            .and_then(|old| Some((old, parser::parse_source(&self.new, lang).ok()?)));
+        trees.push((lang, pair.clone()));
+        pair
+    }
+
+    /// 組の全体を見て求める値を、型ごとに 1 度だけ求めて共有する。同じ組を比べる宣言ごとに
+    /// ファイル全体を見直さないために使う。`lang` は値を求める構文木の言語。
+    pub(super) fn fact<T: 'static>(&self, lang: LangId, build: impl FnOnce() -> T) -> Rc<T> {
+        let key = (lang, TypeId::of::<T>());
+        let known = self.facts.borrow().get(&key).cloned();
+        if let Some(value) = known.and_then(|value| value.downcast::<T>().ok()) {
+            return value;
+        }
+        let value = Rc::new(build());
+        self.facts
+            .borrow_mut()
+            .insert(key, Rc::clone(&value) as Rc<dyn Any>);
+        value
+    }
+
+    /// 旧新の JS/TS の構文木と、それぞれの名前の索引。
+    pub(super) fn js_pair(&self, lang: LangId) -> Option<IndexedPair<'_, JsNames>> {
+        self.indexed_pair(lang)
+    }
+
+    /// 旧版を `old`、新版を `new` として読んだ JS/TS の構文木と、それぞれの名前の索引。
+    pub(super) fn js_pair_of(&self, old: LangId, new: LangId) -> Option<JsPairOf<'_>> {
+        Some(JsPairOf(self.js_pair(old)?, self.js_pair(new)?))
+    }
+
+    /// 旧新の Python の構文木と、それぞれの名前の索引。
+    pub(super) fn python_pair(&self, lang: LangId) -> Option<IndexedPair<'_, PythonNames>> {
+        self.indexed_pair(lang)
+    }
+
+    fn indexed_pair<N: Default + 'static>(&self, lang: LangId) -> Option<IndexedPair<'_, N>> {
+        Some(IndexedPair {
+            sources: self,
+            trees: self.parse_pair(lang)?,
+            names: self.fact(lang, <(N, N)>::default),
+        })
+    }
+}
+
+/// 旧新の構文木と、それぞれの木の索引 `N`。
+pub(super) struct IndexedPair<'s, N> {
+    sources: &'s OldNewSources,
+    trees: TreePair,
+    names: Rc<(N, N)>,
+}
+
+impl IndexedPair<'_, JsNames> {
+    pub(super) fn old_tree(&self) -> JsTree<'_> {
+        JsTree::new(self.trees.0.root_node(), &self.sources.old, &self.names.0)
+    }
+
+    pub(super) fn new_tree(&self) -> JsTree<'_> {
+        JsTree::new(self.trees.1.root_node(), &self.sources.new, &self.names.1)
+    }
+}
+
+/// [`OldNewSources::js_pair_of`] の組。旧版の木は前者、新版の木は後者から取る。
+pub(super) struct JsPairOf<'s>(IndexedPair<'s, JsNames>, IndexedPair<'s, JsNames>);
+
+impl JsPairOf<'_> {
+    pub(super) fn old_tree(&self) -> JsTree<'_> {
+        self.0.old_tree()
+    }
+
+    pub(super) fn new_tree(&self) -> JsTree<'_> {
+        self.1.new_tree()
+    }
+}
+
+impl IndexedPair<'_, PythonNames> {
+    pub(super) fn old_tree(&self) -> PythonTree<'_> {
+        PythonTree::new(self.trees.0.root_node(), &self.sources.old, &self.names.0)
+    }
+
+    pub(super) fn new_tree(&self) -> PythonTree<'_> {
+        PythonTree::new(self.trees.1.root_node(), &self.sources.new, &self.names.1)
+    }
+}
+
+/// 直前に比べたファイルの組のソースと構文木。
+///
+/// 1 つのファイルで変えた宣言は続けて判定するので、直前の組だけを持てば、読み込みと構文解析は
+/// 宣言の数によらず組ごとに 1 回で済む。差分のファイルの数に比例してメモリを使うこともない。
+#[derive(Default)]
+pub(crate) struct SharedSourcePair(RefCell<Option<(PairKey, Option<Rc<OldNewSources>>)>>);
+
+/// 旧パス・新パス・`stripInternal` を当てる言語。
+type PairKey = (String, String, Option<LangId>);
+
+impl SharedSourcePair {
+    fn get_or_load(
         &self,
-        lang: LangId,
-    ) -> Option<(tree_sitter::Tree, tree_sitter::Tree)> {
-        let old_tree = parser::parse_source(&self.old, lang).ok()?;
-        let new_tree = parser::parse_source(&self.new, lang).ok()?;
-        Some((old_tree, new_tree))
+        site: &CompatibleModSite<'_>,
+        load: impl FnOnce() -> Option<OldNewSources>,
+    ) -> Option<Rc<OldNewSources>> {
+        if let Some(((old, new, lang), pair)) = &*self.0.borrow()
+            && old == site.old_path
+            && new == site.new_path
+            && *lang == site.lang_id
+        {
+            return pair.clone();
+        }
+        // 次の組を読む前に、前の組を放す。
+        self.clear();
+        let pair = load().map(Rc::new);
+        let key = (
+            site.old_path.to_owned(),
+            site.new_path.to_owned(),
+            site.lang_id,
+        );
+        *self.0.borrow_mut() = Some((key, pair.clone()));
+        pair
+    }
+
+    /// 組を放す。
+    pub(crate) fn clear(&self) {
+        *self.0.borrow_mut() = None;
     }
 }
 
@@ -216,40 +356,55 @@ impl OldNewSources {
 ///
 /// TS の `stripInternal` が当たる側は、宣言ファイルから消える型のメンバーを除いたソースにする
 /// ([`OldNewSources::publish`])。判定器は宣言ファイルを使う利用者から見た型を比べる。
+///
+/// 読み込んだ組は [`SharedSourcePair`] に置き、同じファイルの組を比べるほかのシンボルと共有する。
 #[derive(Default)]
 pub(crate) struct SignatureSourceCache<'b> {
     /// base 側 blob の読み手。`None` (判定器を単体で呼ぶテストの既定値) は単発の `git show`。
     base_blobs: Option<&'b GitBlobBatch>,
     /// TS の `stripInternal` の設定。`None` (テストの既定値) は当てない。
     strip_internal: Option<&'b super::ts_strip_internal::StripInternal>,
+    /// ほかのシンボルと共有する組。`None` (テストの既定値) はこのキャッシュだけで使う。
+    shared: Option<&'b SharedSourcePair>,
     /// 外 `None` = 未取得、内 `None` = 取得失敗 (再試行しない)。
-    loaded: Option<Option<OldNewSources>>,
+    loaded: Option<Option<Rc<OldNewSources>>>,
 }
 
 impl<'b> SignatureSourceCache<'b> {
     pub(crate) fn with_base_blobs(
         base_blobs: &'b GitBlobBatch,
         strip_internal: &'b super::ts_strip_internal::StripInternal,
+        shared: &'b SharedSourcePair,
     ) -> Self {
         Self {
             base_blobs: Some(base_blobs),
             strip_internal: Some(strip_internal),
+            shared: Some(shared),
             loaded: None,
         }
+    }
+
+    pub(crate) fn for_inputs(inputs: &super::DetectionInputs<'b>) -> Self {
+        Self::with_base_blobs(inputs.base_blobs, inputs.strip_internal, inputs.source_pair)
     }
 
     pub(crate) fn get(&mut self, site: &CompatibleModSite<'_>) -> Option<&OldNewSources> {
         let base_blobs = self.base_blobs;
         let strip_internal = self.strip_internal;
+        let load = || {
+            let mut sources = site.load_sources(base_blobs)?;
+            if let (Some(strip_internal), Some(lang)) = (strip_internal, site.lang_id) {
+                sources.publish(strip_internal, site.old_path, site.new_path, lang);
+            }
+            Some(sources)
+        };
+        let shared = self.shared;
         self.loaded
-            .get_or_insert_with(|| {
-                let mut sources = site.load_sources(base_blobs)?;
-                if let (Some(strip_internal), Some(lang)) = (strip_internal, site.lang_id) {
-                    sources.publish(strip_internal, site.old_path, site.new_path, lang);
-                }
-                Some(sources)
+            .get_or_insert_with(|| match shared {
+                Some(shared) => shared.get_or_load(site, load),
+                None => load().map(Rc::new),
             })
-            .as_ref()
+            .as_deref()
     }
 
     /// 同じ diff のほかのファイル `path` の、base 側の中身。信頼境界の外のパスと、読めない
@@ -262,5 +417,103 @@ impl<'b> SignatureSourceCache<'b> {
             Some(blobs) => blobs.read(path),
             None => git_show_blob(site.dir, site.base, path),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    fn site<'a>(path: &'a str, name: &'a str, lang: LangId) -> CompatibleModSite<'a> {
+        CompatibleModSite {
+            dir: ".",
+            base: "HEAD",
+            old_path: path,
+            new_path: path,
+            name,
+            kind: "function",
+            old_sig: "",
+            new_sig: "",
+            lang_id: Some(lang),
+        }
+    }
+
+    fn sources(old: &str, new: &str) -> OldNewSources {
+        OldNewSources::new(old.into(), SourceBuf::Vec(new.into()))
+    }
+
+    /// 同じファイルの組は 1 度だけ読み、別の組・別の言語・放した後は読み直す。読めなかった組も、
+    /// 読めた組と同じく 1 度だけ試す。
+    #[test]
+    fn shared_pair_keeps_only_the_last_pair_of_files() {
+        let shared = SharedSourcePair::default();
+        let loads = Cell::new(0);
+        let get = |path: &str, name: &str, lang: LangId, readable: bool| {
+            let pair = shared.get_or_load(&site(path, name, lang), || {
+                loads.set(loads.get() + 1);
+                readable.then(|| sources(path, name))
+            });
+            (pair, loads.get())
+        };
+        let (first, count) = get("a.ts", "one", LangId::Typescript, true);
+        assert_eq!((first.is_some(), count), (true, 1));
+        // 同じ組なら、名前が違っても同じ値を共有する。
+        let (second, count) = get("a.ts", "two", LangId::Typescript, true);
+        assert_eq!(count, 1);
+        assert!(Rc::ptr_eq(&first.unwrap(), &second.unwrap()));
+        assert_eq!(get("a.ts", "one", LangId::Tsx, true).1, 2);
+        let (missing, count) = get("b.ts", "one", LangId::Typescript, false);
+        assert_eq!((missing.is_none(), count), (true, 3));
+        let (missing, count) = get("b.ts", "two", LangId::Typescript, true);
+        assert_eq!((missing.is_none(), count), (true, 3));
+        assert_eq!(get("a.ts", "one", LangId::Typescript, true).1, 4);
+        shared.clear();
+        assert_eq!(get("a.ts", "one", LangId::Typescript, true).1, 5);
+    }
+
+    /// 使い回す構文木・索引・値は、毎回作り直したものと同じ。言語と型ごとに分け、`publish` で
+    /// ソースを差し替えたら捨てる。
+    #[test]
+    fn shared_trees_and_facts_match_fresh_ones() {
+        let (old, new) = ("function f(a) {}\n", "function f(a, b) {}\nf(1);\n");
+        let pair = sources(old, new);
+        for lang in [LangId::Javascript, LangId::Typescript, LangId::Tsx] {
+            let fresh = sources(old, new);
+            let (shared, fresh) = (pair.js_pair(lang).unwrap(), fresh.js_pair(lang).unwrap());
+            for (shared, fresh) in [
+                (shared.old_tree(), fresh.old_tree()),
+                (shared.new_tree(), fresh.new_tree()),
+            ] {
+                assert_eq!(shared.root.to_sexp(), fresh.root.to_sexp(), "{lang:?}");
+                let starts = |tree: JsTree<'_>, name: &str| -> Vec<usize> {
+                    let nodes = tree.identifiers_named(name);
+                    nodes.iter().map(|node| node.start_byte()).collect()
+                };
+                for name in ["f", "a", "b", "missing"] {
+                    assert_eq!(starts(shared, name), starts(fresh, name), "{lang:?} {name}");
+                }
+            }
+            // 後から取った組の節も、先に作った索引で引ける。
+            let again = pair.js_pair(lang).unwrap();
+            assert_eq!(again.new_tree().identifiers_named("f").len(), 2, "{lang:?}");
+        }
+
+        let builds = Cell::new(0);
+        let count = |pair: &OldNewSources, lang: LangId| {
+            *pair.fact(lang, || {
+                builds.set(builds.get() + 1);
+                builds.get()
+            })
+        };
+        assert_eq!(count(&pair, LangId::Javascript), 1);
+        assert_eq!(count(&pair, LangId::Javascript), 1);
+        assert_eq!(count(&pair, LangId::Typescript), 2);
+        assert_eq!(
+            *pair.fact(LangId::Javascript, || "other type"),
+            "other type"
+        );
+        assert_eq!(count(&sources(old, new), LangId::Javascript), 3);
     }
 }

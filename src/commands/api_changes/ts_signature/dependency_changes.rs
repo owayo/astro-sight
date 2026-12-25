@@ -183,6 +183,8 @@ impl DependencySnapshot {
         (!self.unknown && !references.unknown).then(|| references.names.iter().cloned().collect())
     }
     pub(crate) fn collect(root: Node<'_>, source: &[u8]) -> Self {
+        let names = super::JsNames::default();
+        let tree = super::JsTree::new(root, source, &names);
         let mut snapshot = Self {
             unknown: root.has_error(),
             ..Self::default()
@@ -323,7 +325,7 @@ impl DependencySnapshot {
                                 } else {
                                     // `react` の `memo()` の公開型は、包んだ関数の型から作る
                                     // (Issue #266)。
-                                    super::react_memo::react_memo_function(root, source, value)
+                                    super::react_memo::react_memo_function(tree, value)
                                 }
                             })
                         {

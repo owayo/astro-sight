@@ -21,6 +21,7 @@ pub mod lexer;
 pub(crate) mod lexical_binding;
 pub mod lint;
 pub mod metrics;
+pub(crate) mod node_index;
 pub mod parse_budget;
 pub mod parser;
 pub mod phpunit_refs;

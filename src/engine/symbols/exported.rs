@@ -16,13 +16,53 @@ pub fn is_symbol_exported(
     lang_id: LangId,
     symbol_range: &Range,
 ) -> bool {
+    is_symbol_exported_among(
+        root,
+        source,
+        lang_id,
+        symbol_range,
+        &NamedExports::default(),
+    )
+}
+
+/// JS/TS のファイルが `export { name }` で公開するローカル名。初めて要るときに 1 度だけ集める。
+#[derive(Default)]
+pub(crate) struct NamedExports(std::cell::OnceCell<std::collections::HashSet<String>>);
+
+impl NamedExports {
+    /// `export { foo } from "./b"` は別モジュールの forwarding (re-export) であり、
+    /// このファイルでの foo のローカル定義 export ではないため対象外。
+    fn contains(&self, root: Node, source: &[u8], target_name: &str) -> bool {
+        self.0
+            .get_or_init(|| {
+                let mut names = std::collections::HashSet::new();
+                visit_js_ts_export_clause_specifiers(root, source, |spec| {
+                    if !spec.has_source {
+                        names.insert(spec.local_name.to_owned());
+                    }
+                });
+                names
+            })
+            .contains(target_name)
+    }
+}
+
+/// 同じファイルの多くのシンボルを続けて判定するときの [`is_symbol_exported`]。`named_exports` は
+/// `root` の木にだけ使う。
+pub(crate) fn is_symbol_exported_among(
+    root: Node,
+    source: &[u8],
+    lang_id: LangId,
+    symbol_range: &Range,
+    named_exports: &NamedExports,
+) -> bool {
     let Some(node) = node_for_symbol_range(root, symbol_range) else {
         return true; // 保守的: ノード未検出時はエクスポートと判定
     };
 
     match lang_id {
         LangId::Typescript | LangId::Tsx | LangId::Javascript => {
-            is_exported_js_ts(node, source, root)
+            is_exported_js_ts(node, source, root, named_exports)
         }
         LangId::Rust => is_exported_rust(node, source),
         LangId::Go => is_exported_go(node, source),
@@ -217,7 +257,7 @@ fn find_enclosing_declaration(node: Node) -> Option<Node> {
 /// メンバ (名前が `#` で始まる private_property_identifier) は exported ではない。
 /// (Issue: 2026-05-22-temperature-api-triage の TS private クラスメンバ誤検出)
 /// `protected` は当面保守的に true を返す (TODO: protected を別カテゴリで扱う)。
-fn is_exported_js_ts(node: Node, source: &[u8], root: Node) -> bool {
+fn is_exported_js_ts(node: Node, source: &[u8], root: Node, named_exports: &NamedExports) -> bool {
     // TypeScript class の private member は外部公開 API ではない (Issue B)。
     if is_private_class_member_js_ts(node, source) {
         return false;
@@ -255,7 +295,7 @@ fn is_exported_js_ts(node: Node, source: &[u8], root: Node) -> bool {
     if let Some(name_node) = name_node
         && let Ok(name) = name_node.utf8_text(source)
     {
-        return has_named_export(root, source, name);
+        return named_exports.contains(root, source, name);
     }
 
     false
@@ -316,7 +356,7 @@ pub(crate) struct JsTsExportClauseSpecifier<'a, 'tree> {
 }
 
 /// root 直下の export_statement 内の export specifier を列挙して visit に渡す。
-/// `has_named_export` / `collect_js_ts_named_export_surface_names` の共通 AST walk。
+/// [`NamedExports`] / `collect_js_ts_named_export_surface_names` の共通 AST walk。
 pub(crate) fn visit_js_ts_export_clause_specifiers<'a, 'tree>(
     root: Node<'tree>,
     source: &'a [u8],
@@ -358,19 +398,6 @@ pub(crate) fn visit_js_ts_export_clause_specifiers<'a, 'tree>(
             }
         }
     }
-}
-
-/// トップレベルの export { ... } 文から一致する名前を検索する。
-/// `export { foo } from "./b"` は別モジュールの forwarding (re-export) であり、
-/// このファイルでの foo のローカル定義 export ではないため対象外。
-fn has_named_export(root: Node, source: &[u8], target_name: &str) -> bool {
-    let mut found = false;
-    visit_js_ts_export_clause_specifiers(root, source, |spec| {
-        if !spec.has_source && spec.local_name == target_name {
-            found = true;
-        }
-    });
-    found
 }
 
 /// TS/JS の named export clause (`export { foo }` / `export { foo as bar }` /

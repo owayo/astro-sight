@@ -5,10 +5,12 @@ use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::engine::node_index::NameNodes;
 use crate::engine::parser;
 use crate::models::review::CompatibleApiModification;
 
-use super::source_pair::{CompatibleModSite, SignatureSourceCache};
+use super::js_names::{JsNames, JsTree};
+use super::source_pair::{CompatibleModSite, SharedSourcePair, SignatureSourceCache};
 use super::{ApiClosureCaches, ApiRefIndex, has_blocking_value_usage};
 
 mod added_props;
@@ -53,6 +55,7 @@ pub(crate) use object_members::*;
 pub(super) use pattern_extension::inferred_parameter_pattern;
 pub(crate) use react::*;
 pub(crate) use react_memo::ReactMemoCache;
+pub(super) use removed_params::proof_source;
 pub(crate) use removed_params::{
     OptionalRemovalCache, detect_trailing_optional_params_removed_compatible_mod,
     optional_removal_words,
@@ -65,6 +68,8 @@ pub(crate) use removed_props::{
     RemovedParameterProps, call_omits_removed_props, removed_parameter_props,
 };
 pub(super) use repository_audit::repository_jsdoc_imports;
+pub(super) use type_dependencies::local_type_values;
+pub(super) use type_members::ModuleSyntax;
 pub(crate) use type_members::{
     classify_member_property_removal, classify_member_type_narrowing,
     classify_required_member_addition, detect_trailing_default_type_params_compatible_mod,
@@ -102,25 +107,21 @@ enum TsLiteralValue {
 /// 対応範囲は literal / union / 冗長括弧 / 同一ファイル内の一意な alias chain のみ。
 /// import 越し、非 literal、循環、多重宣言、parse error は `None` に倒し、呼び出し側が
 /// blocking な `api.mod` を維持できるようにする。
-fn eval_named_literal_union(
-    root: tree_sitter::Node<'_>,
-    source: &[u8],
-    name: &str,
-) -> Option<BTreeSet<TsLiteralValue>> {
-    let value = unique_top_level_type_alias_value(root, source, name)?;
+fn eval_named_literal_union(tree: JsTree<'_>, name: &str) -> Option<BTreeSet<TsLiteralValue>> {
+    let value = unique_top_level_type_alias_value(tree, name)?;
     let mut visiting = BTreeSet::new();
     visiting.insert(name.to_string());
-    eval_literal_union(value, root, source, &mut visiting, 0)
+    eval_literal_union(value, tree, &mut visiting, 0)
 }
 
 fn eval_literal_union(
     node: tree_sitter::Node<'_>,
-    root: tree_sitter::Node<'_>,
-    source: &[u8],
+    tree: JsTree<'_>,
     visiting: &mut BTreeSet<String>,
     depth: usize,
 ) -> Option<BTreeSet<TsLiteralValue>> {
     const MAX_ALIAS_DEPTH: usize = 32;
+    let source = tree.source;
     if depth > MAX_ALIAS_DEPTH {
         return None;
     }
@@ -128,19 +129,13 @@ fn eval_literal_union(
     match node.kind() {
         "parenthesized_type" => {
             let inner = node.named_child(0)?;
-            eval_literal_union(inner, root, source, visiting, depth + 1)
+            eval_literal_union(inner, tree, visiting, depth + 1)
         }
         "union_type" => {
             let mut values = BTreeSet::new();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
-                values.extend(eval_literal_union(
-                    child,
-                    root,
-                    source,
-                    visiting,
-                    depth + 1,
-                )?);
+                values.extend(eval_literal_union(child, tree, visiting, depth + 1)?);
             }
             (!values.is_empty()).then_some(values)
         }
@@ -161,8 +156,8 @@ fn eval_literal_union(
             if !visiting.insert(alias.clone()) {
                 return None;
             }
-            let value = unique_top_level_type_alias_value(root, source, &alias)?;
-            let result = eval_literal_union(value, root, source, visiting, depth + 1);
+            let value = unique_top_level_type_alias_value(tree, &alias)?;
+            let result = eval_literal_union(value, tree, visiting, depth + 1);
             visiting.remove(&alias);
             result
         }
@@ -173,11 +168,10 @@ fn eval_literal_union(
 /// トップレベルに同名の `type_alias_declaration` がちょうど 1 件ある場合だけ宣言ノードを返す。
 /// interface merge や同名多重宣言、import された alias は解決しない。
 fn unique_top_level_type_alias_decl<'a>(
-    root: tree_sitter::Node<'a>,
-    source: &[u8],
+    tree: JsTree<'a>,
     name: &str,
 ) -> Option<tree_sitter::Node<'a>> {
-    let decls = collect_top_level_type_decls(root, source, name);
+    let decls = tree.top_level_types(name);
     let [decl] = decls.as_slice() else {
         return None;
     };
@@ -186,11 +180,10 @@ fn unique_top_level_type_alias_decl<'a>(
 
 /// トップレベルに同名の `type_alias_declaration` がちょうど 1 件ある場合だけ RHS を返す。
 fn unique_top_level_type_alias_value<'a>(
-    root: tree_sitter::Node<'a>,
-    source: &[u8],
+    tree: JsTree<'a>,
     name: &str,
 ) -> Option<tree_sitter::Node<'a>> {
-    unique_top_level_type_alias_decl(root, source, name)?.child_by_field_name("value")
+    unique_top_level_type_alias_decl(tree, name)?.child_by_field_name("value")
 }
 
 /// 型エイリアスの型パラメータ列 (`<T extends string = "x">`) を token 列として返す。
@@ -212,17 +205,13 @@ fn unique_top_level_type_alias_value<'a>(
 /// (a) 文字列リテラル**内**の空白まで落ちて `T extends "a b"` と `T extends "ab"` が
 /// 同一になる (`Category<"a b">` が変更後に型エラーになるのに降格してしまう)、
 /// (b) トークン境界が消えて `<T extends string>` と `<Textendsstring>` が衝突する。
-fn type_alias_type_parameter_tokens(
-    root: tree_sitter::Node<'_>,
-    source: &[u8],
-    name: &str,
-) -> Option<Vec<(String, String)>> {
-    let decl = unique_top_level_type_alias_decl(root, source, name)?;
+fn type_alias_type_parameter_tokens(tree: JsTree<'_>, name: &str) -> Option<Vec<(String, String)>> {
+    let decl = unique_top_level_type_alias_decl(tree, name)?;
     let Some(params) = decl.child_by_field_name("type_parameters") else {
         return Some(Vec::new());
     };
     let mut tokens = Vec::new();
-    collect_leaf_tokens(params, source, &mut tokens)?;
+    collect_leaf_tokens(params, tree.source, &mut tokens)?;
     Some(tokens)
 }
 
@@ -318,29 +307,41 @@ pub(crate) fn new_sig_has_react_wrapper(sig: &str) -> bool {
 /// `forwardRef((p: T, ref) => ...)` に対応し、宣言 subtree の最初の formal_parameters を見る。
 /// 宣言が見つからない / 同名宣言が複数 / 第1引数に型注釈が無い / parse 失敗なら None
 /// (呼び出し側で blocking 維持)。
+pub(super) fn component_props_type(tree: JsTree<'_>, name: &str) -> Option<String> {
+    let decls = tree.top_level_values(name);
+    if decls.len() != 1 {
+        return None;
+    }
+    let params = first_descendant_formal_parameters(decls[0])?;
+    first_param_type_text(params, tree.source)
+}
+
+#[cfg(test)]
 pub(crate) fn extract_component_props_type(
     source: &[u8],
     lang_id: crate::language::LangId,
     name: &str,
 ) -> Option<String> {
     let tree = parser::parse_source(source, lang_id).ok()?;
-    let root = tree.root_node();
-    let decls = find_toplevel_decls_named(root, name, source);
-    if decls.len() != 1 {
-        return None;
-    }
-    let params = first_descendant_formal_parameters(decls[0])?;
-    first_param_type_text(params, source)
+    let names = JsNames::default();
+    component_props_type(JsTree::new(tree.root_node(), source, &names), name)
 }
 
-/// program 直下 (export_statement のラップを潜る) で `name` を宣言する function_declaration
-/// または variable_declarator ノードを集める。
-pub(crate) fn find_toplevel_decls_named<'a>(
-    root: tree_sitter::Node<'a>,
-    name: &str,
+/// program 直下 (export_statement のラップを潜る) の function_declaration と
+/// variable_declarator ノードを、`name` フィールドの字面で引く索引。
+pub(in crate::commands::api_changes) fn index_top_level_values(
+    root: tree_sitter::Node<'_>,
     source: &[u8],
-) -> Vec<tree_sitter::Node<'a>> {
-    let mut result = Vec::new();
+) -> NameNodes {
+    let mut result = NameNodes::default();
+    let mut insert = |decl: tree_sitter::Node<'_>| {
+        if let Some(name) = decl
+            .child_by_field_name("name")
+            .and_then(|name| name.utf8_text(source).ok())
+        {
+            result.insert(name, decl);
+        }
+    };
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
         let decl = if child.kind() == "export_statement" {
@@ -352,16 +353,12 @@ pub(crate) fn find_toplevel_decls_named<'a>(
             child
         };
         match decl.kind() {
-            "function_declaration" | "generator_function_declaration" => {
-                if node_field_name_eq(decl, name, source) {
-                    result.push(decl);
-                }
-            }
+            "function_declaration" | "generator_function_declaration" => insert(decl),
             "lexical_declaration" | "variable_declaration" => {
                 let mut c2 = decl.walk();
                 for d in decl.named_children(&mut c2) {
-                    if d.kind() == "variable_declarator" && node_field_name_eq(d, name, source) {
-                        result.push(d);
+                    if d.kind() == "variable_declarator" {
+                        insert(d);
                     }
                 }
             }
@@ -688,30 +685,20 @@ fn with_resolved_ts_fn_pair<T>(
         "method" => Some(split_two_segment_qualname(site.name)?),
         _ => return None,
     };
-    let src = sources.get(site)?;
-    let (old_tree, new_tree) = src.parse_pair(lang)?;
+    let pair = sources.get(site)?.js_pair(lang)?;
+    let (old, new) = (pair.old_tree(), pair.new_tree());
 
     let (old_fn, new_fn) = match class_method {
         None => (
-            find_top_level_function_by_name(old_tree.root_node(), &src.old, site.name)?,
-            find_top_level_function_by_name(new_tree.root_node(), &src.new, site.name)?,
+            old.top_level_function(site.name)?,
+            new.top_level_function(site.name)?,
         ),
         Some((class_name, method_name)) => (
-            find_unique_top_level_class_method(
-                old_tree.root_node(),
-                &src.old,
-                class_name,
-                method_name,
-            )?,
-            find_unique_top_level_class_method(
-                new_tree.root_node(),
-                &src.new,
-                class_name,
-                method_name,
-            )?,
+            find_unique_top_level_class_method(old, class_name, method_name)?,
+            find_unique_top_level_class_method(new, class_name, method_name)?,
         ),
     };
-    check(old_fn, &src.old, new_fn, &src.new)
+    check(old_fn, old.source, new_fn, new.source)
 }
 
 /// 既定値なしとトークン化不能を区別し、失敗を「なし」と同一視しない。
@@ -991,13 +978,31 @@ fn split_two_segment_qualname(name: &str) -> Option<(&str, &str)> {
 /// nested class / class expression は走査対象にしない (トップレベル children のみ)。
 /// computed name (`["x"]`) は name テキストが一致しないため自然に不成立。
 fn find_unique_top_level_class_method<'a>(
-    root: tree_sitter::Node<'a>,
-    source: &[u8],
+    tree: JsTree<'a>,
     class_name: &str,
     method_name: &str,
 ) -> Option<tree_sitter::Node<'a>> {
+    // 同名 class が複数あるか、overload signature / abstract signature / 同名 field が併存する場合は
+    // 単一の method_definition へ安全に対応付けられないため不成立。
+    match tree.class_members(class_name, method_name).as_slice() {
+        [member] if member.kind() == "method_definition" => Some(*member),
+        _ => None,
+    }
+}
+
+/// トップレベル (または export 文直下) の class 宣言を名前で引く索引と、その body 直下の要素を
+/// `Class.member` で引く索引。
+pub(in crate::commands::api_changes) fn index_top_level_class_members(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+) -> (NameNodes, NameNodes) {
     let class_kinds = |k: &str| matches!(k, "class_declaration" | "abstract_class_declaration");
-    let mut found_class: Option<tree_sitter::Node<'a>> = None;
+    let name_of = |node: tree_sitter::Node<'_>| {
+        let name = node.child_by_field_name("name")?;
+        std::str::from_utf8(source.get(name.start_byte()..name.end_byte())?).ok()
+    };
+    let mut classes = NameNodes::default();
+    let mut members = NameNodes::default();
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         let candidate = if child.kind() == "export_statement" {
@@ -1010,48 +1015,22 @@ fn find_unique_top_level_class_method<'a>(
         } else {
             None
         };
-        if let Some(class_node) = candidate
-            && let Some(name_node) = class_node.child_by_field_name("name")
-            && let Some(bytes) = source.get(name_node.start_byte()..name_node.end_byte())
-            && let Ok(decl_name) = std::str::from_utf8(bytes)
-            && decl_name == class_name
-        {
-            if found_class.is_some() {
-                // 同名 class が複数 → 曖昧なので不成立
-                return None;
+        let Some((class, class_name)) = candidate.and_then(|class| Some((class, name_of(class)?)))
+        else {
+            continue;
+        };
+        classes.insert(class_name, class);
+        let Some(body) = class.child_by_field_name("body") else {
+            continue;
+        };
+        let mut cursor = body.walk();
+        for member in body.named_children(&mut cursor) {
+            if let Some(member_name) = name_of(member) {
+                members.insert(&format!("{class_name}.{member_name}"), member);
             }
-            found_class = Some(class_node);
         }
     }
-    let body = found_class?.child_by_field_name("body")?;
-
-    let mut found_method: Option<tree_sitter::Node<'a>> = None;
-    let mut matches = 0usize;
-    let mut cursor = body.walk();
-    for member in body.named_children(&mut cursor) {
-        let Some(name_node) = member.child_by_field_name("name") else {
-            continue;
-        };
-        let Some(bytes) = source.get(name_node.start_byte()..name_node.end_byte()) else {
-            continue;
-        };
-        let Ok(member_name) = std::str::from_utf8(bytes) else {
-            continue;
-        };
-        if member_name != method_name {
-            continue;
-        }
-        matches += 1;
-        if member.kind() == "method_definition" {
-            found_method = Some(member);
-        }
-    }
-    // overload signature / abstract signature / 同名 field が併存する場合は単一の
-    // method_definition へ安全に対応付けられないため不成立。
-    if matches != 1 {
-        return None;
-    }
-    found_method
+    (classes, members)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1294,17 +1273,12 @@ fn normalized_value_text(value: tree_sitter::Node<'_>, source: &[u8]) -> Option<
 /// `as const` / `satisfies T` は unwrap する。object literal でない / spread / computed key /
 /// mixed shape / record schema 不揃い / 宣言が見つからない / 同名複数なら None (呼び出し側で
 /// blocking 維持)。
-pub(crate) fn extract_object_member_keys(
-    source: &[u8],
-    lang_id: crate::language::LangId,
-    name: &str,
-) -> Option<ObjectMemberKeys> {
-    let tree = parser::parse_source(source, lang_id).ok()?;
-    let root = tree.root_node();
-    if root.has_error() {
+pub(super) fn object_member_keys(tree: JsTree<'_>, name: &str) -> Option<ObjectMemberKeys> {
+    let source = tree.source;
+    if tree.root.has_error() {
         return None;
     }
-    let decls = find_toplevel_decls_named(root, name, source);
+    let decls = tree.top_level_values(name);
     if decls.len() != 1 {
         return None;
     }
@@ -1326,6 +1300,17 @@ pub(crate) fn extract_object_member_keys(
     keys.declarator_type = declarator_type;
     keys.wrappers = wrappers;
     Some(keys)
+}
+
+#[cfg(test)]
+pub(crate) fn extract_object_member_keys(
+    source: &[u8],
+    lang_id: crate::language::LangId,
+    name: &str,
+) -> Option<ObjectMemberKeys> {
+    let tree = parser::parse_source(source, lang_id).ok()?;
+    let names = JsNames::default();
+    object_member_keys(JsTree::new(tree.root_node(), source, &names), name)
 }
 
 /// AST の leaf token 列。要素は `(ノード種別, 元テキスト)`。
@@ -1812,7 +1797,12 @@ pub(crate) fn is_optionally_omittable_single_destructured_param(
         let Ok(name) = std::str::from_utf8(name_bytes) else {
             return false;
         };
-        let decls = collect_top_level_type_decls(root, source, name);
+        let mut decls = Vec::new();
+        visit_top_level_types(root, source, |declared, decl| {
+            if declared == name {
+                decls.push(decl);
+            }
+        });
         return !decls.is_empty()
             && decls
                 .iter()
@@ -1863,19 +1853,17 @@ pub(crate) fn property_signature_has_optional_marker(
 }
 
 /// `root` のトップレベル (program 直下 / `export_statement` 直下) にある
-/// `interface_declaration` / `type_alias_declaration` のうち、name フィールドが
-/// 指定名と一致するものを **すべて** 集める。interface declaration merge 対応の
-/// ために複数返す。
+/// `interface_declaration` / `type_alias_declaration` を、name フィールドの字面とともに
+/// **すべて** `visit` へ渡す。interface declaration merge では同じ名前を複数回渡す。
 ///
 /// ネストした declaration (関数内 / ブロック内) や import 型の解決はしない。
 /// 関数 scope などローカル scope の declaration を誤って拾わないため、スコープを
 /// トップレベルに限定する (codex 指摘 3 対応)。
-pub(crate) fn collect_top_level_type_decls<'a>(
+fn visit_top_level_types<'a>(
     root: tree_sitter::Node<'a>,
     source: &[u8],
-    name: &str,
-) -> Vec<tree_sitter::Node<'a>> {
-    let mut decls = Vec::new();
+    mut visit: impl FnMut(&str, tree_sitter::Node<'a>),
+) {
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         let candidate = if child.kind() == "export_statement" {
@@ -1895,11 +1883,19 @@ pub(crate) fn collect_top_level_type_decls<'a>(
             && let Some(name_node) = decl.child_by_field_name("name")
             && let Some(bytes) = source.get(name_node.start_byte()..name_node.end_byte())
             && let Ok(decl_name) = std::str::from_utf8(bytes)
-            && decl_name == name
         {
-            decls.push(decl);
+            visit(decl_name, decl);
         }
     }
+}
+
+/// [`visit_top_level_types`] の宣言を名前で引く索引。
+pub(in crate::commands::api_changes) fn index_top_level_types(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+) -> NameNodes {
+    let mut decls = NameNodes::default();
+    visit_top_level_types(root, source, |name, decl| decls.insert(name, decl));
     decls
 }
 
@@ -1941,13 +1937,13 @@ pub(crate) fn interface_has_extends(decl: tree_sitter::Node<'_>) -> bool {
 }
 
 /// `root` のトップレベル (program 直下 / `export_statement` 直下) にある関数 /
-/// メソッド宣言のうち、name が一致するものを返す。ネストしたローカル関数や
-/// 関数式内の同名宣言は対象外 (codex 指摘 6 対応)。
-pub(crate) fn find_top_level_function_by_name<'a>(
-    root: tree_sitter::Node<'a>,
+/// メソッド宣言を、名前で引く索引 (宣言順)。ネストしたローカル関数や
+/// 関数式内の宣言は対象外 (codex 指摘 6 対応)。
+pub(in crate::commands::api_changes) fn index_top_level_functions(
+    root: tree_sitter::Node<'_>,
     source: &[u8],
-    name: &str,
-) -> Option<tree_sitter::Node<'a>> {
+) -> NameNodes {
+    let mut functions = NameNodes::default();
     let fn_kinds = |k: &str| {
         matches!(
             k,
@@ -1971,12 +1967,21 @@ pub(crate) fn find_top_level_function_by_name<'a>(
             && let Some(name_node) = fn_node.child_by_field_name("name")
             && let Some(bytes) = source.get(name_node.start_byte()..name_node.end_byte())
             && let Ok(decl_name) = std::str::from_utf8(bytes)
-            && decl_name == name
         {
-            return Some(fn_node);
+            functions.insert(decl_name, fn_node);
         }
     }
-    None
+    functions
+}
+
+#[cfg(test)]
+fn find_top_level_function_by_name<'a>(
+    root: tree_sitter::Node<'a>,
+    source: &[u8],
+    name: &str,
+) -> Option<tree_sitter::Node<'a>> {
+    let functions = index_top_level_functions(root, source);
+    functions.refs(name).first()?.resolve(root)
 }
 
 #[cfg(test)]
@@ -2048,7 +2053,11 @@ mod tests {
         let tree =
             parser::parse_source(source.as_bytes(), LangId::Typescript).expect("parse TypeScript");
         assert!(!tree.root_node().has_error(), "fixture must parse");
-        eval_named_literal_union(tree.root_node(), source.as_bytes(), name)
+        let names = JsNames::default();
+        eval_named_literal_union(
+            JsTree::new(tree.root_node(), source.as_bytes(), &names),
+            name,
+        )
     }
 
     #[test]

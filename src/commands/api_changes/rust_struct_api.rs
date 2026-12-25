@@ -642,9 +642,12 @@ pub(crate) fn struct_signature(
 }
 
 /// ソースの中で名前が `name` の構造体が 1 つだけなら、その公開の形。
-pub(crate) fn unique_struct_shape(source: &[u8], name: &str) -> Option<RustStructShape> {
-    let tree = crate::engine::parser::parse_source(source, crate::language::LangId::Rust).ok()?;
-    let items = rust_items_named(tree.root_node(), source, "struct_item", name);
+pub(crate) fn unique_struct_shape(
+    root: Node<'_>,
+    source: &[u8],
+    name: &str,
+) -> Option<RustStructShape> {
+    let items = rust_items_named(root, source, "struct_item", name);
     let [item] = items.as_slice() else {
         return None;
     };

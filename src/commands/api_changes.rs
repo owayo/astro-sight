@@ -196,6 +196,7 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
     let placement_availability =
         rust_placement_availability::PlacementAvailability::new(&rust_crates);
 
+    let source_pair = source_pair::SharedSourcePair::default();
     let inputs = DetectionInputs {
         dir,
         checkout,
@@ -208,6 +209,7 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
         prepared: &prepared,
         base_blobs,
         strip_internal: &strip_internal,
+        source_pair: &source_pair,
         rust_crates: &rust_crates,
         module_availability: &module_availability,
         reexport_names: &reexport_names,
@@ -374,6 +376,7 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
         moved,
         &member_files,
     );
+    source_pair.clear();
 
     let source_exports =
         retargeted_exports.verify_moves(&inputs, &member_files, &moved, state.closure_caches);
@@ -1056,6 +1059,7 @@ mod forwarded_values;
 mod impact_compatibility;
 mod js_const;
 mod js_member_origin;
+mod js_names;
 mod js_public_name;
 mod js_ref_sites;
 mod js_ts_call_arity;
@@ -1080,6 +1084,7 @@ pub(crate) use python_call_arity::{
 mod python_contract;
 mod python_function_owner;
 pub(crate) mod python_module_path;
+mod python_names;
 
 mod python_import_rebinding;
 mod python_inherited_members;

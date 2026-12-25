@@ -25,7 +25,7 @@ use crate::language::LangId;
 use crate::models::impact::{AffectedSymbol, HunkInfo, SignatureChange};
 use crate::models::symbol::{Symbol, SymbolKind};
 
-use super::signature::find_signature_in_lines;
+use super::signature::SignatureLines;
 
 mod adjacent_rust;
 mod foreign;
@@ -1544,7 +1544,7 @@ pub(super) fn reconcile_declaration_changes(
         }
     }
     // 行ベースの検出が変更前後のシグネチャ行を揃えられたかを判定するための変更行。
-    let mut changed_line_texts: Option<(Vec<String>, Vec<String>)> = None;
+    let mut changed_line_texts: Option<(SignatureLines, SignatureLines)> = None;
     let mut rust_import_environment_unchanged: Option<bool> = None;
     let mut rust_const_additions = HashSet::new();
     // `const` を足しただけの候補があるときだけ、旧新のファイルの宣言を 1 度ずつ索引にする。
@@ -2114,7 +2114,7 @@ fn js_modified_direct_function_names(
     sig_changes: &[SignatureChange],
     old_side: &mut LazyOldSide,
 ) -> HashSet<String> {
-    use crate::engine::js_occurrence::unique_direct_function;
+    use crate::engine::js_occurrence::unique_direct_functions;
     if !matches!(
         input.lang_id,
         LangId::Javascript | LangId::Typescript | LangId::Tsx
@@ -2128,8 +2128,16 @@ fn js_modified_direct_function_names(
         .iter()
         .map(|change| change.name.as_str())
         .collect();
+    // 候補ごとに木全体を調べ直さないよう、旧新の一意な関数は 1 度だけ集める。
+    let unique = |root, source| -> HashSet<String> {
+        unique_direct_functions(root, source, |name| candidates.contains(name))
+            .map(str::to_owned)
+            .collect()
+    };
+    let unique_new = std::cell::OnceCell::new();
+    let unique_old = std::cell::OnceCell::new();
     let mut proven = HashSet::new();
-    for name in candidates {
+    for &name in &candidates {
         let changes: Vec<_> = affected
             .iter()
             .filter(|change| change.name == name)
@@ -2168,12 +2176,16 @@ fn js_modified_direct_function_names(
                         })
                     })
             })
-            || !unique_direct_function(input.root, input.source, name)
+            || !unique_new
+                .get_or_init(|| unique(input.root, input.source))
+                .contains(name)
         {
             continue;
         }
         if let Some(old) = old_side.get(input)
-            && unique_direct_function(old.tree.root_node(), &old.source, name)
+            && unique_old
+                .get_or_init(|| unique(old.tree.root_node(), &old.source))
+                .contains(name)
         {
             proven.insert(super::ci_key(input.lang_id, name));
         }
@@ -2392,21 +2404,26 @@ fn rust_same_name_parameter_patterns_changed(
 /// 同一行 (`export const run = async () => foo(1);` など) が両側で先に見つかると、その囮行
 /// 同士を比べて「変更なし」になる。選んだ行が宣言自身の行でなければ AST の比較へ進める。
 fn text_path_compared(
-    changed_line_texts: &mut Option<(Vec<String>, Vec<String>)>,
+    changed_line_texts: &mut Option<(SignatureLines, SignatureLines)>,
     input: &DeclarationChangeInput<'_>,
     name: &str,
     header: &DeclarationHeader,
 ) -> bool {
     let (removed, added) = changed_line_texts.get_or_insert_with(|| {
-        super::signature::collect_changed_line_texts(input.file_diff, input.file_path)
+        let (removed, added) =
+            super::signature::collect_changed_line_texts(input.file_diff, input.file_path);
+        (
+            SignatureLines::new(&removed, input.lang_id),
+            SignatureLines::new(&added, input.lang_id),
+        )
     });
-    if find_signature_in_lines(removed, name, input.lang_id).is_none() {
+    if removed.find(name).is_none() {
         return false;
     }
-    let Some(added_hit) = find_signature_in_lines(added, name, input.lang_id) else {
+    let Some(added_hit) = added.find(name) else {
         return false;
     };
-    // `find_signature_in_lines` は trim 済みの行を返す。宣言の名前の行も trim して比べる
+    // `SignatureLines::find` は trim 済みの行を返す。宣言の名前の行も trim して比べる
     // (行末の `\r` もここで落ちる)。読めない行は一致とみなさない。
     input
         .source

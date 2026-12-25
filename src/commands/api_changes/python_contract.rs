@@ -37,6 +37,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use crate::engine::node_index::NameNodes;
 use crate::language::LangId;
 use crate::models::review::{ApiContractChange, ApiContractChangeKind, ApiContractSide};
 
@@ -172,10 +173,24 @@ pub(crate) fn detect_python_typed_dict_total_change(
     let Some((old_tree, new_tree)) = src.parse_pair(lang) else {
         return D::PotentialBreakingChange;
     };
-    let (Some(old_fact), Some(new_fact)) = (
-        analyze_typed_dict(old_tree.root_node(), &src.old, site.name),
-        analyze_typed_dict(new_tree.root_node(), &src.new, site.name),
-    ) else {
+    let modules = src.fact(lang, || {
+        TypedDictPair::collect(
+            old_tree.root_node(),
+            &src.old,
+            new_tree.root_node(),
+            &src.new,
+        )
+    });
+    let Some((old_fact, new_fact)) = modules.as_ref().as_ref().and_then(|modules| {
+        Some((
+            modules
+                .old
+                .class(old_tree.root_node(), &src.old, site.name)?,
+            modules
+                .new
+                .class(new_tree.root_node(), &src.new, site.name)?,
+        ))
+    }) else {
         return D::PotentialBreakingChange;
     };
 
@@ -271,6 +286,7 @@ pub(crate) struct TypedDictFieldChange {
 /// フィールドの追加・削除・型変更は requiredness の変更ではないので v1 では扱わない
 /// (検出漏れであって誤検出ではない)。
 pub(crate) fn detect_typed_dict_field_requiredness_changes(
+    modules: &TypedDictPair,
     old_root: tree_sitter::Node<'_>,
     old_source: &[u8],
     new_root: tree_sitter::Node<'_>,
@@ -278,8 +294,8 @@ pub(crate) fn detect_typed_dict_field_requiredness_changes(
     class_name: &str,
 ) -> Vec<TypedDictFieldChange> {
     let (Some(old_fact), Some(new_fact)) = (
-        analyze_typed_dict(old_root, old_source, class_name),
-        analyze_typed_dict(new_root, new_source, class_name),
+        modules.old.class(old_root, old_source, class_name),
+        modules.new.class(new_root, new_source, class_name),
     ) else {
         return Vec::new();
     };
@@ -337,70 +353,119 @@ fn requiredness_signature(required: bool, underlying: &str) -> String {
     format!("{requiredness} {underlying}")
 }
 
-/// 1 ソースから対象クラスの契約事実を取り出す。証明できない形はすべて `None`。
-fn analyze_typed_dict(
-    root: tree_sitter::Node<'_>,
-    source: &[u8],
-    class_name: &str,
-) -> Option<TypedDictFact> {
-    if root.has_error() {
-        return None;
-    }
-    let typed_dict_names = collect_typing_names(root, source, "TypedDict")?;
-    if typed_dict_names.is_empty() {
-        return None;
-    }
-    // PEP 655 の requiredness 修飾子。`typing` 由来と証明できない `Required` /
-    // `NotRequired` が 1 つでもあれば `None` (ファイルごと諦める)。import していなければ
-    // 空集合で、「修飾子は 1 つも使われていない」と確定できる。
-    let qualifiers = RequirednessQualifiers::collect(root, source)?;
+/// 1 ソースの TypedDict の契約のうち、クラスに依らない事実。クラスごとにファイル全体を調べ直さない
+/// よう、1 度だけ求める。
+struct TypedDictModule {
+    qualifiers: RequirednessQualifiers,
+    bindings: BindingCounts,
+    /// module 直下のクラス。
+    classes: NameNodes,
+    /// TypedDict と証明したクラスのノードの id。
+    proven: HashSet<usize>,
+}
 
-    // 認識した名前 (`TypedDict` / alias / `import typing as t` の `t`) が、canonical な import
-    // 以外でも束縛されていたら、その名前が本当に何を指すか追えない。代入だけでなく
-    // `class TypedDict:` / `def TypedDict():` / 二重 import / `del` も shadow になる。
-    let bindings = collect_binding_counts(root, source);
-    // `globals()[...] = x` / `setattr` / `exec` を使うファイルは、静的に読んだ束縛が
-    // 実行時にどうなるか保証できないため一切分類しない。
-    if bindings.dynamic_namespace_op {
-        return None;
-    }
-    if !typed_dict_names
-        .iter()
-        .all(|n| n.is_provable(&bindings, "TypedDict"))
-    {
-        return None;
-    }
-    // 修飾子名も同じ shadow 検査を通す。`NotRequired = str` のような再束縛があると
-    // 注釈の最外周が修飾子かどうか判定できない。
-    if !qualifiers.all_provable(&bindings) {
-        return None;
-    }
-
-    let classes = module_level_classes(root)?;
-    let target = unique_class_named(&classes, source, class_name)?;
-    // 基底クラスを名前で照合するため、module 直下のクラス名も一意でなければならない。
-    for class in &classes {
-        let name = class
-            .child_by_field_name("name")
-            .and_then(|n| node_text(n, source))?;
-        if bindings.count(&name) != 1 {
+impl TypedDictModule {
+    /// 証明できない形はすべて `None`。
+    fn collect(root: tree_sitter::Node<'_>, source: &[u8]) -> Option<Self> {
+        if root.has_error() {
             return None;
         }
+        let typed_dict_names = collect_typing_names(root, source, "TypedDict")?;
+        if typed_dict_names.is_empty() {
+            return None;
+        }
+        // PEP 655 の requiredness 修飾子。`typing` 由来と証明できない `Required` /
+        // `NotRequired` が 1 つでもあれば `None` (ファイルごと諦める)。import していなければ
+        // 空集合で、「修飾子は 1 つも使われていない」と確定できる。
+        let qualifiers = RequirednessQualifiers::collect(root, source)?;
+
+        // 認識した名前 (`TypedDict` / alias / `import typing as t` の `t`) が、canonical な import
+        // 以外でも束縛されていたら、その名前が本当に何を指すか追えない。代入だけでなく
+        // `class TypedDict:` / `def TypedDict():` / 二重 import / `del` も shadow になる。
+        let bindings = collect_binding_counts(root, source);
+        // `globals()[...] = x` / `setattr` / `exec` を使うファイルは、静的に読んだ束縛が
+        // 実行時にどうなるか保証できないため一切分類しない。
+        if bindings.dynamic_namespace_op {
+            return None;
+        }
+        if !typed_dict_names
+            .iter()
+            .all(|n| n.is_provable(&bindings, "TypedDict"))
+        {
+            return None;
+        }
+        // 修飾子名も同じ shadow 検査を通す。`NotRequired = str` のような再束縛があると
+        // 注釈の最外周が修飾子かどうか判定できない。
+        if !qualifiers.all_provable(&bindings) {
+            return None;
+        }
+
+        let module_classes = module_level_classes(root)?;
+        // 基底クラスを名前で照合するため、module 直下のクラス名も一意でなければならない。
+        let mut classes = NameNodes::default();
+        for class in &module_classes {
+            let name = class
+                .child_by_field_name("name")
+                .and_then(|n| node_text(n, source))?;
+            if bindings.count(&name) != 1 {
+                return None;
+            }
+            classes.insert(&name, *class);
+        }
+        let proven = prove_typed_dict_classes(&module_classes, source, &typed_dict_names);
+        Some(Self {
+            qualifiers,
+            bindings,
+            classes,
+            proven,
+        })
     }
 
-    let proven = prove_typed_dict_classes(&classes, source, &typed_dict_names);
-    if !proven.contains(&target.id()) {
-        return None;
+    /// 対象クラスの契約事実を取り出す。証明できない形はすべて `None`。`root` / `source` は、この値を
+    /// 求めた構文木の根とソース。
+    fn class(
+        &self,
+        root: tree_sitter::Node<'_>,
+        source: &[u8],
+        class_name: &str,
+    ) -> Option<TypedDictFact> {
+        // 同名クラスの再定義があると old/new のどちらを見ているか確定できない。
+        let [target] = *self.classes.nodes(root, class_name).as_slice() else {
+            return None;
+        };
+        if !self.proven.contains(&target.id()) {
+            return None;
+        }
+        let header = class_header(target, source)?;
+        let own_fields = class_own_fields(target, source, &self.qualifiers, &self.bindings)?;
+        Some(TypedDictFact {
+            effective_total: header.total,
+            bases: header.bases,
+            type_params: header.type_params,
+            own_fields,
+        })
     }
+}
 
-    let header = class_header(target, source)?;
-    let own_fields = class_own_fields(target, source, &qualifiers, &bindings)?;
-    Some(TypedDictFact {
-        effective_total: header.total,
-        bases: header.bases,
-        type_params: header.type_params,
-        own_fields,
-    })
+/// 旧新のソースの [`TypedDictModule`]。
+pub(crate) struct TypedDictPair {
+    old: TypedDictModule,
+    new: TypedDictModule,
+}
+
+impl TypedDictPair {
+    /// どちらかを証明できなければ `None`。
+    pub(crate) fn collect(
+        old_root: tree_sitter::Node<'_>,
+        old_source: &[u8],
+        new_root: tree_sitter::Node<'_>,
+        new_source: &[u8],
+    ) -> Option<Self> {
+        Some(Self {
+            old: TypedDictModule::collect(old_root, old_source)?,
+            new: TypedDictModule::collect(new_root, new_source)?,
+        })
+    }
 }
 
 /// PEP 655 の requiredness 修飾子 (`Required` / `NotRequired`) を指すと証明できた名前。
@@ -1050,28 +1115,6 @@ fn module_level_classes<'a>(root: tree_sitter::Node<'a>) -> Option<Vec<tree_sitt
     Some(classes)
 }
 
-/// 指定名のクラスが module 直下にちょうど 1 つあるときだけ返す。
-/// 同名クラスの再定義があると old/new のどちらを見ているか確定できない。
-fn unique_class_named<'a>(
-    classes: &[tree_sitter::Node<'a>],
-    source: &[u8],
-    class_name: &str,
-) -> Option<tree_sitter::Node<'a>> {
-    let mut found = None;
-    for &class in classes {
-        let name = class
-            .child_by_field_name("name")
-            .and_then(|n| node_text(n, source));
-        if name.as_deref() == Some(class_name) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(class);
-        }
-    }
-    found
-}
-
 /// 「基底がすべて認識済み TypedDict または証明済みクラス」を満たすクラスを不動点で確定する。
 /// 未知の基底が 1 つでも混ざるクラスは証明しない。
 fn prove_typed_dict_classes(
@@ -1275,7 +1318,8 @@ mod tests {
     fn fact(src: &str, class_name: &str) -> Option<TypedDictFact> {
         let bytes = src.as_bytes();
         let tree = parser::parse_source(bytes, LangId::Python).ok()?;
-        analyze_typed_dict(tree.root_node(), bytes, class_name)
+        let root = tree.root_node();
+        TypedDictModule::collect(root, bytes)?.class(root, bytes, class_name)
     }
 
     const IMPORT: &str = "from typing import TypedDict\n";
@@ -1290,12 +1334,14 @@ mod tests {
         let Ok(new_tree) = parser::parse_source(new_bytes, LangId::Python) else {
             return Vec::new();
         };
-        detect_typed_dict_field_requiredness_changes(
-            old_tree.root_node(),
-            old_bytes,
-            new_tree.root_node(),
-            new_bytes,
-            class_name,
+        let (old_root, new_root) = (old_tree.root_node(), new_tree.root_node());
+        TypedDictPair::collect(old_root, old_bytes, new_root, new_bytes).map_or_else(
+            Vec::new,
+            |modules| {
+                detect_typed_dict_field_requiredness_changes(
+                    &modules, old_root, old_bytes, new_root, new_bytes, class_name,
+                )
+            },
         )
     }
 

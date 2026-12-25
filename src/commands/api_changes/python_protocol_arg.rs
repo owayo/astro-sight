@@ -5,8 +5,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tree_sitter::Node;
 
+use super::python_names::PythonTree;
 use super::ref_index::{ApiClosureCaches, parsed_ref_file};
 use super::source_pair::{CompatibleModSite, SignatureSourceCache};
+use crate::engine::node_index::NodeRef;
 use crate::engine::python_signature::normalize_signature_range;
 use crate::language::LangId;
 use crate::models::reference::SymbolReference;
@@ -25,7 +27,6 @@ pub(crate) struct ProtocolArgumentChange {
 
 #[derive(Default)]
 struct CallerFacts {
-    static_checks: HashMap<usize, bool>,
     definitions: HashMap<(String, &'static str), Option<String>>,
     locals: HashMap<(usize, String), Option<LocalArgumentType>>,
 }
@@ -42,14 +43,13 @@ impl CallerFacts {
         &mut self,
         dir: &str,
         path: &str,
-        root: Node<'_>,
-        source: &[u8],
+        tree: PythonTree<'_>,
         name: &str,
         kind: &'static str,
     ) -> Option<String> {
         self.definitions
             .entry((name.to_owned(), kind))
-            .or_insert_with(|| resolve_definition_file(dir, path, root, source, name, kind))
+            .or_insert_with(|| resolve_definition_file(dir, path, tree, name, kind))
             .clone()
     }
 }
@@ -70,14 +70,13 @@ pub(super) fn prepare_protocol_argument_change(
     }
     let target_path = workspace_path(site.dir, site.new_path)?;
     let src = sources.get(site)?;
-    let (old_tree, new_tree) = src.parse_pair(LangId::Python)?;
-    let old_root = old_tree.root_node();
-    let new_root = new_tree.root_node();
-    if old_root.has_error() || new_root.has_error() {
+    let trees = src.python_pair(LangId::Python)?;
+    let (old_tree, new_tree) = (trees.old_tree(), trees.new_tree());
+    if old_tree.root.has_error() || new_tree.root.has_error() {
         return None;
     }
-    let old_fn = local_definition(old_root, &src.old, site.name, "function_definition")?;
-    let new_fn = local_definition(new_root, &src.new, site.name, "function_definition")?;
+    let old_fn = local_definition(old_tree, site.name, "function_definition")?;
+    let new_fn = local_definition(new_tree, site.name, "function_definition")?;
     if old_fn.child_by_field_name("type_parameters").is_some()
         || new_fn.child_by_field_name("type_parameters").is_some()
     {
@@ -136,8 +135,8 @@ pub(super) fn prepare_protocol_argument_change(
             continue;
         }
         let (new_name, optional) = named_optional_type(new_type, &src.new)?;
-        let new_contract = protocol_contract(new_root, &src.new, &new_name, &mut BTreeSet::new())?;
-        if new_contract.is_empty() || !module_is_static(new_root, &src.new, &new_contract)? {
+        let new_contract = protocol_contract(new_tree, &new_name, &mut BTreeSet::new())?;
+        if new_contract.is_empty() || !module_is_static(new_tree, &new_contract) {
             return None;
         }
         changes.push(ParameterChange {
@@ -182,8 +181,8 @@ impl ProtocolArgumentChange {
             if caller.tree.root_node().has_error() {
                 return None;
             }
-            let root = caller.tree.root_node();
-            let source = &caller.source;
+            let tree = caller.python_tree();
+            let PythonTree { root, source, .. } = tree;
             let point = tree_sitter::Point {
                 row: reference.line,
                 column: reference.column,
@@ -202,14 +201,8 @@ impl ProtocolArgumentChange {
             }
             let mut caller_facts = self.caller_facts.borrow_mut();
             let facts = caller_facts.entry(path.clone()).or_default();
-            if facts.definition_file(
-                dir,
-                &path,
-                root,
-                source,
-                callee_name,
-                "function_definition",
-            )? != self.target_path
+            if facts.definition_file(dir, &path, tree, callee_name, "function_definition")?
+                != self.target_path
             {
                 return None;
             }
@@ -234,12 +227,7 @@ impl ProtocolArgumentChange {
             }
             let mut actuals = Vec::new();
             for change in &self.changes {
-                // 木は解析中に固定される。参照数だけ全体走査を繰り返さない。
-                if !*facts
-                    .static_checks
-                    .entry(change.index)
-                    .or_insert_with(|| module_is_static(root, source, &change.new).unwrap_or(false))
-                {
+                if !module_is_static(tree, &change.new) {
                     return None;
                 }
                 let arg = *args.get(change.index)?;
@@ -260,7 +248,7 @@ impl ProtocolArgumentChange {
                 }
                 let class = local.class.clone();
                 let class_path =
-                    facts.definition_file(dir, &path, root, source, &class, "class_definition")?;
+                    facts.definition_file(dir, &path, tree, &class, "class_definition")?;
                 actuals.push((class_path, class));
             }
             actuals
@@ -275,18 +263,14 @@ impl ProtocolArgumentChange {
             }
             let valid = (|| {
                 let current = parsed_ref_file(dir, &class_path, caches)?;
+                let tree = current.python_tree();
                 if current.lang_id != LangId::Python
-                    || current.tree.root_node().has_error()
-                    || !module_is_static(current.tree.root_node(), &current.source, &change.new)?
+                    || tree.root.has_error()
+                    || !module_is_static(tree, &change.new)
                 {
                     return None;
                 }
-                let methods = concrete_methods(
-                    current.tree.root_node(),
-                    &current.source,
-                    &class,
-                    &change.new,
-                )?;
+                let methods = concrete_methods(tree, &class, &change.new)?;
                 satisfies(&methods, &change.new).then_some(())
             })()
             .is_some();
@@ -310,12 +294,12 @@ fn satisfies(methods: &BTreeMap<String, Method>, contract: &Contract) -> bool {
 }
 
 fn concrete_methods(
-    root: Node<'_>,
-    source: &[u8],
+    tree: PythonTree<'_>,
     name: &str,
     required: &Contract,
 ) -> Option<BTreeMap<String, Method>> {
-    let class = local_definition(root, source, name, "class_definition")?;
+    let source = tree.source;
+    let class = local_definition(tree, name, "class_definition")?;
     if class.child_by_field_name("superclasses").is_some()
         || class.child_by_field_name("type_parameters").is_some()
     {
@@ -342,7 +326,7 @@ fn concrete_methods(
         }
         let signature = required
             .contains_key(&name)
-            .then(|| method_signature(root, node, source))
+            .then(|| method_signature(tree, node))
             .flatten();
         let method = Method { signature };
         if methods.insert(name, method).is_some() || methods.len() > 256 {
@@ -353,15 +337,15 @@ fn concrete_methods(
 }
 
 fn protocol_contract(
-    root: Node<'_>,
-    source: &[u8],
+    tree: PythonTree<'_>,
     name: &str,
     visiting: &mut BTreeSet<String>,
 ) -> Option<Contract> {
+    let source = tree.source;
     if visiting.len() >= 32 || !visiting.insert(name.to_owned()) {
         return None;
     }
-    let class = local_definition(root, source, name, "class_definition")?;
+    let class = local_definition(tree, name, "class_definition")?;
     if class.child_by_field_name("type_parameters").is_some() {
         return None;
     }
@@ -373,7 +357,7 @@ fn protocol_contract(
         }
         let base_name = text(base, source)?;
         if base_name == "Protocol" {
-            if !matches!(module_binding(root, source, base_name)?, Binding::Import(module) if matches!(module.as_str(), "typing" | "typing_extensions"))
+            if !matches!(module_binding(tree, base_name)?, Binding::Import(module) if matches!(module, "typing" | "typing_extensions"))
             {
                 return None;
             }
@@ -382,7 +366,7 @@ fn protocol_contract(
             }
             has_protocol = true;
         } else {
-            for (member, signature) in protocol_contract(root, source, base_name, visiting)? {
+            for (member, signature) in protocol_contract(tree, base_name, visiting)? {
                 if contract.contains_key(&member) {
                     return None;
                 }
@@ -408,7 +392,7 @@ fn protocol_contract(
         if !own.insert(member.clone()) {
             return None;
         }
-        let signature = method_signature(root, node, source)?;
+        let signature = method_signature(tree, node)?;
         if contract.contains_key(&member) {
             return None;
         }
@@ -422,7 +406,8 @@ fn protocol_contract(
 }
 
 /// 自己引数を除く契約の厳密一致だけを証明する。未知の型や variance は評価しない。
-fn method_signature(root: Node<'_>, function: Node<'_>, source: &[u8]) -> Option<String> {
+fn method_signature(tree: PythonTree<'_>, function: Node<'_>) -> Option<String> {
+    let source = tree.source;
     let params = function.child_by_field_name("parameters")?;
     let parts = parameters(params)?;
     let first = *parts.first()?;
@@ -430,13 +415,13 @@ fn method_signature(root: Node<'_>, function: Node<'_>, source: &[u8]) -> Option
         return None;
     }
     let return_type = function.child_by_field_name("return_type")?;
-    if !builtin_type(root, return_type, source, 0) {
+    if !builtin_type(tree, return_type, 0) {
         return None;
     }
     let mut names = BTreeSet::from([text(first, source)?.to_owned()]);
     for param in parts.iter().skip(1) {
         if !names.insert(text(parameter_name(*param)?, source)?.to_owned())
-            || !builtin_type(root, param.child_by_field_name("type")?, source, 0)
+            || !builtin_type(tree, param.child_by_field_name("type")?, 0)
         {
             return None;
         }
@@ -484,7 +469,8 @@ fn method_signature(root: Node<'_>, function: Node<'_>, source: &[u8]) -> Option
     ))
 }
 
-fn builtin_type(root: Node<'_>, node: Node<'_>, source: &[u8], depth: usize) -> bool {
+fn builtin_type(tree: PythonTree<'_>, node: Node<'_>, depth: usize) -> bool {
+    let source = tree.source;
     if depth > 16 {
         return false;
     }
@@ -494,7 +480,7 @@ fn builtin_type(root: Node<'_>, node: Node<'_>, source: &[u8], depth: usize) -> 
             !children.is_empty()
                 && children
                     .iter()
-                    .all(|child| builtin_type(root, *child, source, depth + 1))
+                    .all(|child| builtin_type(tree, *child, depth + 1))
         }
         "none" => true,
         "binary_operator" => {
@@ -503,16 +489,16 @@ fn builtin_type(root: Node<'_>, node: Node<'_>, source: &[u8], depth: usize) -> 
                 == Some("|")
                 && node
                     .child_by_field_name("left")
-                    .is_some_and(|left| builtin_type(root, left, source, depth + 1))
+                    .is_some_and(|left| builtin_type(tree, left, depth + 1))
                 && node
                     .child_by_field_name("right")
-                    .is_some_and(|right| builtin_type(root, right, source, depth + 1))
+                    .is_some_and(|right| builtin_type(tree, right, depth + 1))
         }
         "identifier" => text(node, source).is_some_and(|name| {
             matches!(
                 name,
                 "str" | "int" | "float" | "bool" | "bytes" | "complex" | "object"
-            ) && matches!(module_binding(root, source, name), Some(Binding::Absent))
+            ) && matches!(module_binding(tree, name), Some(Binding::Absent))
         }),
         "generic_type" => {
             let children = named_children(node);
@@ -523,7 +509,7 @@ fn builtin_type(root: Node<'_>, node: Node<'_>, source: &[u8], depth: usize) -> 
                 return false;
             };
             if base.kind() != "identifier"
-                || !matches!(module_binding(root, source, name), Some(Binding::Absent))
+                || !matches!(module_binding(tree, name), Some(Binding::Absent))
                 || args.kind() != "type_parameter"
             {
                 return false;
@@ -545,7 +531,7 @@ fn builtin_type(root: Node<'_>, node: Node<'_>, source: &[u8], depth: usize) -> 
                     if inner.kind() == "ellipsis" {
                         name == "tuple" && args.len() == 2 && index == 1
                     } else {
-                        builtin_type(root, *arg, source, depth + 1)
+                        builtin_type(tree, *arg, depth + 1)
                     }
                 })
         }
@@ -650,71 +636,90 @@ fn local_argument_type(
 enum Binding<'a> {
     Absent,
     Local(Node<'a>),
+    Import(&'a str),
+}
+
+/// モジュール直下の一意な宣言・別名なし from import。条件付き束縛は保留する。
+#[derive(Default)]
+pub(super) struct ModuleBindings {
+    /// None は、2 度束縛されるか `import` 文のモジュール名と重なる名前。
+    names: HashMap<String, Option<ModuleEntry>>,
+}
+
+enum ModuleEntry {
+    Local(NodeRef),
     Import(String),
 }
 
-/// モジュール直下の一意な宣言・別名なし from import に限定する。条件付き束縛は保留する。
-fn module_binding<'a>(root: Node<'a>, source: &[u8], name: &str) -> Option<Binding<'a>> {
-    if root.named_child_count() > 10_000 {
-        return None;
-    }
-    let mut result = Binding::Absent;
-    for node in named_children(root) {
-        let found = match node.kind() {
-            "comment" | "pass_statement" => None,
-            "function_definition" | "class_definition" => {
-                (text(node.child_by_field_name("name")?, source)? == name)
-                    .then_some(Binding::Local(node))
-            }
-            "import_from_statement" => {
-                let module_node = node.child_by_field_name("module_name")?;
-                if module_node.kind() != "dotted_name" {
-                    return None;
+impl ModuleBindings {
+    /// 束縛を読み切れない文が 1 つでもあれば None。
+    pub(super) fn collect(root: Node<'_>, source: &[u8]) -> Option<Self> {
+        if root.named_child_count() > 10_000 {
+            return None;
+        }
+        let mut found = Self::default();
+        for node in named_children(root) {
+            match node.kind() {
+                "comment" | "pass_statement" => {}
+                "function_definition" | "class_definition" => {
+                    let name = text(node.child_by_field_name("name")?, source)?;
+                    found.bind(name, ModuleEntry::Local(NodeRef::new(node)));
                 }
-                let module = text(module_node, source)?;
-                let mut found = None;
-                for child in named_children(node) {
-                    if child.id() == module_node.id() || child.kind() == "comment" {
-                        continue;
-                    }
-                    if child.kind() != "dotted_name" {
+                "import_from_statement" => {
+                    let module_node = node.child_by_field_name("module_name")?;
+                    if module_node.kind() != "dotted_name" {
                         return None;
                     }
-                    if text(child, source)? == name {
-                        if found.is_some() {
+                    let module = text(module_node, source)?;
+                    for child in named_children(node) {
+                        if child.id() == module_node.id() || child.kind() == "comment" {
+                            continue;
+                        }
+                        if child.kind() != "dotted_name" {
                             return None;
                         }
-                        found = Some(Binding::Import(module.to_owned()));
+                        found.bind(text(child, source)?, ModuleEntry::Import(module.to_owned()));
                     }
                 }
-                found
-            }
-            "import_statement" => {
-                for child in named_children(node) {
-                    if child.kind() != "dotted_name" {
-                        return None;
-                    }
-                    if text(child, source)?.split('.').next()? == name {
-                        return None;
+                "import_statement" => {
+                    for child in named_children(node) {
+                        if child.kind() != "dotted_name" {
+                            return None;
+                        }
+                        let first = text(child, source)?.split('.').next()?;
+                        found.names.insert(first.to_owned(), None);
                     }
                 }
-                None
+                "expression_statement" if is_docstring(node) => {}
+                _ => return None,
             }
-            "expression_statement" if is_docstring(node) => None,
-            _ => return None,
-        };
-        if let Some(found) = found {
-            if !matches!(result, Binding::Absent) {
-                return None;
+        }
+        Some(found)
+    }
+
+    fn bind(&mut self, name: &str, entry: ModuleEntry) {
+        match self.names.get_mut(name) {
+            Some(known) => *known = None,
+            None => {
+                self.names.insert(name.to_owned(), Some(entry));
             }
-            result = found;
         }
     }
-    Some(result)
 }
 
-fn local_definition<'a>(root: Node<'a>, source: &[u8], name: &str, kind: &str) -> Option<Node<'a>> {
-    match module_binding(root, source, name)? {
+/// `name` の [`ModuleBindings`] の束縛。一意に決まらなければ None。
+fn module_binding<'a>(tree: PythonTree<'a>, name: &str) -> Option<Binding<'a>> {
+    let Some(entry) = tree.module_bindings()?.names.get(name) else {
+        return Some(Binding::Absent);
+    };
+    Some(match entry.as_ref()? {
+        ModuleEntry::Local(node) => Binding::Local(node.resolve(tree.root)?),
+        ModuleEntry::Import(module) => Binding::Import(module),
+    })
+}
+
+fn local_definition<'a>(tree: PythonTree<'a>, name: &str, kind: &str) -> Option<Node<'a>> {
+    match module_binding(tree, name)? {
         Binding::Local(node) if node.kind() == kind => Some(node),
         _ => None,
     }
@@ -723,12 +728,11 @@ fn local_definition<'a>(root: Node<'a>, source: &[u8], name: &str, kind: &str) -
 fn resolve_definition_file(
     dir: &str,
     current: &str,
-    root: Node<'_>,
-    source: &[u8],
+    tree: PythonTree<'_>,
     name: &str,
     kind: &str,
 ) -> Option<String> {
-    match module_binding(root, source, name)? {
+    match module_binding(tree, name)? {
         Binding::Local(node) if node.kind() == kind => Some(current.to_owned()),
         Binding::Import(module) => {
             if !module.split('.').all(|part| {
@@ -776,6 +780,16 @@ fn workspace_path(dir: &str, path: &str) -> Option<String> {
 }
 
 fn has_member_write(function: Node<'_>, source: &[u8], required: &Contract) -> Option<bool> {
+    visit_written_attributes(function, source, |name| required.contains_key(name))
+}
+
+/// `function` の部分木で代入・削除する属性の名前を `visit` へ渡す。`visit` が true を返せば打ち切って
+/// Some(true)。読み切れなければ None。
+fn visit_written_attributes(
+    function: Node<'_>,
+    source: &[u8],
+    mut visit: impl FnMut(&str) -> bool,
+) -> Option<bool> {
     let mut pending = vec![function];
     let mut visited = 0;
     while let Some(node) = pending.pop() {
@@ -799,8 +813,7 @@ fn has_member_write(function: Node<'_>, source: &[u8], required: &Contract) -> O
         if let Some(mut targets) = targets {
             while let Some(target) = targets.pop() {
                 if target.kind() == "attribute"
-                    && required
-                        .contains_key(text(target.child_by_field_name("attribute")?, source)?)
+                    && visit(text(target.child_by_field_name("attribute")?, source)?)
                 {
                     return Some(true);
                 }
@@ -909,36 +922,50 @@ fn is_builtin_name(name: &str) -> bool {
     )
 }
 
-fn module_is_static(root: Node<'_>, source: &[u8], required: &Contract) -> Option<bool> {
-    if has_member_write(root, source, required)? {
-        return Some(false);
-    }
-    let mut pending = vec![root];
-    let mut count = 0;
-    while let Some(node) = pending.pop() {
-        count += 1;
-        if count > 100_000 {
-            return None;
-        }
-        if node.kind() == "call" {
-            let function = node.child_by_field_name("function")?;
-            let name = if function.kind() == "attribute" {
-                function.child_by_field_name("attribute")?
-            } else {
-                function
-            };
-            if text(name, source).is_some_and(|name| {
-                matches!(
-                    name,
-                    "setattr" | "delattr" | "globals" | "locals" | "exec" | "eval"
-                )
-            }) {
-                return Some(false);
+/// モジュールの中で代入・削除する属性の名前。
+pub(super) struct WrittenAttributes(HashSet<String>);
+
+impl WrittenAttributes {
+    /// 属性や名前空間を文字列で書き換える呼び出しがあるか、読み切れなければ None。
+    pub(super) fn collect(root: Node<'_>, source: &[u8]) -> Option<Self> {
+        let mut names = HashSet::new();
+        visit_written_attributes(root, source, |name| {
+            names.insert(name.to_owned());
+            false
+        })?;
+        let mut pending = vec![root];
+        let mut count = 0;
+        while let Some(node) = pending.pop() {
+            count += 1;
+            if count > 100_000 {
+                return None;
             }
+            if node.kind() == "call" {
+                let function = node.child_by_field_name("function")?;
+                let name = if function.kind() == "attribute" {
+                    function.child_by_field_name("attribute")?
+                } else {
+                    function
+                };
+                if text(name, source).is_some_and(|name| {
+                    matches!(
+                        name,
+                        "setattr" | "delattr" | "globals" | "locals" | "exec" | "eval"
+                    )
+                }) {
+                    return None;
+                }
+            }
+            pending.extend(named_children(node));
         }
-        pending.extend(named_children(node));
+        Some(Self(names))
     }
-    Some(true)
+}
+
+/// `required` のメンバーを、モジュールのどこでも書き換えないか。
+fn module_is_static(tree: PythonTree<'_>, required: &Contract) -> bool {
+    tree.written_attributes()
+        .is_some_and(|written| !required.keys().any(|name| written.0.contains(name)))
 }
 
 fn scope_is_simple(root: Node<'_>, source: &[u8]) -> Option<bool> {
@@ -993,32 +1020,43 @@ pub(super) fn imports_are_unaliased(
         let Some(parsed) = parsed_ref_file(dir, &path, caches) else {
             return false;
         };
-        if parsed.tree.root_node().has_error() {
+        if parsed.tree.root_node().has_error()
+            || parsed
+                .python_tree()
+                .aliased_imports()
+                .is_none_or(|imported| imported.contains(bare))
+        {
             return false;
-        }
-        let mut pending = vec![parsed.tree.root_node()];
-        let mut count = 0;
-        while let Some(node) = pending.pop() {
-            count += 1;
-            if count > 100_000 {
-                return false;
-            }
-            if node.kind() == "aliased_import"
-                && node
-                    .child_by_field_name("name")
-                    .and_then(|name| text(name, &parsed.source))
-                    == Some(bare)
-            {
-                return false;
-            }
-            pending.extend(named_children(node));
         }
     }
     true
 }
 
+/// 別名を付けて import した元の名前。読み切れなければ None。
+pub(super) fn aliased_import_names(root: Node<'_>, source: &[u8]) -> Option<HashSet<String>> {
+    let mut names = HashSet::new();
+    let mut pending = vec![root];
+    let mut count = 0;
+    while let Some(node) = pending.pop() {
+        count += 1;
+        if count > 100_000 {
+            return None;
+        }
+        if node.kind() == "aliased_import"
+            && let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|name| text(name, source))
+        {
+            names.insert(name.to_owned());
+        }
+        pending.extend(named_children(node));
+    }
+    Some(names)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::python_names::PythonNames;
     use super::*;
     use crate::engine::parser;
 
@@ -1027,9 +1065,9 @@ mod tests {
         if tree.root_node().has_error() {
             return None;
         }
+        let names = PythonNames::default();
         protocol_contract(
-            tree.root_node(),
-            source.as_bytes(),
+            PythonTree::new(tree.root_node(), source.as_bytes(), &names),
             name,
             &mut BTreeSet::new(),
         )

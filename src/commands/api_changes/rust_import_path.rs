@@ -9,6 +9,7 @@ use super::rust_dependencies::crates::{CrateVersion, Located};
 use super::rust_dependencies::{Opened, Resolver};
 use super::signature_tokens::{node_signature_tokens, signature_tokens_in_range};
 use super::source_pair::{CompatibleModSite, SignatureSourceCache};
+use crate::engine::node_index::NameNodes;
 use crate::engine::{parser, tree_walk};
 use crate::language::LangId;
 use crate::models::review::CompatibleApiModification;
@@ -33,19 +34,12 @@ pub(super) fn detect(
     let (old, new) = pair.parse_pair(LangId::Rust)?;
     let old_root = old.root_node();
     let new_root = new.root_node();
-    // 子 module の glob が、追加した private use を取り込み得る。
-    if [old_root, new_root].into_iter().any(|root| {
-        tree_walk::any_node(root, tree_walk::Children::Named, |node| {
-            node.kind() == "mod_item"
-        })
-    }) {
-        return None;
-    }
-    if !plain_source(old_root, false) || !plain_source(new_root, true) {
-        return None;
-    }
-    let old_function = root_function(old_root, &pair.old, site.name)?;
-    let new_function = root_function(new_root, &pair.new, site.name)?;
+    let functions = pair.fact(LangId::Rust, || {
+        PlainFunctions::collect((old_root, &pair.old), (new_root, &pair.new))
+    });
+    let functions = functions.0.as_ref()?;
+    let old_function = unique_node(&functions.old, old_root, site.name)?;
+    let new_function = unique_node(&functions.new, new_root, site.name)?;
     let old_return = old_function.child_by_field_name("return_type")?;
     let new_return = new_function.child_by_field_name("return_type")?;
     if old_return.kind() != "scoped_type_identifier" || new_return.kind() != "type_identifier" {
@@ -116,6 +110,37 @@ pub(super) fn detect(
     let resolver = Resolver::new(Some(&versions.new), file.clone(), None, None);
     let short = single_nominal(resolver.resolve_type_path(&file, &[], &[name.to_owned()])?)?;
     (short == after).then(|| site.compatible("rust_explicit_import_path"))
+}
+
+/// 旧新のファイル直下の関数。証明に使わない構文がどちらかにあれば None。
+struct PlainFunctions(Option<RootFunctions>);
+
+struct RootFunctions {
+    old: NameNodes,
+    new: NameNodes,
+}
+
+impl PlainFunctions {
+    fn collect(old: (Node<'_>, &[u8]), new: (Node<'_>, &[u8])) -> Self {
+        // 子 module の glob が、追加した private use を取り込み得る。
+        let has_module = [old.0, new.0].into_iter().any(|root| {
+            tree_walk::any_node(root, tree_walk::Children::Named, |node| {
+                node.kind() == "mod_item"
+            })
+        });
+        let plain = !has_module && plain_source(old.0, false) && plain_source(new.0, true);
+        Self(plain.then(|| RootFunctions {
+            old: root_functions(old.0, old.1),
+            new: root_functions(new.0, new.1),
+        }))
+    }
+}
+
+fn unique_node<'a>(functions: &NameNodes, root: Node<'a>, name: &str) -> Option<Node<'a>> {
+    match functions.refs(name) {
+        [function] => function.resolve(root),
+        _ => None,
+    }
 }
 
 type Owner = (String, Vec<String>, String, &'static str);
@@ -193,17 +218,19 @@ fn plain_source(root: Node<'_>, allow_use: bool) -> bool {
         })
 }
 
-fn root_function<'a>(root: Node<'a>, source: &[u8], name: &str) -> Option<Node<'a>> {
+fn root_functions(root: Node<'_>, source: &[u8]) -> NameNodes {
+    let mut functions = NameNodes::default();
     let mut cursor = root.walk();
-    let mut found = root.named_children(&mut cursor).filter(|node| {
-        node.kind() == "function_item"
-            && node
+    for node in root.named_children(&mut cursor) {
+        if node.kind() == "function_item"
+            && let Some(name) = node
                 .child_by_field_name("name")
                 .and_then(|name| name.utf8_text(source).ok())
-                == Some(name)
-    });
-    let function = found.next()?;
-    found.next().is_none().then_some(function)
+        {
+            functions.insert(name, node);
+        }
+    }
+    functions
 }
 
 fn crate_path(node: Node<'_>, source: &[u8]) -> Option<Vec<String>> {

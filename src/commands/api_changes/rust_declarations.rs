@@ -1432,6 +1432,9 @@ pub(crate) fn branch_shape_change(
     old: &[&RustDeclarationContext],
     new: &[&RustDeclarationContext],
 ) -> Option<super::rust_type_api::ShapeChange> {
+    let old_tree = parser::parse_source(old_source, crate::language::LangId::Rust).ok()?;
+    let new_tree = parser::parse_source(new_source, crate::language::LangId::Rust).ok()?;
+    let (old_root, new_root) = (old_tree.root_node(), new_tree.root_node());
     let mut change = super::rust_type_api::ShapeChange::Unchanged;
     for old_declaration in old {
         for new_declaration in new {
@@ -1441,18 +1444,18 @@ pub(crate) fn branch_shape_change(
             let (old_start, new_start) = (old_declaration.start, new_declaration.start);
             let pair = match kind {
                 "struct" => super::rust_struct_api::classify(
-                    &struct_shape_at(old_source, old_start)?,
-                    &struct_shape_at(new_source, new_start)?,
+                    &struct_shape_at(old_root, old_source, old_start)?,
+                    &struct_shape_at(new_root, new_source, new_start)?,
                     true,
                 ),
                 "enum" => super::rust_enum_api::classify(
-                    &enum_shape_at(old_source, old_start)?,
-                    &enum_shape_at(new_source, new_start)?,
+                    &enum_shape_at(old_root, old_source, old_start)?,
+                    &enum_shape_at(new_root, new_source, new_start)?,
                     true,
                 ),
                 "union" => super::rust_union_api::classify(
-                    &union_shape_at(old_source, old_start)?,
-                    &union_shape_at(new_source, new_start)?,
+                    &union_shape_at(old_root, old_source, old_start)?,
+                    &union_shape_at(new_root, new_source, new_start)?,
                     true,
                 ),
                 _ => return None,
@@ -2693,11 +2696,11 @@ fn impl_header_text(item: tree_sitter::Node<'_>, source: &[u8]) -> String {
 
 /// `source` の `start` に始まる構造体の形。
 pub(crate) fn struct_shape_at(
+    root: tree_sitter::Node<'_>,
     source: &[u8],
     start: (usize, usize),
 ) -> Option<super::rust_struct_api::RustStructShape> {
-    let tree = parser::parse_source(source, crate::language::LangId::Rust).ok()?;
-    let item = item_at(tree.root_node(), start, "struct_item")?;
+    let item = item_at(root, start, "struct_item")?;
     super::rust_struct_api::RustStructShape::from_node(item, source)?
         .with_enclosing(enclosing_conditions(item, source)?)
         .into()
@@ -2705,11 +2708,11 @@ pub(crate) fn struct_shape_at(
 
 /// `source` の `start` に始まる enum の形。
 pub(crate) fn enum_shape_at(
+    root: tree_sitter::Node<'_>,
     source: &[u8],
     start: (usize, usize),
 ) -> Option<super::rust_enum_api::RustEnumShape> {
-    let tree = parser::parse_source(source, crate::language::LangId::Rust).ok()?;
-    let item = item_at(tree.root_node(), start, "enum_item")?;
+    let item = item_at(root, start, "enum_item")?;
     super::rust_enum_api::RustEnumShape::from_node(item, source)?
         .with_enclosing(enclosing_conditions(item, source)?)
         .into()
@@ -2717,11 +2720,11 @@ pub(crate) fn enum_shape_at(
 
 /// `source` の `start` に始まる union の形。
 pub(crate) fn union_shape_at(
+    root: tree_sitter::Node<'_>,
     source: &[u8],
     start: (usize, usize),
 ) -> Option<super::rust_union_api::RustUnionShape> {
-    let tree = parser::parse_source(source, crate::language::LangId::Rust).ok()?;
-    let item = item_at(tree.root_node(), start, "union_item")?;
+    let item = item_at(root, start, "union_item")?;
     super::rust_union_api::RustUnionShape::from_node(item, source)?
         .with_enclosing(enclosing_conditions(item, source)?)
         .into()
@@ -2854,12 +2857,14 @@ mod tests {
     #[test]
     fn shapes_are_read_at_the_declaration() {
         let source = b"pub mod a {\n    pub struct Note {\n        pub text: u8,\n    }\n}\npub mod b {\n    pub struct Note {\n        pub tag: u8,\n    }\n}\n";
-        let first = struct_shape_at(source, (1, 4)).expect("a::Note");
-        let second = struct_shape_at(source, (6, 4)).expect("b::Note");
+        let tree = parser::parse_source(source, crate::language::LangId::Rust).expect("parse");
+        let root = tree.root_node();
+        let first = struct_shape_at(root, source, (1, 4)).expect("a::Note");
+        let second = struct_shape_at(root, source, (6, 4)).expect("b::Note");
         assert_ne!(
             super::super::rust_struct_api::classify(&first, &second, false),
             super::super::rust_type_api::ShapeChange::Unchanged
         );
-        assert!(struct_shape_at(source, (0, 0)).is_none());
+        assert!(struct_shape_at(root, source, (0, 0)).is_none());
     }
 }

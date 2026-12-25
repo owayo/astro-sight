@@ -42,22 +42,13 @@ pub(super) fn trailing_optional_constructor_parameters(
     let lang = site.lang_in(TS_ONLY_LANGS)?;
     callable::ts_site_languages(site)?;
     let src = sources.get(site)?;
-    let (old_tree, new_tree) = src.parse_pair(lang)?;
-    if old_tree.root_node().has_error() || new_tree.root_node().has_error() {
+    let pair = src.js_pair(lang)?;
+    let (old_tree, new_tree) = (pair.old_tree(), pair.new_tree());
+    if old_tree.root.has_error() || new_tree.root.has_error() {
         return None;
     }
-    let old = find_unique_top_level_class_method(
-        old_tree.root_node(),
-        &src.old,
-        site.name,
-        "constructor",
-    )?;
-    let new = find_unique_top_level_class_method(
-        new_tree.root_node(),
-        &src.new,
-        site.name,
-        "constructor",
-    )?;
+    let old = find_unique_top_level_class_method(old_tree, site.name, "constructor")?;
+    let new = find_unique_top_level_class_method(new_tree, site.name, "constructor")?;
     old.child_by_field_name("body")?;
     new.child_by_field_name("body")?;
     let retained = trailing_optional_prefix_len(old, &src.old, new, &src.new)?;

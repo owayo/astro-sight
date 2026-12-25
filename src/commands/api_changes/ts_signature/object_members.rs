@@ -7,9 +7,9 @@ pub(crate) fn detect_object_members_compatible_mod(
     sources: &mut SignatureSourceCache<'_>,
 ) -> Option<CompatibleApiModification> {
     let lang = site.lang_in(TS_JS_LANGS)?;
-    let src = sources.get(site)?;
-    let old_keys = extract_object_member_keys(&src.old, lang, site.name)?;
-    let new_keys = extract_object_member_keys(&src.new, lang, site.name)?;
+    let pair = sources.get(site)?.js_pair(lang)?;
+    let old_keys = object_member_keys(pair.old_tree(), site.name)?;
+    let new_keys = object_member_keys(pair.new_tree(), site.name)?;
     if old_keys.record_keys.is_some() != new_keys.record_keys.is_some() {
         return None;
     }

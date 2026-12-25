@@ -2,7 +2,8 @@
 
 use tree_sitter::Node;
 
-use super::js_const::unique_top_level_const;
+use super::js_const::indexed_top_level_const;
+use super::js_names::JsTree;
 use super::signature_tokens::{SigTokens, node_signature_tokens, signature_tokens_in_range};
 use super::source_pair::{CompatibleModSite, SignatureSourceCache};
 use crate::language::LangId;
@@ -52,15 +53,12 @@ pub(super) fn classify_type_annotation_change(
     let Some(lang) = site.lang_in(&[LangId::Typescript, LangId::Tsx]) else {
         return TypeAnnotationDetection::NotApplicable;
     };
-    let Some(source) = sources.get(site) else {
-        return TypeAnnotationDetection::NotApplicable;
-    };
-    let Some((old_tree, new_tree)) = source.parse_pair(lang) else {
+    let Some(pair) = sources.get(site).and_then(|source| source.js_pair(lang)) else {
         return TypeAnnotationDetection::NotApplicable;
     };
     match (
-        annotation_contract(old_tree.root_node(), &source.old, site.name),
-        annotation_contract(new_tree.root_node(), &source.new, site.name),
+        annotation_contract(pair.old_tree(), site.name),
+        annotation_contract(pair.new_tree(), site.name),
     ) {
         (Some(old), Some(new)) => classify_contracts(old, new),
         _ => TypeAnnotationDetection::NotApplicable,
@@ -86,8 +84,9 @@ fn classify_contracts(old: AnnotationContract, new: AnnotationContract) -> TypeA
     }
 }
 
-fn annotation_contract(root: Node<'_>, source: &[u8], name: &str) -> Option<AnnotationContract> {
-    let (declarator, statement) = unique_top_level_const(root, source, name)?;
+fn annotation_contract(tree: JsTree<'_>, name: &str) -> Option<AnnotationContract> {
+    let source = tree.source;
+    let (declarator, statement) = indexed_top_level_const(tree, name)?;
     let name = declarator.child_by_field_name("name")?;
     let value = declarator.child_by_field_name("value")?;
     let annotation = declarator.child_by_field_name("type");
@@ -224,12 +223,11 @@ fn structure(
 
 #[cfg(test)]
 mod tests {
+    use super::super::js_names::with_js_tree;
     use super::*;
-    use crate::engine::parser;
 
     fn proof(source: &str, lang: LangId) -> Option<AnnotationContract> {
-        let tree = parser::parse_source(source.as_bytes(), lang).unwrap();
-        annotation_contract(tree.root_node(), source.as_bytes(), "VALUE")
+        with_js_tree(source, lang, |tree| annotation_contract(tree, "VALUE"))
     }
 
     fn detection(old: &str, new: &str, lang: LangId) -> TypeAnnotationDetection {
@@ -377,12 +375,10 @@ mod tests {
             .unwrap();
         }
         let source = include_str!("../../../tests/fixtures/type_annotation_contract.tsx");
-        let tree = parser::parse_source(source.as_bytes(), LangId::Tsx).unwrap();
-        for name in ["AREA", "LITERALS", "HANDLER", "ASI"] {
-            assert!(
-                annotation_contract(tree.root_node(), source.as_bytes(), name).is_some(),
-                "{name}"
-            );
-        }
+        with_js_tree(source, LangId::Tsx, |tree| {
+            for name in ["AREA", "LITERALS", "HANDLER", "ASI"] {
+                assert!(annotation_contract(tree, name).is_some(), "{name}");
+            }
+        });
     }
 }

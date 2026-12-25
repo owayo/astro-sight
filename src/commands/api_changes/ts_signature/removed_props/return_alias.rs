@@ -1,20 +1,16 @@
 //! Promise の戻り値にだけ使うローカルな object 型の、省略可能プロパティの削除。
 
 use super::*;
-use crate::commands::api_changes::{
-    ts_const_arg::collect_bindings_named,
-    ts_required_members::{generic_argument, only_named_child},
-};
+use crate::commands::api_changes::ts_required_members::{generic_argument, only_named_child};
 
 pub(super) fn removal<'tree>(
-    old_root: Node<'_>,
-    old_source: &[u8],
-    new_root: Node<'tree>,
-    new_source: &[u8],
+    old: JsTree<'_>,
+    new: JsTree<'tree>,
     name: &str,
 ) -> Option<PropsRemoval<'tree>> {
-    let (old_fn, old_statement) = unique_function_declaration(old_root, old_source, name)?;
-    let (new_fn, new_statement) = unique_function_declaration(new_root, new_source, name)?;
+    let (old_source, new_source) = (old.source, new.source);
+    let (old_fn, old_statement) = unique_function_declaration(old, name)?;
+    let (new_fn, new_statement) = unique_function_declaration(new, name)?;
     if old_statement.kind() != "export_statement"
         || new_statement.kind() != "export_statement"
         || node_signature_tokens(old_statement, old_source)?
@@ -22,8 +18,8 @@ pub(super) fn removal<'tree>(
     {
         return None;
     }
-    let old_object = return_object(old_root, old_source, old_fn)?;
-    let new_object = return_object(new_root, new_source, new_fn)?;
+    let old_object = return_object(old, old_fn)?;
+    let new_object = return_object(new, new_fn)?;
     let removed = removed_optional_members(old_object, old_source, new_object, new_source)?;
     if removed.contains("then") {
         return None;
@@ -51,16 +47,13 @@ pub(super) fn removal<'tree>(
     })
 }
 
-fn return_object<'tree>(
-    root: Node<'tree>,
-    source: &[u8],
-    function: Node<'tree>,
-) -> Option<Node<'tree>> {
+fn return_object<'tree>(tree: JsTree<'tree>, function: Node<'tree>) -> Option<Node<'tree>> {
     let promise = only_named_child(function.child_by_field_name("return_type")?)?;
-    let union = generic_argument(promise, source, "Promise")?;
+    let union = generic_argument(promise, tree.source, "Promise")?;
     if union.kind() != "union_type"
-        || !collect_bindings_named(root, source, "undefined").is_empty()
-        || collect_bindings_named(root, source, "Promise")
+        || !tree.bindings_named("undefined").is_empty()
+        || tree
+            .bindings_named("Promise")
             .iter()
             .any(|binding| binding.kind() != "generic_type")
     {
@@ -84,7 +77,7 @@ fn return_object<'tree>(
     {
         return None;
     }
-    exclusive_local_object(root, source, alias, false)
+    exclusive_local_object(tree, alias, false)
 }
 
 /// 戻り値を組み立てる側も、新しい型に残るキーだけを持つリテラルか undefined を返す。

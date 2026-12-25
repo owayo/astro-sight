@@ -3,6 +3,7 @@
 use tree_sitter::Node;
 
 use super::ref_index::{ApiClosureCaches, parsed_ref_file};
+use crate::engine::node_index::NameNodes;
 use crate::language::LangId;
 use crate::models::reference::SymbolReference;
 
@@ -17,23 +18,30 @@ fn text<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
 }
 
 fn contains_identifier(node: Node<'_>, source: &[u8], name: &str) -> bool {
+    let mut found = false;
+    visit_identifiers(node, source, &mut |text| found |= text == name);
+    found
+}
+
+/// `node` の部分木の識別子の字面を `visit` へ渡す。
+fn visit_identifiers(node: Node<'_>, source: &[u8], visit: &mut dyn FnMut(&str)) {
     let mut stack = vec![node];
     while let Some(current) = stack.pop() {
         if matches!(
             current.kind(),
             "identifier" | "property_identifier" | "shorthand_property_identifier_pattern"
-        ) && text(current, source) == Some(name)
+        ) && let Some(text) = text(current, source)
         {
-            return true;
+            visit(text);
         }
         let mut cursor = current.walk();
         stack.extend(current.named_children(&mut cursor));
     }
-    false
 }
 
-pub(super) fn unique_function<'a>(root: Node<'a>, source: &[u8], name: &str) -> Option<Node<'a>> {
-    let mut found = None;
+/// 直下 (export 文の中を含む) の関数宣言とオーバーロードの宣言を、名前で引く索引。
+pub(super) fn index_call_targets(root: Node<'_>, source: &[u8]) -> NameNodes {
+    let mut targets = NameNodes::default();
     let mut cursor = root.walk();
     for statement in root.named_children(&mut cursor) {
         let declaration = if statement.kind() == "export_statement" {
@@ -43,89 +51,92 @@ pub(super) fn unique_function<'a>(root: Node<'a>, source: &[u8], name: &str) -> 
         } else {
             statement
         };
-        match declaration.kind() {
+        if matches!(
+            declaration.kind(),
             "function_declaration" | "generator_function_declaration" | "function_signature"
-                if declaration
-                    .child_by_field_name("name")
-                    .and_then(|node| text(node, source))
-                    == Some(name) =>
-            {
-                if declaration.kind() == "function_signature" || found.is_some() {
-                    return None;
-                }
-                found = Some(declaration);
-            }
-            _ => {}
+        ) && let Some(name) = declaration
+            .child_by_field_name("name")
+            .and_then(|node| text(node, source))
+        {
+            targets.insert(name, declaration);
         }
     }
-    found
+    targets
 }
 
-fn import_binds_name(node: Node<'_>, source: &[u8], name: &str) -> bool {
+fn visit_import_names(node: Node<'_>, source: &[u8], visit: &mut dyn FnMut(&str)) {
     let Some(clause) = node
         .named_child(0)
         .filter(|child| child.kind() == "import_clause")
     else {
-        return false;
+        return;
     };
     let mut cursor = clause.walk();
-    clause
-        .named_children(&mut cursor)
-        .any(|part| match part.kind() {
-            "identifier" | "namespace_import" => contains_identifier(part, source, name),
+    for part in clause.named_children(&mut cursor) {
+        match part.kind() {
+            "identifier" | "namespace_import" => visit_identifiers(part, source, visit),
             "named_imports" => {
                 let mut specifier_cursor = part.walk();
-                part.named_children(&mut specifier_cursor).any(|specifier| {
-                    if specifier.kind() != "import_specifier" {
-                        return false;
+                for specifier in part.named_children(&mut specifier_cursor) {
+                    if specifier.kind() == "import_specifier"
+                        && let Some(name) = specifier
+                            .child_by_field_name("alias")
+                            .or_else(|| specifier.child_by_field_name("name"))
+                            .and_then(|binding| text(binding, source))
+                    {
+                        visit(name);
                     }
-                    specifier
-                        .child_by_field_name("alias")
-                        .or_else(|| specifier.child_by_field_name("name"))
-                        .and_then(|binding| text(binding, source))
-                        == Some(name)
-                })
+                }
             }
-            _ => false,
-        })
+            _ => {}
+        }
+    }
 }
 
-fn has_other_binding(root: Node<'_>, function: Node<'_>, source: &[u8], name: &str) -> bool {
+/// 名前を束縛する宣言・代入・import と、別の束縛をその名前で公開する export を、名前で引く索引。
+pub(super) fn index_rebindings(root: Node<'_>, source: &[u8]) -> NameNodes {
+    let mut bindings = NameNodes::default();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        let bound = match node.kind() {
-            "function_declaration" | "generator_function_declaration" | "class_declaration"
-                if node.id() != function.id() =>
-            {
-                node.child_by_field_name("name")
-                    .is_some_and(|child| text(child, source) == Some(name))
+        let mut bind = |name: &str| bindings.insert(name, node);
+        match node.kind() {
+            "function_declaration" | "generator_function_declaration" | "class_declaration" => {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|child| text(child, source))
+                {
+                    bind(name);
+                }
             }
-            "variable_declarator" => node
-                .child_by_field_name("name")
-                .is_some_and(|child| contains_identifier(child, source, name)),
+            "variable_declarator" => {
+                if let Some(child) = node.child_by_field_name("name") {
+                    visit_identifiers(child, source, &mut bind);
+                }
+            }
             "assignment_expression" | "augmented_assignment_expression" | "for_in_statement" => {
-                node.child_by_field_name("left")
-                    .is_some_and(|child| contains_identifier(child, source, name))
+                if let Some(child) = node.child_by_field_name("left") {
+                    visit_identifiers(child, source, &mut bind);
+                }
             }
-            "import_statement" => import_binds_name(node, source, name),
+            "import_statement" => visit_import_names(node, source, &mut bind),
             "export_specifier" => {
-                node.child_by_field_name("alias")
+                if let Some(alias) = node
+                    .child_by_field_name("alias")
                     .and_then(|alias| text(alias, source))
-                    == Some(name)
                     && node
                         .child_by_field_name("name")
                         .and_then(|original| text(original, source))
-                        != Some(name)
+                        != Some(alias)
+                {
+                    bind(alias);
+                }
             }
-            _ => false,
-        };
-        if bound {
-            return true;
+            _ => {}
         }
         let mut cursor = node.walk();
         stack.extend(node.named_children(&mut cursor));
     }
-    false
+    bindings
 }
 
 fn uses_arguments(function: Node<'_>, source: &[u8]) -> bool {
@@ -242,9 +253,9 @@ fn contract_for_target(
     {
         return None;
     }
-    let root = target.tree.root_node();
-    let function = unique_function(root, &target.source, name)?;
-    if has_other_binding(root, function, &target.source, name) {
+    let tree = target.js_tree();
+    let function = tree.call_target(name)?;
+    if tree.rebinds(function, name) {
         return None;
     }
     CallContract::from_function(function, &target.source, target.lang_id)
@@ -389,6 +400,7 @@ pub(super) fn changed_call_matches_signature(
 
 #[cfg(test)]
 mod tests {
+    use super::super::js_names::{JsNames, JsTree};
     use super::*;
 
     fn contract(source: &str, lang: LangId) -> Option<CallContract> {
@@ -397,8 +409,10 @@ mod tests {
         if root.has_error() {
             return None;
         }
-        let function = unique_function(root, source.as_bytes(), "render")?;
-        if has_other_binding(root, function, source.as_bytes(), "render") {
+        let names = JsNames::default();
+        let tree = JsTree::new(root, source.as_bytes(), &names);
+        let function = tree.call_target("render")?;
+        if tree.rebinds(function, "render") {
             return None;
         }
         CallContract::from_function(function, source.as_bytes(), lang)
@@ -506,11 +520,10 @@ mod tests {
                 .expect("JavaScript parse");
             let root = tree.root_node();
             assert!(!root.has_error(), "{source}");
-            let function = unique_function(root, source.as_bytes(), "render").expect("function");
-            assert!(
-                has_other_binding(root, function, source.as_bytes(), "render"),
-                "{source}"
-            );
+            let names = JsNames::default();
+            let tree = JsTree::new(root, source.as_bytes(), &names);
+            let function = tree.call_target("render").expect("function");
+            assert!(tree.rebinds(function, "render"), "{source}");
         }
     }
 }

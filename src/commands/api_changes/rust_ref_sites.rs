@@ -1,5 +1,6 @@
 //! API 判定専用の Rust 自由関数と関連メンバーの証拠。
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -21,6 +22,34 @@ pub(super) struct ModuleFunctions {
     foreign_abi: HashSet<String>,
 }
 
+/// 旧新のファイルの関数の表。
+#[derive(Default)]
+struct PairFunctions {
+    old: OnceCell<Option<ModuleFunctions>>,
+    new: OnceCell<Option<ModuleFunctions>>,
+}
+
+/// 旧新とも、`name` がその signature の module の関数か。関数の表は、ファイルの組ごとに 1 度だけ作る。
+pub(super) fn prove_pair(
+    pair: &super::source_pair::OldNewSources,
+    name: &str,
+    old_signature: &str,
+    new_signature: &str,
+) -> Option<ModuleFunctionProof> {
+    let (old, new) = pair.parse_pair(LangId::Rust)?;
+    let functions = pair.fact(LangId::Rust, PairFunctions::default);
+    functions
+        .old
+        .get_or_init(|| ModuleFunctions::from_root(old.root_node(), &pair.old))
+        .as_ref()?
+        .prove(name, old_signature)?;
+    functions
+        .new
+        .get_or_init(|| ModuleFunctions::from_root(new.root_node(), &pair.new))
+        .as_ref()?
+        .prove(name, new_signature)
+}
+
 impl ModuleFunctions {
     pub(super) fn parse(source: &[u8]) -> Option<Self> {
         let tree = parser::parse_source(source, LangId::Rust).ok()?;
@@ -33,8 +62,10 @@ impl ModuleFunctions {
         }
         let symbols = crate::engine::symbols::extract_symbols(root, source, LangId::Rust).ok()?;
         let lines: Vec<_> = std::str::from_utf8(source).ok()?.lines().collect();
+        let file = super::signature::SignatureFile::new(&lines);
         let mut signatures = HashMap::new();
         let mut foreign_abi = HashSet::new();
+        let mut opaque_owners = HashMap::new();
         for symbol in symbols {
             if matches!(
                 symbol.kind,
@@ -65,9 +96,15 @@ impl ModuleFunctions {
             }
             let signature = (node.kind() == "function_item"
                 && module_child(node)
-                && !opaque_ancestor(node))
+                && !opaque_item(node)
+                && !node.parent().is_some_and(|owner| {
+                    // 同じ module の関数の間で、外側の判定を共有する。
+                    *opaque_owners
+                        .entry(owner.id())
+                        .or_insert_with(|| opaque_ancestor(owner))
+                }))
             .then(|| {
-                super::signature::extract_api_signature(&symbol, root, source, &lines, LangId::Rust)
+                super::signature::extract_api_signature(&symbol, root, source, &file, LangId::Rust)
             });
             if has_extern_modifier(node) {
                 foreign_abi.insert(name.clone());
@@ -136,38 +173,39 @@ pub(super) fn clean_tree(root: Node<'_>) -> bool {
     clean
 }
 
-fn opaque_ancestor(mut node: Node<'_>) -> bool {
-    loop {
-        if matches!(node.kind(), "attribute_item" | "token_tree") {
+/// `node` かその祖先が、属性やマクロの中にあるか属性を持つ ([`opaque_item`])。
+fn opaque_ancestor(node: Node<'_>) -> bool {
+    std::iter::successors(Some(node), Node::parent).any(opaque_item)
+}
+
+/// `node` 自身が属性・マクロの引数か、外側か内側の属性を持つ。
+fn opaque_item(node: Node<'_>) -> bool {
+    if matches!(node.kind(), "attribute_item" | "token_tree") {
+        return true;
+    }
+    let inner_scope = match node.kind() {
+        "source_file" | "declaration_list" | "block" => Some(node),
+        "function_item" => node.child_by_field_name("body"),
+        _ => None,
+    };
+    if let Some(scope) = inner_scope {
+        let mut cursor = scope.walk();
+        if scope
+            .named_children(&mut cursor)
+            .any(|child| child.kind() == "inner_attribute_item")
+        {
             return true;
         }
-        let inner_scope = match node.kind() {
-            "source_file" | "declaration_list" | "block" => Some(node),
-            "function_item" => node.child_by_field_name("body"),
-            _ => None,
-        };
-        if let Some(scope) = inner_scope {
-            let mut cursor = scope.walk();
-            if scope
-                .named_children(&mut cursor)
-                .any(|child| child.kind() == "inner_attribute_item")
-            {
-                return true;
-            }
-        }
-        let mut previous = node.prev_named_sibling();
-        while let Some(sibling) = previous {
-            match sibling.kind() {
-                "attribute_item" => return true,
-                "line_comment" | "block_comment" => previous = sibling.prev_named_sibling(),
-                _ => break,
-            }
-        }
-        let Some(parent) = node.parent() else {
-            return false;
-        };
-        node = parent;
     }
+    let mut previous = node.prev_named_sibling();
+    while let Some(sibling) = previous {
+        match sibling.kind() {
+            "attribute_item" => return true,
+            "line_comment" | "block_comment" => previous = sibling.prev_named_sibling(),
+            _ => break,
+        }
+    }
+    false
 }
 
 pub(super) fn classify_member_site(node: Node<'_>, _source: &[u8]) -> Option<MemberSite> {

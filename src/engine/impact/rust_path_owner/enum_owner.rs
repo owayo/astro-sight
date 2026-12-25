@@ -250,7 +250,11 @@ pub(super) fn static_layout(
                             return std::ops::ControlFlow::Break(());
                         }
                         if token_list(node) && has_bare_hash(node, &source) {
-                            bare_hashes.push(macro_destination(node, &source));
+                            let destination = macro_destination(node, &source);
+                            if hash_may_form_attribute(&destination) {
+                                return std::ops::ControlFlow::Break(());
+                            }
+                            bare_hashes.push(destination);
                         }
                         generates_macros |=
                             token_list(node) && token_tree_names_macro_rules(node, &source);
@@ -325,7 +329,8 @@ pub(super) fn static_layout(
                         std::ops::ControlFlow::Continue(crate::engine::tree_walk::Walk::Descend)
                     },
                 );
-                if result.is_break() {
+                // ほかのファイルがどうであっても配置を決められないと分かれば、木の全体を読み切らない。
+                if result.is_break() || assembled.may_form_path() {
                     return None;
                 }
                 if !offsets.is_empty() {
@@ -392,7 +397,11 @@ pub(super) fn static_layout(
                     macro_aliases.push(alias);
                 }
                 if token_list(node) && has_bare_hash(node, &source) {
-                    bare_hashes.push(macro_destination(node, &source));
+                    let destination = macro_destination(node, &source);
+                    if hash_may_form_attribute(&destination) {
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    bare_hashes.push(destination);
                 }
                 generates_macros |= token_list(node) && token_tree_names_macro_rules(node, &source);
                 aliases_in_macros |= token_list(node) && token_tree_has_use(node);
@@ -416,7 +425,7 @@ pub(super) fn static_layout(
                 std::ops::ControlFlow::Continue(crate::engine::tree_walk::Walk::Descend)
             },
         );
-        if result.is_break() {
+        if result.is_break() || assembled.may_form_path() {
             return None;
         }
     }
@@ -747,6 +756,8 @@ struct AttributeInputs {
     hashes: Vec<(bool, Option<String>)>,
     path: bool,
     module: bool,
+    /// `hashes` に [`hash_may_form_attribute`] のものがある。
+    forwarded: bool,
 }
 
 struct AttributeMacroScope {
@@ -818,11 +829,27 @@ impl AttributeInputs {
             self.module |= word == "mod";
         }
         if hash && !scope.recorded_hash {
-            self.hashes
-                .push((scope.in_definition, scope.destination.clone()));
+            let destination = (scope.in_definition, scope.destination.clone());
+            self.forwarded |= hash_may_form_attribute(&destination);
+            self.hashes.push(destination);
             scope.recorded_hash = true;
         }
     }
+
+    /// `#[path] mod` を組み直すのに必要な字句がそろい、`#` の渡る先も分からないか。
+    fn may_form_path(&self) -> bool {
+        self.path && self.module && self.forwarded
+    }
+}
+
+/// マクロの引数か本体の `#` (マクロの定義の中か, 渡す先のマクロの名前) が、別のマクロで属性に組み合わ
+/// さり得るか。`quote!` の生成するコードの `#x` だけは属性にならない ([`QUOTE_MACROS`]。その名前を木の
+/// 中のマクロに付けていないかは、別に確かめる)。
+fn hash_may_form_attribute((in_definition, destination): &(bool, Option<String>)) -> bool {
+    *in_definition
+        || !destination
+            .as_deref()
+            .is_some_and(|name| QUOTE_MACROS.contains(&name))
 }
 
 /// token tree の中に、属性の角括弧 (`#[`・`#![`) の前でない `#` があるか (`mount!(#, path)`)。

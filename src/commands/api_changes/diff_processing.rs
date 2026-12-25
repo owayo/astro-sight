@@ -65,4 +65,6 @@ pub(crate) fn process_modified_file(
     // シグネチャ差分に乗らない契約変更。上の 3 つと違い「old/new でシグネチャが同じ」
     // シンボルを見るため、最後に独立した経路として走らせる。
     collect_python_contract_changes(inputs, state, df, facts, &maps);
+    // この組を使うのはここまで。後の処理とメモリの山を重ねない。
+    inputs.source_pair.clear();
 }

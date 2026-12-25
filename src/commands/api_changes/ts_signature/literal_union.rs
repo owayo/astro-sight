@@ -11,17 +11,17 @@ pub(crate) fn detect_equivalent_literal_union_alias_compatible_mod(
     if site.kind != "type" {
         return None;
     }
-    let src = sources.get(site)?;
-    let (old_tree, new_tree) = src.parse_pair(lang)?;
-    if old_tree.root_node().has_error() || new_tree.root_node().has_error() {
+    let pair = sources.get(site)?.js_pair(lang)?;
+    let (old, new) = (pair.old_tree(), pair.new_tree());
+    if old.root.has_error() || new.root.has_error() {
         return None;
     }
-    let old_params = type_alias_type_parameter_tokens(old_tree.root_node(), &src.old, site.name)?;
-    let new_params = type_alias_type_parameter_tokens(new_tree.root_node(), &src.new, site.name)?;
+    let old_params = type_alias_type_parameter_tokens(old, site.name)?;
+    let new_params = type_alias_type_parameter_tokens(new, site.name)?;
     if old_params != new_params {
         return None;
     }
-    let old_values = eval_named_literal_union(old_tree.root_node(), &src.old, site.name)?;
-    let new_values = eval_named_literal_union(new_tree.root_node(), &src.new, site.name)?;
+    let old_values = eval_named_literal_union(old, site.name)?;
+    let new_values = eval_named_literal_union(new, site.name)?;
     (old_values == new_values).then(|| site.compatible("equivalent_literal_union_alias"))
 }

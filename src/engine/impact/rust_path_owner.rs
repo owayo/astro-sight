@@ -159,6 +159,7 @@ pub(super) struct RustPathOwnerIndex {
     /// スコープが名前を再束縛し得るかの判定の結果。同じスコープの中の参照ごとに部分木を
     /// 走査し直さない (大きな関数の本体で参照の数に比例して遅くならないように)。
     rebinds: RefCell<HashMap<(usize, Rebind, String), bool>>,
+    import_rebinds: RefCell<HashMap<usize, ImportRebinds>>,
     /// `source_hash` と一致を確かめたソースの場所と長さ。参照の走査の間 (ソースを借りたまま
     /// 変えない) だけ使い、参照ごとにソース全体のハッシュを計算し直さない。走査が終わってソースを
     /// 手放したら [`Self::forget_verified_source`] で忘れる。
@@ -230,8 +231,6 @@ fn plain_prelude_modules(file: &Path, project: &RustPathOwnerProjectProof) -> Op
 enum Rebind {
     /// [`scope_can_rebind_name`]
     Type,
-    /// [`scope_can_rebind_import_name_beside`] と、標準と証明したマクロの呼び出し
-    Value(Option<usize>),
     WidenedFunction,
 }
 
@@ -2373,6 +2372,21 @@ impl RustPathOwnerIndex {
         found
     }
 
+    /// スコープごとに 1 度だけ集めた [`ImportRebinds`] で、`name` を束縛し直し得るかを返す。
+    fn rebinds_import(
+        &self,
+        scope: Node<'_>,
+        source: &[u8],
+        name: &str,
+        proven_macro: Option<usize>,
+    ) -> bool {
+        self.import_rebinds
+            .borrow_mut()
+            .entry(scope.id())
+            .or_insert_with(|| ImportRebinds::collect(scope, source))
+            .contains(name, proven_macro)
+    }
+
     /// A direct declaration in this file owns an unqualified reference unless
     /// a nested scope can rebind it. This does not require project-wide module
     /// evidence, so unrelated test modules do not disable the proof.
@@ -2451,9 +2465,7 @@ impl RustPathOwnerIndex {
                     | "impl_item"
                     | "trait_item"
             ) && (has_attribute_prefix(scope)
-                || self.rebinds(scope, Rebind::Value(proven_macro), name, || {
-                    scope_can_rebind_import_name_beside(scope, source, name, proven_macro)
-                }))
+                || self.rebinds_import(scope, source, name, proven_macro))
             {
                 return false;
             }
@@ -2516,9 +2528,7 @@ impl RustPathOwnerIndex {
                 scope.kind(),
                 "function_item" | "closure_expression" | "block" | "match_arm"
             ) && (has_attribute_prefix(scope)
-                || self.rebinds(scope, Rebind::Value(proven_macro), name, || {
-                    scope_can_rebind_import_name_beside(scope, source, name, proven_macro)
-                }))
+                || self.rebinds_import(scope, source, name, proven_macro))
             {
                 return false;
             }
@@ -2676,6 +2686,7 @@ impl RustPathOwnerIndex {
             format_environment: OnceLock::new(),
             unshadowed_prelude_types: Default::default(),
             rebinds: RefCell::new(HashMap::new()),
+            import_rebinds: RefCell::new(HashMap::new()),
             verified_source: std::cell::Cell::new(None),
         }
     }
@@ -5079,118 +5090,131 @@ pub(super) fn scope_can_rebind_name(scope: Node<'_>, source: &[u8], name: &str) 
     false
 }
 
-pub(super) fn scope_can_rebind_import_name(scope: Node<'_>, source: &[u8], name: &str) -> bool {
-    scope_can_rebind_import_name_beside(scope, source, name, None)
+/// スコープの中の、取り込んだ値の名前を束縛し直し得る構文の一覧。
+///
+/// 名前ごとにスコープを辿り直すと、1 つの関数で多くの名前を使うファイルで名前の数の 2 乗の時間が
+/// かかるので、全部の名前を 1 度で集める。
+pub(super) struct ImportRebinds {
+    /// どの名前も束縛し直し得る構文がある。
+    any: bool,
+    /// 文の位置のマクロの呼び出しの id。
+    macros: Vec<usize>,
+    names: HashSet<String>,
 }
 
-/// `proven_macro` は標準のマクロと証明した呼び出しの id。その呼び出しだけは文の位置でも
-/// 束縛を作らないとみなす。
-fn scope_can_rebind_import_name_beside(
-    scope: Node<'_>,
-    source: &[u8],
-    name: &str,
-    proven_macro: Option<usize>,
-) -> bool {
-    let mut cursor = scope.walk();
-    let mut pending = if scope.kind() == "match_arm" {
-        vec![scope]
-    } else {
-        scope.named_children(&mut cursor).collect::<Vec<_>>()
-    };
-    while let Some(node) = pending.pop() {
-        // arm のパターン・ガードの束縛はその arm 内だけに届く。参照を囲む arm は別途検査する。
-        if node.kind() == "match_arm" && node != scope {
-            continue;
-        }
-        // 属性マクロは付いた項目のほかに、同じブロックへ use や関数を生成できる。
-        if matches!(node.kind(), "attribute_item" | "inner_attribute_item") {
-            if !super::rust_std_origin::safe_attribute(node, source)
-                .is_some_and(|names| names.is_empty())
-            {
-                return true;
-            }
-            continue;
-        }
-        if node.kind() == "use_declaration" {
-            if use_names(node, source, false)
-                .is_none_or(|names| names.iter().any(|bound| bound == name))
-            {
-                return true;
-            }
-            continue;
-        }
-        if node.kind() == "macro_invocation" {
-            // 式位置の展開は外側へ束縛を追加できない。文・item 位置は保留する。
-            if Some(node.id()) != proven_macro
-                && node.parent().is_none_or(|parent| {
-                    matches!(
-                        parent.kind(),
-                        "source_file" | "block" | "expression_statement"
-                    )
-                })
-            {
-                return true;
-            }
-            continue;
-        }
-        let pattern = match node.kind() {
-            "let_declaration" | "let_condition" | "parameter" | "match_arm" | "for_expression" => {
-                node.child_by_field_name("pattern")
-            }
-            "closure_parameters" => Some(node),
-            "const_parameter" => node.child_by_field_name("name"),
-            _ => None,
-        };
-        if pattern.is_some_and(|pattern| {
-            crate::engine::tree_walk::any_node(
-                pattern,
-                crate::engine::tree_walk::Children::Named,
-                |node| {
-                    node.kind() == "macro_invocation"
-                        || (matches!(node.kind(), "identifier" | "shorthand_field_identifier")
-                            && node.utf8_text(source).ok().is_none_or(|text| {
-                                crate::language::normalize_identifier(LangId::Rust, text) == name
-                            }))
-                },
-            )
-        }) {
-            return true;
-        }
-        if matches!(
-            node.kind(),
-            "function_item"
-                | "function_signature_item"
-                | "const_item"
-                | "static_item"
-                | "type_item"
-                | "struct_item"
-                | "enum_item"
-                | "union_item"
-        ) && node
-            .child_by_field_name("name")
-            .and_then(|child| child.utf8_text(source).ok())
-            .is_some_and(|item| crate::language::normalize_identifier(LangId::Rust, item) == name)
-        {
-            return true;
-        }
-        if matches!(
-            node.kind(),
-            "block"
-                | "function_item"
-                | "closure_expression"
-                | "impl_item"
-                | "trait_item"
-                | "mod_item"
-                | "const_item"
-                | "static_item"
-                | "macro_definition"
-        ) {
-            continue;
-        }
-        let mut cursor = node.walk();
-        pending.extend(node.named_children(&mut cursor));
+impl ImportRebinds {
+    /// `name` を束縛し直し得るか。`proven_macro` は標準のマクロと証明した呼び出しの id で、その
+    /// 呼び出しだけは文の位置でも束縛を作らないとみなす。
+    pub(super) fn contains(&self, name: &str, proven_macro: Option<usize>) -> bool {
+        self.any
+            || self.macros.iter().any(|&id| Some(id) != proven_macro)
+            || self.names.contains(name)
     }
-    false
+
+    pub(super) fn collect(scope: Node<'_>, source: &[u8]) -> Self {
+        let mut found = Self {
+            any: false,
+            macros: Vec::new(),
+            names: HashSet::new(),
+        };
+        // 節と、その親の種類。親を根から引き直すと、マクロの並ぶ本体で文の数の 2 乗の時間がかかる。
+        let mut cursor = scope.walk();
+        let mut pending: Vec<_> = if scope.kind() == "match_arm" {
+            vec![(scope, "")]
+        } else {
+            let children = scope.named_children(&mut cursor);
+            children.map(|child| (child, scope.kind())).collect()
+        };
+        while let Some((node, parent)) = pending.pop() {
+            // arm のパターン・ガードの束縛はその arm 内だけに届く。参照を囲む arm は別途検査する。
+            if node.kind() == "match_arm" && node != scope {
+                continue;
+            }
+            // 属性マクロは付いた項目のほかに、同じブロックへ use や関数を生成できる。
+            if matches!(node.kind(), "attribute_item" | "inner_attribute_item") {
+                found.any |= !super::rust_std_origin::safe_attribute(node, source)
+                    .is_some_and(|names| names.is_empty());
+                continue;
+            }
+            if node.kind() == "use_declaration" {
+                match use_names(node, source, false) {
+                    Some(names) => found.names.extend(names),
+                    None => found.any = true,
+                }
+                continue;
+            }
+            if node.kind() == "macro_invocation" {
+                // 式位置の展開は外側へ束縛を追加できない。文・item 位置は保留する。
+                if matches!(parent, "source_file" | "block" | "expression_statement") {
+                    found.macros.push(node.id());
+                }
+                continue;
+            }
+            let pattern = match node.kind() {
+                "let_declaration" | "let_condition" | "parameter" | "match_arm"
+                | "for_expression" => node.child_by_field_name("pattern"),
+                "closure_parameters" => Some(node),
+                "const_parameter" => node.child_by_field_name("name"),
+                _ => None,
+            };
+            if let Some(pattern) = pattern {
+                found.any |= crate::engine::tree_walk::any_node(
+                    pattern,
+                    crate::engine::tree_walk::Children::Named,
+                    |node| match node.kind() {
+                        "macro_invocation" => true,
+                        "identifier" | "shorthand_field_identifier" => {
+                            let Ok(text) = node.utf8_text(source) else {
+                                return true;
+                            };
+                            found.names.insert(
+                                crate::language::normalize_identifier(LangId::Rust, text)
+                                    .into_owned(),
+                            );
+                            false
+                        }
+                        _ => false,
+                    },
+                );
+            }
+            if matches!(
+                node.kind(),
+                "function_item"
+                    | "function_signature_item"
+                    | "const_item"
+                    | "static_item"
+                    | "type_item"
+                    | "struct_item"
+                    | "enum_item"
+                    | "union_item"
+            ) && let Some(item) = node
+                .child_by_field_name("name")
+                .and_then(|child| child.utf8_text(source).ok())
+            {
+                found
+                    .names
+                    .insert(crate::language::normalize_identifier(LangId::Rust, item).into_owned());
+            }
+            if matches!(
+                node.kind(),
+                "block"
+                    | "function_item"
+                    | "closure_expression"
+                    | "impl_item"
+                    | "trait_item"
+                    | "mod_item"
+                    | "const_item"
+                    | "static_item"
+                    | "macro_definition"
+            ) {
+                continue;
+            }
+            let mut cursor = node.walk();
+            let children = node.named_children(&mut cursor);
+            pending.extend(children.map(|child| (child, node.kind())));
+        }
+        found
+    }
 }
 
 pub(super) fn path_segments(node: Node<'_>, source: &[u8]) -> Option<Vec<String>> {
@@ -5431,6 +5455,100 @@ mod tests {
     };
     use crate::engine::parser;
     use crate::language::LangId;
+
+    /// スコープの中の束縛を 1 度で集めた一覧は、名前ごとに、その名前を束縛し直し得る構文だけを数える。
+    /// 内側のブロック・関数の本体・クロージャと、式の位置のマクロは、外側の名前を束縛し直さない (対照)。
+    #[test]
+    fn import_rebinds_are_judged_for_each_name() {
+        let parse = |body: &str| {
+            let source = format!("fn run() {{ {body} }}\n");
+            let tree = parser::parse_source(source.as_bytes(), LangId::Rust).unwrap();
+            assert!(!tree.root_node().has_error(), "{source}");
+            (source, tree)
+        };
+        fn block(tree: &tree_sitter::Tree) -> tree_sitter::Node<'_> {
+            let function = tree.root_node().named_child(0).unwrap();
+            function.child_by_field_name("body").unwrap()
+        }
+        for (body, rebound, kept) in [
+            ("let helper = 1; helper;", vec!["helper"], vec!["other"]),
+            (
+                "let (left, Some(right)) = pair;",
+                vec!["left", "right"],
+                vec!["pair"],
+            ),
+            ("let r#match = 1;", vec!["match"], vec!["r#match"]),
+            (
+                "for item in items { helper(item); }",
+                vec!["item"],
+                vec!["items", "helper"],
+            ),
+            (
+                "if let Some(found) = find() {}",
+                vec!["found"],
+                vec!["find"],
+            ),
+            (
+                "let f = |value: u8| helper(value);",
+                vec!["f"],
+                vec!["helper", "value"],
+            ),
+            (
+                "use crate::a::{helper as renamed, plain};",
+                vec!["renamed", "plain"],
+                vec!["helper"],
+            ),
+            ("use crate::a::*;", vec!["helper", "anything"], vec![]),
+            (
+                "fn helper() { let inner = 1; }",
+                vec!["helper"],
+                vec!["inner"],
+            ),
+            (
+                "const LIMIT: u8 = 1; struct Shape;",
+                vec!["LIMIT", "Shape"],
+                vec!["helper"],
+            ),
+            ("{ let inner = 1; }", vec![], vec!["inner"]),
+            (
+                "match value { helper => 1, _ => 2 };",
+                vec![],
+                vec!["helper", "value"],
+            ),
+            ("custom!(helper);", vec!["helper", "anything"], vec![]),
+            ("let made = custom!(helper);", vec!["made"], vec!["helper"]),
+            ("#[custom] fn made() {}", vec!["made", "anything"], vec![]),
+            ("#[inline] fn made() {}", vec!["made"], vec!["anything"]),
+        ] {
+            let (source, tree) = parse(body);
+            let rebinds = super::ImportRebinds::collect(block(&tree), source.as_bytes());
+            for name in rebound {
+                assert!(rebinds.contains(name, None), "{body}: {name}");
+            }
+            for name in kept {
+                assert!(!rebinds.contains(name, None), "{body}: {name}");
+            }
+        }
+
+        // 標準のマクロと証明した呼び出しだけは、文の位置でも束縛を作らない。
+        for (body, rebound) in [
+            ("assert!(true);", false),
+            ("assert!(true); custom!();", true),
+        ] {
+            let (source, tree) = parse(body);
+            let scope = block(&tree);
+            let statement = scope.named_child(0).unwrap();
+            let proven = statement.named_child(0).unwrap();
+            assert_eq!(proven.kind(), "macro_invocation");
+            let rebinds = super::ImportRebinds::collect(scope, source.as_bytes());
+            assert!(rebinds.contains("helper", None), "{body}");
+            assert_eq!(
+                rebinds.contains("helper", Some(proven.id())),
+                rebound,
+                "{body}"
+            );
+        }
+    }
 
     /// `HEAD` という名前のファイルがあるだけの普通のディレクトリ (`target/tools/HEAD`) は、Git の
     /// ディレクトリの形にしない (その `objects` の下の package を読み飛ばさない)。
@@ -6830,6 +6948,57 @@ mod tests {
                     literal.as_ref(),
                     "{lib} plain_first={plain_first}"
                 );
+            }
+        }
+    }
+
+    /// 別のマクロで `#[path] mod` に組み合わさり得る字句があれば、置いたファイルの順に依らず配置を
+    /// 決めない。`quote!` へ渡る `#` と、`path`・`mod` の字句がそろわない属性は妨げない (対照)。
+    #[test]
+    fn static_layout_rejects_tokens_that_may_form_a_path_attribute() {
+        let attribute = "macro_rules! keep { ($x:item) => { #[allow(dead_code)] $x }; }\n";
+        let words = "macro_rules! names { () => { mod path; }; }\n";
+        for (first, second, known) in [
+            ("fn plain() {}\n", "fn other() {}\n", true),
+            ("fn plain() { quote!(#name); }\n", "fn other() {}\n", true),
+            ("fn plain() { wrap!(#); }\n", "fn other() {}\n", false),
+            (attribute, "fn other() {}\n", true),
+            (words, "fn other() {}\n", true),
+            (attribute, words, false),
+            (
+                "thread_local! { #[allow(unused)] static A: u8 = 1; }\n",
+                words,
+                false,
+            ),
+            (
+                "fn plain() { quote!(#[allow(unused)] #name); }\n",
+                words,
+                true,
+            ),
+        ] {
+            for (a, z) in [(first, second), (second, first)] {
+                let root = tempfile::tempdir().unwrap();
+                std::fs::create_dir_all(root.path().join("src")).unwrap();
+                for (file, source) in [
+                    (
+                        "Cargo.toml",
+                        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                    ),
+                    ("src/lib.rs", "mod a;\nmod z;\n"),
+                    ("src/a.rs", a),
+                    ("src/z.rs", z),
+                ] {
+                    std::fs::write(root.path().join(file), source).unwrap();
+                }
+                for literal_includes in [false, true] {
+                    let project =
+                        RustPathOwnerProjectProof::new(root.path(), false, false, false, &[], "");
+                    assert_eq!(
+                        project.static_layout(literal_includes).is_some(),
+                        known,
+                        "{a}---\n{z}"
+                    );
+                }
             }
         }
     }

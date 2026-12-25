@@ -137,6 +137,8 @@ pub(crate) struct DetectionInputs<'a> {
     /// TS の `stripInternal` の設定 (Issue #274)。公開面の抽出と同じ設定で、互換判定器にも
     /// 宣言ファイルから消える型のメンバーを除いたソースを渡す。
     pub(crate) strip_internal: &'a super::ts_strip_internal::StripInternal,
+    /// 直前に比べたファイルの組のソースと構文木。同じ組を比べる宣言の間で共有する。
+    pub(crate) source_pair: &'a super::source_pair::SharedSourcePair,
     /// 差分の中の package の Rust の lib crate (Issue #300)。束縛が変わった package では、契約が
     /// 名指す名前をほかのファイルまで版ごとに解く。
     pub(crate) rust_crates: &'a super::RustCrates<'a>,
