@@ -289,3 +289,170 @@ fn kotlin_when_separator_does_not_split_function_type_arrows() {
         );
     }
 }
+
+fn has_token(node: Node<'_>, kind: &str) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|child| child.kind() == kind)
+}
+
+#[test]
+fn kotlin_fun_interface_is_a_class_declaration() {
+    for prefix in ["", "public ", "private ", "internal ", "@Marker "] {
+        for suffix in ["", "<T>"] {
+            let source = format!(
+                "package demo
+{prefix}fun interface Parser{suffix} {{
+    fun parse(text: String): Int
+}}
+fun after(): Int = 1
+"
+            );
+            let tree = clean(&source);
+            let all = nodes(tree.root_node());
+            let classes: Vec<_> = all
+                .iter()
+                .filter(|node| node.kind() == "class_declaration")
+                .collect();
+            assert_eq!(classes.len(), 1, "{source}");
+            assert!(has_token(*classes[0], "fun"), "{source}");
+            assert!(has_token(*classes[0], "interface"), "{source}");
+            assert!(
+                texts(&tree, &source, "type_identifier").contains(&"Parser"),
+                "{source}"
+            );
+            assert_eq!(
+                texts(&tree, &source, "function_declaration").len(),
+                2,
+                "{source}"
+            );
+        }
+    }
+    // 入れ子の型の本体でも、後ろの宣言まで読める。
+    let source = "class Outer {
+    fun interface Inner {
+        fun run()
+    }
+    fun after(): Int = 1
+}
+";
+    let tree = clean(source);
+    assert_eq!(
+        texts(&tree, source, "type_identifier"),
+        ["Outer", "Inner", "Int"]
+    );
+    // 対照: 普通の interface には fun トークンが付かず、interface で始まる名前の関数は関数のまま。
+    let source = "interface Parser {
+    fun parse(text: String): Int
+}
+fun interfaceOf(): Int = 1
+";
+    let tree = clean(source);
+    let all = nodes(tree.root_node());
+    let classes: Vec<_> = all
+        .iter()
+        .filter(|node| node.kind() == "class_declaration")
+        .collect();
+    assert_eq!(classes.len(), 1);
+    assert!(!has_token(*classes[0], "fun"));
+    assert!(has_token(*classes[0], "interface"));
+    assert_eq!(texts(&tree, source, "function_declaration").len(), 2);
+}
+
+#[test]
+fn kotlin_open_ended_range_operator() {
+    let source = "fun f(n: Int, x: Int): Int {
+    for (i in 0..<n) {}
+    if (x in 1..<10) return 1
+    return when (x) {
+        in 1..<10 -> 1
+        else -> 0
+    }
+}
+";
+    let tree = clean(source);
+    assert_eq!(
+        texts(&tree, source, "range_expression"),
+        ["0..<n", "1..<10", "1..<10"]
+    );
+    assert_eq!(texts(&tree, source, "..<").len(), 3);
+    // 対照: 閉じた範囲は今までどおり `..` で、`..<` の字句は現れない。
+    let source = "fun f(n: Int) {
+    for (i in 0..n) {}
+}
+";
+    let tree = clean(source);
+    assert_eq!(texts(&tree, source, "range_expression"), ["0..n"]);
+    assert!(texts(&tree, source, "..<").is_empty());
+}
+
+#[test]
+fn kotlin_when_guard_conditions() {
+    let source = "fun area(s: Shape, n: Int): Int = when (s) {
+    is Circle if s.r > 10 -> 1
+    is Square -> 2
+    else if n == 1 -> 3
+    else -> 0
+}
+";
+    let tree = clean(source);
+    let entries = texts(&tree, source, "when_entry");
+    assert_eq!(entries.len(), 4, "{entries:?}");
+    assert!(
+        entries[0].starts_with("is Circle if s.r > 10 -> 1"),
+        "{entries:?}"
+    );
+    assert!(entries[2].starts_with("else if n == 1 -> 3"), "{entries:?}");
+    assert_eq!(texts(&tree, source, "comparison_expression"), ["s.r > 10"]);
+    assert_eq!(texts(&tree, source, "equality_expression"), ["n == 1"]);
+    assert!(texts(&tree, source, "if_expression").is_empty());
+    // 条件を並べた枝・名前だけの条件・波かっこの無い本体の次の行。
+    let source = "fun pick(s: Any, c: Boolean): Int = when (s) {
+    is A, is B if c -> return make
+    (2) if c -> 2
+    in 1..3 if isSmall(s) -> 3
+    else if c -> 4
+    else -> 5
+}
+";
+    let tree = clean(source);
+    assert_eq!(texts(&tree, source, "when_entry").len(), 5);
+    assert_eq!(texts(&tree, source, "call_expression"), ["isSmall(s)"]);
+    // 対照: 枝の本体に書いた if 式は、今までどおり if_expression になる。
+    let source = "fun pick(s: Int, c: Boolean): Int = when (s) {
+    1 -> if (c) 1 else 2
+    else -> if (c) 3 else 4
+}
+";
+    let tree = clean(source);
+    assert_eq!(texts(&tree, source, "when_entry").len(), 2);
+    assert_eq!(texts(&tree, source, "if_expression").len(), 2);
+}
+
+/// 改行の後の `in` は、前の式の続きではなく、次の枝の条件になる。
+#[test]
+fn kotlin_when_entries_start_with_in_after_a_line_break() {
+    let source = "fun size(x: Int): String = when (x) {
+    0 -> \"zero\"
+    in 1..9 -> \"small\"
+    in setOf(10, 20) -> \"round\"
+    !in 0..99 -> \"large\"
+    in 30..40 if x > 35 -> \"some\"
+    else -> \"other\"
+}
+";
+    let tree = clean(source);
+    assert_eq!(texts(&tree, source, "when_entry").len(), 6);
+    assert_eq!(texts(&tree, source, "range_test").len(), 4);
+    assert!(texts(&tree, source, "check_expression").is_empty());
+    // 対照: 括弧の中の改行では、式が続く。
+    let source = "fun has(xs: List<Int>, x: Int): Boolean {
+    for (a
+        in xs) {}
+    return (x
+        in xs)
+}
+";
+    let tree = clean(source);
+    assert_eq!(texts(&tree, source, "for_statement").len(), 1);
+    assert_eq!(texts(&tree, source, "check_expression").len(), 1);
+}

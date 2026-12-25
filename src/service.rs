@@ -1177,7 +1177,15 @@ fn collect_error_nodes(
     let mut pending = vec![root];
     let mut children = Vec::new();
     while let Some(node) = pending.pop() {
-        if node.is_error() || node.is_missing() {
+        let mut cursor = node.walk();
+        children.clear();
+        children.extend(
+            node.children(&mut cursor)
+                .filter(|child| child.has_error() || child.is_error() || child.is_missing()),
+        );
+        // 補った字句に名前が無いと子に現れず、中身の無いノードだけが残る (Kotlin の `fun f(: Int)` の引数の名前)。
+        let is_made_up = node.has_error() && children.is_empty() && node.byte_range().is_empty();
+        if node.is_error() || node.is_missing() || is_made_up {
             diagnostics.push(crate::models::diagnostic::Diagnostic {
                 severity: crate::models::diagnostic::Severity::Error,
                 message: format!(
@@ -1190,13 +1198,6 @@ fn collect_error_nodes(
                 column: Some(node.start_position().column),
             });
         }
-
-        let mut cursor = node.walk();
-        children.clear();
-        children.extend(
-            node.children(&mut cursor)
-                .filter(|child| child.has_error() || child.is_error() || child.is_missing()),
-        );
         pending.extend(children.drain(..).rev());
     }
 }
@@ -1598,6 +1599,25 @@ mod tests {
         let mut diagnostics = Vec::new();
         collect_error_nodes(tree.root_node(), &mut diagnostics);
         assert!(!diagnostics.is_empty());
+    }
+
+    /// 補った字句に名前が無い文法でも、欠けた所を診断に出す。
+    #[test]
+    fn collect_error_nodes_reports_hidden_missing_tokens() {
+        for (source, expected) in [
+            ("fun f(: Int) {}\n", "Parse error: simple_identifier at 0:6"),
+            (
+                "fun interface {\n    fun run()\n}\n",
+                "Parse error: type_identifier at 0:13",
+            ),
+        ] {
+            let tree =
+                crate::engine::parser::parse_source(source.as_bytes(), LangId::Kotlin).unwrap();
+            let mut diagnostics = Vec::new();
+            collect_error_nodes(tree.root_node(), &mut diagnostics);
+            let messages: Vec<_> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+            assert_eq!(messages, [expected], "{source}");
+        }
     }
 
     /// 反復版は再帰版と同じ順序で同じ診断を出す (出力の決定論を変えない)。
