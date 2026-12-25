@@ -633,6 +633,149 @@ fn impact_python_external_modules_have_no_candidate_in_the_workspace() {
     assert_eq!(unique(hook_impacts(&repo, &["--staged"])), expected);
 }
 
+/// 外部のモジュールから取り込んだ名前と属性は、どの書き方でも、変えた関数を指さない。
+#[test]
+fn impact_python_names_of_external_modules_are_not_callers() {
+    let external = [
+        ("name", "from subprocess import total", "total(lines)"),
+        ("dotted", "from scipy.stats import total", "total(lines)"),
+        (
+            "name_value",
+            "from subprocess import total",
+            "list(map(total, lines))",
+        ),
+        (
+            "value",
+            "import subprocess",
+            "list(map(subprocess.total, lines))",
+        ),
+        ("submodule", "import os", "os.path.total(lines)"),
+        ("submodule_name", "from os import path", "path.total(lines)"),
+        ("nested", "import scipy as sp", "sp.linalg.total(lines)"),
+        (
+            "nested_name",
+            "from torch import nn",
+            "nn.functional.total(lines)",
+        ),
+        // `sys` を読んでも、`sys.path` に足しても、ワークスペースに候補の無いモジュールは外部のまま。
+        (
+            "arguments",
+            "import subprocess, sys",
+            "subprocess.total(sys.argv)",
+        ),
+        (
+            "search_path",
+            "import subprocess, sys; sys.path.insert(0, 'lib')",
+            "subprocess.total(lines)",
+        ),
+    ];
+    let kept = [
+        // 同じ名前で読まれうるファイルがある。
+        ("vendored", "from vendored import total", "total(lines)"),
+        ("child", "from company import total", "total.total(lines)"),
+        ("standard", "from queue import total", "total(lines)"),
+        (
+            "standard_value",
+            "import queue",
+            "list(map(queue.total, lines))",
+        ),
+        // `server` を、配備先で `app` という名前にして読むことがある。
+        ("renamed", "from app.invoice import total", "total(lines)"),
+        (
+            "renamed_module",
+            "from app import invoice",
+            "invoice.total(lines)",
+        ),
+        // このファイルが、モジュールやその属性を置き換えうる。
+        (
+            "replaced",
+            "import sys; sys.modules['fast'] = ledger; from fast import total",
+            "total(lines)",
+        ),
+        (
+            "passed",
+            "import subprocess; install(subprocess)",
+            "list(map(subprocess.total, lines))",
+        ),
+        // 利用者が関数を足しうるモジュールと、実行したファイル。
+        ("builtins", "import builtins", "builtins.total(lines)"),
+        ("main", "from __main__ import total", "total(lines)"),
+    ];
+    let mut files: Vec<(String, String)> = [
+        ("server/invoice.py", INVOICE),
+        ("lib/vendored.py", ""),
+        ("lib/company/total.py", ""),
+        ("lib/queue.py", ""),
+        ("web/queue.py", ""),
+    ]
+    .map(|(path, text)| (path.to_owned(), text.to_owned()))
+    .to_vec();
+    for (name, import, call) in external.iter().chain(&kept) {
+        files.push((format!("jobs/{name}.py"), caller(import, call)));
+    }
+    let repo = repo_with(&files);
+    repo.write("server/invoice.py", CHANGED_INVOICE);
+    let mut expected: Vec<_> = kept
+        .iter()
+        .map(|(name, ..)| row(&format!("jobs/{name}.py")))
+        .collect();
+    expected.sort();
+    assert_eq!(unresolved(&repo, &[]), (Some(1), expected.clone()));
+    assert_eq!(hook_impacts(&repo, &[]), expected);
+    repo.stage_all();
+    assert_eq!(hook_impacts(&repo, &["--staged"]), expected);
+}
+
+/// 外部のモジュールから取り込んだ値は、ワークスペースのクラスのオブジェクトでありうる。変えたのがメソッドなら、
+/// モジュールと分かる受け手の属性だけを外す。
+#[test]
+fn impact_python_methods_reached_through_external_values_stay_callers() {
+    let ledger = |parameters: &str| {
+        format!("class Ledger:\n    def total(self, {parameters}):\n        return 0\n")
+    };
+    let kept = [
+        (
+            "name",
+            "from flask import current_app",
+            "current_app.total(lines)",
+        ),
+        ("nested", "import flask", "flask.current_app.total(lines)"),
+        ("stream", "import sys", "sys.stdout.total(lines)"),
+        (
+            "value",
+            "import flask",
+            "list(map(flask.current_app.total, lines))",
+        ),
+    ];
+    let external = [
+        ("function", "from subprocess import total", "total(lines)"),
+        (
+            "module",
+            "import subprocess",
+            "list(map(subprocess.total, lines))",
+        ),
+        (
+            "submodule",
+            "import scipy.stats",
+            "list(map(scipy.stats.total, lines))",
+        ),
+        ("path", "import os", "os.path.total(lines)"),
+        ("path_name", "from os import path", "path.total(lines)"),
+    ];
+    let mut files = vec![("ledger.py".to_owned(), ledger("lines"))];
+    for (name, import, call) in kept.iter().chain(&external) {
+        files.push((format!("jobs/{name}.py"), caller(import, call)));
+    }
+    let repo = repo_with(&files);
+    repo.write("ledger.py", ledger("lines, tax"));
+    let mut expected: Vec<_> = kept
+        .iter()
+        .map(|(name, ..)| row(&format!("jobs/{name}.py")))
+        .collect();
+    expected.sort();
+    assert_eq!(unresolved(&repo, &[]), (Some(1), expected));
+}
+
 /// `api.mod` の判定も、別のフォルダのモジュールを通した呼び出しを、変えたメソッドと無関係とみなさない。
 #[test]
 fn api_changes_keep_method_callers_through_modules_in_other_directories() {
