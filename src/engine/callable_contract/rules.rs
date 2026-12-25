@@ -89,15 +89,45 @@ pub(super) fn function_value_kinds(lang_id: LangId) -> &'static [&'static str] {
     }
 }
 
+/// 名前に関数の値を入れる宣言の種別と、値の欄。`const f = …`、`exports.f = …`、`{ f: … }`、`export default …`。
+fn binding_shapes(lang_id: LangId) -> &'static [(&'static str, &'static str)] {
+    match lang_id {
+        LangId::Javascript | LangId::Typescript | LangId::Tsx => &[
+            ("variable_declarator", "value"),
+            ("assignment_expression", "right"),
+            ("pair", "value"),
+            ("export_statement", "value"),
+        ],
+        LangId::Rust
+        | LangId::C
+        | LangId::Cpp
+        | LangId::Python
+        | LangId::Go
+        | LangId::Php
+        | LangId::Java
+        | LangId::Kotlin
+        | LangId::Swift
+        | LangId::CSharp
+        | LangId::Bash
+        | LangId::Ruby
+        | LangId::Zig
+        | LangId::Xojo => &[],
+    }
+}
+
+/// 名前に関数の値を入れる宣言 `decl` の、関数。
+pub(crate) fn bound_function(decl: Node<'_>, lang_id: LangId) -> Option<Node<'_>> {
+    let mut shapes = binding_shapes(lang_id).iter();
+    let (_, field) = shapes.find(|(kind, _)| *kind == decl.kind())?;
+    decl.child_by_field_name(field)
+        .filter(|value| function_value_kinds(lang_id).contains(&value.kind()))
+}
+
 /// 宣言ノードの本体を返す。外側の `None` は判定対象外の形、`Some(None)` は本体を持たない
 /// 宣言 (宣言全体がヘッダ)。
 pub(crate) fn declaration_body<'a>(decl: Node<'a>, lang_id: LangId) -> Option<Option<Node<'a>>> {
-    if decl.kind() == "variable_declarator" {
-        let value = decl.child_by_field_name("value")?;
-        if !function_value_kinds(lang_id).contains(&value.kind()) {
-            return None;
-        }
-        return Some(value.child_by_field_name("body"));
+    if let Some(function) = bound_function(decl, lang_id) {
+        return Some(function.child_by_field_name("body"));
     }
     let &(_, locator) = function_declaration_shapes(lang_id)
         .iter()
@@ -546,9 +576,17 @@ mod tests {
                     BodyLocator::ChildKind(child) => kinds.push(child),
                 }
             }
-            if !function_value_kinds(lang_id).is_empty() {
-                kinds.push("variable_declarator");
-                assert!(language.field_id_for_name("value").is_some());
+            let bindings = binding_shapes(lang_id);
+            assert_eq!(
+                bindings.is_empty(),
+                function_value_kinds(lang_id).is_empty()
+            );
+            for &(kind, field) in bindings {
+                kinds.push(kind);
+                assert!(
+                    language.field_id_for_name(field).is_some(),
+                    "{lang_id}: `{field}` フィールドが文法に無い ({kind})"
+                );
             }
             for kind in kinds {
                 assert!(

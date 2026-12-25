@@ -147,6 +147,7 @@ compact 出力例:
 
 - JavaScript / TypeScript の分割代入（`export const { auth, signOut } = NextAuth()` / `const [first, second] = pair()`）は束縛名ごとに 1 シンボル。プロパティキー（`{ key: renamed }` の `key`）は含めず、`ln` は各名前の行を返す。関数内のローカルな分割代入も通常の `const` と同じく抽出する
 - `var` 宣言、generator 関数（`function*`）、`abstract class`
+- JavaScript / TypeScript の、公開の文に直に書いた関数（`exports.convert = function (value) {…}`、`module.exports = { convert: (value) => value }`、`export default (value) => value`）。名前は公開名で、無ければ関数自身の名前か、`module.exports`・`default`。公開 API 差分と dead-code の対象にはしない
 - Java / C# の `record`（`class` として扱う）、Go の型エイリアス（`type A = B`）
 - Rust の trait メソッド（本体のない必須メソッドを含む）。trait の可視性を継承し、`pub trait` のメソッドの削除・シグネチャ変更は api.rm / api.mod になる。dead-code の対象にはしない
 

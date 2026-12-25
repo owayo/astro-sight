@@ -7,7 +7,7 @@
 //! - `ImpactCollector`: `refs::RefVisitor` を実装し、per-file visit の callback を
 //!   直接受け取って `finish_file` で参照位置ごとのフィルタを適用する。
 use lru::LruCache;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::engine::go_scope::GoFile;
@@ -16,6 +16,7 @@ use crate::engine::lexical_binding::LexicalBinding;
 use crate::engine::optional_params;
 use crate::engine::own_bindings::{self, OwnBindings};
 use crate::engine::refs;
+use crate::engine::symbols::js_module_exports::ModuleExports;
 use crate::language::{LangId, normalize_identifier};
 
 use super::import_facts::{
@@ -23,6 +24,7 @@ use super::import_facts::{
     is_ts_local_shadow_context, lang_is_ts_family, ref_file_directly_imports_source,
     rust_ref_file_symbol_evidence, should_route_rust_ref_low, should_route_ts_importless_ref_low,
 };
+use super::js_import_uses::{self, Found};
 use super::rust_owner_alias::PrivateCall;
 use super::rust_path_owner::{PrivateDeclaration, ReaderSites, ReaderTokens};
 use super::signature::same_top_level_arity;
@@ -223,6 +225,8 @@ struct RouteDecisionContext<'a> {
     import_facts_cache: &'a mut LruCache<String, Option<RefFileFacts>>,
     reexport_moves: &'a super::reexport_move::ReexportMoveIndex,
     ts_barrels: &'a super::ts_barrels::TsBarrelIndex,
+    js_reached: &'a HashSet<String>,
+    js_members: &'a HashSet<tree_sitter::Point>,
     rust_readers: ReaderAccess<'a>,
 }
 
@@ -353,6 +357,19 @@ impl RouteDecisionContext<'_> {
             // TS/TSX/JS 名前衝突の誤検出抑制:
             // 参照元と変更元がTS系で、変更元moduleの直接importがなければlowへ振り分ける。
             let ts_route_low = if !self.filter_disabled
+                && self.ref_lang.is_some_and(lang_is_ts_family)
+                && lang_is_ts_family(file_context.lang_id)
+                && let Some(names) = file_context.reach.non_public(symbol_name)
+                && !names.also_public
+            {
+                // 宣言とは別の文で公開した宣言。受けた名前からたどれた利用か、取り込んだ値の属性とみなせる
+                // ものだけを数える。
+                let at = tree_sitter::Point::new(event.line as usize, event.column as usize);
+                event.alias_owner.is_none()
+                    && !(names.is_member
+                        && self.js_members.contains(&at)
+                        && self.js_reached.contains(&file_context.new_path))
+            } else if !self.filter_disabled
                 && self.ref_lang.is_some_and(lang_is_ts_family)
                 && lang_is_ts_family(file_context.lang_id)
             {
@@ -562,6 +579,10 @@ pub(super) struct ImpactCollector<'a> {
     pub(super) reexport_moves: &'a super::reexport_move::ReexportMoveIndex,
     pub(super) ts_barrels: &'a super::ts_barrels::TsBarrelIndex,
     pub(super) import_modules: &'a super::ts_barrels::TsBarrelIndex,
+    /// この参照ファイルが import と `require` でたどり着く、JavaScript・TypeScript のファイル。
+    pub(super) js_reached: HashSet<String>,
+    /// この参照ファイルの、何の属性か分からない `value.convert` の位置。
+    pub(super) js_members: HashSet<tree_sitter::Point>,
 }
 
 impl<'a> refs::RefVisitor for ImpactCollector<'a> {
@@ -597,7 +618,9 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
     fn needs_alias_scan(&self, lang: LangId, source: &[u8]) -> bool {
         self.import_modules.has_changes()
             && lang_is_ts_family(lang)
-            && memchr::memmem::find(source, b"import").is_some()
+            && [b"import".as_slice(), b"require"]
+                .iter()
+                .any(|word| memchr::memmem::find(source, word).is_some())
     }
 
     fn on_tree(&mut self, root: tree_sitter::Node<'_>, source: &[u8]) {
@@ -607,26 +630,44 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
         let modules = self.import_modules;
         let path = self.path_str;
         let mut mentioned = Vec::new();
-        let uses = super::js_import_uses::read(root, source, path, modules, |file, name, used| {
-            let fc = modules.changed_file(file)?;
-            let &symbol = self.changed_names.get(name)?;
+        let names = self.changed_names;
+        let find = |file: &str, name: &str, used: &str| {
+            let (Some(fc), Some(&symbol)) = (modules.changed_file(file), names.get(name)) else {
+                return Found::Unchanged;
+            };
             mentioned.push(symbol);
-            // 宣言と同じ名前で、取り込む先も確かめられる利用は、名前の走査で集まる。
-            let is_found_by_name = used == name
+            if !self.sym_to_fc[symbol].contains(&fc) {
+                return Found::Unchanged;
+            }
+            // 宣言と同じ名前で、取り込む先も確かめられる利用は、名前の走査で集まる。別の文で公開した宣言は、
+            // 名前だけでは決められないので、ここで集める。
+            let is_public = self.file_contexts[fc as usize]
+                .reach
+                .non_public(name)
+                .is_none_or(|names| names.also_public);
+            let is_found_by_name = is_public
+                && used == name
                 && (ref_file_directly_imports_source(
                     self.dir,
                     path,
                     file,
                     self.import_facts_cache,
                 ) || modules.proves_origin(path, name, file));
-            (!is_found_by_name && self.sym_to_fc[symbol].contains(&fc))
-                .then_some((fc, symbol as u32))
-        });
+            if is_found_by_name {
+                Found::ByName
+            } else {
+                Found::Changed((fc, symbol as u32))
+            }
+        };
+        let is_wanted = |name: &str| names.contains_key(name);
+        let uses = js_import_uses::read(root, source, path, modules, find, is_wanted);
+        self.js_reached = uses.reached;
+        self.js_members = uses.members;
         for symbol in mentioned {
             self.ref_hit[symbol] = true;
         }
         let mut lines = None;
-        for (node, (fc, symbol)) in uses {
+        for (node, (fc, symbol)) in uses.changed {
             self.collect_alias_ref(node, source, &mut lines, fc, symbol);
         }
     }
@@ -734,6 +775,14 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
         }
         if lang == LangId::Python {
             self.mark_python_own_names(root, source);
+        }
+        // `module.exports = { convert }` で公開し直すだけの行は、`export { convert } from` と同じ扱いにする。
+        if lang_is_ts_family(lang) && memchr::memmem::find(source, b"exports").is_some() {
+            let sites = ModuleExports::collect(root, source).sites;
+            for event in self.ref_events.iter_mut() {
+                let at = tree_sitter::Point::new(event.line as usize, event.column as usize);
+                event.is_import |= sites.contains(&at);
+            }
         }
         if self.ref_events.iter().any(|e| e.member_path_id != u32::MAX) {
             let mut owners = HashMap::new();
@@ -3470,6 +3519,8 @@ impl<'a> ImpactCollector<'a> {
                 import_facts_cache: &mut *self.import_facts_cache,
                 reexport_moves: self.reexport_moves,
                 ts_barrels: self.import_modules,
+                js_reached: &self.js_reached,
+                js_members: &self.js_members,
                 rust_readers: ReaderAccess {
                     verdict: &self.rust_reader_verdict,
                     staged: (!self.rust_path_owner_enabled).then_some(self.rust_path_owner_project),
@@ -3674,6 +3725,8 @@ mod tests {
                 import_facts_cache: &mut cache,
                 reexport_moves: &moves,
                 ts_barrels: &barrels,
+                js_reached: &HashSet::new(),
+                js_members: &HashSet::new(),
                 rust_readers: ReaderAccess {
                     verdict: &std::cell::OnceCell::new(),
                     staged: None,
@@ -3775,6 +3828,8 @@ mod tests {
                 import_facts_cache: &mut cache,
                 reexport_moves: &moves,
                 ts_barrels: &barrels,
+                js_reached: &HashSet::new(),
+                js_members: &HashSet::new(),
                 // 解析するソースの読み手の判定は `rust_free_function_diff` の単体テストで確かめる。
                 rust_readers: ReaderAccess {
                     verdict: &std::cell::OnceCell::from(true),
@@ -4076,6 +4131,8 @@ mod tests {
             import_facts_cache: &mut cache,
             reexport_moves: &reexport_moves,
             ts_barrels: &ts_barrels,
+            js_reached: &HashSet::new(),
+            js_members: &HashSet::new(),
             rust_readers: ReaderAccess {
                 verdict: &std::cell::OnceCell::new(),
                 staged: None,

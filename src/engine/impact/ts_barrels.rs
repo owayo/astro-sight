@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::engine::parser;
+use crate::engine::symbols::js_module_exports::{self, ModuleExports};
 use crate::language::LangId;
 
 use super::FileContext;
@@ -60,8 +61,18 @@ struct Module {
     default_local: Option<String>,
     /// `export * as 名前 from` の名前と、取り込む先。
     namespaces: HashMap<String, String>,
-    /// import で受けた名前と、取り込む先と、その公開名。モジュール全体なら公開名は無い。
+    /// import と `require` で受けた名前と、取り込む先と、その公開名。モジュール全体なら公開名は無い。
     import_bindings: HashMap<String, (String, Option<String>)>,
+    /// CommonJS の公開名。
+    common_js: HashMap<String, js_module_exports::Exported>,
+    /// `module.exports` に入れたもの。
+    whole: Option<js_module_exports::Exported>,
+    /// 公開名をすべて引き継ぐ CommonJS のモジュール。
+    spreads: Vec<String>,
+    /// 公開する式の中に書いた名前。
+    mentioned: HashSet<String>,
+    /// 名前を持たない値を `export default` に入れた。
+    has_default_value: bool,
     literal_exports: HashSet<String>,
     declared_functions: HashSet<String>,
     const_exports: HashSet<String>,
@@ -86,6 +97,8 @@ enum Step<'a> {
     Declaration(&'a str),
     Module(&'a str),
     From(&'a str, &'a str),
+    /// 宣言でも、別のモジュールでもない値。
+    Value,
 }
 
 impl Module {
@@ -104,10 +117,49 @@ impl Module {
         if let Some(name) = self.local_exports.get(name) {
             return Some(Step::Declaration(name));
         }
+        if let Some(exported) = self.common_js.get(name)
+            && *exported != js_module_exports::Exported::Value
+        {
+            return Some(self.common_js_step(exported));
+        }
+        // `{ convert: wrap(convert) }`・`exports[name] = convert`。
+        if let Some(name) = self.mentioned.get(name) {
+            return Some(self.local(name));
+        }
+        if self.common_js.contains_key(name) {
+            return Some(Step::Value);
+        }
         match self.named.get(name)?.as_slice() {
             [(specifier, imported)] => Some(Step::From(specifier, imported)),
             _ => None,
         }
+    }
+
+    fn common_js_step<'a>(&'a self, exported: &'a js_module_exports::Exported) -> Step<'a> {
+        match exported {
+            js_module_exports::Exported::Local(name) => self.local(name),
+            js_module_exports::Exported::Required(required) => match &required.name {
+                Some(name) => Step::From(&required.specifier, name),
+                None => Step::Module(&required.specifier),
+            },
+            js_module_exports::Exported::Value => Step::Value,
+        }
+    }
+
+    /// 公開名をすべて引き継ぐモジュール。`export *` は既定の公開を運ばない。
+    fn forwarded(&self, name: &str) -> impl Iterator<Item = &String> {
+        let whole = match &self.whole {
+            Some(js_module_exports::Exported::Required(whole)) if whole.name.is_none() => {
+                Some(&whole.specifier)
+            }
+            _ => None,
+        };
+        let stars = self.stars.iter().filter(move |_| name != "default");
+        whole.into_iter().chain(&self.spreads).chain(stars)
+    }
+
+    fn is_common_js(&self) -> bool {
+        self.whole.is_some() || !self.common_js.is_empty() || !self.spreads.is_empty()
     }
 
     /// 手元の名前。import した名前なら、取り込む先。
@@ -227,7 +279,7 @@ impl TsBarrelIndex {
             if !visited.insert((file.clone(), name.clone())) {
                 continue;
             }
-            let Some(module) = self.module(&file).filter(|module| !module.opaque) else {
+            let Some(module) = self.module(&file) else {
                 continue;
             };
             let next = match module.step(&name) {
@@ -243,14 +295,16 @@ impl TsBarrelIndex {
                     name: local.to_owned(),
                     file,
                 }),
-                // `export *` は、既定の公開を運ばない。
-                None if name == "default" => None,
+                Some(Step::Value) => continue,
                 None => {
-                    let sources = module.stars.iter();
+                    let sources = module.forwarded(&name);
                     let sources =
                         sources.filter_map(|specifier| self.import_source(&file, specifier));
                     pending.extend(sources.map(|source| (source, name.clone())));
-                    continue;
+                    // CommonJS のモジュールを既定の公開で受けると、モジュール全体になる。
+                    let has_members = module.is_common_js() || module.has_default_value;
+                    let is_whole = name == "default" && has_members;
+                    is_whole.then_some(Exported::Module(file))
                 }
             };
             if next.is_some() && found.is_some() && next != found {
@@ -259,6 +313,27 @@ impl TsBarrelIndex {
             found = found.or(next);
         }
         found
+    }
+
+    /// モジュール全体として受けた値が、そのまま指す宣言 (`module.exports = convert`)。
+    pub(super) fn whole(&self, file: &str) -> Option<Exported> {
+        let mut file = file.to_owned();
+        let mut visited = HashSet::new();
+        while visited.insert(file.clone()) {
+            let module = self.module(&file)?;
+            match module.common_js_step(module.whole.as_ref()?) {
+                Step::Declaration(name) => {
+                    let name = name.to_owned();
+                    return Some(Exported::Declaration { file, name });
+                }
+                Step::From(specifier, name) => {
+                    return self.exported(&self.import_source(&file, specifier)?, name);
+                }
+                Step::Module(specifier) => file = self.import_source(&file, specifier)?,
+                Step::Value => return None,
+            }
+        }
+        None
     }
 
     /// import の先のファイル。設定を読み切れず (`extends` など) 証明できなければ、書いてあるとおりの
@@ -890,6 +965,19 @@ fn module_from_source(source: &[u8], lang: LangId) -> Option<Arc<Module>> {
             bindings.insert(local.into_owned(), (specifier.to_owned(), imported));
         },
     );
+    let exports = ModuleExports::collect(tree.root_node(), source);
+    let required = exports.required.into_iter();
+    bindings.extend(required.map(|(local, from)| (local, (from.specifier, from.name))));
+    // 名前の無い `export default (value) => value` も、シンボルの名前で指す。
+    let unnamed_default = match &exports.default {
+        Some(js_module_exports::Exported::Local(name)) => Some(name.clone()),
+        _ => None,
+    };
+    module.has_default_value = exports.default.is_some() && unnamed_default.is_none();
+    module.mentioned = exports.mentioned;
+    module.common_js = exports.names;
+    module.whole = exports.whole;
+    module.spreads = exports.spreads;
     let mut cursor = tree.root_node().walk();
     for node in tree.root_node().named_children(&mut cursor) {
         match node.kind() {
@@ -898,6 +986,7 @@ fn module_from_source(source: &[u8], lang: LangId) -> Option<Arc<Module>> {
             _ => {}
         }
     }
+    module.default_local = module.default_local.or(unnamed_default);
     module.dependencies.sort_unstable();
     module.dependencies.dedup();
     Some(Arc::new(module))

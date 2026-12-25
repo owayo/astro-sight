@@ -5,16 +5,18 @@
 //! 宣言なら、引数を変えると別のファイルの呼び出しが壊れる。見える範囲の外の同名の参照は、言語の規則で
 //! 確かめられるときだけ外す。
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use tree_sitter::{Node, Point};
 
-use crate::engine::callable_contract::Side;
+use crate::engine::callable_contract::{Side, bound_function};
 use crate::engine::go_scope::{self, GoFile, GoName};
 use crate::engine::optional_params::ExtendedFunctions;
 use crate::engine::own_bindings::{ChangedFunction, ChangedFunctions};
 use crate::engine::python_signature::normalize_signature_range;
 use crate::engine::symbols;
+use crate::engine::symbols::js_module_exports::ModuleExports;
 use crate::language::LangId;
 use crate::models::symbol::{Symbol, SymbolKind};
 
@@ -22,6 +24,33 @@ use super::declaration::{DeclarationChangeInput, LazyOldSide};
 use super::removed::{Moved, Relation, swift_names_inside_the_module};
 use super::swift_targets::{self, ReadTargets};
 use super::{c_includes, ci_key, descendant_for_range};
+
+mod js_calls;
+
+/// JavaScript・TypeScript のファイルが、宣言とは別の文で公開するもの。初めて要るときに 1 度だけ読む。
+#[derive(Default)]
+pub(super) struct Published<'t>(OnceCell<ModuleExports<'t>>);
+
+impl<'t> Published<'t> {
+    /// 関数かメソッドの `symbol` を公開しているか。ほかの値は、変えても使う側が壊れるかを決められないので含めない。
+    fn contains(&self, root: Node<'t>, source: &[u8], lang_id: LangId, symbol: &Symbol) -> bool {
+        let Some(node) = descendant_for_range(root, symbol.identity_range()) else {
+            return false;
+        };
+        let is_callable = matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
+            || bound_function(node, lang_id).is_some();
+        let exports = || self.0.get_or_init(|| ModuleExports::collect(root, source));
+        is_callable && exports().publishes(node, source)
+    }
+}
+
+/// クラスのメソッドか。`{ convert(value) {} }` のメソッドは、公開名からたどれる。
+pub(super) fn is_js_class_member(root: Node<'_>, symbol: &Symbol) -> bool {
+    symbol.kind == SymbolKind::Method
+        && descendant_for_range(root, &symbol.range)
+            .and_then(|method| method.parent())
+            .is_some_and(|parent| parent.kind() == "class_body")
+}
 
 /// 宣言の見える範囲。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,11 +63,12 @@ pub(super) enum Visibility {
     File,
 }
 
-pub(super) fn visibility(
-    root: Node<'_>,
+pub(super) fn visibility<'t>(
+    root: Node<'t>,
     source: &[u8],
     lang_id: LangId,
     symbol: &Symbol,
+    published: &Published<'t>,
 ) -> Visibility {
     if symbols::is_symbol_exported(root, source, lang_id, symbol.identity_range()) {
         return Visibility::Public;
@@ -49,14 +79,14 @@ pub(super) fn visibility(
         LangId::Swift => swift_is_visible(root, source, symbol),
         LangId::Python => python_is_visible(root, symbol),
         LangId::Php => php_is_visible(root, source, symbol),
+        LangId::Javascript | LangId::Typescript | LangId::Tsx => {
+            published.contains(root, source, lang_id, symbol)
+        }
         // 別のファイルから見える宣言は、どれも公開になる (C / C++ の `static` は `Reach` が絞る)。
         // Rust の非公開の宣言は、モジュールの配置の証明で別に探す。
         LangId::C
         | LangId::Cpp
         | LangId::Rust
-        | LangId::Javascript
-        | LangId::Typescript
-        | LangId::Tsx
         | LangId::Java
         | LangId::Kotlin
         | LangId::CSharp
@@ -193,6 +223,8 @@ pub(super) struct IncludedChange {
     /// 公開 API ではない。所有型は `method_parent_types` に載せず `Reach` が持つ (同じ名前のメソッドを
     /// いくつかの型で変えていれば、どの型も照らす)。
     pub(super) non_public: bool,
+    /// JavaScript のクラスのメソッド。受け手の値は、名前からはたどれない。
+    pub(super) is_member: bool,
 }
 
 /// 変更したファイル 1 つの、別のファイルから指せる範囲。名前は `ci_key` で正規化する。
@@ -223,6 +255,8 @@ pub(super) struct NonPublic {
     owners: Option<BTreeSet<String>>,
     /// どの変更も、末尾に省略できる引数を足しただけ。
     compatible: bool,
+    /// JavaScript のクラスのメソッド。受け手の値は、名前からはたどれない。
+    pub(super) is_member: bool,
 }
 
 /// Go の宣言は、公開かどうかによらずパッケージで範囲が決まる。
@@ -261,8 +295,9 @@ impl Reach {
         }
         let is_go = input.lang_id == LangId::Go;
         let is_c = matches!(input.lang_id, LangId::C | LangId::Cpp);
+        let extended = extended_functions(input, old_side, included);
         Self {
-            non_public: non_public_names(input, old_side, included),
+            non_public: non_public_names(input, old_side, included, &extended),
             go: is_go.then(|| GoReach::collect(input, old_side, included)),
             c_statics: if is_c {
                 c_statics(input, old_side, included)
@@ -270,7 +305,7 @@ impl Reach {
                 HashSet::new()
             },
             functions: changed_functions(input, old_side, included),
-            extended: extended_functions(input, old_side, included),
+            extended,
             swift,
         }
     }
@@ -287,6 +322,7 @@ impl Reach {
                     also_public: false,
                     owners: Some(BTreeSet::new()),
                     compatible: false,
+                    is_member: false,
                 });
             entry.compatible = false;
             match &moved.owner {
@@ -443,6 +479,7 @@ fn non_public_names(
     input: &DeclarationChangeInput<'_>,
     old_side: &LazyOldSide,
     included: &[(&Symbol, &IncludedChange)],
+    extended: &ExtendedFunctions,
 ) -> BTreeMap<String, NonPublic> {
     let mut names: BTreeMap<String, NonPublic> = BTreeMap::new();
     for (symbol, change) in included.iter().filter(|(_, change)| change.non_public) {
@@ -452,7 +489,9 @@ fn non_public_names(
                 also_public: false,
                 owners: Some(BTreeSet::new()),
                 compatible: true,
+                is_member: false,
             });
+        entry.is_member |= change.is_member;
         match change.parent.as_deref() {
             Some(parent) if follows_owner(input.lang_id) => {
                 if let Some(owners) = &mut entry.owners {
@@ -461,8 +500,15 @@ fn non_public_names(
             }
             _ => entry.owners = None,
         }
-        entry.compatible &=
-            input.lang_id == LangId::Python && adds_only_optional(input, old_side, symbol);
+        entry.compatible &= match input.lang_id {
+            LangId::Python => adds_only_optional(input, old_side, symbol),
+            // 末尾に省略できる引数を足しただけの関数は、`extended` が使い方ごとに決める。
+            LangId::Javascript | LangId::Typescript | LangId::Tsx => {
+                let is_extended = extended.get(&ci_key(input.lang_id, &symbol.name)).is_some();
+                !is_extended && js_keeps_calls(input, old_side, symbol)
+            }
+            _ => false,
+        };
     }
     for (symbol, _) in included.iter().filter(|(_, change)| !change.non_public) {
         if let Some(entry) = names.get_mut(&ci_key(input.lang_id, &symbol.name)) {
@@ -473,10 +519,36 @@ fn non_public_names(
     names
 }
 
-/// 所有型の名前が無いファイルの参照を、公開のメソッドと同じく外すか。Python は受け手の型を書かないので
-/// 外さない。
+/// 所有型の名前が無いファイルの参照を、公開のメソッドと同じく外すか。Python と JavaScript は受け手の型を
+/// 書かないので外さない。
 fn follows_owner(lang_id: LangId) -> bool {
-    lang_id != LangId::Python
+    !matches!(
+        lang_id,
+        LangId::Python | LangId::Javascript | LangId::Typescript | LangId::Tsx
+    )
+}
+
+/// JavaScript・TypeScript の関数の、呼び出しを直さなくてよい変更か。
+fn js_keeps_calls(
+    input: &DeclarationChangeInput<'_>,
+    old_side: &LazyOldSide,
+    symbol: &Symbol,
+) -> bool {
+    let Some((old_root, old_source, symbols)) = old_side.declarations(input) else {
+        return false;
+    };
+    // 関数をアロー関数に書き換えても、呼び方は変わらない。
+    let mut same = symbols
+        .iter()
+        .filter(|other| other.name == symbol.name && other.container == symbol.container);
+    let Some(old) = same.next().filter(|_| same.next().is_none()) else {
+        return false;
+    };
+    let old = descendant_for_range(old_root, &old.range);
+    let new = descendant_for_range(input.root, &symbol.range);
+    old.zip(new).is_some_and(|(old, new)| {
+        js_calls::keeps_calls(input.lang_id, (old, old_source), (new, input.source))
+    })
 }
 
 /// `extension Shop.Rates<Int>` の所有型は、`Rates` と書いて使える。
@@ -762,7 +834,8 @@ mod tests {
             .unwrap()
             .into_iter()
             .map(|symbol| {
-                let found = visibility(root, source.as_bytes(), lang_id, &symbol);
+                let published = Published::default();
+                let found = visibility(root, source.as_bytes(), lang_id, &symbol, &published);
                 (symbol.name, found)
             })
             .collect()

@@ -150,6 +150,7 @@ Besides declarations of functions, methods, classes, structs, enums, types, and 
 
 - JavaScript / TypeScript destructuring (`export const { auth, signOut } = NextAuth()` / `const [first, second] = pair()`) yields one symbol per bound name. Property keys (`key` in `{ key: renamed }`) are not included, and `ln` is the line of each name. Local destructuring inside a function is extracted just like a normal `const`
 - `var` declarations, generator functions (`function*`), and `abstract class`
+- JavaScript / TypeScript functions written directly in an export (`exports.convert = function (value) {…}`, `module.exports = { convert: (value) => value }`, `export default (value) => value`). The name is the export name. Without one, it is the function's own name, or `module.exports` / `default`. They are not covered by the public API diff or dead-code
 - Java / C# `record` (treated as `class`) and Go type aliases (`type A = B`)
 - Rust trait methods (including required methods without a body). They inherit the trait's visibility, so removing a method of a `pub trait` or changing its signature shows up as api.rm / api.mod. They are not covered by dead-code
 

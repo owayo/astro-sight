@@ -21,7 +21,9 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use crate::engine::callable_contract::{Side, UnchangedContracts, declaration_body, is_annotation};
+use crate::engine::callable_contract::{
+    Side, UnchangedContracts, bound_function, declaration_body, is_annotation,
+};
 use crate::engine::rust_signature::RustFileItems;
 use crate::engine::{diff, parser, symbols};
 use crate::language::LangId;
@@ -227,7 +229,11 @@ pub(super) fn header_of(
         }
         descend = false;
     }
-    let name_node = name_node?;
+    // `export default (value) => value` のように名前の無い関数は、宣言の先頭から比べる。
+    let name_node = name_node.or_else(|| {
+        let first = leaves.first().copied();
+        first.filter(|_| bound_function(decl, lang_id).is_some())
+    })?;
     let first_line = name_node.start_position().row;
     let line_start = source[..name_node.start_byte()]
         .iter()

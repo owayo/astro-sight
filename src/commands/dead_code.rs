@@ -744,8 +744,7 @@ fn extract_file_symbols(dir: &str, file_path: &str) -> Option<Vec<crate::models:
         return Some(crate::engine::lexer::extract_symbols(&source, lexer_lang));
     }
     let tree = parser::parse_source(&source, lang_id).ok()?;
-    crate::engine::symbols::extract_symbols_without_complexity(tree.root_node(), &source, lang_id)
-        .ok()
+    crate::engine::symbols::extract_declarations(tree.root_node(), &source, lang_id).ok()
 }
 
 /// 候補収集の中間状態。dead-code 候補シンボルと C/C++ liveness 補助情報を保持する。
@@ -976,8 +975,7 @@ fn extract_file_candidates(dir: &str, file_path: &str) -> Option<FileCandidates>
 
     let tree = parser::parse_source(&source, lang).ok()?;
     let root = tree.root_node();
-    let syms =
-        crate::engine::symbols::extract_symbols_without_complexity(root, &source, lang).ok()?;
+    let syms = crate::engine::symbols::extract_declarations(root, &source, lang).ok()?;
     let (symbols, starts, python) =
         filter_dead_code_candidates(&syms, root, &source, lang, Some(file_path));
     let cpp_liveness = if matches!(

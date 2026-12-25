@@ -197,8 +197,9 @@ Rust では、`#[cfg(test)]` のインラインモジュール直下にある非
 | Python | ファイル直下の関数とクラス（`_convert` や `__all__` に無い名前も）、メソッド（`_load` も） | 関数の中の宣言、クラスの中の `__convert`（名前修飾される）、`__init__` のような特殊メソッド |
 | PHP | 関数、`public`・`protected` のメソッド、抽象メソッド、インターフェースのメソッド、トレイトの `private` メソッド | トレイト以外の `private` メソッド |
 | C / C++ | `static` の付かない関数、ヘッダーに書いた `static` 関数 | ソースに書いた `static` 関数（同じ翻訳単位に入りうるファイルは探す） |
+| JavaScript / TypeScript | 宣言とは別の文で公開した関数と、公開したクラスのメソッド（[別の文で公開した JavaScript の関数](#別の文で公開した-javascript-の関数)） | 公開していない関数、関数でない値 |
 
-ほかの言語では、公開 API と同じ宣言を対象にする。Java の `private` でないメソッドや、Kotlin と C# の `internal` も入る。JavaScript と TypeScript の export していない関数は、モジュールの外から見えないので探さない。Rust の非公開の宣言は、[impact](#impact---未解決の影響検出stop-hook-用) の節にあるとおり、モジュールの配置を確かめて探す。この範囲は影響の分析だけに使い、API の差分（`api.mod`・`api.rm`）と dead-code の対象や、`refs`・`symbols` の結果は変えない。
+ほかの言語では、公開 API と同じ宣言を対象にする。Java の `private` でないメソッドや、Kotlin と C# の `internal` も入る。Rust の非公開の宣言は、[impact](#impact---未解決の影響検出stop-hook-用) の節にあるとおり、モジュールの配置を確かめて探す。この範囲は影響の分析だけに使い、API の差分（`api.mod`・`api.rm`）と dead-code の対象や、`refs`・`symbols` の結果は変えない。
 
 Go の小文字の名前は変数やフィールドと重なりやすい。そこで、変えた関数やメソッドを指さないと分かる行を外す。大文字の名前にも同じ規則を使う。
 
@@ -219,6 +220,30 @@ Swift で公開範囲を書かない宣言と `internal` の宣言は、宣言�
 Swift と PHP のメソッドは、公開かどうかによらず、所有する型の名前が現れるファイルだけを探す。Python のメソッドは受け手の型によらず載せる。ただし `__init__` のような特殊メソッドは、どのクラスにもあって名前では区別できないので、影響先を探さない。公開 API でない Python の関数やメソッドの末尾に省略できる引数を足しただけなら、呼び出しは `informational_callers` に載る。
 
 C / C++ のソース（`.c`・`.cc`・`.cpp`・`.cxx`）に書いた `static` 関数を変えても、別のソースにある同名の `static` 関数の呼び出しは載らない。`#include "rates.c"` のようにソースを取り込むファイルがあれば、そのファイルと、一緒に取り込まれるファイルの参照は載せる。取り込みはファイルの名前だけで辿る。`#include CONFIG_HEADER` のようなマクロの取り込みは先が分からないので、取り込まれうるヘッダーの参照も残す。関数に `static` を付けた変更では、変更前に見えていた別のファイルの呼び出しも載せる。
+
+### 別の文で公開した JavaScript の関数
+
+JavaScript と TypeScript では、宣言に `export` を付けたもののほかに、次の書き方で公開した関数も影響先を探す。クラスを公開していれば、そのメソッドと、継承した公開していないクラスのメソッドも対象になる。
+
+| 公開の書き方 | 例 |
+| --- | --- |
+| 名前を付けて公開する | `module.exports = { convert }`、`exports.convert = convert`、`module.exports = { convert(value) {…} }`、`exports.convert = function (value) {…}` |
+| モジュール全体にする | `module.exports = convert`、`module.exports = function (value) {…}`、TypeScript の `export = convert` |
+| 既定の公開にする | `export default convert;`、`export default (value) => value` |
+| 式に包んで公開する | `module.exports = { convert: deprecate(convert) }`、`module.exports[name] = convert`、`Object.assign(module.exports, { convert })` |
+| 別の文でクラスを公開する | `export { Rates };`、`export default Rates;`、`module.exports = { Rates }` |
+
+利用は、`require` と import で受けた名前から、実際のファイルまでたどれたものを数える。`const { convert: toYen } = require('./rates')` の `toYen(1)`、`require('./rates').convert(1)`、`const toYen = require('./rates')` の `toYen(1)` のほか、`module.exports = { ...require('./rates') }` や `exports.rates = require('./rates')` のような公開し直しも、何段でもたどる。公開し直すだけの行は `informational_callers` に入る。取り込む先の決め方は [TypeScript の import](#typescript-の-named-import-の別名)と同じ。たどれない利用は `low_confidence_callers` に入れて止めない。クラスのメソッドは受け手の型を調べないので、変えたファイルを取り込むファイルの `value.convert(1)` を載せる。
+
+これまでの呼び出しがそのまま使える変更は、`informational_callers` に載せて止めない。引数の名前を変える、既定値や残余引数を足す、省略できる引数を足す、といった変更が当たる。JavaScript では、末尾の引数を消す変更も当たる。
+
+`api.mod` には出さない。リポジトリの中の呼び出しを全部直した変更と、使う側が無い変更は止まらない。
+
+次のものは対象外。
+
+- `Rates.prototype.convert = function (value) {…}` で足したメソッド
+- 公開したオブジェクトの、関数でない値（`{ LIMIT: 1 }`）
+- `exports` か `module` を引数やローカル変数で受けた関数の中の公開（`define(function (require, exports) {…})` など）
 
 ### 変えた関数と同じ綴りの名前
 
@@ -256,6 +281,7 @@ Go の規則は前の節に、Python は[同名の変数と引数の名前](#pyt
 | Rust | `pub` の無い宣言、`pub(crate)`・`pub(super)`、非公開のモジュールや bin crate の `pub` | `use` と経路を解いて、消した宣言に着くファイル |
 | Python | `_convert` や `__all__` に無い名前、モジュールの変数、`_load` のようなメソッド | import を解いて、消した宣言に着くファイル |
 | PHP | `protected` のメソッド、トレイトの `private` メソッド | 継承か `use` で、宣言した型につながるクラス |
+| JavaScript / TypeScript | CommonJS の公開名（`module.exports = { round }` のキー、`exports.round`） | `require` と import を解いて、公開名を消したファイルから `round` を読む行 |
 
 公開 API の削除は、これまでどおり `review` の `api.rm` に出す。ほかの言語の、別のファイルから見える宣言も `api.rm` に出る。`review` では、`api.rm` に出した宣言の利用を `impacts` に重ねない。
 
@@ -270,6 +296,7 @@ Go の規則は前の節に、Python は[同名の変数と引数の名前](#pyt
 - 同じ名前の宣言が、ビルド条件の付いた別のファイルに残っているとき。
 - マクロ・derive・`Deref`・モジュールの `__getattr__` が、同じ名前を与えうるとき。
 - 利用のあるファイルか、変えたファイルに構文エラーがあるとき。
+- CommonJS のモジュールが、`module.exports[name] = …` や `module.exports = createApp()` のように、ほかの公開名も持ちうるとき。
 
 フィールド、enum の case、マクロ、Go の大文字の定数と変数、PHP の定数は対象にしない。
 

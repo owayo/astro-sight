@@ -33,7 +33,7 @@ mod tests;
 use bindings::Bindings;
 use header::{Header, Token, as_name, declared_name, infers_return_type, is_comment};
 use rules::{Rules, callable_body, is_ruby_visibility, owner_kinds};
-pub(crate) use rules::{declaration_body, is_annotation};
+pub(crate) use rules::{bound_function, declaration_body, is_annotation};
 
 /// 旧新のファイルの片側。
 #[derive(Clone, Copy)]
@@ -418,11 +418,7 @@ fn contract<'a, 'r>(
             body: None,
         });
     }
-    let function = if declaration.kind() == "variable_declarator" {
-        declaration.child_by_field_name("value")?
-    } else {
-        declaration
-    };
+    let function = bound_function(declaration, lang).unwrap_or(declaration);
     let (own, enclosing) = frames.split_last()?;
     let owner = enclosing
         .iter()

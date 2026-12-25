@@ -2,7 +2,7 @@
 
 use tree_sitter::Node;
 
-use crate::engine::callable_contract::declaration_body;
+use crate::engine::callable_contract::{bound_function, declaration_body};
 use crate::language::LangId;
 
 /// 引数の並びと、それ以外の字句。
@@ -41,10 +41,7 @@ impl<'a> Outline<'a> {
     /// 戻り値の型を本体から決める宣言と、読み取れない形は `None`。
     pub(super) fn read(lang: LangId, declaration: Node<'a>, source: &'a [u8]) -> Option<Self> {
         let body = declaration_body(declaration, lang)?;
-        let function = match declaration.kind() {
-            "variable_declarator" => declaration.child_by_field_name("value")?,
-            _ => declaration,
-        };
+        let function = bound_function(declaration, lang).unwrap_or(declaration);
         let mut outline = Self {
             before: Vec::new(),
             parameters: Vec::new(),

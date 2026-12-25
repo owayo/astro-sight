@@ -263,6 +263,11 @@ fn is_exported_js_ts(node: Node, source: &[u8], root: Node, named_exports: &Name
         return false;
     }
 
+    // 名前の無い `export default (value) => …` は、宣言の名前で利用を探せない。`js_module_exports` が扱う。
+    if node.kind() == "export_statement" {
+        return false;
+    }
+
     // 祖先に export_statement があるかチェック（関数スコープ境界で停止）。
     // この境界チェックがないと、export された関数内のローカル変数
     // （例: `export function foo()` 内の `const result`）が export_statement の

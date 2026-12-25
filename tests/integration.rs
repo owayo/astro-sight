@@ -48,6 +48,7 @@ mod integration {
     mod impact_import_context;
     mod impact_import_uses;
     mod impact_jsx_props;
+    mod impact_module_exports;
     mod impact_object_members;
     mod impact_output;
     mod impact_python_bindings;

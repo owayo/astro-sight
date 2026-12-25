@@ -198,8 +198,9 @@ References inside the test module and explicit imports, paths, re-exports, and o
 | Python | Functions and classes at file level (including `_convert` and names missing from `__all__`), methods (including `_load`) | Declarations inside a function, `__convert` inside a class (its name is mangled), special methods such as `__init__` |
 | PHP | Functions, `public` and `protected` methods, abstract methods, interface methods, `private` methods of a trait | `private` methods outside a trait |
 | C / C++ | Functions without `static`, `static` functions in a header | `static` functions in a source file (files that may join its translation unit are searched) |
+| JavaScript / TypeScript | Functions exported in a separate statement, and methods of an exported class ([JavaScript functions exported in a separate statement](#javascript-functions-exported-in-a-separate-statement)) | Functions that are not exported, values that are not functions |
 
-For the other languages, the scope is the same as for public API. It includes Java methods that are not `private`, and `internal` in Kotlin and C#. A JavaScript or TypeScript function that is not exported cannot be seen outside its module, so it is not searched. Private Rust declarations are searched by checking the module layout, as described under [impact](#impact-detect-unresolved-impacts-for-stop-hooks). This scope applies only to impact analysis. It does not change what the API diff (`api.mod`, `api.rm`) and dead-code cover, or the output of `refs` and `symbols`.
+For the other languages, the scope is the same as for public API. It includes Java methods that are not `private`, and `internal` in Kotlin and C#. Private Rust declarations are searched by checking the module layout, as described under [impact](#impact-detect-unresolved-impacts-for-stop-hooks). This scope applies only to impact analysis. It does not change what the API diff (`api.mod`, `api.rm`) and dead-code cover, or the output of `refs` and `symbols`.
 
 Lowercase Go names often match variables and fields, so a line is dropped when it is known not to refer to the changed function or method. Uppercase names follow the same rules.
 
@@ -220,6 +221,30 @@ A Swift declaration that is `internal`, with or without the modifier, cannot be 
 For Swift and PHP methods, public or not, only files that contain the name of the owning type are searched. Python methods are reported whatever the receiver is. Special methods such as `__init__` are an exception: every class has them and the name alone cannot tell the classes apart, so their callers are not searched. If the only change to a non-public Python function or method is an optional parameter added at the end, its callers go to `informational_callers`.
 
 When a `static` function in a C or C++ source file (`.c`, `.cc`, `.cpp`, `.cxx`) changes, calls to a `static` function of the same name in another source file are not reported. If a file includes the source, as in `#include "rates.c"`, references in that file and in the files included along with it are reported. Includes are followed by file name only. The target of a macro include such as `#include CONFIG_HEADER` is unknown, so references in headers it may bring in are kept too. When the change adds `static` to a function, calls in other files that could see it before are still reported.
+
+### JavaScript functions exported in a separate statement
+
+In JavaScript and TypeScript, affected callers are searched not only for declarations with `export`, but also for functions exported as follows. When a class is exported, its methods are covered, and so are the methods of an unexported class it extends.
+
+| How it is exported | Examples |
+| --- | --- |
+| Under a name | `module.exports = { convert }`, `exports.convert = convert`, `module.exports = { convert(value) {…} }`, `exports.convert = function (value) {…}` |
+| As the whole module | `module.exports = convert`, `module.exports = function (value) {…}`, `export = convert` in TypeScript |
+| As the default export | `export default convert;`, `export default (value) => value` |
+| Inside an expression | `module.exports = { convert: deprecate(convert) }`, `module.exports[name] = convert`, `Object.assign(module.exports, { convert })` |
+| A class in a separate statement | `export { Rates };`, `export default Rates;`, `module.exports = { Rates }` |
+
+A use counts when the name received by `require` or `import` leads to the actual file. Examples are `toYen(1)` after `const { convert: toYen } = require('./rates')`, `require('./rates').convert(1)`, and `toYen(1)` after `const toYen = require('./rates')`. Re-exports such as `module.exports = { ...require('./rates') }` and `exports.rates = require('./rates')` are followed through any number of modules. A line that only re-exports goes to `informational_callers`. The imported file is found in the same way as for [TypeScript imports](#typescript-named-import-aliases). Uses that cannot be followed go to `low_confidence_callers` and do not block. The receiver type of a class method is not checked, so `value.convert(1)` is reported in files that import the changed file.
+
+A change that keeps existing calls working is listed under `informational_callers` and does not block. Examples are renaming a parameter, adding a default value or a rest parameter, and adding an optional parameter. In JavaScript, removing the last parameter also counts.
+
+These functions are not reported as `api.mod`. A change that updates every call in the repository, or that has no callers, does not block.
+
+The following are not covered.
+
+- Methods added by `Rates.prototype.convert = function (value) {…}`
+- Values other than functions in an exported object (`{ LIMIT: 1 }`)
+- Exports inside a function that receives `exports` or `module` as a parameter or a local variable (such as `define(function (require, exports) {…})`)
 
 ### Names spelled like the changed function
 
@@ -257,6 +282,7 @@ When a declaration outside the public API is removed or renamed and another file
 | Rust | Declarations without `pub`, `pub(crate)`, `pub(super)`, and `pub` in a private module or a bin crate | Files whose `use` declarations and paths resolve to the removed declaration |
 | Python | Names such as `_convert` or missing from `__all__`, module variables, methods such as `_load` | Files whose imports resolve to the removed declaration |
 | PHP | `protected` methods, `private` methods of a trait | Classes connected to the declaring type by inheritance or `use` |
+| JavaScript / TypeScript | CommonJS export names (keys of `module.exports = { round }`, `exports.round`) | Lines that read `round` from the changed file, found by resolving `require` and imports |
 
 Removing public API is still reported as `api.rm` in `review`, and so are the declarations of the other languages that another file can see. `review` does not repeat the uses of a declaration under `impacts` when it is already in `api.rm`.
 
@@ -271,6 +297,7 @@ The following uses cannot be tied to the removed declaration for certain, so the
 - A declaration of the same name remains in another file with a build constraint.
 - A macro, a derive, `Deref`, or a module-level `__getattr__` may supply the same name.
 - The file with the use, or the changed file, has a syntax error.
+- The CommonJS module may have other export names, as with `module.exports[name] = …` or `module.exports = createApp()`.
 
 Fields, enum cases, macros, uppercase constants and variables in Go, and PHP constants are not covered.
 
