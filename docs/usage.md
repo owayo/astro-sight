@@ -153,6 +153,20 @@ Besides declarations of functions, methods, classes, structs, enums, types, and 
 - Java / C# `record` (treated as `class`) and Go type aliases (`type A = B`)
 - Rust trait methods (including required methods without a body). They inherit the trait's visibility, so removing a method of a `pub trait` or changing its signature shows up as api.rm / api.mod. They are not covered by dead-code
 
+The following declarations appear only in the `symbols` list and in `metrics`. Impact analysis, the public API diff, and dead-code do not use them: they are invoked by syntax, so their uses cannot be found by name, or the declarations inside them are listed on their own.
+
+| Declaration | Name | `kind` |
+|---|---|---|
+| Constructors: C#, Kotlin `constructor(…)`, and the compact form in Java records | The class name | `method` |
+| Swift `init`, `deinit`, and `subscript` | As written | `method` |
+| Destructors: C# and C++ | `~Order` | `method` |
+| Operators: C#, C++, and Swift `static func ==` | `operator+`, `operator bool`; `==` in Swift | `method` (`fn` outside a type) |
+| C# indexers | `this[]` | `method` |
+| C# local functions | As written | `fn` |
+| Namespaces: C# `namespace Shop.Orders;`, C++ `namespace a::b { … }`, TypeScript `namespace Geometry { … }` and `declare module 'x' { … }` | As written (without the quotes for `declare module`) | `mod` |
+| C / C++ `typedef struct { … } point_t;` (also `union` and `enum`) | `point_t` | `struct` / `union` / `enum` |
+| `type Out;` in a Rust trait | `Out` | `type` |
+
 TypeScript interface / abstract methods and Go interface methods are not extracted at the moment.
 
 ### Excluding and Reporting Generated Files

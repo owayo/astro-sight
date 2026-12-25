@@ -7,6 +7,7 @@
 
 mod integration {
     mod added_reference_summary;
+    mod listed_declarations;
     mod marked_cases;
     mod metrics;
     mod support;
