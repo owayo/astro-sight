@@ -7,3 +7,4 @@
 | [0001](0001-python-module-resolution.md) | Python のモジュール名は、候補のファイルが 1 つだけのときに解決する | 採用 |
 | [0002](0002-impact-visibility.md) | 影響先を探す範囲は、公開 API かどうかではなく、別のファイルから見えるかで決める | 採用 |
 | [0003](0003-callable-contract.md) | 関数の見出しの変更は、文字列ではなく、呼び出し方と戻り値の契約で比べる | 採用 |
+| [0004](0004-removed-internal-declarations.md) | 公開 API でない宣言の削除は、残った利用だけを影響として出す | 採用 |

@@ -16,6 +16,7 @@ use super::{
     detect_signature_changes, filters, find_parent_type_name, is_in_test_context, jsx_props,
     object_members,
     reexport_move::ReexportMoveIndex,
+    removed::{self, Removals},
     rust_impl_owner, rust_line_endings, rust_private_items, rust_visibility_scope, signature,
     symbol_kind_str, symbol_overlaps_hunks,
     symbol_reach::{self, IncludedChange, Reach, Visibility},
@@ -24,13 +25,15 @@ use crate::commands::log_phase;
 use crate::engine::change_evidence::{MAX_EVIDENCE_SOURCE_BYTES, has_js_unicode_escape};
 use crate::engine::{calls, diff, parser, symbols};
 use crate::language::LangId;
-use crate::models::impact::{AffectedSymbol, DiffFile, HunkInfo};
+use crate::models::impact::{AffectedSymbol, DiffFile, HunkInfo, SignatureChange};
 use crate::models::symbol::Symbol;
 
 /// Pass 1 の結果。
 pub(super) struct AffectedSymbolCollection {
     pub(super) java_constructors: super::java_constructors::Changes,
     pub(super) constructors: Vec<super::constructors::Change>,
+    /// 消した宣言。残った利用を、参照の走査と一緒に探す。
+    pub(super) removals: Removals,
     pub(super) file_contexts: Vec<FileContext>,
     /// cross-file 参照検索で探す名前 (`ci_key` 正規化済み)。初出の順で、method の親型は
     /// その名前より先に並ぶ。
@@ -86,6 +89,8 @@ struct AnalyzedChangedFile {
     constructors: Vec<(String, super::java_constructors::Arity)>,
     /// Java のほかの言語の、引数の並びを変えたコンストラクター。
     constructor_changes: Vec<super::constructors::Change>,
+    /// 別のファイルから見える宣言の増減。
+    delta: Option<removed::Delta>,
     context: FileContext,
     /// 全体の検索名へ登録する (名前, ファイルの中で合意した method の親型)。affected の順。
     registrations: Vec<(String, Option<String>)>,
@@ -151,10 +156,13 @@ pub(super) fn collect<'a>(
     let mut constructors = Vec::new();
     let mut registry = CrossFileSymbolRegistry::default();
     let mut const_exports = crate::commands::ts_const_rebinding::AddedExports::default();
+    let mut deltas = Vec::new();
     for df in diff_files {
         let Some(analyzed) = analyze_changed_file(&inputs, df, &mut const_exports) else {
+            deltas.extend(removed::Delta::deleted(df));
             continue;
         };
+        deltas.extend(analyzed.delta);
         for (name, arity) in analyzed.constructors {
             registry.push_name(name.clone());
             java_constructors
@@ -173,6 +181,14 @@ pub(super) fn collect<'a>(
         }
         registry.register(analyzed.registrations);
         file_contexts.push(analyzed.context);
+    }
+    let versions = removed::Versions::new(dir, new_side_source, diff_files, &inputs.file_sections);
+    let (mut removals, moves) = removed::settle(deltas, &versions);
+    for moved in moves {
+        let mut contexts = file_contexts.iter_mut();
+        if let Some(context) = contexts.find(|context| context.new_path == moved.path) {
+            registry.register(vec![context.add_moved(moved)]);
+        }
     }
     if matches!(new_side_source, NewSideSource::WorkingTree) {
         let mut callers =
@@ -196,12 +212,57 @@ pub(super) fn collect<'a>(
             context.rust_free_function_diff = Some(std::sync::Arc::clone(&readers));
         }
     }
+    let included_count = registry.included.len();
+    for name in removals.search_names(registry.names.len()) {
+        registry.push_name(name);
+    }
     AffectedSymbolCollection {
         file_contexts,
         java_constructors,
         constructors,
+        removals,
         search_names: registry.names,
-        included_count: registry.included.len(),
+        included_count,
+    }
+}
+
+impl FileContext {
+    /// 別のファイルから移して呼び出し方を変えた関数を、署名の変更として扱う。検索する名前と、その親型を返す。
+    fn add_moved(&mut self, moved: removed::Moved) -> (String, Option<String>) {
+        let key = ci_key(self.lang_id, &moved.name);
+        let mut added = self.affected.iter_mut().filter(|symbol| {
+            symbol.change_type == "added"
+                && matches!(symbol.kind.as_str(), "function" | "method")
+                && ci_key(self.lang_id, &symbol.name) == key
+        });
+        match added.next() {
+            Some(symbol) => symbol.change_type = "modified".to_owned(),
+            None => self.affected.push(AffectedSymbol {
+                qualified_name: None,
+                change_evidence: None,
+                name: moved.name.clone(),
+                kind: moved.kind.to_owned(),
+                change_type: "modified".to_owned(),
+            }),
+        }
+        self.affected_name_by_cikey
+            .entry(key.clone())
+            .or_insert_with(|| moved.name.clone());
+        self.cross_file_symbol_keys.insert(key.clone());
+        if self.lang_id == LangId::Rust {
+            self.rust_function_names.insert(moved.name.clone());
+            self.rust_free_function_names.insert(moved.name.clone());
+        }
+        if let Some(owner) = moved.owner.clone().filter(|_| moved.is_public) {
+            self.method_parent_types.insert(key.clone(), owner);
+        }
+        self.reach.add_moved(self.lang_id, &self.new_path, &moved);
+        self.sig_changes.push(SignatureChange {
+            name: moved.name,
+            old_signature: moved.old_signature,
+            new_signature: moved.new_signature,
+        });
+        (key, moved.owner)
     }
 }
 
@@ -1134,6 +1195,7 @@ fn analyze_changed_file(
     Some(AnalyzedChangedFile {
         constructors: old_side.changed_constructors(&declaration_input),
         constructor_changes,
+        delta: removed::Delta::compare(&declaration_input, &old_side),
         context: FileContext {
             rebound_const_callers: HashMap::new(),
             new_path: df.new_path.clone(),

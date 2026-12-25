@@ -16,6 +16,7 @@ use crate::language::LangId;
 use crate::models::symbol::{Symbol, SymbolKind};
 
 use super::declaration::{DeclarationChangeInput, LazyOldSide};
+use super::removed::Moved;
 use super::{c_includes, ci_key, descendant_for_range};
 
 /// 宣言の見える範囲。
@@ -259,6 +260,57 @@ impl Reach {
         }
     }
 
+    /// `path` のファイルへ移して呼び出し方を変えた関数かメソッドを、変えた宣言に加える。
+    pub(super) fn add_moved(&mut self, lang_id: LangId, path: &str, moved: &Moved) {
+        let key = ci_key(lang_id, &moved.name);
+        if lang_id != LangId::Rust && !moved.is_public {
+            let entry = self
+                .non_public
+                .entry(key.clone())
+                .or_insert_with(|| NonPublic {
+                    also_public: false,
+                    owners: Some(BTreeSet::new()),
+                    compatible: false,
+                });
+            entry.compatible = false;
+            match &moved.owner {
+                Some(owner) if follows_owner(lang_id) => {
+                    if let Some(owners) = &mut entry.owners {
+                        owners.insert(owner.clone());
+                    }
+                }
+                _ => entry.owners = None,
+            }
+        } else if let Some(entry) = self.non_public.get_mut(&key) {
+            entry.also_public = true;
+            entry.compatible = false;
+        }
+        match lang_id {
+            LangId::Go => {
+                let go = self.go.get_or_insert_with(|| GoReach {
+                    packages: Vec::new(),
+                    names: HashMap::new(),
+                });
+                let place = (directory_of(path).to_owned(), moved.package.clone());
+                if !go.packages.contains(&place) {
+                    go.packages.push(place);
+                }
+                go.names
+                    .entry(key)
+                    .or_default()
+                    .add(if moved.owner.is_some() {
+                        SymbolKind::Method
+                    } else {
+                        SymbolKind::Function
+                    });
+            }
+            LangId::Swift => {
+                self.swift_functions.insert(key);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn non_public(&self, name: &str) -> Option<&NonPublic> {
         self.non_public.get(name)
     }
@@ -321,7 +373,7 @@ impl Reach {
             return false;
         };
         match found {
-            GoName::Unrelated => true,
+            GoName::Unrelated | GoName::Key => true,
             // 変えたメソッドを求めるインターフェースも、直す箇所になりうる。
             GoName::InterfaceMethod => !kinds.method,
             // 関数を選択式で指せるのは、別のパッケージの `shop.Convert(1)` だけ。

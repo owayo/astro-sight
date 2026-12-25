@@ -14,6 +14,7 @@ mod pass2;
 mod pass3;
 mod python_imports;
 mod reexport_move;
+mod removed;
 mod rust_assert_include;
 pub(crate) mod rust_cargo_config;
 pub(crate) mod rust_cargo_reachability;
@@ -463,6 +464,7 @@ where
         search_names: all_symbol_names,
         java_constructors,
         constructors,
+        removals,
         included_count,
     } = pass1::collect(
         diff_input,
@@ -524,6 +526,7 @@ where
             options,
             java_constructors: &java_constructors,
             constructors,
+            removals: &removals,
             reexport_moves: &reexport_moves,
             cargo_graph_enabled,
             rust_project: rust_project.into_inner().unwrap_or_else(build_project),
@@ -538,7 +541,16 @@ where
         mut informational_caller_maps,
         string_pool,
         ts_alias_references,
+        removed_uses,
     } = pass2_maps;
+    let leftovers = if removed_uses.is_empty() {
+        Vec::new()
+    } else {
+        let sections = diff::FileSections::split(diff_input);
+        let versions = removed::Versions::new(dir, &new_side_source, &diff_files, &sections);
+        removals.leftovers(removed_uses, &versions)
+    };
+    let mut removed_impacts = removed::Impacts::new(&removals, leftovers, &diff_files);
 
     // Pass 3/4 融合: 各 FileContext を 1 件ずつ取り出し、de-intern → FileImpact → callback → drop。
     // 旧実装は `Vec<CallerMap>` 全件を String 化してから `FileImpact` を作っていたため、
@@ -548,6 +560,9 @@ where
     log_phase("context.pass34", "start", 0);
     let mut unverified = UnverifiedObjectMembers::new();
     for (fc_ix, ctx) in file_contexts.into_iter().enumerate() {
+        for impact in removed_impacts.before(Some(&ctx.new_path)) {
+            on_file_impact(impact)?;
+        }
         for (name, change) in &ctx.object_member_changes {
             if change.queried_type
                 || change.written
@@ -567,7 +582,9 @@ where
         let caller_map = decode_caller_map(typed_map, &string_pool);
         let low_caller_map = decode_caller_map(typed_low_map, &string_pool);
         let informational_caller_map = decode_caller_map(typed_informational_map, &string_pool);
-        let impact = build_file_impact(ctx, caller_map, low_caller_map, informational_caller_map);
+        let mut impact =
+            build_file_impact(ctx, caller_map, low_caller_map, informational_caller_map);
+        removed_impacts.add_to(&mut impact);
         // affected_symbols / impacted_callers / signature_changes / low_confidence_callers /
         // informational_callers が
         // すべて空の FileImpact は解析対象外（AST が抽出できなかった minified / dist / 生成物
@@ -578,6 +595,9 @@ where
         }
         on_file_impact(impact)?;
         // caller_map / typed_map は scope 終了で drop、FileImpact は callback に consume される。
+    }
+    for impact in removed_impacts.before(None) {
+        on_file_impact(impact)?;
     }
     drop(caller_maps);
     drop(low_caller_maps);

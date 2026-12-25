@@ -182,6 +182,8 @@ pub(crate) struct RefVisitEvent<'a> {
 /// Rust attribute 文字列内参照の場合も、ヒットしたすべての sym_ix について
 /// 1 回ずつ `on_ref` が呼ばれる。
 pub(crate) trait RefVisitor {
+    /// ファイルを読んだ直後に、綴りの現れる名前の番号 `present` を渡す。
+    fn begin(&mut self, _present: &std::collections::HashSet<usize>, _source: &[u8]) {}
     /// 番号 `sym_ix` の名前を、このファイルで探すか。探す名前が無いファイルは構文解析もしない。
     fn wants(&self, _sym_ix: usize) -> bool {
         true

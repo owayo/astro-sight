@@ -7,6 +7,7 @@
 
 mod integration {
     mod added_reference_summary;
+    mod marked_cases;
     mod metrics;
     mod support;
 
@@ -50,6 +51,7 @@ mod integration {
     mod impact_python_modules;
     mod impact_python_snapshot_namespaces;
     mod impact_reach;
+    mod impact_removed_declarations;
     mod impact_rust_anonymous_const;
     mod impact_rust_cargo_reachability;
     mod impact_rust_glob_scope;

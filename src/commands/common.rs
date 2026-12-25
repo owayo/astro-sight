@@ -363,6 +363,17 @@ impl DiffCallerResolution {
         }
     }
 
+    /// 影響分析の結果のうち、残っているシンボルを変えたファイル。宣言を消しただけのファイルは、ほかの
+    /// 変更の呼び出しを直した証拠にならない。
+    pub(crate) fn affected_paths(
+        changes: &[crate::models::impact::FileImpact],
+    ) -> impl Iterator<Item = &str> {
+        changes
+            .iter()
+            .filter(|change| !change.only_removes())
+            .map(|change| change.path.as_str())
+    }
+
     /// `caller_path` の `line` (0-indexed) にある呼び出しが diff 内で解決済みか。
     /// `dir` は `build` に渡したものと同じ。
     pub(crate) fn is_resolved(&self, dir: &str, caller_path: &str, line: usize) -> bool {

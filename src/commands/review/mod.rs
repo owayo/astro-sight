@@ -428,6 +428,7 @@ fn review_attempt_with_swift_protocols(
         .extend(unverified_removals.map(unverified_modification));
     super::api_changes::fill_modification_diagnostics(&mut api_changes.modified[previous..]);
     attach_contract_evidence(&api_changes, &mut impact);
+    drop_reported_removals(&api_changes, &mut impact);
     if matches!(new_side, crate::models::impact::DiffNewSide::Index) && snapshot.is_none() {
         invalidate_staged_syntax_evidence(&mut api_changes, &mut impact);
     }
@@ -725,6 +726,51 @@ fn unverified_modification(
             change.new_signature,
         )
     }
+}
+
+/// `api.rm` に出す宣言の残った利用は、impact に重ねて出さない。`api.rm_unresolved` は止めない報告なので、
+/// そちらに出る宣言の利用は impact にも残す。
+fn drop_reported_removals(api: &ApiChanges, impact: &mut crate::models::impact::ContextResult) {
+    let reported: HashSet<(&str, &str)> = api
+        .removed
+        .iter()
+        .map(|removal| (removal.file.as_str(), removal.name.as_str()))
+        .collect();
+    if reported.is_empty() {
+        return;
+    }
+    for change in &mut impact.changes {
+        let (path, before) = (change.path.as_str(), change.affected_symbols.len());
+        change.affected_symbols.retain(|symbol| {
+            let name = symbol.qualified_name.as_deref().unwrap_or(&symbol.name);
+            symbol.change_type != "removed" || !reported.contains(&(path, name))
+        });
+        if change.affected_symbols.len() == before {
+            continue;
+        }
+        let kept: HashSet<String> = change
+            .affected_symbols
+            .iter()
+            .filter(|symbol| symbol.change_type == "removed")
+            .map(|symbol| symbol.name.clone())
+            .collect();
+        for callers in [
+            &mut change.impacted_callers,
+            &mut change.low_confidence_callers,
+        ] {
+            for caller in callers.iter_mut() {
+                let dropped: Vec<String> = caller
+                    .removed_symbols
+                    .extract_if(.., |name| !kept.contains(name))
+                    .collect();
+                caller.symbols.retain(|name| !dropped.contains(name));
+            }
+            callers.retain(|caller| !caller.symbols.is_empty());
+        }
+    }
+    impact.changes.retain(|change| {
+        !change.affected_symbols.is_empty() || !change.impacted_callers.is_empty()
+    });
 }
 
 /// API で特定した型依存を、同じ宣言に由来する impact の根拠にも載せる。

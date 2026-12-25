@@ -1,0 +1,604 @@
+=== *
+--- same Cargo.toml
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+=== fn renamed
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- after src/rates.rs
+pub(crate) fn convert_all(v: u32) -> u32 { v }
+--- same src/report.rs
+use crate::rates::convert; // hit
+pub fn show() -> u32 {
+    convert(1) // hit
+}
+pub fn all() -> Vec<u32> {
+    vec![1].into_iter().map(crate::rates::convert).collect() // hit
+}
+=== type renamed
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) struct Rates { pub(crate) total: u32 }
+impl Rates {
+    pub(crate) const BASE: u32 = 1;
+    pub(crate) fn new() -> Self { Self { total: 1 } }
+    pub(crate) fn apply(&self, v: u32) -> u32 { v }
+}
+--- after src/rates.rs
+pub(crate) struct Fees { pub(crate) total: u32 }
+impl Fees {
+    pub(crate) const BASE: u32 = 1;
+    pub(crate) fn new() -> Self { Self { total: 1 } }
+    pub(crate) fn apply(&self, v: u32) -> u32 { v }
+}
+--- same src/report.rs
+use crate::rates::Rates; // hit
+pub fn show() -> u32 {
+    let r = Rates { total: 1 }; // hit
+    r.apply(1) + Rates::new().total // hit
+}
+impl Rates {} // hit
+=== method renamed
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) struct Rates { pub(crate) total: u32 }
+impl Rates {
+    pub(crate) const BASE: u32 = 1;
+    pub(crate) fn new() -> Self { Self { total: 1 } }
+    pub(crate) fn apply(&self, v: u32) -> u32 { v }
+}
+--- after src/rates.rs
+pub(crate) struct Rates { pub(crate) total: u32 }
+impl Rates {
+    pub(crate) const BASE: u32 = 1;
+    pub(crate) fn new() -> Self { Self { total: 1 } }
+    pub(crate) fn apply_all(&self, v: u32) -> u32 { v }
+}
+--- same src/report.rs
+use crate::rates::Rates;
+pub fn show() -> u32 {
+    let r = Rates::new();
+    r.apply(1) + by(&r) // hit
+}
+fn by(r: &Rates) -> u32 {
+    assert_eq!(r.apply(2), 1); // hit
+    Rates::apply(r, 2) // hit
+}
+struct Holder { rates: Rates }
+impl Holder {
+    fn go(&self) -> u32 { self.rates.apply(1) } // hit
+}
+=== const renamed
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) const BASE: u32 = 1;
+pub(crate) static LEVEL: u32 = 2;
+--- after src/rates.rs
+pub(crate) const BASE_RATE: u32 = 1;
+pub(crate) static LEVELS: u32 = 2;
+--- same src/report.rs
+use crate::rates::BASE; // hit
+pub fn show() -> u32 {
+    println!("{BASE}"); // hit
+    assert!(BASE > 0); // hit
+    match 1 { BASE => 1, _ => 2 } // hit
+}
+pub fn level() -> u32 { crate::rates::LEVEL } // hit
+=== associated const renamed
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) struct Rates { pub(crate) total: u32 }
+impl Rates {
+    pub(crate) const BASE: u32 = 1;
+    pub(crate) fn new() -> Self { Self { total: 1 } }
+    pub(crate) fn apply(&self, v: u32) -> u32 { v }
+}
+--- after src/rates.rs
+pub(crate) struct Rates { pub(crate) total: u32 }
+impl Rates {
+    pub(crate) const BASE_RATE: u32 = 1;
+    pub(crate) fn new() -> Self { Self { total: 1 } }
+    pub(crate) fn apply(&self, v: u32) -> u32 { v }
+}
+--- same src/report.rs
+use crate::rates::Rates;
+pub fn show() -> u32 { Rates::BASE } // hit
+=== fixed
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- after src/rates.rs
+pub(crate) fn convert_all(v: u32) -> u32 { v }
+--- before src/report.rs
+use crate::rates::convert;
+pub fn show() -> u32 { convert(1) }
+--- after src/report.rs
+use crate::rates::convert_all;
+pub fn show() -> u32 { convert_all(1) }
+=== no uses
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+pub(crate) fn keep() {}
+--- after src/rates.rs
+pub(crate) fn keep() {}
+--- same src/report.rs
+pub fn show() -> u32 { 1 }
+=== moved, path not updated
+--- same src/lib.rs
+mod calc;
+mod rates;
+mod report;
+pub use report::show;
+--- before src/calc.rs
+--- after src/calc.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+pub(crate) fn keep() {}
+--- after src/rates.rs
+pub(crate) fn keep() {}
+--- same src/report.rs
+use crate::rates::convert; // hit
+pub fn show() -> u32 { convert(1) } // hit
+=== moved, re-exported
+--- same src/lib.rs
+mod calc;
+mod rates;
+mod report;
+pub use report::show;
+--- before src/calc.rs
+--- after src/calc.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+pub(crate) fn keep() {}
+--- after src/rates.rs
+pub(crate) use crate::calc::convert;
+pub(crate) fn keep() {}
+--- same src/report.rs
+use crate::rates::convert;
+pub fn show() -> u32 { convert(1) }
+=== moved, re-exported by glob
+--- same src/lib.rs
+mod calc;
+mod rates;
+mod report;
+pub use report::show;
+--- before src/calc.rs
+--- after src/calc.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+pub(crate) fn keep() {}
+--- after src/rates.rs
+pub(crate) use crate::calc::*;
+pub(crate) fn keep() {}
+--- same src/report.rs
+use crate::rates::convert;
+pub fn show() -> u32 { convert(1) }
+=== moved, re-exported, argument added
+--- same src/lib.rs
+mod calc;
+mod rates;
+mod report;
+pub use report::show;
+--- before src/calc.rs
+--- after src/calc.rs
+pub(crate) fn convert(v: u32, r: u32) -> u32 { v * r }
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+pub(crate) fn keep() {}
+--- after src/rates.rs
+pub(crate) use crate::calc::convert;
+pub(crate) fn keep() {}
+--- same src/report.rs
+use crate::rates::convert;
+pub fn show() -> u32 {
+    convert(1) // hit
+}
+=== public module, argument added while moving
+--- same src/lib.rs
+pub mod calc;
+pub mod rates;
+pub mod report;
+--- before src/calc.rs
+--- after src/calc.rs
+pub fn convert(v: u32, r: u32) -> u32 { v * r }
+--- before src/rates.rs
+pub fn convert(v: u32) -> u32 { v }
+pub fn keep() {}
+--- after src/rates.rs
+pub use crate::calc::convert;
+pub fn keep() {}
+--- same src/report.rs
+use crate::rates::convert;
+pub fn show() -> u32 {
+    convert(1) // hit
+}
+=== private fn used by a child module
+--- same src/lib.rs
+mod rates;
+--- before src/rates.rs
+mod inner;
+fn helper() -> u32 { 1 }
+pub fn go() -> u32 { inner::go() }
+--- after src/rates.rs
+mod inner;
+fn helper_all() -> u32 { 1 }
+pub fn go() -> u32 { inner::go() }
+--- same src/rates/inner.rs
+use super::*;
+pub fn go() -> u32 { helper() } // hit
+pub fn again() -> u32 { super::helper() } // hit
+=== bin crate
+--- same src/main.rs
+mod rates;
+mod report;
+fn main() { report::show(); }
+--- before src/rates.rs
+pub fn convert(v: u32) -> u32 { v }
+--- after src/rates.rs
+pub fn convert_all(v: u32) -> u32 { v }
+--- same src/report.rs
+use crate::rates;
+pub fn show() -> u32 { rates::convert(1) } // hit
+=== module renamed
+--- before src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- after src/lib.rs
+mod tax;
+mod report;
+pub use report::show;
+--- deleted src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+fn a() {}
+fn b() {}
+--- same src/report.rs
+use crate::rates::convert; // hit
+pub fn show() -> u32 { convert(1) }
+--- added src/tax.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+fn a() {}
+fn b() {}
+=== file to folder
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- deleted src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+fn a() {}
+fn b() {}
+--- same src/report.rs
+use crate::rates::convert;
+pub fn show() -> u32 { convert(1) }
+--- added src/rates/mod.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+fn a() {}
+fn b() {}
+=== file to folder, function renamed
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- deleted src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+fn a() {}
+fn b() {}
+--- same src/report.rs
+use crate::rates::convert; // hit
+pub fn show() -> u32 { convert(1) } // hit
+--- added src/rates/mod.rs
+pub(crate) fn convert_all(v: u32) -> u32 { v }
+fn a() {}
+fn b() {}
+=== another module has the name
+--- same src/lib.rs
+mod other;
+mod rates;
+mod report;
+pub use report::show;
+--- same src/other.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- after src/rates.rs
+pub(crate) fn convert_all(v: u32) -> u32 { v }
+--- same src/report.rs
+use crate::other::convert;
+pub fn show() -> u32 { convert(1) + crate::other::convert(2) }
+=== local names and strings
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+pub(crate) const BASE: u32 = 1;
+--- after src/rates.rs
+pub(crate) fn keep() {}
+--- same src/report.rs
+use super::rates::*;
+struct Row { convert: u32 }
+pub fn show() -> u32 {
+    let convert = |v: u32| v;
+    let row = Row { convert: 1 };
+    println!("convert(1)");
+    // convert(1)
+    convert(row.convert)
+}
+=== macro body
+--- same src/lib.rs
+#[macro_use]
+mod macros;
+mod rates;
+mod report;
+pub use report::show;
+--- same src/macros.rs
+macro_rules! call {
+    ($v:expr) => { $crate::rates::convert($v) }; // hit
+}
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- after src/rates.rs
+pub(crate) fn convert_all(v: u32) -> u32 { v }
+--- same src/report.rs
+pub fn show() -> u32 { call!(1) }
+=== macro defines it now
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+pub(crate) fn keep() {}
+--- after src/rates.rs
+macro_rules! make { ($n:ident) => { pub(crate) fn $n(v: u32) -> u32 { v } } }
+make!(convert);
+pub(crate) fn keep() {}
+--- same src/report.rs
+use crate::rates::convert; // low
+pub fn show() -> u32 { convert(1) } // low
+=== method kept in another impl
+--- same src/lib.rs
+mod calc;
+mod rates;
+mod report;
+pub use report::show;
+--- before src/calc.rs
+--- after src/calc.rs
+use crate::rates::Rates;
+impl Rates {
+    pub(crate) fn apply(&self, v: u32) -> u32 { v }
+}
+--- before src/rates.rs
+pub(crate) struct Rates { pub(crate) total: u32 }
+impl Rates {
+    pub(crate) const BASE: u32 = 1;
+    pub(crate) fn new() -> Self { Self { total: 1 } }
+    pub(crate) fn apply(&self, v: u32) -> u32 { v }
+}
+--- after src/rates.rs
+pub(crate) struct Rates { pub(crate) total: u32 }
+impl Rates {
+    pub(crate) const BASE: u32 = 1;
+    pub(crate) fn new() -> Self { Self { total: 1 } }
+}
+--- same src/report.rs
+use crate::rates::Rates;
+pub fn show(r: &Rates) -> u32 { r.apply(1) }
+=== method of another type
+--- same src/lib.rs
+mod fees;
+mod rates;
+mod report;
+pub use report::show;
+--- same src/fees.rs
+pub(crate) struct Fees;
+impl Fees { pub(crate) fn apply(&self, v: u32) -> u32 { v } }
+--- before src/rates.rs
+pub(crate) struct Rates { pub(crate) total: u32 }
+impl Rates {
+    pub(crate) const BASE: u32 = 1;
+    pub(crate) fn new() -> Self { Self { total: 1 } }
+    pub(crate) fn apply(&self, v: u32) -> u32 { v }
+}
+--- after src/rates.rs
+pub(crate) struct Rates { pub(crate) total: u32 }
+impl Rates {
+    pub(crate) const BASE: u32 = 1;
+    pub(crate) fn new() -> Self { Self { total: 1 } }
+    pub(crate) fn apply_all(&self, v: u32) -> u32 { v }
+}
+--- same src/report.rs
+use crate::{fees::Fees, rates::Rates};
+pub fn show(f: &Fees, r: &Rates, v: Vec<Rates>) -> u32 {
+    f.apply(1)
+        + r.apply(1) // hit
+        + v[0].apply(1) // low
+        + Fees.apply(1)
+}
+=== trait method
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) trait Shape {
+    fn area(&self) -> u32;
+    fn keep(&self) {}
+}
+--- after src/rates.rs
+pub(crate) trait Shape {
+    fn surface(&self) -> u32;
+    fn keep(&self) {}
+}
+--- same src/report.rs
+use crate::rates::Shape;
+pub struct Box2;
+impl Shape for Box2 {
+    fn area(&self) -> u32 { 1 } // hit
+}
+pub fn show(s: &dyn Shape) -> u32 { s.area() } // hit
+=== cfg variants
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+#[cfg(unix)]
+pub(crate) fn convert(v: u32) -> u32 { v }
+#[cfg(windows)]
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- after src/rates.rs
+#[cfg(windows)]
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- same src/report.rs
+use crate::rates::convert;
+pub fn show() -> u32 { convert(1) }
+=== use removed from the reference file
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- after src/rates.rs
+pub(crate) fn convert_all(v: u32) -> u32 { v }
+--- before src/report.rs
+use crate::rates::convert;
+pub fn show() -> u32 { convert(1) }
+--- after src/report.rs
+pub fn show() -> u32 { convert(1) } // hit
+=== block import
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- after src/rates.rs
+pub(crate) fn convert_all(v: u32) -> u32 { v }
+--- same src/report.rs
+pub fn show() -> u32 {
+    use crate::rates::{self, convert as c}; // hit
+    c(1) + rates::convert(2) // hit
+}
+=== inline modules
+--- same src/lib.rs
+mod outer {
+    pub(crate) mod rates;
+}
+mod report;
+--- before src/outer/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- after src/outer/rates.rs
+pub(crate) fn convert_all(v: u32) -> u32 { v }
+--- same src/report.rs
+mod inner {
+    use crate::outer::rates::*;
+    pub fn show() -> u32 { convert(1) } // hit
+}
+=== tests are not reported
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- after src/rates.rs
+pub(crate) fn convert_all(v: u32) -> u32 { v }
+--- same src/report.rs
+pub fn show() -> u32 { 1 }
+#[cfg(test)]
+mod tests {
+    use crate::rates::convert;
+    #[test]
+    fn it() { convert(1); }
+}
+=== serde attribute path
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) fn default_port() -> u32 { 1 }
+--- after src/rates.rs
+pub(crate) fn default_ports() -> u32 { 1 }
+--- same src/report.rs
+#[derive(Deserialize)]
+pub struct Row {
+    #[serde(default = "crate::rates::default_port")] // hit
+    port: u32,
+}
+=== derive replaces the method
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) struct Rates { name: String }
+impl Rates {
+    pub(crate) fn name(&self) -> &str { &self.name }
+}
+--- after src/rates.rs
+#[derive(Getters)]
+pub(crate) struct Rates { name: String }
+impl Rates {}
+--- same src/report.rs
+use crate::rates::Rates;
+pub fn show(r: &Rates) -> &str { r.name() } // low
+=== external glob takes over
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) fn convert(v: u32) -> u32 { v }
+--- after src/rates.rs
+pub(crate) fn convert_all(v: u32) -> u32 { v }
+--- same src/report.rs
+use ext::prelude::*;
+use crate::rates::*;
+pub fn show() -> u32 { convert(1) } // hit
+=== enum variant with the name
+--- same src/lib.rs
+mod rates;
+mod report;
+pub use report::show;
+--- before src/rates.rs
+pub(crate) struct Open;
+pub(crate) fn keep() {}
+--- after src/rates.rs
+pub(crate) fn keep() {}
+--- same src/report.rs
+enum Mode { Open, Shut }
+use Mode::*;
+pub fn show() -> u32 { match Open { Mode::Open => 1, Shut => 2 } }

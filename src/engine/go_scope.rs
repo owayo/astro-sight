@@ -19,8 +19,11 @@ pub(crate) enum GoName {
     Selected,
     /// インターフェースに書いたメソッドの宣言。
     InterfaceMethod,
-    /// ローカルの宣言とその利用、構造体のフィールドの宣言、複合リテラルのキー、パッケージの名前。
-    /// ほかのファイルの関数もメソッドも指さない。
+    /// 複合リテラルのキー。構造体ではフィールドの名前、配列の添字と map のキーではパッケージの定数や
+    /// 変数。関数もメソッドも指さない。
+    Key,
+    /// ローカルの宣言とその利用、構造体のフィールドの宣言、パッケージの名前。ほかのファイルの宣言を
+    /// 指さない。
     Unrelated,
 }
 
@@ -210,14 +213,19 @@ impl<'s, F: Fn(&str) -> bool> Reader<'s, F> {
                 // 構造体ではフィールドの名前。配列の添字と map のキーに、関数の値は使えない。
                 let key = node.child_by_field_name("key").and_then(only_child);
                 if let Some(name) = key.filter(|name| name.kind() == "identifier") {
-                    self.mark(Some(name), GoName::Unrelated);
+                    let hidden = self.text(name).is_some_and(|name| self.is_hidden(name));
+                    let found = if hidden {
+                        GoName::Unrelated
+                    } else {
+                        GoName::Key
+                    };
+                    self.mark(Some(name), found);
                 }
             }
             // `convert[int](1)` の `convert` は、型の名前として読まれる。
             "identifier" | "type_identifier" => {
                 if let Some(name) = self.text(node) {
-                    let hidden = self.bound.get(name).is_some_and(|&count| count > 0);
-                    let found = if hidden {
+                    let found = if self.is_hidden(name) {
                         GoName::Unrelated
                     } else {
                         GoName::Bare
@@ -232,6 +240,11 @@ impl<'s, F: Fn(&str) -> bool> Reader<'s, F> {
             }
             _ => {}
         }
+    }
+
+    /// ローカルの宣言に隠れているか。
+    fn is_hidden(&self, name: &str) -> bool {
+        self.bound.get(name).is_some_and(|&count| count > 0)
     }
 
     /// 深さ `depth` 以下に戻ったので、そこまでに終わった構文を閉じる。
@@ -406,7 +419,7 @@ mod tests {
     use crate::language::LangId;
 
     /// `source` に現れる `total` の判定 (出現順)。B = 裸、S = 選択式、I = インターフェースのメソッド、
-    /// . = 無関係。
+    /// K = 複合リテラルのキー、. = 無関係。
     fn names(source: &str) -> String {
         let tree = parser::parse_source(source.as_bytes(), LangId::Go).unwrap();
         assert!(!tree.root_node().has_error(), "{source}");
@@ -419,6 +432,7 @@ mod tests {
                 GoName::Bare => 'B',
                 GoName::Selected => 'S',
                 GoName::InterfaceMethod => 'I',
+                GoName::Key => 'K',
                 GoName::Unrelated => '.',
             })
             .collect()
@@ -633,17 +647,19 @@ mod tests {
             ("type Row struct {\n\ta, total int\n}", "."),
             (
                 "func f() { _ = Row{total: 1}; _ = &shop.Row{total: 1} }",
-                "..",
+                "KK",
             ),
             (
                 "func f() { _ = []Row{{total: 1}, {total: 2}}; _ = [...]int{total: 1} }",
-                "...",
+                "KKK",
             ),
             (
                 "func f() { _ = Row{total: total(xs)}; _ = Row{total: total} }",
-                ".B.B",
+                "KBKB",
             ),
-            ("func f() { _ = Row{/* sum */ total: 1} }", "."),
+            ("func f() { _ = Row{/* sum */ total: 1} }", "K"),
+            // 変数に隠れたキーは、その変数の値。
+            ("func f(total int) { _ = map[int]int{total: 1} }", ".."),
             (
                 "type Sum interface {\n\ttotal(xs []int) int\n\tother(total int) (total2 int)\n}",
                 "I.",

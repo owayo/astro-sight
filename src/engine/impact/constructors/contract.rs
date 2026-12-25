@@ -112,7 +112,7 @@ pub(super) enum Argument {
 
 /// 生成の呼び出しに書いた引数。
 #[derive(Clone, Debug, Default)]
-pub(super) struct Arguments {
+pub(in crate::engine::impact) struct Arguments {
     pub(super) items: Vec<Argument>,
     /// 位置で渡す数の分からない展開 (`*args`) がある。
     pub(super) more_positional: bool,
@@ -154,7 +154,7 @@ impl Arguments {
 
 /// コンストラクター 1 つの引数の並び。
 #[derive(Clone, Debug)]
-pub(super) struct Contract {
+pub(in crate::engine::impact) struct Contract {
     pub(super) rules: Rules,
     pub(super) parameters: Vec<Parameter>,
 }
@@ -181,6 +181,13 @@ impl Contract {
         self.completions(call, current)
             .iter()
             .any(|call| self.takes(call) && !current.iter().any(|new| new.keeps(self, call)))
+    }
+
+    /// `call` の引数を受けうるか。
+    pub(in crate::engine::impact) fn may_take(&self, call: &Arguments) -> bool {
+        self.completions(call, &[])
+            .iter()
+            .any(|call| self.takes(call))
     }
 
     fn takes(&self, call: &Arguments) -> bool {
