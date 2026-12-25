@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use anyhow::Result;
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Node, QueryCursor};
 
+use crate::engine::tree_walk::{Children, Walk, ancestors, walk_preorder};
 use crate::language::LangId;
 use crate::models::location::Range;
 use crate::models::symbol::{Symbol, SymbolKind};
@@ -89,8 +91,6 @@ pub(crate) fn is_java_type(kind: SymbolKind) -> bool {
 
 /// Java の型宣言は注釈と本体を除いて比べる。注釈の引数内の括弧や文字列は分割しない。
 pub(crate) fn java_type_header(root: Node<'_>, source: &[u8], symbol: &Symbol) -> Option<String> {
-    use super::tree_walk::{Children, Walk, walk_preorder};
-
     if !is_java_type(symbol.kind) {
         return None;
     }
@@ -246,120 +246,234 @@ fn run_symbol_query(
     let query = crate::engine::query_cache::cached_query(lang_id, query_src)?;
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&query, root, source);
-
-    let mut symbols = Vec::new();
-    let mut comments = DocComments::default();
+    let mut captures = Vec::new();
     while let Some(m) = matches.next() {
         for capture in m.captures() {
-            let node = capture.node;
-            let capture_name = &query.capture_names()[capture.index as usize];
-            if *capture_name == DESTRUCTURING_PATTERN_CAPTURE {
-                push_destructured_binding_symbols(
-                    node,
-                    source,
-                    lang_id,
-                    &mut comments,
-                    &mut symbols,
-                );
-                continue;
+            let name = query.capture_names()[capture.index as usize];
+            if let Some(role) = CaptureRole::of(name) {
+                captures.push(Captured {
+                    node: capture.node,
+                    role,
+                });
             }
-            // C++ のクラス外定義は、修飾の段数によらず末尾の名前をメソッドの名前にする。
-            let (node, capture_name) = if *capture_name == CPP_QUALIFIED_DECLARATOR_CAPTURE {
-                let Some(name_node) = cpp_qualified_declarator_name(node) else {
-                    continue;
-                };
-                (name_node, "method.name")
-            } else {
-                (node, *capture_name)
-            };
-            let Some(kind) = capture_name_to_kind(capture_name) else {
-                continue;
-            };
-            let name = node.utf8_text(source).unwrap_or("");
-            // Rust の匿名定数は名前を導入しない。ほかの言語では `_` も識別子になり得る。
-            if name.is_empty() || (lang_id == LangId::Rust && name == "_") {
-                continue;
-            }
-            let Some(declaration) = symbol_declaration(node, lang_id, kind) else {
-                continue;
-            };
-            let range_node = declaration.range_node;
-            let complexity = (with_complexity
-                && matches!(kind, SymbolKind::Function | SymbolKind::Method))
-            .then(|| calculate_complexity(range_node, lang_id));
-            // Go のメソッドはトップレベルに並ぶので、範囲の包含関係ではなくレシーバから所属を決める。
-            let container = if lang_id == LangId::Go && kind == SymbolKind::Method {
-                go_receiver_type_name(range_node, source)
-            } else {
-                None
-            };
-            symbols.push(Symbol {
-                name: name.to_owned(),
-                kind,
-                range: Range::from(range_node.range()),
-                doc: comments.preceding(declaration.doc_anchor, source),
-                complexity,
-                container,
-                children: Vec::new(),
-                name_range: None,
-            });
         }
+    }
+
+    let declarations = read_declarations(root, source, lang_id, &captures);
+    let mut symbols = Vec::new();
+    for (Captured { node, role }, declaration) in captures.into_iter().zip(declarations) {
+        let Some(declaration) = declaration else {
+            continue;
+        };
+        let (node, kind) = match role {
+            CaptureRole::Pattern => {
+                push_destructured_binding_symbols(node, &declaration, source, &mut symbols);
+                continue;
+            }
+            CaptureRole::CppQualified => match cpp_qualified_declarator_name(node) {
+                Some(name) => (name, SymbolKind::Method),
+                None => continue,
+            },
+            CaptureRole::Name(kind) => (node, kind),
+        };
+        let name = node.utf8_text(source).unwrap_or("");
+        // Rust の匿名定数は名前を導入しない。ほかの言語では `_` も識別子になり得る。
+        if name.is_empty() || (lang_id == LangId::Rust && name == "_") {
+            continue;
+        }
+        let range_node = declaration.range_node;
+        let complexity = (with_complexity
+            && matches!(kind, SymbolKind::Function | SymbolKind::Method))
+        .then(|| calculate_complexity(range_node, lang_id));
+        // Go のメソッドはトップレベルに並ぶので、範囲の包含関係ではなくレシーバから所属を決める。
+        let container = if lang_id == LangId::Go && kind == SymbolKind::Method {
+            go_receiver_type_name(range_node, source)
+        } else {
+            None
+        };
+        symbols.push(Symbol {
+            name: name.to_owned(),
+            kind,
+            range: Range::from(range_node.range()),
+            doc: declaration.doc,
+            complexity,
+            container,
+            children: Vec::new(),
+            name_range: None,
+        });
     }
 
     assign_enclosing_containers(&mut symbols);
     Ok(symbols)
 }
 
-struct SymbolDeclaration<'tree> {
-    range_node: Node<'tree>,
-    doc_anchor: Node<'tree>,
+/// 捕捉したノードの使い方。
+#[derive(Clone, Copy)]
+enum CaptureRole {
+    Name(SymbolKind),
+    /// 分割代入のパターン全体。
+    Pattern,
+    /// C++ のクラス外定義の、修飾した名前全体。
+    CppQualified,
 }
 
-/// 名前を捕捉した位置から、宣言の範囲と直前コメントの基準を決める。
-fn symbol_declaration<'tree>(
+impl CaptureRole {
+    fn of(capture: &str) -> Option<Self> {
+        match capture {
+            DESTRUCTURING_PATTERN_CAPTURE => Some(Self::Pattern),
+            CPP_QUALIFIED_DECLARATOR_CAPTURE => Some(Self::CppQualified),
+            _ => capture_name_to_kind(capture).map(Self::Name),
+        }
+    }
+}
+
+struct Captured<'tree> {
     node: Node<'tree>,
+    role: CaptureRole,
+}
+
+/// 捕捉した名前の宣言。
+struct SymbolDeclaration<'tree> {
+    range_node: Node<'tree>,
+    /// 直前に続けて書いたコメント。
+    doc: Option<String>,
+}
+
+/// 同じ親の子を前から順にたどるときの、いまの子の直前に続くコメント。
+#[derive(Default)]
+struct PrecedingComments<'tree> {
+    comments: Vec<Node<'tree>>,
+    /// 最後にたどった、名前付きの子。
+    current: Option<Node<'tree>>,
+}
+
+impl<'tree> PrecedingComments<'tree> {
+    fn advance(&mut self, node: Node<'tree>) {
+        match self.current.replace(node) {
+            Some(previous) if previous.kind().contains("comment") => self.comments.push(previous),
+            _ => self.comments.clear(),
+        }
+    }
+
+    fn text(&self, source: &[u8]) -> Option<String> {
+        if self.comments.is_empty() {
+            return None;
+        }
+        let lines = self.comments.iter().map(|line| line.utf8_text(source));
+        Some(lines.collect::<Result<Vec<_>, _>>().ok()?.join("\n"))
+    }
+}
+
+/// `captures` のそれぞれの宣言。
+///
+/// 親と直前の兄弟は、聞くたびに木を根から探し直す。捕捉したノードごとに聞くと、深い入れ子と長いコメントの列で
+/// 時間が大きさの 2 乗に伸びるので、木を 1 回だけたどって集める。
+fn read_declarations<'tree>(
+    root: Node<'tree>,
+    source: &[u8],
     lang: LangId,
-    kind: SymbolKind,
-) -> Option<SymbolDeclaration<'tree>> {
+    captures: &[Captured<'tree>],
+) -> Vec<Option<SymbolDeclaration<'tree>>> {
+    let mut found: Vec<_> = captures.iter().map(|_| None).collect();
+    let mut wanted: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut starts = Vec::with_capacity(captures.len());
+    for (index, capture) in captures.iter().enumerate() {
+        wanted.entry(capture.node.id()).or_default().push(index);
+        starts.push(capture.node.start_byte());
+    }
+    starts.sort_unstable();
+    // 根からいまのノードまで。
+    let mut path = ancestors(root);
+    let outer = path.len();
+    // `root` からの深さごとの、いまのノードの直前のコメント。
+    let mut comments: Vec<PrecedingComments<'_>> = Vec::new();
+    let _: ControlFlow<()> = walk_preorder(root, Children::All, |node, depth| {
+        path.truncate(outer + depth);
+        path.push(node);
+        comments.truncate(depth + 1);
+        comments.resize_with(depth + 1, PrecedingComments::default);
+        if node.is_named() {
+            comments[depth].advance(node);
+        }
+        for &index in wanted.get(&node.id()).into_iter().flatten() {
+            let role = captures[index].role;
+            found[index] = declaration_of(&path, lang, role).map(|(range_node, anchor)| {
+                let comments = anchor.checked_sub(outer).map(|depth| &comments[depth]);
+                SymbolDeclaration {
+                    range_node,
+                    doc: comments.and_then(|comments| comments.text(source)),
+                }
+            });
+        }
+        let next = starts.partition_point(|&start| start < node.start_byte());
+        let has_captures = starts
+            .get(next)
+            .is_some_and(|&start| start <= node.end_byte());
+        ControlFlow::Continue(if has_captures {
+            Walk::Descend
+        } else {
+            Walk::Skip
+        })
+    });
+    found
+}
+
+/// 捕捉したノードを末尾に置いた、根からの列 `path` から、宣言の範囲と、直前のコメントを探すノードの位置を決める。
+fn declaration_of<'tree>(
+    path: &[Node<'tree>],
+    lang: LangId,
+    role: CaptureRole,
+) -> Option<(Node<'tree>, usize)> {
+    let last = path.len() - 1;
+    let kind = match role {
+        CaptureRole::Name(kind) => kind,
+        CaptureRole::CppQualified => SymbolKind::Method,
+        CaptureRole::Pattern => {
+            let declarator = last.checked_sub(1)?;
+            let is_declarator =
+                matches!(lang, LangId::Javascript | LangId::Typescript | LangId::Tsx)
+                    && path[declarator].kind() == "variable_declarator";
+            return is_declarator.then_some((path[declarator], declarator));
+        }
+    };
     let function = matches!(kind, SymbolKind::Function | SymbolKind::Method);
     let mut anchor = if matches!(lang, LangId::C | LangId::Cpp) && function {
         // プロトタイプや関数ポインタには本体がない。戻り型の前のコメントも定義から拾う。
-        cpp_enclosing_function_definition(node)?
+        cpp_enclosing_function_definition(&path[..last])?
     } else {
-        node.parent().unwrap_or(node)
+        last.saturating_sub(1)
     };
-    if matches!(lang, LangId::C | LangId::Cpp) && !function && cpp_is_type_use(anchor) {
+    let outer = |index: usize| index.checked_sub(1).map(|outer| path[outer]);
+    if matches!(lang, LangId::C | LangId::Cpp)
+        && !function
+        && cpp_is_type_use(path[anchor], outer(anchor))
+    {
         return None;
     }
     // Python で代入を関数とみなせるのは lambda を束縛した場合だけ。
     if lang == LangId::Python
         && kind == SymbolKind::Function
-        && anchor.kind() == "assignment"
-        && crate::engine::python_callable::lambda_binding_name(anchor).is_none()
+        && path[anchor].kind() == "assignment"
+        && crate::engine::python_callable::lambda_binding_name(path[anchor]).is_none()
     {
         return None;
     }
     // Ruby の class A::B では名前の親が scope_resolution なので宣言まで上がる。
     if lang == LangId::Ruby
-        && anchor.kind() == "scope_resolution"
-        && let Some(decl) = anchor.parent()
-        && matches!(decl.kind(), "class" | "module")
+        && path[anchor].kind() == "scope_resolution"
+        && outer(anchor).is_some_and(|decl| matches!(decl.kind(), "class" | "module"))
     {
-        anchor = decl;
+        anchor -= 1;
     }
     // Rust の impl<T> Holder<T> はメソッドを含む範囲だけを impl 全体に広げる。
-    let range_node = if lang == LangId::Rust && anchor.kind() == "generic_type" {
-        anchor
-            .parent()
-            .filter(|p| p.kind() == "impl_item")
-            .unwrap_or(anchor)
-    } else {
-        anchor
-    };
-    Some(SymbolDeclaration {
-        range_node,
-        doc_anchor: anchor,
-    })
+    let range_node = outer(anchor)
+        .filter(|parent| {
+            lang == LangId::Rust
+                && path[anchor].kind() == "generic_type"
+                && parent.kind() == "impl_item"
+        })
+        .unwrap_or(path[anchor]);
+    Some((range_node, anchor))
 }
 
 /// 分割代入パターン全体を捕捉する capture 名。`capture_name_to_kind` の語彙とは別に、
@@ -387,26 +501,12 @@ fn is_supported_capture(lang_id: LangId, capture: &str) -> bool {
 /// なるのは通常の `const x = init` と同じ扱いにするため。一方で range からは名前を
 /// 区別できないので、束縛識別子の位置を `name_range` に持たせ、名前単位の判定
 /// (export 判定・束縛ごとの signature・宣言行) はそちらを使う。
-fn push_destructured_binding_symbols<'tree>(
-    pattern: Node<'tree>,
+fn push_destructured_binding_symbols(
+    pattern: Node<'_>,
+    declarator: &SymbolDeclaration<'_>,
     source: &[u8],
-    lang_id: LangId,
-    comments: &mut DocComments<'tree>,
     symbols: &mut Vec<Symbol>,
 ) {
-    if !matches!(
-        lang_id,
-        LangId::Javascript | LangId::Typescript | LangId::Tsx
-    ) {
-        return;
-    }
-    let Some(declarator) = pattern
-        .parent()
-        .filter(|p| p.kind() == "variable_declarator")
-    else {
-        return;
-    };
-    let doc = comments.preceding(declarator, source);
     let _ = crate::engine::js_binding_pattern::visit_pattern_bindings(pattern, &mut |binding| {
         if let Ok(name) = binding.utf8_text(source)
             && !name.is_empty()
@@ -414,8 +514,8 @@ fn push_destructured_binding_symbols<'tree>(
             symbols.push(Symbol {
                 name: name.to_string(),
                 kind: SymbolKind::Variable,
-                range: Range::from(declarator.range()),
-                doc: doc.clone(),
+                range: Range::from(declarator.range_node.range()),
+                doc: declarator.doc.clone(),
                 complexity: None,
                 container: None,
                 children: Vec::new(),
@@ -475,46 +575,6 @@ fn capture_name_to_kind(name: &str) -> Option<SymbolKind> {
         "import.name" => Some(SymbolKind::Import),
         "field.name" => Some(SymbolKind::Field),
         _ => None,
-    }
-}
-
-/// 直前の名前付き兄弟がコメントのときだけ、その対応を構文木ごとに記録する。
-#[derive(Default)]
-struct DocComments<'tree> {
-    previous: std::collections::HashMap<usize, Node<'tree>>,
-}
-
-impl<'tree> DocComments<'tree> {
-    fn preceding(&mut self, node: Node<'tree>, source: &[u8]) -> Option<String> {
-        let is_comment = |n: &Node<'_>| n.kind().contains("comment");
-        let mut current = if let Some(&previous) = self.previous.get(&node.id()) {
-            previous
-        } else {
-            let previous = node.prev_named_sibling().filter(is_comment)?;
-            // コメントが一つなら索引も結合用の配列も要らない。
-            if previous.prev_named_sibling().filter(is_comment).is_none() {
-                return previous.utf8_text(source).ok().map(str::to_owned);
-            }
-            // 兄弟を一つずつ逆にたどると、コメントの行ごとに親を探し直す。
-            // 同じ親の下にあるコメント列をまとめて、前から一度だけたどる。
-            let parent = node.parent()?;
-            let mut cursor = parent.walk();
-            let mut comment = None;
-            for sibling in parent.named_children(&mut cursor) {
-                if let Some(prev) = comment {
-                    self.previous.insert(sibling.id(), prev);
-                }
-                comment = is_comment(&sibling).then_some(sibling);
-            }
-            previous
-        };
-        let mut lines = vec![current.utf8_text(source).ok()?];
-        while let Some(&before) = self.previous.get(&current.id()) {
-            lines.push(before.utf8_text(source).ok()?);
-            current = before;
-        }
-        lines.reverse();
-        Some(lines.join("\n"))
     }
 }
 

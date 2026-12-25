@@ -25,37 +25,43 @@ use php::is_php_definition_context;
 use ruby::is_ruby_definition_context;
 use rust::is_rust_definition_context;
 
-/// この identifier ノードが定義コンテキストにあるかを判定する。
+/// この identifier ノードが定義コンテキストにあるかを判定する。`ancestors` は `node` の祖先 (根 → 親の順)。
+/// `Node::parent` は木の根から下り直すので、走査の持つ列を使う。
 ///
 /// `LangId` を全列挙し `_` catch-all を置かない。言語追加時にコンパイルエラーで
 /// 「どの判定に載せるか」を必ず決めさせるため (`definition_node_kinds` と同じ方針)。
 pub(crate) fn is_definition_context(
     node: Node<'_>,
+    ancestors: &[Node<'_>],
     definition_kinds: &[&str],
     lang_id: LangId,
 ) -> bool {
     match lang_id {
-        LangId::Ruby => is_ruby_definition_context(node),
-        LangId::Php => is_php_definition_context(node),
+        LangId::Ruby => is_ruby_definition_context(node, ancestors),
+        LangId::Php => is_php_definition_context(node, ancestors.last().copied()),
         // 分割代入の束縛 (`const { a: { b: bb }, c = x, ...rest } = obj` の bb / rest) は
         // 宣言の name から 2 段以上離れるため name フィールド判定だけでは届かず、
         // 自分自身への参照として数えられて dead を見逃していた (深さ 1 の `const [x] = ..`
         // だけが def になる非対称もあった)。default 値・computed key の識別子は参照のまま。
         LangId::Typescript | LangId::Tsx | LangId::Javascript => {
-            is_name_field_definition_context(node, definition_kinds)
-                || crate::engine::js_binding_pattern::is_declarator_pattern_binding(node)
+            is_name_field_definition_context(node, ancestors, definition_kinds)
+                || crate::engine::js_binding_pattern::is_declarator_pattern_binding(node, ancestors)
         }
-        LangId::Python => is_python_definition_context(node, definition_kinds),
-        LangId::Zig => is_zig_definition_context(node, definition_kinds),
-        LangId::C | LangId::Cpp => is_cpp_definition_context(node),
-        LangId::Go => is_go_definition_context(node, definition_kinds),
-        LangId::Java | LangId::CSharp => is_name_field_definition_context(node, definition_kinds),
-        LangId::Swift => is_swift_definition_context(node, definition_kinds),
-        LangId::Kotlin => is_kotlin_definition_context(node, definition_kinds),
-        LangId::Rust => is_rust_definition_context(node, definition_kinds),
+        LangId::Python => is_python_definition_context(node, ancestors, definition_kinds),
+        LangId::Zig => is_zig_definition_context(node, ancestors, definition_kinds),
+        LangId::C | LangId::Cpp => is_cpp_definition_context(node, ancestors),
+        LangId::Go => is_go_definition_context(node, ancestors, definition_kinds),
+        LangId::Java | LangId::CSharp => {
+            is_name_field_definition_context(node, ancestors, definition_kinds)
+        }
+        LangId::Swift => is_swift_definition_context(node, ancestors, definition_kinds),
+        LangId::Kotlin => is_kotlin_definition_context(node, ancestors, definition_kinds),
+        LangId::Rust => is_rust_definition_context(node, ancestors, definition_kinds),
         // 未移行: 汎用の parent/grandparent 走査。型注釈位置の識別子を def と誤判定する
         // 既知の欠陥を持つが、言語ごとに実ノード名とフィールド構成を確認するまで倒さない。
-        LangId::Bash | LangId::Xojo => is_ancestor_kind_definition_context(node, definition_kinds),
+        LangId::Bash | LangId::Xojo => {
+            is_ancestor_kind_definition_context(ancestors, definition_kinds)
+        }
     }
 }
 
@@ -63,28 +69,35 @@ pub(crate) fn is_definition_context(
 ///
 /// 型注釈位置 (戻り値型・基底クラス) の識別子を祖父ノード経由で def と誤判定するため、
 /// 言語ごとの実ノード名を確認しながら順次 name 一致方式へ置き換えていく。
-fn is_ancestor_kind_definition_context(node: Node<'_>, definition_kinds: &[&str]) -> bool {
-    let Some(parent) = node.parent() else {
+fn is_ancestor_kind_definition_context(ancestors: &[Node<'_>], definition_kinds: &[&str]) -> bool {
+    let Some(&parent) = ancestors.last() else {
         return false;
     };
     if definition_kinds.contains(&parent.kind()) {
         return true;
     }
-    parent
-        .parent()
+    let mut outer = ancestors.iter().rev();
+    outer
+        .nth(1)
         .is_some_and(|grandparent| definition_kinds.contains(&grandparent.kind()))
 }
 
-pub(crate) fn is_ignored_identifier_context(node: Node<'_>, lang_id: LangId) -> bool {
+pub(crate) fn is_ignored_identifier_context(
+    node: Node<'_>,
+    ancestors: &[Node<'_>],
+    lang_id: LangId,
+) -> bool {
     match lang_id {
-        LangId::C | LangId::Cpp => is_cpp_standalone_forward_declaration_tag_name(node),
+        LangId::C | LangId::Cpp => is_cpp_standalone_forward_declaration_tag_name(node, ancestors),
         // shorthand の束縛パターン (`{ x }`) は変数宣言の束縛位置だけを定義として出し、
         // それ以外 (関数パラメータ・`for (const { x } of ..)`・代入式 `({ x } = obj)`) は
         // 従来どおり参照にも定義にも数えない。参照として数えると、無関係な関数の
         // パラメータ名で dead-code が fail-open する。
         LangId::Javascript | LangId::Typescript | LangId::Tsx => {
             node.kind() == "shorthand_property_identifier_pattern"
-                && !crate::engine::js_binding_pattern::is_declarator_pattern_binding(node)
+                && !crate::engine::js_binding_pattern::is_declarator_pattern_binding(
+                    node, ancestors,
+                )
         }
         _ => false,
     }
@@ -109,8 +122,12 @@ pub(crate) fn is_ignored_identifier_context(node: Node<'_>, lang_id: LangId) -> 
 ///   `superclass:` は `superclass` ノードを挟む
 /// - C#: `method_declaration` の `returns:` が直接子、`class_declaration` の基底型は
 ///   `base_list` を挟む
-fn is_name_field_definition_context(node: Node<'_>, definition_kinds: &[&str]) -> bool {
-    let Some(parent) = node.parent() else {
+fn is_name_field_definition_context(
+    node: Node<'_>,
+    ancestors: &[Node<'_>],
+    definition_kinds: &[&str],
+) -> bool {
+    let Some(&parent) = ancestors.last() else {
         return false;
     };
 
@@ -134,7 +151,7 @@ fn is_name_field_definition_context(node: Node<'_>, definition_kinds: &[&str]) -
     // computed_property_name になるため該当してしまう。これは束縛を包むノードではなく
     // **定数を読む式**なので、中の識別子は Reference。
     // (同じ class の `[OTHER_KEY] = 2` は field_definition 側の経路を通り元から ref)
-    if let Some(grandparent) = parent.parent()
+    if let Some(grandparent) = ancestors.iter().rev().nth(1)
         && definition_kinds.contains(&grandparent.kind())
         && parent.kind() != "computed_property_name"
         && let Some(name_node) = grandparent.child_by_field_name("name")
@@ -165,13 +182,17 @@ fn first_identifier_child_matches(parent: Node<'_>, node: Node<'_>) -> bool {
 /// `package_clause` (`package main` の `main`) だけは `name` フィールドを持たず
 /// `package_identifier` が直接ぶら下がるため、最初の identifier 子を名前位置とする
 /// (Zig の `variable_declaration` と同型の例外)。
-fn is_go_definition_context(node: Node<'_>, definition_kinds: &[&str]) -> bool {
-    if let Some(parent) = node.parent()
+fn is_go_definition_context(
+    node: Node<'_>,
+    ancestors: &[Node<'_>],
+    definition_kinds: &[&str],
+) -> bool {
+    if let Some(&parent) = ancestors.last()
         && parent.kind() == "package_clause"
     {
         return first_identifier_child_matches(parent, node);
     }
-    is_name_field_definition_context(node, definition_kinds)
+    is_name_field_definition_context(node, ancestors, definition_kinds)
 }
 
 /// Swift: 宣言名は「`name` フィールドのうち identifier 系のノード」で判定する。
@@ -180,11 +201,15 @@ fn is_go_definition_context(node: Node<'_>, definition_kinds: &[&str]) -> bool {
 /// フィールドで返す。`enum_entry` は複数の case 名を `name` として返す。
 /// すべての `name` を調べ、identifier 系だけを定義にする (戻り値型は
 /// `user_type` で identifier 系ではない)。
-fn is_swift_definition_context(node: Node<'_>, definition_kinds: &[&str]) -> bool {
-    if is_swift_property_pattern_binding(node) {
+fn is_swift_definition_context(
+    node: Node<'_>,
+    ancestors: &[Node<'_>],
+    definition_kinds: &[&str],
+) -> bool {
+    if is_swift_property_pattern_binding(node, ancestors) {
         return true;
     }
-    let Some(parent) = node.parent() else {
+    let Some(&parent) = ancestors.last() else {
         return false;
     };
     if !definition_kinds.contains(&parent.kind()) {
@@ -198,11 +223,12 @@ fn is_swift_definition_context(node: Node<'_>, definition_kinds: &[&str]) -> boo
 
 /// プロパティ宣言の `name: (pattern ...)` が束縛する識別子だけを def にする。
 /// タプルのラベルや型注釈・初期化子は pattern の束縛位置ではない。
-fn is_swift_property_pattern_binding(node: Node<'_>) -> bool {
+fn is_swift_property_pattern_binding(node: Node<'_>, ancestors: &[Node<'_>]) -> bool {
     if node.kind() != "simple_identifier" {
         return false;
     }
-    let Some(mut pattern) = node.parent() else {
+    let mut outer = ancestors.iter().rev();
+    let Some(mut pattern) = outer.next() else {
         return false;
     };
     if pattern.kind() != "pattern" {
@@ -220,7 +246,7 @@ fn is_swift_property_pattern_binding(node: Node<'_>) -> bool {
         return false;
     }
 
-    while let Some(parent) = pattern.parent() {
+    for parent in outer {
         if parent.kind() == "pattern" {
             pattern = parent;
             continue;
@@ -246,8 +272,12 @@ fn is_swift_property_pattern_binding(node: Node<'_>) -> bool {
 /// 戻り値型は `function_declaration` 直下の `user_type` を挟むため parent が定義ノードに
 /// ならず ref に落ちる。継承 (`class Impl : Base()`) も `delegation_specifier >
 /// constructor_invocation > user_type` と深いため従来から ref で、本判定でも変わらない。
-fn is_kotlin_definition_context(node: Node<'_>, definition_kinds: &[&str]) -> bool {
-    let Some(parent) = node.parent() else {
+fn is_kotlin_definition_context(
+    node: Node<'_>,
+    ancestors: &[Node<'_>],
+    definition_kinds: &[&str],
+) -> bool {
+    let Some(&parent) = ancestors.last() else {
         return false;
     };
     if !definition_kinds.contains(&parent.kind()) {
@@ -277,8 +307,12 @@ fn is_kotlin_definition_context(node: Node<'_>, definition_kinds: &[&str]) -> bo
 /// `global x` / `nonlocal x` / `except E as e` / walrus / match capture /
 /// lambda 引数 / PEP 695 の型パラメータは、いずれも parent・grandparent が定義ノードに
 /// ならないため従来どおり ref のまま (本修正で分類は変わらない)。
-fn is_python_definition_context(node: Node<'_>, definition_kinds: &[&str]) -> bool {
-    let Some(parent) = node.parent() else {
+fn is_python_definition_context(
+    node: Node<'_>,
+    ancestors: &[Node<'_>],
+    definition_kinds: &[&str],
+) -> bool {
+    let Some(&parent) = ancestors.last() else {
         return false;
     };
 
@@ -298,7 +332,7 @@ fn is_python_definition_context(node: Node<'_>, definition_kinds: &[&str]) -> bo
 
     // `def f(x)` の直接パラメータ。`parameters` フィールド経由であることまで確認する。
     if parent.kind() == "parameters"
-        && let Some(function) = parent.parent()
+        && let Some(function) = ancestors.iter().rev().nth(1)
         && function.kind() == "function_definition"
         && function
             .child_by_field_name("parameters")
@@ -329,8 +363,12 @@ fn is_python_definition_context(node: Node<'_>, definition_kinds: &[&str]) -> bo
 /// 書き込みでしか使われない変数が dead に出る。宣言は必ず `const` / `var` トークンの
 /// 直後に名前を置く (`_variable_declaration_header`) ため、直前の兄弟トークンで判定する
 /// (`extern "c" var x` / `a, const b = ..` の分割代入も同じ規則で扱える)。
-fn is_zig_definition_context(node: Node<'_>, definition_kinds: &[&str]) -> bool {
-    let Some(parent) = node.parent() else {
+fn is_zig_definition_context(
+    node: Node<'_>,
+    ancestors: &[Node<'_>],
+    definition_kinds: &[&str],
+) -> bool {
+    let Some(&parent) = ancestors.last() else {
         return false;
     };
     if !definition_kinds.contains(&parent.kind()) {

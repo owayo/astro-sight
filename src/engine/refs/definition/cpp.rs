@@ -12,17 +12,17 @@ use crate::language::LangId;
 /// C/C++ は `struct X` / `enum X` の型使用が `*_specifier` 配下に現れるため、
 /// 汎用 parent/grandparent 判定だとパラメータ型やローカル変数型まで Definition になる。
 /// body 付き tag 定義・関数本体付き定義の名前だけを Definition として扱う。
-pub(crate) fn is_cpp_definition_context(node: Node<'_>) -> bool {
-    if let Some(is_def) = cpp_typedef_enum_definition_context(node) {
+pub(crate) fn is_cpp_definition_context(node: Node<'_>, ancestors: &[Node<'_>]) -> bool {
+    if let Some(is_def) = cpp_typedef_enum_definition_context(node, ancestors) {
         return is_def;
     }
-    if let Some(is_def) = cpp_tag_specifier_definition_context(node) {
+    if let Some(is_def) = cpp_tag_specifier_definition_context(node, ancestors) {
         return is_def;
     }
-    if let Some(is_def) = cpp_function_definition_context(node) {
+    if let Some(is_def) = cpp_function_definition_context(node, ancestors) {
         return is_def;
     }
-    if let Some(parent) = node.parent()
+    if let Some(&parent) = ancestors.last()
         && parent.kind() == "namespace_definition"
     {
         return parent
@@ -34,9 +34,11 @@ pub(crate) fn is_cpp_definition_context(node: Node<'_>) -> bool {
 
 /// `struct X;` / `class X;` のような単独 forward declaration は定義でも参照でもない。
 /// 型使用 (`struct X *p`) は declarator を持つ declaration なのでここでは除外しない。
-pub(crate) fn is_cpp_standalone_forward_declaration_tag_name(node: Node<'_>) -> bool {
-    let mut cur = node;
-    while let Some(parent) = cur.parent() {
+pub(crate) fn is_cpp_standalone_forward_declaration_tag_name(
+    node: Node<'_>,
+    ancestors: &[Node<'_>],
+) -> bool {
+    for (index, &parent) in ancestors.iter().enumerate().rev() {
         match parent.kind() {
             "struct_specifier" | "class_specifier" | "union_specifier" | "enum_specifier" => {
                 let is_name = parent
@@ -45,7 +47,8 @@ pub(crate) fn is_cpp_standalone_forward_declaration_tag_name(node: Node<'_>) -> 
                 if !is_name || cpp_tag_specifier_has_body(parent) {
                     return false;
                 }
-                return cpp_tag_specifier_is_standalone_forward_declaration(parent);
+                // tag 指定子の祖先は、列の `index` より手前。
+                return cpp_tag_specifier_is_standalone_forward_declaration(&ancestors[..index]);
             }
             "type_definition"
             | "function_definition"
@@ -53,19 +56,19 @@ pub(crate) fn is_cpp_standalone_forward_declaration_tag_name(node: Node<'_>) -> 
             | "compound_statement" => return false,
             _ => {}
         }
-        cur = parent;
     }
     false
 }
 
-fn cpp_tag_specifier_is_standalone_forward_declaration(spec: Node<'_>) -> bool {
-    let Some(parent) = spec.parent() else {
+/// `outer` は tag 指定子の祖先の列 (根 → 親の順)。
+fn cpp_tag_specifier_is_standalone_forward_declaration(outer: &[Node<'_>]) -> bool {
+    let Some((&parent, above)) = outer.split_last() else {
         return false;
     };
     match parent.kind() {
         "translation_unit" | "namespace_definition" | "type_definition" => true,
         "declaration" | "field_declaration" => !cpp_declaration_has_declarator(parent),
-        "declaration_list" => parent.parent().is_some_and(|p| {
+        "declaration_list" => above.last().is_some_and(|p| {
             matches!(
                 p.kind(),
                 "translation_unit"
@@ -101,9 +104,8 @@ fn cpp_declaration_has_declarator(decl: Node<'_>) -> bool {
 
 /// `struct X {}` / `class X {}` / `enum X {}` の tag 名だけを Definition とする。
 /// `struct X *p` / `sizeof(struct X)` は型参照。forward declaration `struct X;` は別途 skip。
-fn cpp_tag_specifier_definition_context(node: Node<'_>) -> Option<bool> {
-    let mut cur = node;
-    while let Some(parent) = cur.parent() {
+fn cpp_tag_specifier_definition_context(node: Node<'_>, ancestors: &[Node<'_>]) -> Option<bool> {
+    for &parent in ancestors.iter().rev() {
         match parent.kind() {
             "struct_specifier" | "class_specifier" | "union_specifier" | "enum_specifier" => {
                 let is_name = parent
@@ -120,7 +122,6 @@ fn cpp_tag_specifier_definition_context(node: Node<'_>) -> Option<bool> {
             | "translation_unit" => return None,
             _ => {}
         }
-        cur = parent;
     }
     None
 }
@@ -137,9 +138,8 @@ fn cpp_tag_specifier_has_body(spec: Node<'_>) -> bool {
 
 /// 本体を持つ C/C++ function_definition の宣言子名だけを Definition とする。
 /// parameter / return type / local declaration の型名は Reference に倒す。
-fn cpp_function_definition_context(node: Node<'_>) -> Option<bool> {
-    let mut cur = node;
-    while let Some(parent) = cur.parent() {
+fn cpp_function_definition_context(node: Node<'_>, ancestors: &[Node<'_>]) -> Option<bool> {
+    for &parent in ancestors.iter().rev() {
         match parent.kind() {
             "function_definition" => {
                 let is_name = parent
@@ -151,7 +151,6 @@ fn cpp_function_definition_context(node: Node<'_>) -> Option<bool> {
             "declaration" | "field_declaration" | "parameter_declaration" => return Some(false),
             _ => {}
         }
-        cur = parent;
     }
     None
 }
@@ -197,9 +196,8 @@ fn cpp_declarator_name_node(decl: Node<'_>) -> Option<Node<'_>> {
 ///
 /// enumerator / typedef alias の宣言行を参照と二重計上せず、かつ宣言名 (列挙子名 / alias 名)
 /// 経由の参照を liveness 判定に使えるようにするために使う (Issue #11/#12)。
-fn cpp_typedef_enum_definition_context(node: Node<'_>) -> Option<bool> {
-    let mut cur = node;
-    while let Some(parent) = cur.parent() {
+fn cpp_typedef_enum_definition_context(node: Node<'_>, ancestors: &[Node<'_>]) -> Option<bool> {
+    for &parent in ancestors.iter().rev() {
         match parent.kind() {
             "type_definition" => {
                 // 全 declarator の alias 名 leaf を集め、node がそのいずれかと一致すれば
@@ -231,7 +229,6 @@ fn cpp_typedef_enum_definition_context(node: Node<'_>) -> Option<bool> {
             }
             _ => {}
         }
-        cur = parent;
     }
     None
 }

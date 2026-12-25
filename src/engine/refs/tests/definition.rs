@@ -59,7 +59,11 @@ fn shorthand_binding_pattern_is_ignored_outside_variable_declarations() {
     while let Some(node) = stack.pop() {
         if node.kind() == "shorthand_property_identifier_pattern" {
             let name = node.utf8_text(src.as_bytes()).unwrap().to_string();
-            if is_ignored_identifier_context(node, LangId::Typescript) {
+            if is_ignored_identifier_context(
+                node,
+                &crate::engine::tree_walk::ancestors(node),
+                LangId::Typescript,
+            ) {
                 ignored.push(name);
             } else {
                 kept.push(name);

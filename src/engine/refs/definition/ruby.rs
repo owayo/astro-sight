@@ -4,8 +4,8 @@ use tree_sitter::Node;
 
 use crate::language::LangId;
 
-pub(crate) fn is_ruby_definition_context(node: Node<'_>) -> bool {
-    let Some(parent) = node.parent() else {
+pub(crate) fn is_ruby_definition_context(node: Node<'_>, ancestors: &[Node<'_>]) -> bool {
+    let Some(parent) = ancestors.last() else {
         return false;
     };
 
@@ -27,7 +27,7 @@ pub(crate) fn is_ruby_definition_context(node: Node<'_>) -> bool {
                 return false;
             }
 
-            if let Some(grandparent) = parent.parent() {
+            if let Some(grandparent) = ancestors.iter().rev().nth(1) {
                 match grandparent.kind() {
                     "assignment" => grandparent
                         .child_by_field_name("left")

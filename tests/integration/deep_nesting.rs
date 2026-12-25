@@ -1701,3 +1701,80 @@ fn review_checks_thousands_of_rust_functions_behind_opaque_returns() {
     assert_eq!(modified[0]["n"], "helper", "{head}");
     assert_eq!(modified[0]["f"], "src/m1.rs", "{head}");
 }
+
+/// `args` の出力の、最初の行の `key` の配列。
+fn listed(args: &[&str], target: &std::path::Path, key: &str) -> Vec<serde_json::Value> {
+    let mut command = cargo_bin();
+    command.args(args).arg(target);
+    let stdout = assert_finished(args[0], &run_within(command, None, Duration::from_secs(60)));
+    parse_lines(&stdout)[0][key].as_array().unwrap().clone()
+}
+
+/// `else if` の長い連なりの中の名前を、出現ごとに祖先を根から探し直さずに調べる (Issue #893)。
+#[test]
+fn refs_reads_names_in_long_else_if_chains() {
+    const COUNT: usize = 1_000;
+    for (file, head, branch, tail) in [
+        (
+            "chain.c",
+            "int f(const char *name) {\n    if (same(name, 0)) return 0;\n",
+            "    else if (same(name, 1)) return 1;\n",
+            "    return -1;\n}\nint g(void) { return f(\"x\"); }\n",
+        ),
+        (
+            "chain.rs",
+            "fn f(name: &str) -> i64 {\n    if same(name, 0) { 0 }\n",
+            "    else if same(name, 1) { 1 }\n",
+            "    else { -1 }\n}\nfn g() -> i64 { f(\"x\") }\n",
+        ),
+    ] {
+        let repo = TestRepo::new();
+        repo.write(file, format!("{head}{}{tail}", branch.repeat(COUNT)));
+        let kinds = |name: &str| {
+            let args = ["refs", "--name", name, "--max-results", "unlimited"];
+            let args = [&args[..], &["--token-budget", "unlimited", "--dir"]].concat();
+            let refs = listed(&args, repo.root(), "refs");
+            let kinds = refs.iter().map(|found| found["kind"].as_str().unwrap());
+            kinds.map(str::to_owned).collect::<Vec<_>>()
+        };
+        // 引数の名前と、条件の中の名前。
+        assert_eq!(kinds("name"), vec!["ref"; COUNT + 2], "{file}");
+        assert_eq!(kinds("f"), ["def", "ref"], "{file}");
+    }
+}
+
+/// 長いコメントの後ろに関数が並んでいても、深く入れ子になったクラスがあっても、シンボルごとに親と直前の兄弟を
+/// 根から探し直さない (Issue #893)。
+#[test]
+fn symbols_reads_long_comments_and_deeply_nested_classes() {
+    let repo = TestRepo::new();
+    let comments = "// c\n".repeat(40_000);
+    // `export` の前のコメントは、関数の `doc` にならない。
+    for (file, prefix, first, documented_by) in [
+        ("many.rs", "fn", comments.trim_end(), "// first\n// second"),
+        ("many.ts", "export function", "", ""),
+    ] {
+        let functions: String = (0..8_000)
+            .map(|index| format!("{prefix} f{index}() {{}}\n"))
+            .collect();
+        let documented = format!("// first\n// second\n{prefix} documented() {{}}\n");
+        repo.write(file, format!("{comments}{functions}{documented}"));
+        let symbols = listed(&["symbols", "--doc", "--path"], &repo.path(file), "symbols");
+        assert_eq!(symbols.len(), 8_001, "{file}");
+        let docs = |index: usize| symbols[index]["doc"].as_str().unwrap_or_default();
+        assert_eq!(docs(0), first, "{file}");
+        assert_eq!(docs(1), "", "{file}");
+        assert_eq!(docs(8_000), documented_by, "{file}");
+    }
+
+    let depth = 8_000;
+    let open: String = (0..depth)
+        .map(|index| format!("class A{index} {{ m{index}() {{\n"))
+        .collect();
+    repo.write("nested.js", format!("{open}{}", "}}\n".repeat(depth)));
+    let symbols = listed(&["symbols", "--path"], &repo.path("nested.js"), "symbols");
+    assert_eq!(symbols.len(), depth * 2);
+    let last = &symbols[depth * 2 - 1];
+    assert_eq!(last["name"], format!("m{}", depth - 1));
+    assert_eq!(last["cn"], format!("A{}", depth - 1));
+}

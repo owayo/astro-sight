@@ -170,24 +170,24 @@ pub(crate) fn is_rust_struct_field_non_callable(node: Node<'_>) -> bool {
 /// closure は「パラメータが body 全体をシャドーイングする」ことが構文だけで確定する。
 pub(crate) fn is_rust_closure_bound_identifier(
     node: Node<'_>,
+    ancestors: &[Node<'_>],
     name: &str,
     source: &[u8],
     cache: &RustPatternBindingCache,
 ) -> bool {
     // 修飾参照・メソッド名・型位置はローカル束縛にシャドーイングされない。
     // 先に弾くことで、祖先走査とパターン再走査のコストも大半の識別子で回避する。
-    if !is_rust_shadowable_value_identifier(node) {
+    if !is_rust_shadowable_value_identifier_under(node, ancestors.last().copied()) {
         return false;
     }
-    let mut current = node;
-    while let Some(parent) = current.parent() {
+    // `ancestors` は根 → 親の順。`Node::parent` で上がると 1 段ごとに根から探し直す。
+    for &parent in ancestors.iter().rev() {
         if parent.kind() == "closure_expression"
             && let Some(params) = parent.child_by_field_name("parameters")
             && rust_pattern_binds_name(params, name, source, cache)
         {
             return true;
         }
-        current = parent;
     }
     false
 }
@@ -565,8 +565,12 @@ pub(crate) fn rust_attr_string_ref_segments<'a>(
 /// (`field_declaration_list > field_declaration`)、enum バリアント
 /// (`enum_variant_list > enum_variant`) は親も祖父も定義ノードにならないため、
 /// 旧実装でも本実装でも Reference のまま (既存挙動を変えない)。
-pub(crate) fn is_rust_definition_context(node: Node<'_>, definition_kinds: &[&str]) -> bool {
-    let Some(parent) = node.parent() else {
+pub(crate) fn is_rust_definition_context(
+    node: Node<'_>,
+    ancestors: &[Node<'_>],
+    definition_kinds: &[&str],
+) -> bool {
+    let Some(&parent) = ancestors.last() else {
         return false;
     };
     if !definition_kinds.contains(&parent.kind()) {

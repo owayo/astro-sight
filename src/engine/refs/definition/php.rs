@@ -18,8 +18,8 @@ use crate::models::reference::RefConfidence;
 /// 参照がすべて 0 件になる (dead-code が基底 class / interface を大量に FP とする根因)。
 /// field_name が "name" のものだけを定義と数え、`base_clause` / `class_interface_clause` /
 /// `use_declaration` 等の中の識別子は ref として分類する。
-pub(crate) fn is_php_definition_context(node: Node<'_>) -> bool {
-    let Some(parent) = node.parent() else {
+pub(crate) fn is_php_definition_context(node: Node<'_>, parent: Option<Node<'_>>) -> bool {
+    let Some(parent) = parent else {
         return false;
     };
     match parent.kind() {
@@ -42,10 +42,11 @@ pub(crate) fn is_php_definition_context(node: Node<'_>) -> bool {
 /// しないよう、ホワイトリスト方式で「関数/メソッド/クラス系の名前」だけ true を返す。
 pub(crate) fn php_name_is_case_insensitive(node: Node<'_>) -> bool {
     // 定義側 (method/function/class/interface/trait/enum の name フィールド)
-    if is_php_definition_context(node) {
+    let parent = node.parent();
+    if is_php_definition_context(node, parent) {
         return true;
     }
-    let Some(parent) = node.parent() else {
+    let Some(parent) = parent else {
         return false;
     };
     // qualified_name (`\App\Foo` 等) の末尾 name は、namespace prefix (namespace_name 配下)
