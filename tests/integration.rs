@@ -10,6 +10,7 @@ mod integration {
     mod metrics;
     mod support;
 
+    mod aliased_import_closure;
     mod ast_symbols;
     mod bash_grammar;
     mod c_headers;

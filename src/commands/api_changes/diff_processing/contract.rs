@@ -559,6 +559,7 @@ pub(super) fn closure_or_blocking_decision(
             dir: inputs.dir,
             name: site.name,
             kind: site.kind,
+            signatures: [site.old_sig, site.new_sig],
             base: inputs.base,
             target_new_path: site.new_path,
             diff_files: inputs.diff_files,

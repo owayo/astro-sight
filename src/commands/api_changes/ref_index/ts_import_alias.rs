@@ -5,36 +5,27 @@ use std::path::{Component, Path};
 
 use tree_sitter::Node;
 
-use super::{ApiClosureCaches, ClosureArgEvidence, ModifiedClosureInput, RefImportRole};
+use super::import_alias::AliasedUse;
+use super::{ApiClosureCaches, ClosureArgEvidence, ModifiedClosureInput};
 use crate::engine::js_scope::{
     Namespace, ScopeBinding, resolve_binding_scope, visit_import_bindings,
 };
 use crate::language::LangId;
-use crate::models::reference::{RefKind, SymbolReference};
+use crate::models::reference::SymbolReference;
 
 pub(in crate::commands::api_changes) mod inventory;
 
-pub(super) struct AliasedCall {
-    pub(super) local_name: String,
-    pub(super) reference: SymbolReference,
-}
-
+/// `imports` は、変更した関数の名前に別名を付けた import の位置。
 pub(super) fn collect(
     input: &ModifiedClosureInput<'_>,
-    refs: &[SymbolReference],
+    imports: &[&SymbolReference],
     caches: &mut ApiClosureCaches,
-) -> Option<Vec<AliasedCall>> {
+) -> Option<Vec<AliasedUse>> {
     let bare = super::bare_name(input.name);
     let mut calls = Vec::new();
     let mut seen = HashSet::new();
     let mut remaining = 100_000usize;
-    for reference in refs {
-        if reference.kind == Some(RefKind::Definition)
-            || super::ref_import_role(input.dir, reference, bare, caches)
-                != Some(RefImportRole::Aliased)
-        {
-            continue;
-        }
+    for reference in imports {
         if input.kind != "function"
             || !input.js_direct_function_change
             || input.name.contains('.')
@@ -131,17 +122,7 @@ pub(super) fn collect(
                             if !direct_call(node) {
                                 return None;
                             }
-                            calls.push(AliasedCall {
-                                local_name: local_name.to_owned(),
-                                reference: SymbolReference {
-                                    path: reference.path.clone(),
-                                    line: node.start_position().row,
-                                    column: node.start_position().column,
-                                    context: None,
-                                    kind: Some(RefKind::Reference),
-                                    confidence: None,
-                                },
-                            });
+                            calls.push(AliasedUse::new(&reference.path, node, source));
                         }
                         ScopeBinding::Import(_) => return None,
                         _ if scope.kind() != "program" => {}

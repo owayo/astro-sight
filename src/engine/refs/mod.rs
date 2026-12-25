@@ -494,7 +494,7 @@ impl SourceReferenceBatch {
         path: &camino::Utf8Path,
         source: &[u8],
     ) -> Result<SourceReferenceScan> {
-        let mut references = vec![Vec::new(); self.symbol_names.len()];
+        let references = vec![Vec::new(); self.symbol_names.len()];
         if self.symbol_names.is_empty() {
             return Ok(SourceReferenceScan {
                 references,
@@ -528,27 +528,60 @@ impl SourceReferenceBatch {
             anyhow::bail!("old source contains a parse error");
         }
         let symbols = crate::engine::symbols::extract_symbols(tree.root_node(), source, lang_id)?;
-        let name_index = build_name_index(lang_id, &self.symbol_names, &present_indices);
-        let matcher = IndexedMatcher {
-            name_index: &name_index,
-        };
-        let mut sink = NamespaceReferenceSink::<false> {
-            buckets: &mut references,
-            path: path.as_str(),
-        };
-        run_ref_walk(
+        let references = collect_refs_in_tree::<false>(
+            &self.symbol_names,
+            &present_indices,
             tree.root_node(),
             source,
             lang_id,
-            definition_node_kinds(lang_id),
-            &matcher,
-            &mut sink,
+            path,
         );
         Ok(SourceReferenceScan {
             references,
             symbols,
         })
     }
+}
+
+/// 解析済みの木から、`present` の番号の名前の出現を、名前ごとに集める。
+fn collect_refs_in_tree<const SHELL_VARS: bool>(
+    symbol_names: &[String],
+    present: &std::collections::HashSet<usize>,
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    lang_id: LangId,
+    path: &camino::Utf8Path,
+) -> Vec<Vec<SymbolReference>> {
+    let mut buckets = vec![Vec::new(); symbol_names.len()];
+    let name_index = build_name_index(lang_id, symbol_names, present);
+    let matcher = IndexedMatcher {
+        name_index: &name_index,
+    };
+    let mut sink = NamespaceReferenceSink::<SHELL_VARS> {
+        buckets: &mut buckets,
+        path: path.as_str(),
+    };
+    run_ref_walk(
+        root,
+        source,
+        lang_id,
+        definition_node_kinds(lang_id),
+        &matcher,
+        &mut sink,
+    );
+    buckets
+}
+
+/// 解析済みの木から、`symbol_names` の出現を、名前ごとに集める。
+pub(crate) fn find_references_in_tree(
+    symbol_names: &[String],
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    lang_id: LangId,
+    path: &camino::Utf8Path,
+) -> Vec<Vec<SymbolReference>> {
+    let all = (0..symbol_names.len()).collect();
+    collect_refs_in_tree::<false>(symbol_names, &all, root, source, lang_id, path)
 }
 
 // ---------------------------------------------------------------------------
@@ -1188,29 +1221,16 @@ fn find_refs_batch_with_syntax_status<const SHELL_VARS: bool>(
 
     let (tree, lang_id) = parser::parse_file(path, &source)?;
     let root = tree.root_node();
-    let definition_kinds = definition_node_kinds(lang_id);
-
     // 言語別に照合ドメイン別の index を構築する (Xojo は case 折りたたみ、PHP は
     // 関数/メソッド/クラス系の case-insensitive 参照用に folded map を別途持つ)。
-    let name_index = build_name_index(lang_id, symbol_names, &present_indices);
-
-    let mut result = vec![Vec::new(); num];
-    let matcher = IndexedMatcher {
-        name_index: &name_index,
-    };
-    let mut sink = NamespaceReferenceSink::<SHELL_VARS> {
-        buckets: &mut result,
-        path: path.as_str(),
-    };
-    run_ref_walk(
+    let result = collect_refs_in_tree::<SHELL_VARS>(
+        symbol_names,
+        &present_indices,
         root,
         &source,
         lang_id,
-        definition_kinds,
-        &matcher,
-        &mut sink,
+        path,
     );
-
     Ok((result, root.has_error()))
 }
 

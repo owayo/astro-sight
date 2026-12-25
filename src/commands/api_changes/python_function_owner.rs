@@ -16,7 +16,7 @@ use super::ref_index::{
     ApiClosureCaches, ApiRefIndex, ParsedRefFile, ReferenceOwner, parsed_ref_file_shared,
     ref_name_node,
 };
-use crate::engine::impact::PythonImportIndex;
+use crate::engine::impact::{PythonImportIndex, python_names_are_written};
 use crate::engine::lexical_binding::LexicalBinding;
 use crate::engine::parser;
 use crate::engine::python_scope::PythonScopeIndex;
@@ -28,8 +28,12 @@ use crate::models::reference::{RefKind, SymbolReference};
 #[derive(Default)]
 pub(crate) struct FunctionOwnerCache {
     /// 参照索引の全名。変更した関数の数によらず、ファイルの木の走査を 1 回で済ませる。
-    names: Option<HashMap<String, usize>>,
+    names: Option<Rc<HashMap<String, usize>>>,
     files: HashMap<String, Option<Rc<FileBindings>>>,
+    /// (参照のファイル, 変更した関数の別名) → その別名だけを調べた束縛。
+    alias_files: HashMap<(String, String), Option<Rc<FileBindings>>>,
+    /// ファイル → [`names_are_written`]。
+    written_files: HashMap<String, bool>,
     /// ほかの言語の定義のファイル → Python へ公開しうるか。
     exposed: HashMap<String, bool>,
 }
@@ -47,17 +51,13 @@ struct FileBindings {
 
 impl FileBindings {
     fn load(
-        index: &ApiRefIndex,
+        names: &HashMap<String, usize>,
         dir: &str,
         path: &str,
         caches: &mut ApiClosureCaches,
     ) -> Option<Self> {
         let file = parsed_ref_file_shared(dir, path, caches)
             .filter(|file| file.lang_id == LangId::Python)?;
-        let names = caches
-            .python_function_owners
-            .names
-            .get_or_insert_with(|| index.names().map(|name| (name.to_owned(), 0)).collect());
         // `dir` の内容 (作業ツリーか index の写し) を読むので、同じファイルの関数も証明に使える。
         let imports = PythonImportIndex::build(
             file.tree.root_node(),
@@ -97,12 +97,50 @@ fn file_bindings(
     if let Some(found) = caches.python_function_owners.files.get(path) {
         return found.clone();
     }
-    let bindings = FileBindings::load(index, dir, path, caches).map(Rc::new);
+    let names = Rc::clone(caches.python_function_owners.names.get_or_insert_with(|| {
+        let names = index.names().map(|name| (name.to_owned(), 0));
+        Rc::new(names.collect())
+    }));
+    let bindings = FileBindings::load(&names, dir, path, caches).map(Rc::new);
     caches
         .python_function_owners
         .files
         .insert(path.to_owned(), bindings.clone());
     bindings
+}
+
+/// [`file_bindings`] と同じ証拠を、索引に無い別名 `alias` について調べる。
+fn alias_file_bindings(
+    dir: &str,
+    path: &str,
+    alias: &str,
+    caches: &mut ApiClosureCaches,
+) -> Option<Rc<FileBindings>> {
+    let key = (path.to_owned(), alias.to_owned());
+    if let Some(found) = caches.python_function_owners.alias_files.get(&key) {
+        return found.clone();
+    }
+    let names = HashMap::from([(alias.to_owned(), 0)]);
+    let bindings = FileBindings::load(&names, dir, path, caches).map(Rc::new);
+    caches
+        .python_function_owners
+        .alias_files
+        .insert(key, bindings.clone());
+    bindings
+}
+
+/// `path` のファイルに、名前を書かずに変数を読み書きできる書き方 (`import *`・`exec`・`globals()` など) が無いか。
+pub(super) fn names_are_written(dir: &str, path: &str, caches: &mut ApiClosureCaches) -> bool {
+    if let Some(found) = caches.python_function_owners.written_files.get(path) {
+        return *found;
+    }
+    let found = parsed_ref_file_shared(dir, path, caches)
+        .is_some_and(|file| python_names_are_written(file.tree.root_node(), &file.source));
+    caches
+        .python_function_owners
+        .written_files
+        .insert(path.to_owned(), found);
+    found
 }
 
 /// 閉包判定で見る Python の定義と参照。
@@ -215,6 +253,23 @@ impl ChangedFunction {
         })
     }
 
+    /// 変更した関数に付けた別名 `alias` と同じ綴りの参照が、別名とは別のものを指すと証明できるか。別名には定義が
+    /// 無いので、定義のあるファイルが分かれば別のもの。
+    pub(super) fn is_unrelated_to_alias(
+        dir: &str,
+        alias: &str,
+        reference: &SymbolReference,
+        caches: &mut ApiClosureCaches,
+    ) -> bool {
+        let undefined = Self {
+            path: PathBuf::new(),
+            has_competitors: false,
+        };
+        let owner = alias_file_bindings(dir, &reference.path, alias, caches)
+            .and_then(|bindings| undefined.prove(&bindings, dir, alias, reference, caches));
+        matches!(owner, Some(ReferenceOwner::Other))
+    }
+
     /// 参照 1 件の帰属。
     ///
     /// ほかに同じ名前の Python の定義があるときは、直した呼び出しが別の定義のものかもしれない。変更した
@@ -227,7 +282,8 @@ impl ChangedFunction {
         reference: &SymbolReference,
         caches: &mut ApiClosureCaches,
     ) -> ReferenceOwner {
-        self.prove(index, dir, name, reference, caches)
+        file_bindings(index, dir, &reference.path, caches)
+            .and_then(|bindings| self.prove(&bindings, dir, name, reference, caches))
             .unwrap_or(if self.has_competitors {
                 ReferenceOwner::Candidate
             } else {
@@ -235,16 +291,26 @@ impl ChangedFunction {
             })
     }
 
+    /// 別名を付けた import の帰属。`owner` は、import の先の関数を定義したファイル。決められないときに、同じ名前の
+    /// 定義がほかに無ければ、変更した関数のものとみなす。
+    pub(super) fn classify_import(&self, owner: Option<&Path>) -> ReferenceOwner {
+        match owner {
+            Some(owner) if owner == self.path => ReferenceOwner::Target,
+            Some(_) => ReferenceOwner::Other,
+            None if self.has_competitors => ReferenceOwner::Unknown,
+            None => ReferenceOwner::Target,
+        }
+    }
+
     /// 変更した関数への参照か、別の定義への参照かを証明する。どちらとも決められなければ None。
     fn prove(
         &self,
-        index: &ApiRefIndex,
+        bindings: &FileBindings,
         dir: &str,
         name: &str,
         reference: &SymbolReference,
         caches: &mut ApiClosureCaches,
     ) -> Option<ReferenceOwner> {
-        let bindings = file_bindings(index, dir, &reference.path, caches)?;
         let node = ref_name_node(&bindings.file, name, reference.line, reference.column)?;
         let in_changed_file = bindings.path == self.path;
         if let Some(imports) = &bindings.imports {
