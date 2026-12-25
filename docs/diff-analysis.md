@@ -205,9 +205,9 @@ For the other languages, the scope is the same as for public API. It includes Ja
 Lowercase Go names often match variables and fields, so a line is dropped when it is known not to refer to the changed function or method. Uppercase names follow the same rules.
 
 - For a changed function, names hidden by a local declaration are dropped. The check covers `:=`, `var`, `const`, parameters, named results, `range`, a type `switch`, parameters of a function literal, and type parameters. A declaration takes effect at the end of its statement, so the right side of `total := total(xs)` is reported as a call and later uses of `total` are not.
-- For a changed function, selectors such as `r.convert` in the same package, struct field declarations, and the key in `Row{convert: 1}` are dropped as well. `shop.Convert(1)` in another package is reported without checking what `shop` refers to.
+- For a changed function, selectors such as `r.convert` in the same package, struct field declarations, and the key in `Row{convert: 1}` are dropped as well. `shop.Convert(1)` in another package is reported when `shop` is an import of the changed package, which is decided by [the import path](#methods-and-functions-that-share-a-name).
 - If the referencing file declares its own function of the same name, a bare name refers to that function and is dropped. A bare `Convert(1)` in a file with a dot import such as `import . "example.com/shop"` is reported.
-- For a changed method, only selectors and interface methods of the same name are reported. The receiver's type is not checked, so a method or field of the same name on another type in the package is reported too.
+- For a changed method, only selectors and interface methods of the same name are reported. A call is dropped when its receiver can be read as [an unrelated type](#methods-and-functions-that-share-a-name).
 - When a function is rewritten as a method, or the other way around, calls in the old form are reported as well.
 - In a file with a syntax error, lines are not dropped by how the name is used.
 
@@ -557,13 +557,36 @@ For a Java `class`, `interface`, `enum`, or `record`, the API diff compares the 
 
 For top-level Java types, impact analysis excludes references that a fully qualified name or single-type import binds to a different package. For simple names, it checks for a declaration in the same package and then considers a single wildcard import. Both checks look for the declaration in a Java file named after the type. Ambiguous wildcard imports retain the reference.
 
-### Java method removals
+### Methods and functions that share a name
 
-When a different top-level class declares a method of the same name, review can exclude that declaration and unqualified calls inside that class from the remaining references. It keeps uncertain matches, including calls involving explicit inheritance, implemented interfaces, static imports, or nested types. `refs` still lists all occurrences.
+Names such as `put`, `get`, and `run` are common on unrelated types. When another type has a method with the same name as a changed or removed one and the two types are not linked, that method no longer keeps the change in `api.mod` or `api.rm`, and calls to it do not count as unresolved in `impact`. This applies to TypeScript, JavaScript, Kotlin, C#, Swift, Go, PHP, Java, and Ruby. The output of `refs` does not change.
 
-### Java method parameter changes
+A declaration with the same name is unrelated when all of the following hold.
 
-After a diff updates the callers of `Cache.put`, an unchanged `Map.put` elsewhere can still allow `api.mod_closed` when the declaration and import identify `java.util.Map`. Review checks direct method locals, parameters, fields and class-qualified calls. For another project type it looks for the same method on a separate top-level class with no explicit inheritance or implemented interfaces. It keeps calls with uncertain type relationships, including calls on `var` bindings or return values.
+- Its type is not linked to the changed type by inheritance, implementation, a mixin, or embedding. Types in between and type aliases are followed, and a type that inherits from both links them.
+- Every base can be read. An expression such as `extends mixin(Cache)`, or a base imported as a default export, cannot.
+- In TypeScript, JavaScript, and Go, it is a method of a class or a struct. Interfaces and methods written in an object literal can stand in for a type of the same shape without declaring it.
+- In TypeScript, JavaScript, PHP, and Ruby, the name of its type does not contain the name of the changed type. `FakeCache` may exist to be passed in place of `Cache`.
+
+A call that was not updated is left out only when its receiver can be read as such an unrelated type.
+
+| Language | Receivers whose type is read |
+| --- | --- |
+| Kotlin, C#, Swift, Java | Variables, parameters, fields, and properties with a written type, variables holding `Log()` or `new Log()`, casts, `this` and `self`, and type names. Calls without a receiver inside a type |
+| TypeScript, JavaScript | Variables that hold `new Log()` and are never reassigned, such fields when they are `readonly`, `private`, or `#`, `this`, and class names |
+| Go | Variables and parameters with a written type, variables holding `Log{}`, `&Log{}`, or `new(Log)`, and fields of a struct written in the same file |
+| PHP | Parameters and properties with a written type, variables that hold `new Log()` and are never reassigned, `$this`, and `Log::put()` |
+| Ruby | Calls without a receiver and on `self` inside a class, and names of the class's own methods as in `before_action :load` |
+
+A TypeScript variable with only a written type (`log: Log`) can hold a value of another type of the same shape, so its type is not trusted. For a Ruby method that was already `private` before the change, calls with an explicit receiver are left out as well. A type that is not declared in the repository, such as `Map` from the standard library, is unrelated when every base of the changed type is declared in the repository.
+
+A call whose receiver type is unknown counts as a call to the changed method. Return types (`val log = makeLog()`) and the types of fields declared in other files are not looked up. Types are compared by name without the qualifier, so two types with the same name in different packages are not told apart.
+
+When another type has a method of the same name, a call on a changed line also has to fit the new parameters to count as updated.
+
+For a removed method, the number of arguments in the remaining calls is checked too. A call that the removed declaration did not accept belongs to an overload that is still there or to another method. Overloads with the same number of parameters and references without arguments, such as `Calc::total`, are not told apart and stay in `api.rm`.
+
+A Go function is told apart from one of the same name in another package by its import path, which is built from the module name in `go.mod` and the folder. Renamed imports and `import .` are followed, and a method call on a value such as `cmd.Run()` is not a call to the function. Without a `go.mod`, the functions are not told apart.
 
 ### Constructor parameter changes
 
@@ -839,7 +862,7 @@ Rebinding counts only when the name being bound is the name of the function or m
 
 ### Python Optional Parameter Removal
 
-Removing optional keyword-only parameters or trailing defaulted positional parameters from a unique, undecorated top-level Python function can produce `api.mod_closed`. Remaining parameters, their modes, annotations and defaults, and the rest of the header must be unchanged. All observed uses in the current source must be direct calls accepted by the new signature, the declaration itself, or an unaliased absolute import resolved to that declaration; at least one call is required. Calls need not have changed in the diff. The hook does not block on their impacts, while ordinary impact and reference output stays available.
+Removing optional keyword-only parameters or trailing defaulted positional parameters from a unique, undecorated top-level Python function can produce `api.mod_closed`. Remaining parameters, their modes, annotations and defaults, and the rest of the header must be unchanged. All observed uses in the current source must be direct calls accepted by the new signature, the declaration itself, or an unaliased absolute import resolved to that declaration; at least one call is required. Calls need not have changed in the diff. A file that defines its own function of the same name and only calls that function directly is unrelated and is not counted. The hook does not block on their impacts, while ordinary impact and reference output stays available.
 
 Aliases, module transport, re-exports, function values, ambiguous bindings, dynamic namespace access, non-ASCII identifiers, variadic or positional-only signatures, parse failures and incomplete inventories remain unproven. The inventory follows the reference scan's ignore and hidden-file scope; other source languages, links or junctions, read/walk failures, and limits of 512 source files, 2 MiB per file, 8 MiB total, 100,000 AST nodes or walk entries, and depth 128 prevent the proof. Staged review uses the index snapshot. This is a repository-local call proof; external consumers and arbitrary runtime reflection are outside its scope.
 
@@ -1625,7 +1648,7 @@ The removal proofs (`trailing_optional_params_removed` and `optional_object_prop
 
 - Only TS/JS files (`.ts`, `.tsx`, `.mts`, `.cts`, `.d.ts`, `.js`, `.jsx`, `.mjs`, `.cjs`) and embedded sources (`.vue`, `.svelte`, `.astro`, `.mdx`) are read. Files in other languages do not take part in the TypeScript check and are not read
 - They are streamed once per detection, matching the names of every changed function at the same time. A file mentions a name when it appears as an identifier word; a Unicode escape (`\uXXXX`, `\u{...}`) of any character of the name also counts
-- A TS/JS file that mentions the name joins the inventory and must pass the same proof; an embedded source that mentions it prevents the proof. An ignored or hidden JS file may instead prove that every occurrence is the declaration or a direct call of a unique top-level local function. Imports and dynamic execution are checked first; assignments, property accesses, ambiguous bindings and transport from the changed module remain unproven
+- A TS/JS file that mentions the name joins the inventory and must pass the same proof; an embedded source that mentions it prevents the proof. A TS file, or an ignored or hidden JS file, may instead prove that every occurrence is the declaration or a direct call of a unique top-level local function. Imports and dynamic execution are checked first; assignments, property accesses, ambiguous bindings and transport from the changed module remain unproven
 - TS files, including declaration files, are parsed for their dependencies: `import`, `export … from`, `import()` (also in type positions such as `typeof import("…")`), `require()`, `import x = require()`, `declare module`, and `/// <reference path|types>`. Each is resolved like the inventory resolves imports (relative paths, directory indexes, `paths` and `baseUrl`, and repository packages by name and self-reference). A file joins the inventory when an entry resolves to the declaring file, or when it cannot be resolved and is not a registry dependency (a dynamic specifier, `import.meta`, a `require` alias, an unresolvable `paths` mapping). Relative entries are resolved against the files on disk in TypeScript's order: files (with extension completion and the `.js` → `.ts` mapping) before directories. A directory with a `package.json` (whose `types`, `typings`, `main`, or `typesVersions` can point to any file) and a path where nothing exists are unresolved. A relative path that leaves the analyzed directory and comes back is normalized to where it ends. Transport through such a file (re-export, namespace import, value alias) then fails the inventory rules, so files are not followed transitively
 - When a configuration enables `allowJs` or `checkJs`, JS files are parsed for the same dependencies, because a JS file in the program can observe a module's types through an ordinary namespace import and JSDoc
 - Some entries resolve to another file but could still read the declaring file. One case is an import or `/// <reference types>` of a directory with a `package.json` when a same-named file exists, since `moduleResolution: "node10"` prefers the directory's entry to a same-named JavaScript file. Another is a name that matches the declaring file only when case is ignored. A full name with an extension added, such as `./proxy.js` read as `proxy.js.ts`, is a third. A file selected only through such an entry, through a JS dependency, or through a case-insensitive mention of the declaring file's name is checked like the rest of the inventory. However, no other import resolves to it, so such a file can stop a proof but never completes one

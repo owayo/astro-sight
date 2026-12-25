@@ -122,7 +122,7 @@ pub(in crate::engine::impact) struct Arguments {
 
 impl Arguments {
     /// 引数を何も読み取れない参照 (`Rates.init` をそのまま渡す形など)。
-    pub(super) fn unknown() -> Self {
+    pub(in crate::engine::impact) fn unknown() -> Self {
         Self {
             more_positional: true,
             more_named: true,

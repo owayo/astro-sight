@@ -144,6 +144,7 @@ fn checked_nodes(root: Node<'_>) -> Option<Vec<Node<'_>>> {
     Some(nodes)
 }
 
+/// 名前 `name` の出現が、モジュール直下の関数 1 つの宣言と、その直接の呼び出しだけなら、その関数。
 fn unique_function<'a>(tree: PythonTree<'a>, name: &str) -> Option<Node<'a>> {
     tree.proof_facts()?;
     let mut found = None;
@@ -459,6 +460,15 @@ fn prove_file(
     };
     if imports.len() > 1 || (declaration.is_some() && !imports.is_empty()) {
         return None;
+    }
+    // このファイル自身の関数だけを使っていれば、対象の関数とは関係ない。
+    if path != site.new_path && imports.is_empty() && unique_function(tree, site.name).is_some() {
+        let names = tree.identifiers_named(site.name).into_iter();
+        positions.extend(names.map(|node| {
+            let point = node.start_position();
+            (path.to_owned(), point.row, point.column)
+        }));
+        return Some(0);
     }
     let mut calls = 0;
     for node in tree.identifiers_named(site.name) {

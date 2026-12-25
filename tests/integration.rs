@@ -134,6 +134,7 @@ mod integration {
     mod rust_relative_reexport;
     mod rust_type_evidence;
     mod rust_unicode_escapes;
+    mod same_name_members;
     mod sandbox;
     mod session;
     mod signature_type_dependencies;

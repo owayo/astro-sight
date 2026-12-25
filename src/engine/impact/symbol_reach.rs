@@ -7,6 +7,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 use tree_sitter::{Node, Point};
 
@@ -263,6 +264,8 @@ pub(super) struct NonPublic {
 struct GoReach {
     /// 旧新の置き場所 (ディレクトリと、パッケージ句の名前)。
     packages: Vec<(String, Option<String>)>,
+    /// `packages` の順の、import の経路。分からなければ `None`。
+    import_paths: Vec<Option<String>>,
     names: HashMap<String, GoKinds>,
 }
 
@@ -282,6 +285,7 @@ impl GoKinds {
 impl Reach {
     /// `included` は、別のファイルの参照を探す変更と、その元のシンボル。
     pub(super) fn collect(
+        dir: &Path,
         input: &DeclarationChangeInput<'_>,
         old_side: &LazyOldSide,
         included: &[(&Symbol, &IncludedChange)],
@@ -298,7 +302,7 @@ impl Reach {
         let extended = extended_functions(input, old_side, included);
         Self {
             non_public: non_public_names(input, old_side, included, &extended),
-            go: is_go.then(|| GoReach::collect(input, old_side, included)),
+            go: is_go.then(|| GoReach::collect(dir, input, old_side, included)),
             c_statics: if is_c {
                 c_statics(input, old_side, included)
             } else {
@@ -341,11 +345,13 @@ impl Reach {
             LangId::Go => {
                 let go = self.go.get_or_insert_with(|| GoReach {
                     packages: Vec::new(),
+                    import_paths: Vec::new(),
                     names: HashMap::new(),
                 });
                 let place = (directory_of(path).to_owned(), moved.package.clone());
                 if !go.packages.contains(&place) {
                     go.packages.push(place);
+                    go.import_paths.push(None);
                 }
                 go.names
                     .entry(key)
@@ -460,8 +466,15 @@ impl Reach {
             // 変えたメソッドを求めるインターフェースも、直す箇所になりうる。
             GoName::InterfaceMethod => !kinds.method,
             // 関数を選択式で指せるのは、別のパッケージの `shop.Convert(1)` だけ。
-            GoName::Selected => !kinds.method && (!exported || same_package == Some(true)),
-            GoName::Bare => !kinds.function || file.declares_function(name),
+            GoName::Selected => {
+                !kinds.method
+                    && (!exported || same_package == Some(true) || !go.is_selected(file, at))
+            }
+            GoName::Bare => {
+                !kinds.function
+                    || file.declares_function(name)
+                    || same_package == Some(false) && !go.is_dotted(file)
+            }
         }
     }
 }
@@ -552,7 +565,7 @@ fn js_keeps_calls(
 }
 
 /// `extension Shop.Rates<Int>` の所有型は、`Rates` と書いて使える。
-fn owner_name(parent: &str) -> &str {
+pub(super) fn owner_name(parent: &str) -> &str {
     let name = parent.split('<').next().unwrap_or(parent);
     name.rsplit('.').next().unwrap_or(name).trim()
 }
@@ -632,6 +645,7 @@ impl SwiftReach {
 
 impl GoReach {
     fn collect(
+        dir: &Path,
         input: &DeclarationChangeInput<'_>,
         old_side: &LazyOldSide,
         included: &[(&Symbol, &IncludedChange)],
@@ -688,7 +702,30 @@ impl GoReach {
                 }
             }
         }
-        Self { packages, names }
+        let import_paths = packages
+            .iter()
+            .map(|(directory, _)| go_scope::import_path(dir, directory))
+            .collect();
+        Self {
+            packages,
+            import_paths,
+            names,
+        }
+    }
+
+    /// `at` の `x.name` の `x` が、変えたパッケージの import かもしれないか。
+    fn is_selected(&self, file: &GoFile, at: Point) -> bool {
+        let mut packages = self.packages.iter().zip(&self.import_paths);
+        packages.any(|((_, package), path)| {
+            path.as_deref()
+                .is_none_or(|path| file.selects_from(at, path, package.as_deref()))
+        })
+    }
+
+    /// 変えたパッケージの宣言を、修飾せずに使える import があるかもしれないか。
+    fn is_dotted(&self, file: &GoFile) -> bool {
+        let mut paths = self.import_paths.iter();
+        paths.any(|path| file.has_dot_import(path.as_deref()))
     }
 
     /// `path` のファイルが、変えたファイルと同じパッケージか。
@@ -1028,6 +1065,7 @@ mod tests {
                 ("shop".to_owned(), Some("shop".to_owned())),
                 ("old/shop".to_owned(), Some("store".to_owned())),
             ],
+            import_paths: vec![None, None],
             names: HashMap::new(),
         };
         for (path, package, expected) in [

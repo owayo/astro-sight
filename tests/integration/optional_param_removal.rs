@@ -414,7 +414,7 @@ fn trailing_optional_removal_rejects_incomplete_inventory() {
         ),
         (
             "other.ts",
-            "function spacing(): number { return 1; }\nspacing();",
+            "function run(spacing: () => number): number { return spacing(); }",
         ),
     ] {
         let repo = TestRepo::new();

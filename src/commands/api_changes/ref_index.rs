@@ -11,9 +11,12 @@ use super::super::git_input::{git_show_blob, validate_git_revision};
 use super::python_function_owner::ChangedFunction;
 use super::{PreparedDiffFile, bare_name};
 
+mod go_functions;
 mod import_alias;
 mod java_receivers;
+mod other_types;
 mod ts_import_alias;
+pub(super) use other_types::{has_no_removed_uses, is_private_method};
 pub(super) use ts_import_alias::{inventory, resolved_relative_source, unique_relative_file};
 
 /// Old-side references used only to distinguish a rename from an already unused removal.
@@ -626,6 +629,8 @@ pub(crate) struct ModifiedClosureInput<'a> {
     pub(crate) moved_from: Option<&'a str>,
     /// 旧新とも関数かメソッドなら、別のファイルの同じ綴りの変数・メンバー・自前の関数を外すのに使う。
     pub(crate) function: Option<own_bindings::ChangedFunction<'a>>,
+    /// 変える前は、自分のほかを受け手にして呼べないメソッドだったか (Ruby の `private`)。
+    pub(crate) was_private: bool,
 }
 
 /// modified シンボルの全 cross-file 参照が同一 diff 内の変更 hunk で追随済みかを判定する。
@@ -866,6 +871,8 @@ struct ClosureTarget<'a> {
     bare: &'a str,
     target_lang: Option<crate::language::LangId>,
     java: Option<java_receivers::Receivers>,
+    /// つながらない型の同じ名前のメソッドと、Go の別のパッケージの同じ名前の関数の呼び出し。
+    others: Option<other_types::OtherTypes>,
     /// Python のクラス直下のメソッド (`Class.method`)。
     python_method: bool,
     /// Python のモジュール直下の関数。
@@ -1106,8 +1113,50 @@ fn prepare_closure_target<'a>(
                 .or_insert_with(|| std::rc::Rc::new(changed_new_lines_for_diff_file(dir, base, df)))
                 .contains(&r.line)
         });
+    let is_go_function = target_lang == Some(crate::language::LangId::Go)
+        && kind == "function"
+        && !name.contains('.');
+    let others = if is_go_function {
+        let calls = collect_call_refs(&refs, dir, bare, caches);
+        let references = foreign_defs.iter().copied().chain(calls);
+        go_functions::GoFunction::new(dir, target_new_path, name, caches).resolve(
+            target_defs[0],
+            references,
+            caches,
+        )
+    } else if name.contains('.') && java.is_none() && matches!(kind, "function" | "method") {
+        index.complete_refs_for(bare).and_then(|_| {
+            let method = other_types::Method {
+                dir,
+                name,
+                lang: target_lang?,
+                target: target_defs[0],
+                was_private: input.was_private,
+                has_foreign_defs,
+            };
+            let calls = collect_call_refs(&refs, dir, bare, caches);
+            // 直していない呼び出しも、ほかの型の宣言も無ければ、見分けるものが無い。
+            let is_updated = |call: &&crate::models::reference::SymbolReference| {
+                changed_lines_for_ref_path(dir, base, &call.path, diff_files, caches)
+                    .is_some_and(|lines| lines.contains(&call.line))
+            };
+            if !has_foreign_defs && calls.iter().all(is_updated) {
+                return None;
+            }
+            let references = foreign_defs.iter().copied().chain(calls);
+            other_types::resolve(
+                &method,
+                references,
+                |reference| diff_files.find(&reference.path).is_some(),
+                caches,
+            )
+        })
+    } else {
+        None
+    };
     if has_foreign_defs
         && java.is_none()
+        && others.is_none()
         && !python_function
         && !python_foreign_defs_updated
         && !python_method
@@ -1135,6 +1184,7 @@ fn prepare_closure_target<'a>(
     )?;
     Some(ClosureTarget {
         java,
+        others,
         bare,
         target_lang,
         python_method,
@@ -1243,6 +1293,16 @@ fn classify_reference_owner(
             } else {
                 ReferenceOwner::Target
             });
+    }
+    if let Some(others) = &target.others {
+        return if others.owns(r) {
+            ReferenceOwner::Other
+        } else if others.rejects(r) {
+            // 行を変えていても、変えた後の宣言には合わない。
+            ReferenceOwner::Unknown
+        } else {
+            ReferenceOwner::Target
+        };
     }
     if target.rust_module_function.is_some()
         && rust_member_site(dir, r, target.bare, caches)
@@ -1954,6 +2014,15 @@ fn closed_via_local_const_argument(
 pub(crate) struct ApiClosureCaches {
     path_ids: std::rc::Rc<PathIds>,
     java_calls: HashMap<String, HashMap<(usize, usize), String>>,
+    /// (参照ファイル, 名前) → 同じ名前のメソッドの宣言と呼び出し。
+    members: HashMap<
+        (String, String),
+        Option<std::rc::Rc<crate::engine::impact::member_types::Members>>,
+    >,
+    /// (参照ファイル, 名前) → Go の名前の判定。
+    go_files: HashMap<(String, String), Option<std::rc::Rc<crate::engine::go_scope::GoFile>>>,
+    /// 型の継承と別名のつながり。
+    types: crate::engine::impact::member_types::TypeIndex,
     pub(super) type_member_unproven_sites:
         std::collections::HashMap<(String, String), crate::models::review::ApiUnprovenSite>,
     pub(super) unproven_symbol_sites:

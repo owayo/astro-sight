@@ -29,7 +29,7 @@ use crate::models::impact::{AffectedSymbol, DiffFile, FileImpact, ImpactedCaller
 
 mod imports;
 mod scan;
-mod syntax;
+pub(super) mod syntax;
 
 use scan::{Call, Scan, Target};
 

@@ -471,6 +471,22 @@ fn partition_identifier_references(
                     needs_foreign_evidence,
                 );
         }
+        // 別の型の同じ名前のメソッドと、残したオーバーロードの呼び出しだけなら、消したメソッドは使われていない。
+        let is_method = matches!(c.kind.as_str(), "function" | "method") && c.name.contains('.');
+        let is_go_function = c.kind == "function" && c.file.ends_with(".go");
+        if !dead && input_complete && (is_method || is_go_function) {
+            let references = references_by_name.get(bare.as_str());
+            dead = references.is_some_and(|references| {
+                super::ref_index::has_no_removed_uses(
+                    dir,
+                    base_blobs,
+                    (&c.file, &c.name),
+                    references,
+                    &mut java_cache,
+                )
+                .is_some()
+            });
+        }
         if dead {
             removed_dead.push(c);
         } else {
