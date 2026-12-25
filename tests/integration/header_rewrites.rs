@@ -122,7 +122,7 @@ const LANGUAGES: &[Language] = &[
         ),
         caller: (
             "go/main.go",
-            "package main\n\nimport \"example.com/shop/rates\"\n\nfunc main() {\n",
+            "package main\n\nimport \"example.com/shop/go/rates\"\n\nfunc main() {\n",
             "}\n",
         ),
         rewrites: &[

@@ -568,6 +568,10 @@ pub(super) fn closure_or_blocking_decision(
         .get(site)
         .zip(site.lang_id)
         .and_then(|(pair, lang)| pair.changed_functions(lang));
+    let was_private = site.lang_id == Some(crate::language::LangId::Ruby)
+        && sources.get(site).is_some_and(|pair| {
+            super::ref_index::is_private_method(pair.original_old(), site.name)
+        });
     // 全 cross-file 参照が同一 diff 内で追随済みなら informational
     if is_modified_closed_in_diff(
         ModifiedClosureInput {
@@ -587,6 +591,7 @@ pub(super) fn closure_or_blocking_decision(
             function: functions
                 .as_ref()
                 .and_then(|functions| functions.get(bare_name(site.name))),
+            was_private,
         },
         caches,
     ) {

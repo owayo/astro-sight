@@ -134,7 +134,7 @@ object Texts {
 package demo.shop
 
 fun report() {
-    println(convert(1)) // hit
+    println(convert(1))
     println(Texts.convert("a")) // hit
 }
 === type of a parameter changed in the same file

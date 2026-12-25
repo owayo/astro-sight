@@ -9,7 +9,7 @@ use crate::language::LangId;
 /// 修飾として読む名前の数の上限。
 const MAX_PATH: usize = 16;
 
-pub(super) fn is_js(lang: LangId) -> bool {
+pub(in crate::engine::impact) fn is_js(lang: LangId) -> bool {
     matches!(lang, LangId::Javascript | LangId::Typescript | LangId::Tsx)
 }
 
@@ -45,11 +45,11 @@ fn is_field(parent: Option<Node<'_>>, fields: &[&str], node: Node<'_>) -> bool {
 }
 
 /// 型の宣言。
-pub(super) struct TypeName {
+pub(in crate::engine::impact) struct TypeName {
     /// 宣言に書いた経路。名前で指せない型と、名前空間は `None`。
-    pub(super) names: Option<Vec<String>>,
+    pub(in crate::engine::impact) names: Option<Vec<String>>,
     /// 宣言に書いていないメンバーを持ちうるか。
-    pub(super) is_open: bool,
+    pub(in crate::engine::impact) is_open: bool,
 }
 
 impl TypeName {
@@ -67,7 +67,7 @@ impl TypeName {
 }
 
 /// 節 `node` が型の宣言か、中の名前を外から同じように指せない範囲なら、その名前。
-pub(super) fn type_name(
+pub(in crate::engine::impact) fn type_name(
     lang: LangId,
     node: Node<'_>,
     parent: Option<Node<'_>>,
@@ -226,18 +226,18 @@ fn modifiers<'s>(node: Node<'_>, source: &'s [u8]) -> Vec<&'s str> {
 }
 
 /// 関数かメソッドの宣言。
-pub(super) struct Function<'t> {
-    pub(super) name: Node<'t>,
+pub(in crate::engine::impact) struct Function<'t> {
+    pub(in crate::engine::impact) name: Node<'t>,
     /// 引数の並びを持つ節。
-    pub(super) signature: Node<'t>,
+    pub(in crate::engine::impact) signature: Node<'t>,
     /// 型の外に書いたメソッドの型 (Go)。
-    pub(super) owner: Option<String>,
-    pub(super) is_static: bool,
+    pub(in crate::engine::impact) owner: Option<String>,
+    pub(in crate::engine::impact) is_static: bool,
     /// メソッドなら、先頭の引数で受け手を受け取るか (Python)。
-    pub(super) takes_receiver: bool,
+    pub(in crate::engine::impact) takes_receiver: bool,
 }
 
-pub(super) fn function<'t>(
+pub(in crate::engine::impact) fn function<'t>(
     lang: LangId,
     node: Node<'t>,
     parent: Option<Node<'t>>,
@@ -421,7 +421,7 @@ fn go_receiver(method: Node<'_>, source: &[u8]) -> Option<(String, String)> {
 }
 
 /// 呼び方を変えうるものが、宣言 `node` に付いているか。
-pub(super) fn is_wrapped(
+pub(in crate::engine::impact) fn is_wrapped(
     lang: LangId,
     node: Node<'_>,
     ancestors: &[Node<'_>],
@@ -524,11 +524,11 @@ pub(super) fn is_wrapped(
 }
 
 /// 中に書いた関数が、外から名前で指せない範囲。
-pub(super) fn is_function_scope(lang: LangId, kind: &str) -> bool {
+pub(in crate::engine::impact) fn is_function_scope(lang: LangId, kind: &str) -> bool {
     function_scopes(lang).contains(&kind)
 }
 
-pub(super) fn function_scopes(lang: LangId) -> &'static [&'static str] {
+pub(in crate::engine::impact) fn function_scopes(lang: LangId) -> &'static [&'static str] {
     match lang {
         LangId::Python => &["function_definition", "lambda"],
         LangId::Javascript | LangId::Typescript | LangId::Tsx => &[
@@ -629,12 +629,14 @@ pub(super) fn is_conditional(lang: LangId, node: Node<'_>, parent: Option<Node<'
 }
 
 /// 呼び出しの、関数の名前と受け手。
-pub(super) struct Callee<'t> {
-    pub(super) name: Node<'t>,
-    pub(super) receiver: Receiver,
+pub(in crate::engine::impact) struct Callee<'t> {
+    pub(in crate::engine::impact) name: Node<'t>,
+    pub(in crate::engine::impact) receiver: Receiver,
+    /// 受け手の式。書いていなければ `None`。
+    pub(in crate::engine::impact) object: Option<Node<'t>>,
 }
 
-pub(super) enum Receiver {
+pub(in crate::engine::impact) enum Receiver {
     None,
     /// `self`・`this`・`Self`。
     Own,
@@ -667,7 +669,11 @@ pub(super) fn call_kinds(lang: LangId) -> &'static [&'static str] {
     }
 }
 
-pub(super) fn callee<'t>(lang: LangId, call: Node<'t>, source: &[u8]) -> Option<Callee<'t>> {
+pub(in crate::engine::impact) fn callee<'t>(
+    lang: LangId,
+    call: Node<'t>,
+    source: &[u8],
+) -> Option<Callee<'t>> {
     if !call_kinds(lang).contains(&call.kind()) {
         return None;
     }
@@ -686,21 +692,25 @@ pub(super) fn callee<'t>(lang: LangId, call: Node<'t>, source: &[u8]) -> Option<
             Some(Callee {
                 name,
                 receiver: Receiver::Named(vec![text(name, source).to_owned()]),
+                object: None,
             })
         }
         LangId::Java => Some(Callee {
             name: field("name")?,
             receiver: receiver(lang, field("object"), source),
+            object: field("object"),
         }),
         LangId::Ruby => Some(Callee {
             name: field("method")?,
             receiver: receiver(lang, field("receiver"), source),
+            object: field("receiver"),
         }),
         LangId::Php if call.kind() != "function_call_expression" => {
             let object = field("object").or_else(|| field("scope"));
             Some(Callee {
                 name: field("name")?,
                 receiver: receiver(lang, object, source),
+                object,
             })
         }
         LangId::Php => {
@@ -714,6 +724,7 @@ pub(super) fn callee<'t>(lang: LangId, call: Node<'t>, source: &[u8]) -> Option<
             Some(Callee {
                 name,
                 receiver: Receiver::None,
+                object: None,
             })
         }
         LangId::Kotlin | LangId::Swift => {
@@ -745,6 +756,7 @@ fn member<'t>(lang: LangId, function: Node<'t>, source: &[u8]) -> Option<Callee<
             return Some(Callee {
                 name: function,
                 receiver: Receiver::None,
+                object: None,
             });
         }
         "attribute" => (field("object"), field("attribute")?),
@@ -754,6 +766,11 @@ fn member<'t>(lang: LangId, function: Node<'t>, source: &[u8]) -> Option<Callee<
         "field_expression" => (field("value"), field("field")?),
         "scoped_identifier" => (field("path"), field("name")?),
         "member_access_expression" => (field("expression"), field("name")?),
+        // `rates?.Convert(1)`
+        "conditional_access_expression" => {
+            let member = child_of(function, &["member_binding_expression"])?;
+            (field("condition"), member.child_by_field_name("name")?)
+        }
         "navigation_expression" => {
             let parts = children(function);
             let [object, .., suffix] = parts.as_slice() else {
@@ -772,7 +789,11 @@ fn member<'t>(lang: LangId, function: Node<'t>, source: &[u8]) -> Option<Callee<
         Some(_) => receiver(lang, object, source),
         None => Receiver::Unknown,
     };
-    Some(Callee { name, receiver })
+    Some(Callee {
+        name,
+        receiver,
+        object,
+    })
 }
 
 fn receiver(lang: LangId, object: Option<Node<'_>>, source: &[u8]) -> Receiver {

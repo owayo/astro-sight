@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::path::Path;
 
 use tree_sitter::{Node, Point};
 
@@ -27,6 +28,13 @@ pub(crate) enum GoName {
     Unrelated,
 }
 
+/// import 1 つ。
+pub(crate) struct GoImport {
+    /// 付けた名前。`.` は、名前を付けずに全部を取り込む。書いていなければ `None`。
+    alias: Option<String>,
+    path: String,
+}
+
 /// 参照のある Go のファイル。
 pub(crate) struct GoFile {
     /// パッケージ句の名前。読めなければ `None`。
@@ -36,6 +44,9 @@ pub(crate) struct GoFile {
     functions: HashSet<String>,
     /// 名前の位置ごとの判定。構文エラーのあるファイルでは `None`。
     names: Option<HashMap<Point, GoName>>,
+    /// `x.name` の `name` の位置 → `x`。名前でない式には無い。
+    operands: HashMap<Point, String>,
+    imports: Vec<GoImport>,
 }
 
 impl GoFile {
@@ -49,12 +60,15 @@ impl GoFile {
             bound: HashMap::new(),
             functions: HashSet::new(),
             names: HashMap::new(),
+            operands: HashMap::new(),
         };
+        let mut imports = Vec::new();
         let readable = !root.has_error();
         if readable {
             let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, depth| {
                 // import に書いた名前は決めない (呼び出し側が、import の行として扱う)。
                 if node.kind() == "import_declaration" {
+                    read_imports(node, source, &mut imports);
                     return ControlFlow::Continue(Walk::Skip);
                 }
                 reader.visit(node, depth);
@@ -65,7 +79,28 @@ impl GoFile {
             package: package_name(root, source),
             functions: reader.functions,
             names: readable.then_some(reader.names),
+            operands: reader.operands,
+            imports,
         }
+    }
+
+    /// `point` の `x.name` の `x` が、経路 `path` で import したパッケージか。`package` は、そのパッケージの名前。
+    pub(crate) fn selects_from(&self, point: Point, path: &str, package: Option<&str>) -> bool {
+        let Some(operand) = self.operands.get(&point) else {
+            return false;
+        };
+        let mut imports = self.imports.iter().filter(|import| import.path == path);
+        imports.any(|import| match &import.alias {
+            Some(alias) => alias == operand,
+            None => package.is_none_or(|package| package == operand),
+        })
+    }
+
+    /// 経路 `path` のパッケージの宣言を、修飾せずに使えるか。`path` が分からなければ、どれかの import でそう書くか。
+    pub(crate) fn has_dot_import(&self, path: Option<&str>) -> bool {
+        self.imports.iter().any(|import| {
+            import.alias.as_deref() == Some(".") && path.is_none_or(|path| import.path == path)
+        })
     }
 
     /// `point` から始まる名前の判定。決められなければ `None`。
@@ -76,6 +111,45 @@ impl GoFile {
     /// このファイルが関数 `name` を宣言しているか。
     pub(crate) fn declares_function(&self, name: &str) -> bool {
         self.functions.contains(name)
+    }
+}
+
+fn read_imports(declaration: Node<'_>, source: &[u8], found: &mut Vec<GoImport>) {
+    let _: ControlFlow<()> = walk_preorder(declaration, Children::Named, |node, _| {
+        let text = |name| {
+            let node: Node<'_> = node.child_by_field_name(name)?;
+            node.utf8_text(source).ok()
+        };
+        if node.kind() == "import_spec"
+            && let Some(path) = text("path")
+        {
+            found.push(GoImport {
+                alias: text("name").map(str::to_owned),
+                path: path.trim_matches(['"', '`']).to_owned(),
+            });
+        }
+        ControlFlow::Continue(Walk::Descend)
+    });
+}
+
+/// `dir` の中のフォルダ `directory` のパッケージを import する経路。囲むモジュールが無ければ `None`。
+pub(crate) fn import_path(dir: &Path, directory: &str) -> Option<String> {
+    let mut module = directory;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(dir.join(module).join("go.mod")) {
+            let mut lines = text.lines();
+            let name = lines.find_map(|line| line.trim().strip_prefix("module "))?;
+            let name = name.split("//").next()?.trim().trim_matches('"');
+            let rest = directory[module.len()..].trim_start_matches('/');
+            return Some(match rest {
+                "" => name.to_owned(),
+                rest => format!("{name}/{rest}"),
+            });
+        }
+        if module.is_empty() {
+            return None;
+        }
+        module = module.rsplit_once('/').map_or("", |(outer, _)| outer);
     }
 }
 
@@ -123,6 +197,7 @@ struct Reader<'s, F> {
     bound: HashMap<&'s str, usize>,
     functions: HashSet<String>,
     names: HashMap<Point, GoName>,
+    operands: HashMap<Point, String>,
 }
 
 impl<'s, F: Fn(&str) -> bool> Reader<'s, F> {
@@ -202,10 +277,16 @@ impl<'s, F: Fn(&str) -> bool> Reader<'s, F> {
                 self.declare_field(node, "name");
             }
             "selector_expression" => {
-                self.mark(node.child_by_field_name("field"), GoName::Selected);
+                let name = node.child_by_field_name("field");
+                self.mark(name, GoName::Selected);
+                self.select(name, node.child_by_field_name("operand"));
             }
             // `shop.Convert[int](1)` の `shop.Convert` は、型の形で読まれる。
-            "qualified_type" => self.mark(node.child_by_field_name("name"), GoName::Selected),
+            "qualified_type" => {
+                let name = node.child_by_field_name("name");
+                self.mark(name, GoName::Selected);
+                self.select(name, node.child_by_field_name("package"));
+            }
             "method_elem" => {
                 self.mark(node.child_by_field_name("name"), GoName::InterfaceMethod);
             }
@@ -239,6 +320,20 @@ impl<'s, F: Fn(&str) -> bool> Reader<'s, F> {
                     .or_insert(GoName::Unrelated);
             }
             _ => {}
+        }
+    }
+
+    /// `x.name` の `name` を、`x` から選んだものとして記録する。
+    fn select(&mut self, name: Option<Node<'_>>, operand: Option<Node<'_>>) {
+        let Some(name) = name.filter(|name| self.text(*name).is_some()) else {
+            return;
+        };
+        let operand = operand
+            .filter(|operand| matches!(operand.kind(), "identifier" | "package_identifier"))
+            .and_then(|operand| operand.utf8_text(self.source).ok());
+        if let Some(operand) = operand {
+            self.operands
+                .insert(name.start_position(), operand.to_owned());
         }
     }
 

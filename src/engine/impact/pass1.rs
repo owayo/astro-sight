@@ -15,6 +15,7 @@ use super::{
     FileContext, NewSideSource, ci_key, classify_symbol_change, contested_names, declaration,
     detect_signature_changes, filters, find_parent_type_name, is_in_test_context, jsx_props,
     object_members,
+    other_types::ChangedMethods,
     reexport_move::ReexportMoveIndex,
     removed::{self, Removals},
     rust_impl_owner, rust_line_endings, rust_private_items, rust_visibility_scope, signature,
@@ -1080,7 +1081,12 @@ fn analyze_changed_file(
             })
         })
         .collect();
+    let is_included = originals.iter().zip(&included);
+    let is_included =
+        is_included.filter_map(|(original, change)| change.as_ref().map(|_| *original));
+    let changed_methods = ChangedMethods::of(&declaration_input, &old_side, is_included);
     let reach = Reach::collect(
+        inputs.dir,
         &declaration_input,
         &old_side,
         &originals
@@ -1272,6 +1278,7 @@ fn analyze_changed_file(
             call_edges,
             cross_file_symbol_keys,
             method_parent_types,
+            changed_methods,
             reach,
             affected_name_by_cikey,
             object_member_changes,

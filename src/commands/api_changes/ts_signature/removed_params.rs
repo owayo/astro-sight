@@ -1238,11 +1238,18 @@ fn prove_file(
             _ => {}
         }
     }
-    if outside
-        && file.lang == LangId::Javascript
-        && import_names.is_empty()
-        && unrelated_local_function(file, name)
-    {
+    // このファイル自身の関数だけを使っていれば、対象の関数とは関係ない。
+    let is_own_function = match file.lang {
+        LangId::Javascript => outside,
+        LangId::Typescript | LangId::Tsx => path != target && !facts.unreadable,
+        _ => false,
+    };
+    if is_own_function && import_names.is_empty() && unrelated_local_function(file, name) {
+        let names = file.js_tree().identifiers_named(name).into_iter();
+        positions.extend(names.filter(|node| is_name(*node)).map(|node| {
+            let position = node.start_position();
+            (path.to_string(), position.row, position.column)
+        }));
         return Some(0);
     }
     let declaration_name = if path == target && matches!(rule, UseRule::AddedProps(_)) {
