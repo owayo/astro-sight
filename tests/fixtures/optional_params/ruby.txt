@@ -1,0 +1,80 @@
+=== *
+--- before rates.rb
+def convert(value)
+  value
+end
+--- after rates.rb
+def convert(value, rate = 1)
+  value * rate
+end
+=== direct calls
+--- same report.rb
+puts convert(1)
+puts convert 2
+puts self.convert(3)
+private :convert
+[1, 2].each { |value| puts convert(value) }
+convert(amount: 1)
+=== method without arguments
+--- before rates.rb
+class Rates
+  def convert
+    1
+  end
+end
+--- after rates.rb
+class Rates
+  def convert(rate = 1)
+    rate
+  end
+end
+--- same report.rb
+puts Rates.new.convert
+=== optional keyword
+--- after rates.rb
+def convert(value, rate: 1)
+  value * rate
+end
+--- same report.rb
+puts convert(1)
+puts convert({ amount: 1 })
+=== first keyword beside a braceless hash
+--- after rates.rb
+def convert(value, rate: 1)
+  value
+end
+--- same report.rb
+puts convert(1)
+puts convert(amount: 1) # hit
+=== method object and splat
+--- same report.rb
+puts convert(1)
+puts [1, 2].map(&method(:convert)) # hit
+puts convert(*[1]) # hit
+=== rest parameter
+--- before rates.rb
+def convert(value, *rest)
+  [value, rest]
+end
+--- after rates.rb
+def convert(value, rate = 1, *rest)
+  [value, rate, rest]
+end
+--- same report.rb
+puts convert(1) # hit
+=== method of the same name broken in another file
+--- before texts.rb
+class Texts
+  def convert(text)
+    text
+  end
+end
+--- after texts.rb
+class Texts
+  def convert(text, width)
+    text[0, width]
+  end
+end
+--- same report.rb
+puts convert(1) # hit
+puts Texts.new.convert("a") # hit

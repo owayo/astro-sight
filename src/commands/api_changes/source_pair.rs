@@ -10,10 +10,13 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::engine::callable_contract::Side;
+use crate::engine::own_bindings::ChangedFunctions;
 use crate::engine::parser;
 use crate::engine::parser::SourceBuf;
 use crate::language::LangId;
 use crate::models::review::CompatibleApiModification;
+use crate::models::symbol::Symbol;
 
 use super::super::git_input::{GitBlobBatch, git_show_blob};
 use super::js_names::{JsNames, JsTree};
@@ -236,6 +239,47 @@ impl OldNewSources {
         value
     }
 
+    /// 旧新のファイルのシンボル。
+    pub(super) fn symbols(&self, lang: LangId) -> Option<Rc<PairSymbols>> {
+        let (old, new) = self.parse_pair(lang)?;
+        let symbols = |tree: &tree_sitter::Tree, source: &[u8]| {
+            let root = tree.root_node();
+            crate::engine::symbols::extract_symbols_without_complexity(root, source, lang)
+                .unwrap_or_default()
+        };
+        Some(self.fact(lang, || PairSymbols {
+            old: symbols(&old, &self.old),
+            new: symbols(&new, &self.new),
+        }))
+    }
+
+    /// 旧新の両方で、関数かメソッドの名前。
+    pub(super) fn changed_functions(&self, lang: LangId) -> Option<Rc<ChangedFunctions>> {
+        let (old, new) = self.parse_pair(lang)?;
+        let symbols = self.symbols(lang)?;
+        Some(self.fact(lang, || {
+            let (old, new) = self.sides((&old, &new), &symbols);
+            ChangedFunctions::of(lang, new, new.symbols, || Some(old))
+        }))
+    }
+
+    /// 旧新のファイルの両側。
+    pub(super) fn sides<'t>(
+        &'t self,
+        (old, new): (&'t tree_sitter::Tree, &'t tree_sitter::Tree),
+        symbols: &'t PairSymbols,
+    ) -> (Side<'t>, Side<'t>) {
+        let side = |tree: &'t tree_sitter::Tree, source, symbols| Side {
+            root: tree.root_node(),
+            source,
+            symbols,
+        };
+        (
+            side(old, &self.old, &symbols.old),
+            side(new, &self.new, &symbols.new),
+        )
+    }
+
     /// 旧新の JS/TS の構文木と、それぞれの名前の索引。
     pub(super) fn js_pair(&self, lang: LangId) -> Option<IndexedPair<'_, JsNames>> {
         self.indexed_pair(lang)
@@ -258,6 +302,12 @@ impl OldNewSources {
             names: self.fact(lang, <(N, N)>::default),
         })
     }
+}
+
+/// 旧新のファイルのシンボル。
+pub(super) struct PairSymbols {
+    pub(super) old: Vec<Symbol>,
+    pub(super) new: Vec<Symbol>,
 }
 
 /// 旧新の構文木と、それぞれの木の索引 `N`。

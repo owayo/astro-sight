@@ -1,0 +1,109 @@
+=== *
+--- before Rates.cs
+namespace Demo
+{
+    public static class Rates
+    {
+        public static int Convert(int value) => value;
+    }
+}
+--- after Rates.cs
+namespace Demo
+{
+    public static class Rates
+    {
+        public static int Convert(int value, int rate = 1) => value * rate;
+    }
+}
+=== direct calls
+--- same Report.cs
+namespace Demo
+{
+    public class Report
+    {
+        public int Run()
+        {
+            var name = nameof(Rates.Convert);
+            System.Action print = () => { System.Console.WriteLine(Rates.Convert(2)); };
+            print();
+            return Rates.Convert(value: 1);
+        }
+    }
+}
+=== method as a value
+--- same Report.cs
+using System;
+
+namespace Demo
+{
+    public class Report
+    {
+        public int Run()
+        {
+            Func<int, int> f = Rates.Convert; // hit
+            return f(1) + Rates.Convert(1);
+        }
+    }
+}
+=== call in an expression lambda
+--- same Report.cs
+using System.Linq;
+
+namespace Demo
+{
+    public class Report
+    {
+        public IQueryable<int> Run(IQueryable<int> xs)
+        {
+            return xs.Select(x => Rates.Convert(x)); // hit
+        }
+    }
+}
+=== virtual method
+--- before Rates.cs
+namespace Demo
+{
+    public class Rates
+    {
+        public virtual int Convert(int value) => value;
+    }
+}
+--- after Rates.cs
+namespace Demo
+{
+    public class Rates
+    {
+        public virtual int Convert(int value, int rate = 1) => value * rate;
+    }
+}
+--- same Report.cs
+namespace Demo
+{
+    public class Report
+    {
+        public int Run(Rates rates) => rates.Convert(1); // hit
+    }
+}
+=== type of a parameter changed in the same file
+--- before Rates.cs
+public struct Price { public string Amount; }
+
+public static class Rates {
+    public static int Convert(Price value) {
+        return value.Amount.Length;
+    }
+}
+--- after Rates.cs
+public struct Price { public int Amount; }
+
+public static class Rates {
+    public static int Convert(Price value, int rate = 1) {
+        return value.Amount * rate;
+    }
+}
+--- same Report.cs
+public static class Report {
+    public static int Total() {
+        return Rates.Convert(new Price { Amount = "1" }); // hit
+    }
+}

@@ -5069,7 +5069,7 @@ fn impact_routes_import_only_refs_to_informational_callers() {
     std::fs::create_dir_all(&src_dir).expect("create src dir");
     std::fs::write(
         src_dir.join("lib.ts"),
-        "export function compute(input: number, offset: number = 0): number {\n  return input + offset;\n}\n",
+        "export function compute(input: number, offset: number): number {\n  return input + offset;\n}\n",
     )
     .expect("write changed file");
     std::fs::write(
@@ -5100,7 +5100,7 @@ diff --git a/src/lib.ts b/src/lib.ts\n\
 @@ -1,3 +1,3 @@\n\
 -export function compute(input: number): number {\n\
 -  return input;\n\
-+export function compute(input: number, offset: number = 0): number {\n\
++export function compute(input: number, offset: number): number {\n\
 +  return input + offset;\n\
  }\n";
     let service = astro_sight::service::AppService::new();

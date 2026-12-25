@@ -1174,8 +1174,26 @@ fn without_own_names<'a>(
     std::borrow::Cow::Owned(kept.map(|(r, _)| r.clone()).collect())
 }
 
+/// `a` と `b` が同じファイルか。
+pub(super) fn is_same_file(a: &str, b: &str, dir: &str, caches: &ApiClosureCaches) -> bool {
+    caches.path_ids.matches(a, b, dir)
+}
+
+/// 参照の行が、差分で足したか変えた行か。
+pub(super) fn is_line_updated(
+    dir: &str,
+    base: &str,
+    reference: &crate::models::reference::SymbolReference,
+    diff_files: &[crate::models::impact::DiffFile],
+    caches: &mut ApiClosureCaches,
+) -> bool {
+    let mut lookup = DiffFileLookup::new(diff_files, dir, caches);
+    changed_lines_for_ref_path(dir, base, &reference.path, &mut lookup, caches)
+        .is_some_and(|lines| lines.contains(&reference.line))
+}
+
 /// `path` のファイルの、索引にある名前の判定。
-fn own_bindings_of(
+pub(super) fn own_bindings_of(
     index: &ApiRefIndex,
     dir: &str,
     path: &str,
@@ -1962,6 +1980,11 @@ pub(crate) struct ApiClosureCaches {
     parsed_refs: std::collections::HashMap<String, Option<std::rc::Rc<ParsedRefFile>>>,
     /// 参照ファイル → 変えた関数を指さないと言い切れる位置。
     own_bindings: std::collections::HashMap<String, Option<std::rc::Rc<OwnBindings>>>,
+    /// 参照ファイル → 末尾に省略できる引数を足した関数の使い方。
+    pub(super) optional_sites: std::collections::HashMap<
+        String,
+        Option<std::rc::Rc<crate::engine::optional_params::Sites>>,
+    >,
     /// Python のクラス・束縛の解決結果。参照ごとに定義ファイルや呼び出し側の解析木全体を
     /// 走査し直さないよう、(ファイル, 名前) 単位で 1 回だけ計算する。
     pub(super) python_classes: super::python_call_arity::PythonClassCache,

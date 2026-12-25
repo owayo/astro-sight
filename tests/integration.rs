@@ -86,6 +86,7 @@ mod integration {
     mod multiline_declaration_signature;
     mod nullable_input;
     mod optional_param_removal;
+    mod optional_params;
     mod optional_props_removal;
     mod output_format;
     mod own_names;

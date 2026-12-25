@@ -1062,7 +1062,7 @@ impl<'a> Impacts<'a> {
 
 /// 差分の前後。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Side {
+pub(super) enum Side {
     Old,
     New,
 }
@@ -1091,7 +1091,7 @@ impl<'a> Versions<'a> {
     }
 
     /// `side` の版の `path`。その版に無いファイルと読めないファイルは `None`。
-    fn read(&self, side: Side, path: &str) -> Option<Vec<u8>> {
+    pub(super) fn read(&self, side: Side, path: &str) -> Option<Vec<u8>> {
         let read_new = |path: &str| {
             let source = self.new_side.read_checked(self.dir, path)?;
             Some(source.to_vec())

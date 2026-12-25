@@ -11,6 +11,7 @@ use tree_sitter::{Node, Point};
 
 use crate::engine::callable_contract::Side;
 use crate::engine::go_scope::{self, GoFile, GoName};
+use crate::engine::optional_params::ExtendedFunctions;
 use crate::engine::own_bindings::{ChangedFunction, ChangedFunctions};
 use crate::engine::python_signature::normalize_signature_range;
 use crate::engine::symbols;
@@ -202,6 +203,7 @@ pub(super) struct Reach {
     /// 旧新とも、ソースに書いた C / C++ の `static` 関数だけの名前。
     c_statics: HashSet<String>,
     functions: ChangedFunctions,
+    extended: ExtendedFunctions,
     swift: Option<SwiftReach>,
 }
 
@@ -268,12 +270,14 @@ impl Reach {
                 HashSet::new()
             },
             functions: changed_functions(input, old_side, included),
+            extended: extended_functions(input, old_side, included),
             swift,
         }
     }
 
     /// `path` のファイルへ移して呼び出し方を変えた関数かメソッドを、変えた宣言に加える。
     pub(super) fn add_moved(&mut self, lang_id: LangId, path: &str, moved: &Moved) {
+        self.extended.remove(&ci_key(lang_id, &moved.name));
         let key = ci_key(lang_id, &moved.name);
         if lang_id != LangId::Rust && !moved.is_public {
             let entry = self
@@ -371,6 +375,15 @@ impl Reach {
                     .iter()
                     .all(|declared| targets.relation(declared, path) == Relation::Separate)
         })
+    }
+
+    /// 末尾に省略できる引数を足しただけの関数。
+    pub(super) fn extended(&self) -> &ExtendedFunctions {
+        &self.extended
+    }
+
+    pub(super) fn revoke_extended(&mut self, name: &str) {
+        self.extended.remove(name);
     }
 
     /// `path` のファイルから `name` の宣言を指しうるか。ファイルの中身を読まずに決める。
@@ -674,6 +687,28 @@ fn c_statics(
         .filter(|name| only_statics(root, source, symbols, name))
         .map(|name| ci_key(input.lang_id, name))
         .collect()
+}
+
+/// 変えた宣言のうち、末尾に省略できる引数を足しただけの関数。
+fn extended_functions(
+    input: &DeclarationChangeInput<'_>,
+    old_side: &LazyOldSide,
+    included: &[(&Symbol, &IncludedChange)],
+) -> ExtendedFunctions {
+    let new = Side {
+        root: input.root,
+        source: input.source,
+        symbols: input.syms,
+    };
+    let changed = included.iter().map(|(symbol, _)| *symbol);
+    ExtendedFunctions::of(input.lang_id, new, changed, || {
+        let (root, source, symbols) = old_side.declarations(input)?;
+        Some(Side {
+            root,
+            source,
+            symbols,
+        })
+    })
 }
 
 /// 変えた宣言のうち、旧新とも関数かメソッドのもの。

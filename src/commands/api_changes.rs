@@ -1070,6 +1070,7 @@ mod ts_move_capture;
 pub(crate) use jsonc::json_bytes as jsonc_bytes;
 mod moved_members;
 mod moved_symbols;
+mod optional_params;
 pub(crate) mod prepare;
 pub(crate) mod removed;
 pub(crate) mod signature;
@@ -1156,6 +1157,7 @@ use moved_members::{
 use moved_symbols::{
     MovedSymbolChange, MovedSymbolFiles, pair_moved_symbol_changes, settle_moved_symbol_changes,
 };
+use optional_params::{detect_trailing_optional_params_by_uses, passes_added_parameters};
 pub(crate) use prepare::*;
 pub(crate) use python_contract::*;
 pub(crate) use python_literal::*;

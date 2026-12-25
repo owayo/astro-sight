@@ -1,0 +1,127 @@
+=== *
+--- same package.json
+{ "type": "module" }
+--- before rates.js
+export function convert(value) {
+  return value;
+}
+--- after rates.js
+export function convert(value, rate = 1) {
+  return value * rate;
+}
+=== direct calls
+--- same report.js
+import { convert } from './rates.js';
+import * as rates from './rates.js';
+
+console.log(convert(1), convert(), rates.convert(2));
+export const doubled = [1, 2].map((value) => convert(value));
+--- same index.js
+export { convert } from './rates.js';
+=== CommonJS
+--- before rates.js
+function convert(value) {
+  return value;
+}
+
+module.exports = { convert };
+--- after rates.js
+function convert(value, rate = 1) {
+  return value * rate;
+}
+
+module.exports = { convert };
+--- same report.js
+const { convert } = require('./rates');
+
+console.log(convert(1), require('./rates').convert(2));
+=== method
+--- before rates.js
+export class Rates {
+  convert(value) {
+    return value;
+  }
+}
+--- after rates.js
+export class Rates {
+  convert(value, rate = 1) {
+    return value * rate;
+  }
+}
+--- same report.js
+import { Rates } from './rates.js';
+
+console.log(new Rates().convert(1));
+=== function as a value
+--- same report.js
+import { convert } from './rates.js';
+
+console.log(convert(1));
+export const doubled = [1, 2, 3].map(convert); // hit
+export const run = convert; // hit
+export const bound = convert.bind(null); // hit
+export const api = { convert }; // hit
+=== more arguments than before
+--- same report.js
+import { convert } from './rates.js';
+
+console.log(convert(1));
+console.log(convert(1, 2)); // hit
+console.log(convert(...[1, 2])); // hit
+=== aliased import
+--- same report.js
+import { convert as scale } from './rates.js';
+
+console.log(scale(1)); // hit
+=== rest parameter
+--- before rates.js
+export function convert(value, ...rest) {
+  return [value, rest];
+}
+--- after rates.js
+export function convert(value, rate = 1, ...rest) {
+  return [value, rate, rest];
+}
+--- same report.js
+import { convert } from './rates.js';
+
+console.log(convert(1)); // hit
+=== required parameter
+--- after rates.js
+export function convert(value, rate) {
+  return value * rate;
+}
+--- same report.js
+import { convert } from './rates.js';
+
+console.log(convert(1)); // hit
+=== method of an unexported class broken in the same file
+--- before rates.js
+export function convert(value) {
+    return value;
+}
+
+class Texts {
+    convert(text) {
+        return text;
+    }
+}
+
+export const texts = new Texts();
+--- after rates.js
+export function convert(value, rate = 1) {
+    return value * rate;
+}
+
+class Texts {
+    convert(text, width) {
+        return text.slice(0, width);
+    }
+}
+
+export const texts = new Texts();
+--- same report.js
+import { convert, texts } from './rates.js';
+
+console.log(convert(1)); // hit
+console.log(texts.convert('a')); // hit

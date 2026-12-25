@@ -24,6 +24,7 @@ pub mod lint;
 pub mod metrics;
 pub(crate) mod name_ranges;
 pub(crate) mod node_index;
+pub(crate) mod optional_params;
 pub(crate) mod own_bindings;
 pub mod parse_budget;
 pub mod parser;

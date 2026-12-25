@@ -316,6 +316,8 @@ fn new_worker_state(n_fc: usize, n_sym: usize) -> WorkerState {
         local_maps: (0..n_fc).map(|_| new_typed_caller_map()).collect(),
         local_low_maps: (0..n_fc).map(|_| new_typed_caller_map()).collect(),
         local_informational_maps: (0..n_fc).map(|_| new_typed_caller_map()).collect(),
+        local_unaffected_maps: (0..n_fc).map(|_| new_typed_caller_map()).collect(),
+        rivals: Vec::new(),
         import_facts_cache: new_target_file_cache(),
         alias_sources: new_target_file_cache(),
         ref_hit: vec![false; n_sym],
@@ -590,6 +592,11 @@ pub(super) fn stream_caller_maps(
         .iter()
         .flat_map(|file| [file.old_path.as_str(), file.new_path.as_str()]);
     let constructors = super::constructors::Index::build(dir, &files, constructors, changed_paths);
+    let extended_names: std::collections::HashSet<&str> = file_contexts
+        .iter()
+        .flat_map(|ctx| ctx.reach.extended().names())
+        .map(String::as_str)
+        .collect();
     let init_state = || new_worker_state(n_fc, n_sym);
 
     let mut global_maps: Vec<TypedCallerMap> = (0..n_fc).map(|_| new_typed_caller_map()).collect();
@@ -597,6 +604,9 @@ pub(super) fn stream_caller_maps(
         (0..n_fc).map(|_| new_typed_caller_map()).collect();
     let mut global_informational_maps: Vec<TypedCallerMap> =
         (0..n_fc).map(|_| new_typed_caller_map()).collect();
+    let mut unaffected_maps: Vec<TypedCallerMap> =
+        (0..n_fc).map(|_| new_typed_caller_map()).collect();
+    let mut rivals = std::collections::HashSet::new();
     let mut removed_uses = Vec::new();
 
     for chunk in files.chunks(CHUNK_SIZE) {
@@ -628,6 +638,8 @@ pub(super) fn stream_caller_maps(
                             local_maps,
                             local_low_maps,
                             local_informational_maps,
+                            local_unaffected_maps,
+                            rivals,
                             import_facts_cache,
                             alias_sources,
                             ref_hit,
@@ -652,6 +664,10 @@ pub(super) fn stream_caller_maps(
                             java_sites: Default::default(),
                             go_file: None,
                             own_bindings: Default::default(),
+                            extended_names: &extended_names,
+                            optional_sites: Default::default(),
+                            local_unaffected_maps,
+                            rivals,
                             c_includes: &c_includes,
                             jsx_shapes: Vec::new(),
                             jsx_parse_clean: std::cell::OnceCell::new(),
@@ -749,6 +765,8 @@ pub(super) fn stream_caller_maps(
                         &mut acc.local_informational_maps,
                         local.local_informational_maps,
                     );
+                    merge_typed_maps(&mut acc.local_unaffected_maps, local.local_unaffected_maps);
+                    acc.rivals.extend(local.rivals);
                     acc.removed_uses.extend(local.removed_uses);
                     acc
                 })
@@ -761,8 +779,16 @@ pub(super) fn stream_caller_maps(
             &mut global_informational_maps,
             chunk_state.local_informational_maps,
         );
+        merge_typed_maps(&mut unaffected_maps, chunk_state.local_unaffected_maps);
+        rivals.extend(chunk_state.rivals);
         removed_uses.extend(chunk_state.removed_uses);
     }
+    settle_unaffected(
+        unaffected_maps,
+        &rivals,
+        &mut global_maps,
+        &mut global_informational_maps,
+    );
 
     let pool = string_pool
         .into_inner()
@@ -778,6 +804,39 @@ pub(super) fn stream_caller_maps(
         string_pool: pool,
         removed_uses,
     })
+}
+
+/// 足した引数に届かない呼び出しを、情報提供に回す。同じ名前の別の宣言 (`rivals`) があれば、呼び出しの指す先が
+/// 変わりうるので影響に残す。
+fn settle_unaffected(
+    unaffected: Vec<TypedCallerMap>,
+    rivals: &std::collections::HashSet<(u32, u32)>,
+    callers: &mut [TypedCallerMap],
+    informational: &mut [TypedCallerMap],
+) {
+    let mut contested: Vec<TypedCallerMap> = Vec::new();
+    let mut settled: Vec<TypedCallerMap> = Vec::new();
+    for (fc, map) in unaffected.into_iter().enumerate() {
+        let (mut rival_calls, mut calls) = (new_typed_caller_map(), new_typed_caller_map());
+        for (key, (name, entries)) in map {
+            for entry in entries {
+                let is_rival = rivals.contains(&(fc as u32, entry.0));
+                let target = if is_rival {
+                    &mut rival_calls
+                } else {
+                    &mut calls
+                };
+                let line = target
+                    .entry(key)
+                    .or_insert_with(|| (name, SymEntries::new()));
+                line.1.push(entry);
+            }
+        }
+        contested.push(rival_calls);
+        settled.push(calls);
+    }
+    merge_typed_maps(callers, contested);
+    merge_typed_maps(informational, settled);
 }
 
 /// 2 つの `Vec<TypedCallerMap>` をエントリ単位で重複排除しつつ merge する。

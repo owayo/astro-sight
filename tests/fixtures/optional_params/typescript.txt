@@ -1,0 +1,67 @@
+=== *
+--- before rates.ts
+export function convert(value: number): number {
+    return value;
+}
+--- after rates.ts
+export function convert(value: number, rate = 1): number {
+    return value * rate;
+}
+=== direct calls
+--- same report.ts
+import { convert } from './rates';
+
+console.log(convert(1));
+export const doubled = [1, 2].map((value) => convert(value));
+=== value that may be called with one argument
+--- same report.ts
+import { convert } from './rates';
+
+export const run = convert;
+export const handler = register(convert);
+=== callback that receives more arguments
+--- same report.ts
+import { convert } from './rates';
+
+console.log(convert(1));
+export const doubled = [1, 2, 3].map(convert); // hit
+=== type of a parameter changed in the same file
+--- before rates.ts
+type Base = string;
+type Label = Base | null;
+
+export function convert(value: Label): string {
+    return String(value);
+}
+--- after rates.ts
+type Base = number;
+type Label = Base | null;
+
+export function convert(value: Label, suffix = ''): string {
+    return String(value) + suffix;
+}
+--- same report.ts
+import { convert } from './rates';
+
+console.log(convert('a')); // hit
+=== type of a parameter changed in another file
+--- before labels.ts
+export type Label = string;
+--- after labels.ts
+export type Label = number;
+--- before rates.ts
+import { Label } from './labels';
+
+export function convert(value: Label): string {
+    return String(value);
+}
+--- after rates.ts
+import { Label } from './labels';
+
+export function convert(value: Label, suffix = ''): string {
+    return String(value) + suffix;
+}
+--- same report.ts
+import { convert } from './rates';
+
+console.log(convert('a')); // hit

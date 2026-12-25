@@ -12,7 +12,7 @@ use std::path::Path;
 use camino::Utf8Path;
 
 use super::{
-    FileContext, NewSideSource, ci_key, classify_symbol_change, declaration,
+    FileContext, NewSideSource, ci_key, classify_symbol_change, contested_names, declaration,
     detect_signature_changes, filters, find_parent_type_name, is_in_test_context, jsx_props,
     object_members,
     reexport_move::ReexportMoveIndex,
@@ -94,6 +94,8 @@ struct AnalyzedChangedFile {
     context: FileContext,
     /// 全体の検索名へ登録する (名前, ファイルの中で合意した method の親型)。affected の順。
     registrations: Vec<(String, Option<String>)>,
+    /// 変えた後のファイルに構文エラーがある。
+    has_error: bool,
 }
 
 /// 全ファイルにまたがる cross-file 検索の名前の登録。
@@ -157,8 +159,12 @@ pub(super) fn collect<'a>(
     let mut registry = CrossFileSymbolRegistry::default();
     let mut const_exports = crate::commands::ts_const_rebinding::AddedExports::default();
     let mut deltas = Vec::new();
+    let mut is_opaque = false;
     for df in diff_files {
-        let Some(analyzed) = analyze_changed_file(&inputs, df, &mut const_exports) else {
+        let analyzed = analyze_changed_file(&inputs, df, &mut const_exports);
+        let has_error = analyzed.as_ref().map(|analyzed| analyzed.has_error);
+        is_opaque |= contested_names::is_opaque(df, has_error);
+        let Some(analyzed) = analyzed else {
             deltas.extend(removed::Delta::deleted(df));
             continue;
         };
@@ -190,6 +196,7 @@ pub(super) fn collect<'a>(
             registry.register(vec![context.add_moved(moved)]);
         }
     }
+    contested_names::settle(&mut file_contexts, diff_files, &versions, is_opaque);
     if matches!(new_side_source, NewSideSource::WorkingTree) {
         let mut callers =
             const_exports.rebound_callers(dir, diff_files, &inputs.file_sections, |path| {
@@ -1193,6 +1200,7 @@ fn analyze_changed_file(
         }
     }
     Some(AnalyzedChangedFile {
+        has_error: root.has_error(),
         constructors: old_side.changed_constructors(&declaration_input),
         constructor_changes,
         delta: removed::Delta::compare(&declaration_input, &old_side),
