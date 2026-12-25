@@ -210,7 +210,7 @@ module.exports = grammar({
     class_declaration: $ => prec.right(choice(
       seq(
         optional($.modifiers),
-        choice("class", "interface"),
+        choice("class", seq(optional("fun"), "interface")),
         alias($.simple_identifier, $.type_identifier),
         optional($.type_parameters),
         optional($.primary_constructor),
@@ -662,7 +662,7 @@ module.exports = grammar({
 
     additive_expression: $ => prec.left(PREC.ADDITIVE, seq($._expression, $._additive_operator, $._expression)),
 
-    range_expression: $ => prec.left(PREC.RANGE, seq($._expression, "..", $._expression)),
+    range_expression: $ => prec.left(PREC.RANGE, seq($._expression, choice("..", "..<"), $._expression)),
 
     infix_expression: $ => prec.left(PREC.INFIX, seq($._expression, $.simple_identifier, $._expression)),
 
@@ -861,8 +861,8 @@ module.exports = grammar({
 
     when_entry: $ => seq(
       choice(
-        seq($.when_condition, repeat(seq(",", $.when_condition))),
-        "else"
+        seq($.when_condition, repeat(seq(",", $.when_condition)), optional(seq("if", $._expression))),
+        seq("else", optional(seq("if", $._expression)))
       ),
       "->",
       $.control_structure_body,

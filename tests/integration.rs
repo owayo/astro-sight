@@ -77,6 +77,7 @@ mod integration {
     mod java_review;
     mod js_signature_sites;
     mod kotlin_constructor_compatibility;
+    mod kotlin_fun_interface;
     mod kotlin_grammar;
     mod languages;
     mod linguist_generated_attributes;

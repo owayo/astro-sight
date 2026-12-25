@@ -61,6 +61,34 @@ ABI **14**, the existing node kinds and fields, and the Rust FFI bridge.
 The additional child is the only change to `node-types.json` from the
 previous local patch.
 
+## Functional interfaces, open-ended ranges and when guards
+
+`fun interface` (Kotlin 1.4), the `..<` operator (1.9) and guard conditions
+in `when` entries (2.2) produced error nodes
+([#899](https://github.com/owayo/astro-sight/issues/899)). A functional
+interface lost its type symbol and the enclosing type of its members.
+
+- `class_declaration` accepts an optional `fun` token before `interface`.
+- `range_expression` accepts `..<` as a second operator token.
+- `when_entry` accepts `if` and an expression after its conditions or after
+  `else`.
+
+No named node kind is added, removed or renamed, and there are still no
+fields. `node-types.json` gains the anonymous `..<` token and the expression
+kinds as children of `when_entry`. No conflict declaration is added and the
+grammar keeps ABI **14**.
+
+The scanner used to refuse an automatic semicolon before `in`, a rule left over
+from JavaScript. In Kotlin a line break ends the expression there, so
+`0 -> "zero"` followed by a line starting with `in 1..9 ->` was read as
+`"zero" in 1..9` with a missing condition. The rule is removed. Inside
+parentheses no semicolon is allowed, so `(x` followed by `in xs)` on the next
+line is still one expression.
+
+One form stays an error: an entry whose body is an `if` without braces and
+without `else`, followed by a line starting with `else if x ->`. The `else`
+belongs to the inner `if`.
+
 ## Regenerate and validate
 
 Use Node.js and tree-sitter CLI **0.26.6**, grammar ABI **14**:
