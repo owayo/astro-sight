@@ -43,6 +43,7 @@ pub(super) struct CrossFileFilterContext<'a> {
     pub(super) root: tree_sitter::Node<'a>,
     pub(super) source: &'a [u8],
     pub(super) lang_id: LangId,
+    pub(super) published: &'a symbol_reach::Published<'a>,
     /// 新側の実変更行 (`+` 行、0-indexed)。
     pub(super) changed_new_lines: &'a HashSet<usize>,
     /// 新側の削除位置 (`diff::ChangedLineFacts::deletion_gaps`)。
@@ -161,7 +162,7 @@ impl CrossFileFilterContext<'_> {
                 || self
                     .rust_visible_inherent_methods
                     .contains(&(s.range.start.line, s.range.start.column))
-                || symbol_reach::visibility(self.root, self.source, self.lang_id, s)
+                || symbol_reach::visibility(self.root, self.source, self.lang_id, s, self.published)
                     != Visibility::File
         }) {
             return false;
@@ -828,6 +829,7 @@ mod tests {
             .map(|name| (*name).to_string())
             .collect();
         let ctx = CrossFileFilterContext {
+            published: &symbol_reach::Published::default(),
             rust_kind_changes: &HashSet::new(),
             rust_alias_changes: &rust_alias_changes,
             rust_value_only_constants: &HashMap::new(),
@@ -958,6 +960,7 @@ mod tests {
         let deletion_gaps =
             crate::engine::diff::extract_changed_line_facts(diff_input, "mod.ts").deletion_gaps;
         let ctx = CrossFileFilterContext {
+            published: &symbol_reach::Published::default(),
             rust_kind_changes: &HashSet::new(),
             rust_alias_changes: &HashSet::new(),
             rust_value_only_constants: &HashMap::new(),
@@ -1139,6 +1142,7 @@ mod tests {
         let deletion_gaps = HashSet::new();
         let include = |sig_changes: &[SignatureChange]| {
             CrossFileFilterContext {
+                published: &symbol_reach::Published::default(),
                 rust_kind_changes: &HashSet::new(),
                 rust_alias_changes: &HashSet::new(),
                 rust_value_only_constants: &HashMap::new(),
@@ -1188,6 +1192,7 @@ mod tests {
             crate::engine::diff::extract_changed_line_facts(diff, "src/lib.rs").deletion_gaps;
         let include = |value_only: &HashMap<String, declaration::RustValueOnlyConstant>| {
             CrossFileFilterContext {
+                published: &symbol_reach::Published::default(),
                 rust_kind_changes: &HashSet::new(),
                 rust_alias_changes: &HashSet::new(),
                 rust_value_only_constants: value_only,

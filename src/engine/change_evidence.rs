@@ -11,6 +11,7 @@ use crate::models::change_evidence::{
 };
 use crate::models::symbol::{Symbol, SymbolKind, symbol_kind_str};
 
+use super::callable_contract::bound_function;
 use super::tree_walk::{Children, Walk, walk_preorder};
 use super::{parser, symbols};
 
@@ -211,6 +212,9 @@ fn proven_added_declarations(
         }
         ControlFlow::Continue(Walk::Descend)
     });
+    // 名前の無い `module.exports = function () {}` の名前は、葉に現れない。
+    let exported = symbols::js_module_exports::ModuleExports::collect(old_root, old).functions;
+    old_names.extend(exported.into_iter().map(|function| function.name));
     new_parts
         .iter()
         .filter(|((name, _), parts)| {
@@ -409,6 +413,8 @@ fn declaration_kinds(lang: LangId) -> &'static [&'static str] {
             "function_declaration",
             "generator_function_declaration",
             "variable_declarator",
+            "assignment_expression",
+            "export_statement",
         ],
         LangId::Rust => &[
             "function_item",
@@ -507,15 +513,12 @@ fn partition(root: Node<'_>, source: &[u8], symbol: &Symbol, lang: LangId) -> Op
         return None;
     }
     let is_function = matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method);
-    let function = if is_function && declaration.kind() == "variable_declarator" {
-        let value = declaration.child_by_field_name("value")?;
-        if !matches!(
-            value.kind(),
-            "arrow_function" | "function_expression" | "generator_function"
-        ) {
-            return None;
-        }
-        value
+    let binds_value = matches!(
+        declaration.kind(),
+        "variable_declarator" | "assignment_expression" | "export_statement"
+    );
+    let function = if is_function && binds_value {
+        bound_function(declaration, lang)?
     } else {
         declaration
     };

@@ -33,6 +33,7 @@ use super::test_context::{TestRegions, is_test_file_path};
 use super::{NewSideSource, ci_key, collector, constructors, is_safe_diff_path};
 
 mod go;
+mod js;
 mod php;
 mod python;
 mod rust;
@@ -44,6 +45,7 @@ pub(super) use swift::names_inside_the_module as swift_names_inside_the_module;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Tracked {
     Go,
+    JavaScript,
     Php,
     Python,
     Rust,
@@ -55,15 +57,13 @@ impl Tracked {
     fn of(lang: LangId) -> Option<Self> {
         match lang {
             LangId::Go => Some(Self::Go),
+            LangId::Javascript | LangId::Typescript | LangId::Tsx => Some(Self::JavaScript),
             LangId::Php => Some(Self::Php),
             LangId::Python => Some(Self::Python),
             LangId::Rust => Some(Self::Rust),
             LangId::Swift => Some(Self::Swift),
             LangId::C
             | LangId::Cpp
-            | LangId::Javascript
-            | LangId::Typescript
-            | LangId::Tsx
             | LangId::Java
             | LangId::Kotlin
             | LangId::CSharp
@@ -77,6 +77,7 @@ impl Tracked {
     fn lang(self) -> LangId {
         match self {
             Self::Go => LangId::Go,
+            Self::JavaScript => LangId::Javascript,
             Self::Php => LangId::Php,
             Self::Python => LangId::Python,
             Self::Rust => LangId::Rust,
@@ -88,6 +89,7 @@ impl Tracked {
     fn declarations(self, root: Node<'_>, source: &[u8]) -> Vec<Declaration> {
         match self {
             Self::Go => go::declarations(root, source),
+            Self::JavaScript => js::declarations(root, source),
             Self::Php => php::declarations(root, source),
             Self::Python => python::declarations(root, source),
             Self::Rust => rust::declarations(root, source),
@@ -152,18 +154,24 @@ struct Contract {
 
 impl Declaration {
     fn new(name: Node<'_>, source: &[u8], lang: LangId, kind: &'static str) -> Option<Self> {
-        Some(Self {
-            name: ci_key(lang, name.utf8_text(source).ok()?),
+        let text = ci_key(lang, name.utf8_text(source).ok()?);
+        Some(Self::named(text, name, kind))
+    }
+
+    /// `at` に書いた、名前 `name` の宣言。
+    fn named(name: String, at: Node<'_>, kind: &'static str) -> Self {
+        Self {
+            name,
             kind,
             owner: None,
-            at: name.start_position(),
-            range: name.range().into(),
+            at: at.start_position(),
+            range: at.range().into(),
             is_public: false,
             crosses_modules: false,
             contract: None,
             rust: rust::Position::default(),
             is_doubtful: false,
-        })
+        }
     }
 
     fn owned_by(mut self, owner: Option<String>) -> Self {
@@ -255,7 +263,7 @@ impl Place {
             Tracked::Go => Self::Go(go::package(path, root, source)),
             Tracked::Swift => Self::Swift(path.to_owned()),
             Tracked::Php => Self::Php(php::namespace(root, source)),
-            Tracked::Python | Tracked::Rust => Self::ByPath,
+            Tracked::JavaScript | Tracked::Python | Tracked::Rust => Self::ByPath,
         }
     }
 
@@ -305,7 +313,7 @@ impl Delta {
             // 経路で指す言語では、ファイルの改名でも指し方が変わる。
             is_elsewhere = match tracked {
                 Tracked::Go | Tracked::Php => old_place != new_place,
-                Tracked::Rust | Tracked::Python => is_moved,
+                Tracked::JavaScript | Tracked::Rust | Tracked::Python => is_moved,
                 Tracked::Swift => !share_a_target(input.old_file_path, input.file_path),
             };
             let old = tracked.declarations(root, source);
@@ -428,7 +436,7 @@ fn discard_tests(
 /// 届くかを `review` が決めるので付けない。
 fn mark_public(declarations: &mut [Declaration], root: Node<'_>, source: &[u8], tracked: Tracked) {
     match tracked {
-        Tracked::Go | Tracked::Swift | Tracked::Rust => {}
+        Tracked::Go | Tracked::JavaScript | Tracked::Swift | Tracked::Rust => {}
         Tracked::Python | Tracked::Php => {
             for declaration in declarations {
                 // モジュールの変数は `api.rm` に出ない。
@@ -507,6 +515,8 @@ pub(super) fn settle(deltas: Vec<Delta>, versions: &Versions<'_>) -> (Removals, 
                         Relation::Separate
                     }
                 }
+                // 公開名は、モジュールの経路で指す。
+                Tracked::JavaScript => Relation::Separate,
                 Tracked::Go | Tracked::Php | Tracked::Python | Tracked::Swift => {
                     delta.old_place.relation(&other.new_place, &targets)
                 }
@@ -643,9 +653,11 @@ impl Removals {
             let has_owner = owner.as_deref().is_none_or(&is_present);
             let is_read = match tracked {
                 // 継承と埋め込みも見るので、所有型だけが現れるファイルも読む。
-                Tracked::Go | Tracked::Php | Tracked::Python | Tracked::Swift => {
-                    has_name || has_owner
-                }
+                Tracked::Go
+                | Tracked::JavaScript
+                | Tracked::Php
+                | Tracked::Python
+                | Tracked::Swift => has_name || has_owner,
                 // `new` のようなメソッドはどのファイルにもあるので、使っていそうなファイルに絞る。
                 Tracked::Rust => has_name && (has_owner || rust::may_call_method(source, name)),
             };
@@ -669,6 +681,7 @@ impl Removals {
         let is_wanted = |name: &str| wanted.names.contains(name);
         let mut content = match Tracked::of(file.lang)? {
             Tracked::Go => Content::Go(go::read(file, &is_wanted)),
+            Tracked::JavaScript => Content::JavaScript(js::read(file, &is_wanted)),
             Tracked::Php => Content::Php(php::read(file, &is_wanted)),
             Tracked::Python => Content::Python(python::read(file, &is_wanted, seen)),
             Tracked::Rust => Content::Rust(rust::read(file, &is_wanted, seen)),
@@ -676,6 +689,7 @@ impl Removals {
         };
         let sites = match &mut content {
             Content::Go(file) => file.sites(),
+            Content::JavaScript(file) => file.sites(),
             Content::Php(file) => file.sites(),
             Content::Python(file) => file.sites(),
             Content::Rust(file) => file.sites(),
@@ -708,6 +722,7 @@ impl Removals {
         let mut declared_elsewhere = BTreeSet::new();
         let (mut go, mut php, mut python, mut rust, mut swift) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut js = Vec::new();
         for file in files {
             let FileUses {
                 path,
@@ -718,6 +733,7 @@ impl Removals {
             declared_elsewhere.extend(declared);
             match content {
                 Some(Content::Go(content)) => go.push(Read::new(path, names, content)),
+                Some(Content::JavaScript(content)) => js.push(Read::new(path, names, content)),
                 Some(Content::Php(content)) => php.push(Read::new(path, names, content)),
                 Some(Content::Python(content)) => python.push(Read::new(path, names, content)),
                 Some(Content::Rust(content)) => rust.push(Read::new(path, names, content)),
@@ -730,6 +746,7 @@ impl Removals {
             leftovers: BTreeMap::new(),
         };
         go::judge(self, &go, &mut found);
+        js::judge(self, &js, versions, &mut found);
         php::judge(self, &php, &mut found);
         python::judge(self, &python, versions, &mut found);
         rust::judge(self, &rust, &declared_elsewhere, versions, &mut found);
@@ -761,7 +778,7 @@ impl Removal {
         match self.tracked {
             Tracked::Go => self.package_directory().as_deref() == Some(directory(path)),
             Tracked::Rust => self.declaration.rust.may_reach(&self.old_path, path),
-            Tracked::Php | Tracked::Python | Tracked::Swift => true,
+            Tracked::JavaScript | Tracked::Php | Tracked::Python | Tracked::Swift => true,
         }
     }
 }
@@ -852,6 +869,7 @@ pub(super) struct FileUses {
 
 enum Content {
     Go(go::File),
+    JavaScript(js::File),
     Php(php::File),
     Python(python::File),
     Rust(rust::File),

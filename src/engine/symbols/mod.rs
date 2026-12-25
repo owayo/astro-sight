@@ -17,6 +17,7 @@ mod entrypoint;
 mod exported;
 mod framework;
 mod go_test;
+pub(crate) mod js_module_exports;
 mod listed;
 mod operator;
 mod overrides;
@@ -62,6 +63,7 @@ pub(crate) use exported::{
 
 use containers::assign_enclosing_containers;
 use cpp::{cpp_enclosing_function_definition, cpp_is_type_use, cpp_qualified_declarator_name};
+use js_module_exports::{ExportedFunction, ModuleExports};
 
 #[cfg(test)]
 use exported::is_private_class_member_js_ts;
@@ -173,7 +175,8 @@ pub fn list_symbols(root: Node<'_>, source: &[u8], lang_id: LangId) -> Result<Ve
         return extract_symbols(root, source, lang_id);
     }
     let query = format!("{}{listed}", symbol_query(lang_id));
-    run_symbol_query(root, source, lang_id, &query, true)
+    let functions = exported_functions(root, source, lang_id);
+    run_symbol_query(root, source, lang_id, &query, functions, true)
 }
 
 /// `extract_symbols` と同じシンボルを、循環的複雑度 (`complexity`) を計算せずに抽出する。
@@ -188,6 +191,33 @@ pub(crate) fn extract_symbols_without_complexity(
     extract_builtin_symbols(root, source, lang_id, false)
 }
 
+/// 宣言の名前を持つシンボル。[`extract_symbols_without_complexity`] から、公開の文に直に書いた関数
+/// (`exports.f = function () {}`) を除く。
+pub(crate) fn extract_declarations(
+    root: Node<'_>,
+    source: &[u8],
+    lang_id: LangId,
+) -> Result<Vec<Symbol>> {
+    let query = symbol_query(lang_id);
+    if query.is_empty() {
+        return Ok(fallback_symbols(root, source));
+    }
+    run_symbol_query(root, source, lang_id, query, Vec::new(), false)
+}
+
+fn exported_functions<'tree>(
+    root: Node<'tree>,
+    source: &[u8],
+    lang_id: LangId,
+) -> Vec<ExportedFunction<'tree>> {
+    match lang_id {
+        LangId::Javascript | LangId::Typescript | LangId::Tsx => {
+            ModuleExports::collect(root, source).functions
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn extract_builtin_symbols(
     root: Node<'_>,
     source: &[u8],
@@ -198,7 +228,8 @@ fn extract_builtin_symbols(
     if query_src.is_empty() {
         return Ok(fallback_symbols(root, source));
     }
-    run_symbol_query(root, source, lang_id, query_src, with_complexity)
+    let functions = exported_functions(root, source, lang_id);
+    run_symbol_query(root, source, lang_id, query_src, functions, with_complexity)
 }
 
 /// カスタム tree-sitter クエリでシンボルを抽出する (`symbols --query`)。
@@ -243,24 +274,30 @@ pub fn extract_symbols_with_custom_query(
         )
         .into());
     }
-    run_symbol_query(root, source, lang_id, custom_query, true)
+    run_symbol_query(root, source, lang_id, custom_query, Vec::new(), true)
 }
 
-/// symbol クエリ本体の実行 (built-in / custom 共通)。
+/// symbol クエリ本体の実行 (built-in / custom 共通)。`functions` は、クエリのほかに足す関数で、位置の順に並ぶ。
 /// `with_complexity` が false なら関数・メソッドの `complexity` を計算せず `None` にする。
-fn run_symbol_query(
-    root: Node<'_>,
+fn run_symbol_query<'tree>(
+    root: Node<'tree>,
     source: &[u8],
     lang_id: LangId,
     query_src: &str,
+    functions: Vec<ExportedFunction<'tree>>,
     with_complexity: bool,
 ) -> Result<Vec<Symbol>> {
     let query = crate::engine::query_cache::cached_query(lang_id, query_src)?;
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&query, root, source);
     let mut captures = Vec::new();
+    let mut functions = functions.into_iter().peekable();
     while let Some(m) = matches.next() {
         for capture in m.captures() {
+            let start = capture.node.start_byte();
+            while let Some(function) = functions.next_if(|next| next.binding.start_byte() < start) {
+                captures.push(Captured::from(function));
+            }
             let name = query.capture_names()[capture.index as usize];
             if let Some(role) = CaptureRole::of(name) {
                 captures.push(Captured {
@@ -270,6 +307,8 @@ fn run_symbol_query(
             }
         }
     }
+
+    captures.extend(functions.map(Captured::from));
 
     let declarations = read_declarations(root, source, lang_id, &captures);
     let mut symbols = Vec::new();
@@ -304,6 +343,20 @@ fn run_symbol_query(
                 None => continue,
             },
             CaptureRole::Name(kind) => (node, kind),
+            CaptureRole::Exported(name, at) => {
+                symbols.push(Symbol {
+                    name,
+                    kind: SymbolKind::Function,
+                    range: Range::from(node.range()),
+                    doc: declaration.doc,
+                    complexity: with_complexity.then(|| calculate_complexity(node, lang_id)),
+                    container: None,
+                    children: Vec::new(),
+                    name_range: None,
+                    name_span: Some(Range::from(at.range())),
+                });
+                continue;
+            }
         };
         let name = node.utf8_text(source).unwrap_or("");
         // Rust の匿名定数は名前を導入しない。ほかの言語では `_` も識別子になり得る。
@@ -338,9 +391,10 @@ fn run_symbol_query(
 }
 
 /// 捕捉したノードの使い方。
-#[derive(Clone, Copy)]
-enum CaptureRole {
+enum CaptureRole<'tree> {
     Name(SymbolKind),
+    /// 公開の文に直に書いた関数の、名前とその位置。捕捉したノードは、関数を入れる節。
+    Exported(String, Node<'tree>),
     /// 分割代入のパターン全体。
     Pattern,
     /// C++ のクラス外定義の、修飾した名前全体。
@@ -348,7 +402,7 @@ enum CaptureRole {
     Listed,
 }
 
-impl CaptureRole {
+impl CaptureRole<'_> {
     fn of(capture: &str) -> Option<Self> {
         match capture {
             DESTRUCTURING_PATTERN_CAPTURE => Some(Self::Pattern),
@@ -361,7 +415,16 @@ impl CaptureRole {
 
 struct Captured<'tree> {
     node: Node<'tree>,
-    role: CaptureRole,
+    role: CaptureRole<'tree>,
+}
+
+impl<'tree> From<ExportedFunction<'tree>> for Captured<'tree> {
+    fn from(function: ExportedFunction<'tree>) -> Self {
+        Self {
+            node: function.binding,
+            role: CaptureRole::Exported(function.name, function.at),
+        }
+    }
 }
 
 /// 捕捉した名前の宣言。
@@ -430,7 +493,7 @@ fn read_declarations<'tree>(
             comments[depth].advance(node);
         }
         for &index in wanted.get(&node.id()).into_iter().flatten() {
-            let role = captures[index].role;
+            let role = &captures[index].role;
             let (declaration, listed) = if matches!(role, CaptureRole::Listed) {
                 let listed = listed::read(&path, source, lang);
                 let at = listed.as_ref().map(|listed| listed.declaration);
@@ -464,11 +527,17 @@ fn read_declarations<'tree>(
 fn declaration_of<'tree>(
     path: &[Node<'tree>],
     lang: LangId,
-    role: CaptureRole,
+    role: &CaptureRole<'_>,
 ) -> Option<(Node<'tree>, usize)> {
     let last = path.len() - 1;
     let kind = match role {
-        CaptureRole::Name(kind) => kind,
+        CaptureRole::Name(kind) => *kind,
+        // コメントは、代入の文の前に書く。
+        CaptureRole::Exported(..) => {
+            let outer = last.checked_sub(1);
+            let is_statement = |at: &usize| path[*at].kind() == "expression_statement";
+            return Some((path[last], outer.filter(is_statement).unwrap_or(last)));
+        }
         CaptureRole::CppQualified => SymbolKind::Method,
         CaptureRole::Listed => return None,
         CaptureRole::Pattern => {

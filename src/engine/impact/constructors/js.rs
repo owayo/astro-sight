@@ -17,6 +17,7 @@ use crate::engine::impact::import_facts::{
 use crate::engine::impact::lang_compat_group;
 use crate::engine::impact::ts_barrels::{Exported, TsBarrelIndex};
 use crate::engine::impact::ts_const_aliases::module_imports;
+use crate::engine::js_require;
 use crate::engine::js_string::quoted_contents;
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 
@@ -556,7 +557,7 @@ impl<'t> Scan<'t> {
         if value.kind() == "class" {
             return;
         }
-        let Some((specifier, member)) = required_module(value, source) else {
+        let Some(required) = js_require::required(value, source) else {
             let is_opaque = matches!(
                 value.kind(),
                 "identifier" | "member_expression" | "call_expression" | "await_expression"
@@ -564,26 +565,9 @@ impl<'t> Scan<'t> {
             self.bind(index, Some(target), source, !is_opaque);
             return;
         };
-        if target.kind() == "identifier" {
-            let export = member.map_or(Export::Module, Export::Name);
-            self.link(text(target, source), &specifier, export);
-            return;
-        }
-        if target.kind() != "object_pattern" || member.is_some() {
-            return;
-        }
-        for entry in children(target) {
-            let (key, local) = match entry.kind() {
-                "pair_pattern" => (
-                    entry.child_by_field_name("key"),
-                    entry.child_by_field_name("value"),
-                ),
-                _ => (Some(entry), Some(entry)),
-            };
-            if let (Some(key), Some(local)) = (key, local) {
-                let export = Export::Name(text(key, source).to_owned());
-                self.link(text(local, source), &specifier, export);
-            }
+        for (local, from) in js_require::bindings(target, &required, source) {
+            let export = from.name.map_or(Export::Module, Export::Name);
+            self.link(text(local, source), &from.specifier, export);
         }
     }
 
@@ -631,31 +615,6 @@ impl<'t> Scan<'t> {
         }
         Vec::new()
     }
-}
-
-/// `require("./rates")`・`await import("./rates")` と、その直後の属性。
-fn required_module(value: Node<'_>, source: &[u8]) -> Option<(String, Option<String>)> {
-    let mut current = value;
-    let mut member = None;
-    loop {
-        current = match current.kind() {
-            "parenthesized_expression" | "await_expression" => *children(current).first()?,
-            "member_expression" if member.is_none() => {
-                member = Some(text(current.child_by_field_name("property")?, source).to_owned());
-                current.child_by_field_name("object")?
-            }
-            "call_expression" => break,
-            _ => return None,
-        };
-    }
-    let function = current.child_by_field_name("function")?;
-    let arguments = children(current.child_by_field_name("arguments")?);
-    let [module] = arguments.as_slice() else {
-        return None;
-    };
-    (matches!(text(function, source), "require" | "import") && module.kind() == "string")
-        .then_some(())?;
-    Some((quoted_contents(text(*module, source))?.to_owned(), member))
 }
 
 pub(super) fn calls(index: &Index, file: &CallerFile<'_>, modules: &mut Modules<'_>) -> Vec<Call> {

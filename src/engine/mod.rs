@@ -15,6 +15,7 @@ pub mod impact;
 pub mod imports;
 pub(crate) mod js_binding_pattern;
 pub(crate) mod js_occurrence;
+pub(crate) mod js_require;
 pub(crate) mod js_scope;
 pub(crate) mod js_string;
 pub(crate) mod jsx;

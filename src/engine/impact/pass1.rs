@@ -1011,7 +1011,9 @@ fn analyze_changed_file(
 
     // 判定材料のうち sym 以外は本ファイルに固定なので、コンテキストは
     // ループの外で 1 度だけ組み立てる。
+    let published = symbol_reach::Published::default();
     let cross_file_filter = filters::CrossFileFilterContext {
+        published: &published,
         sig_changes: &sig_changes,
         rust_kind_changes: &declaration_proof.rust_kind_changes,
         rust_alias_changes: &declaration_proof.rust_alias_changes,
@@ -1049,8 +1051,10 @@ fn analyze_changed_file(
             .then(|| IncludedChange {
                 parent: find_parent_type_name(root, &source, &original.range, lang_id)
                     .map(|parent| ci_key(lang_id, &parent)),
-                non_public: symbol_reach::visibility(root, &source, lang_id, original)
+                non_public: symbol_reach::visibility(root, &source, lang_id, original, &published)
                     == Visibility::NonPublic,
+                is_member: is_js_family(lang_id)
+                    && symbol_reach::is_js_class_member(root, original),
             })
         })
         .collect();
@@ -1924,6 +1928,7 @@ fn cross_file_registrations(
         let Some(IncludedChange {
             parent,
             non_public: false,
+            ..
         }) = change
         else {
             continue;

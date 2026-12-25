@@ -726,6 +726,8 @@ pub(super) fn stream_caller_maps(
                             reexport_moves,
                             ts_barrels: &ts_barrels,
                             import_modules: index_modules.as_ref().unwrap_or(&ts_barrels),
+                            js_reached: HashSet::new(),
+                            js_members: HashSet::new(),
                         };
                         let visited = if let Some(index) = index_modules.as_ref().filter(|_| {
                             ref_lang.is_some_and(super::import_facts::lang_is_ts_family)

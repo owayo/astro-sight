@@ -115,27 +115,45 @@ fn imports<'a, T: Copy>(
     result
 }
 
-struct Scope<'a, 'tree> {
+struct Scope<'tree, T> {
     depth: usize,
     node: Node<'tree>,
-    visible: HashMap<&'a str, bool>,
+    /// このスコープの中で受けた名前。
+    bindings: HashMap<String, Binding<T>>,
+    /// 名前ごとの、受けた所。
+    owners: HashMap<String, Owner>,
+}
+
+/// 名前を受けた所。
+#[derive(Clone, Copy)]
+enum Owner {
+    /// ファイル直下。
+    Root,
+    /// この番号のスコープ。
+    Scope(usize),
+    /// 別のものを指す。
+    Hidden,
 }
 
 // 同じスコープ・名前への参照は、その親スコープまで含む解決結果を共用する。
-fn visible<'a>(
-    scopes: &mut [Scope<'a, '_>],
+fn owner<T>(
+    scopes: &mut [Scope<'_, T>],
     source: &[u8],
-    name: &'a str,
+    name: &str,
     escaped: Option<&HashSet<&str>>,
-) -> bool {
+) -> Owner {
     let mut from = scopes.len();
-    let mut value = true;
+    let mut value = Owner::Root;
     for (i, scope) in scopes.iter().enumerate().rev() {
-        if let Some(&previous) = scope.visible.get(name) {
+        if let Some(&previous) = scope.owners.get(name) {
             value = previous;
             break;
         }
         from = i;
+        if scope.bindings.contains_key(name) {
+            value = Owner::Scope(i);
+            break;
+        }
         if std::iter::once(name)
             .chain(escaped.into_iter().flatten().copied())
             .any(|spelling| {
@@ -152,12 +170,12 @@ fn visible<'a>(
                         .is_some_and(|n| n.utf8_text(source).ok() == Some(spelling)))
             })
         {
-            value = false;
+            value = Owner::Hidden;
             break;
         }
     }
     for scope in &mut scopes[from..] {
-        scope.visible.insert(name, value);
+        scope.owners.insert(name.to_owned(), value);
     }
     value
 }
@@ -181,11 +199,19 @@ pub(super) fn visit_bindings<'tree, T>(
     root: Node<'tree>,
     source: &[u8],
     bindings: &HashMap<Cow<'_, str>, Binding<T>>,
+    read: impl FnMut(Node<'tree>, &[Node<'tree>], bool, &T),
+) {
+    visit_scoped_bindings(root, source, bindings, |_| Vec::new(), read);
+}
+
+/// [`visit_bindings`] に、関数の中などで受けた名前を加える。`declare` は、宣言子が受けた名前を返す。
+pub(super) fn visit_scoped_bindings<'tree, T>(
+    root: Node<'tree>,
+    source: &[u8],
+    bindings: &HashMap<Cow<'_, str>, Binding<T>>,
+    mut declare: impl FnMut(Node<'tree>) -> Vec<(String, Binding<T>)>,
     mut read: impl FnMut(Node<'tree>, &[Node<'tree>], bool, &T),
 ) {
-    if bindings.is_empty() {
-        return;
-    }
     // 字句解決はソースの綴りを見るので、escape された同名の束縛も照合する。
     let mut escaped: HashMap<String, HashSet<&str>> = HashMap::new();
     if memchr::memmem::find(source, br"\u").is_some() {
@@ -203,7 +229,8 @@ pub(super) fn visit_bindings<'tree, T>(
             ControlFlow::<(), Walk>::Continue(Walk::Descend)
         });
     }
-    let mut scopes = Vec::<Scope<'_, '_>>::new();
+    let mut scopes = Vec::<Scope<'_, T>>::new();
+    let mut scoped = HashSet::new();
     let mut type_query_depth = None;
     let mut ancestors = Vec::new();
     let _ = walk_preorder(root, Children::Named, |node, depth| {
@@ -241,8 +268,16 @@ pub(super) fn visit_bindings<'tree, T>(
             scopes.push(Scope {
                 depth,
                 node,
-                visible: HashMap::new(),
+                bindings: HashMap::new(),
+                owners: HashMap::new(),
             });
+        }
+        if kind == "variable_declarator"
+            && let Some(scope) = scopes.last_mut()
+        {
+            let declared = declare(node);
+            scoped.extend(declared.iter().map(|(name, _)| name.clone()));
+            scope.bindings.extend(declared);
         }
         if kind == "type_query" {
             type_query_depth = Some(depth);
@@ -251,24 +286,48 @@ pub(super) fn visit_bindings<'tree, T>(
             kind,
             "identifier" | "shorthand_property_identifier" | "import"
         ) && let Ok(text) = node.utf8_text(source)
-            && let Some(text) = decoded(text)
-            && let Some((name, binding)) = bindings.get_key_value(text.as_ref())
-            && (!binding.type_only || type_query_depth.is_some())
+            && let Some(name) = decoded(text)
+            && (bindings.contains_key(name.as_ref()) || scoped.contains(name.as_ref()))
             && !crate::engine::js_occurrence::is_intrinsic_jsx_name(
                 node,
                 ancestors.last().copied(),
                 source,
             )
-            && visible(&mut scopes, source, name, escaped.get(name.as_ref()))
+            && !ancestors.last().is_some_and(|parent| binds(*parent, node))
         {
-            read(
-                node,
-                &ancestors,
-                type_query_depth.is_some(),
-                &binding.target,
-            );
+            let binding = match owner(&mut scopes, source, &name, escaped.get(name.as_ref())) {
+                Owner::Root => bindings.get(name.as_ref()),
+                Owner::Scope(index) => scopes[index].bindings.get(name.as_ref()),
+                Owner::Hidden => None,
+            };
+            if let Some(binding) =
+                binding.filter(|binding| !binding.type_only || type_query_depth.is_some())
+            {
+                read(
+                    node,
+                    &ancestors,
+                    type_query_depth.is_some(),
+                    &binding.target,
+                );
+            }
         }
         ancestors.push(node);
         ControlFlow::<(), Walk>::Continue(Walk::Descend)
     });
+}
+
+/// `parent` の中の `node` が、値を読む所ではなく、受ける名前か。
+fn binds(parent: Node<'_>, node: Node<'_>) -> bool {
+    let is_field = |name| {
+        parent
+            .child_by_field_name(name)
+            .is_some_and(|field| field.id() == node.id())
+    };
+    match parent.kind() {
+        "variable_declarator" => is_field("name"),
+        "pair_pattern" => is_field("value"),
+        "assignment_pattern" => is_field("left"),
+        "array_pattern" | "rest_pattern" => true,
+        _ => false,
+    }
 }
