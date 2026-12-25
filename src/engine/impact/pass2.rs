@@ -437,10 +437,10 @@ pub(super) fn stream_caller_maps(
     let objects = file_contexts
         .iter()
         .any(|c| !c.object_member_changes.is_empty());
-    let functions = file_contexts
+    let has_ts_changes = file_contexts
         .iter()
-        .any(|ctx| !ctx.js_modified_direct_function_names.is_empty());
-    let mut index_modules = ((objects || functions)
+        .any(|ctx| super::import_facts::lang_is_ts_family(ctx.lang_id));
+    let mut index_modules = ((objects || has_ts_changes)
         && options.new_side == crate::models::impact::DiffNewSide::Index)
         .then(|| TsBarrelIndex::from_index(dir))
         .transpose()?;
@@ -468,7 +468,7 @@ pub(super) fn stream_caller_maps(
     index_modules
         .as_mut()
         .unwrap_or(&mut ts_barrels)
-        .index_changed_functions(file_contexts);
+        .index_changes(file_contexts);
     super::object_members::project::check(
         dir,
         (&files, &extra_writer_paths),

@@ -15,7 +15,6 @@ mod object_reads;
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 enum OriginUse {
     Import,
-    ConstAlias,
     ObjectRead,
 }
 
@@ -26,8 +25,8 @@ pub(super) struct TsBarrelIndex {
     pub(super) ts_alias_references: Mutex<HashSet<(String, String)>>,
     index_reader: Option<Mutex<crate::commands::GitBlobBatch>>,
     unresolved_index: bool,
-    const_candidates: Vec<(String, String, u32)>,
-    changed_functions: HashMap<String, HashMap<String, u32>>,
+    /// 変えたファイルと、その番号。
+    changed_files: HashMap<String, u32>,
     root: PathBuf,
     files: HashSet<String>,
     modules: Mutex<Modules>,
@@ -37,8 +36,14 @@ pub(super) struct TsBarrelIndex {
     proofs: Mutex<HashMap<(String, String, String), bool>>,
     reachability: Mutex<HashMap<(String, String), bool>>,
     object_reachability: Mutex<HashMap<(String, String), bool>>,
-    paths: Vec<(String, String, String, bool)>,
+    paths: Vec<PathRule>,
+    /// `extends` や `references` のある設定にも書いてある `paths`。
+    declared_paths: Vec<PathRule>,
+    import_sources: Mutex<HashMap<(String, String), Option<String>>>,
 }
+
+/// `paths` の 1 件。`*` の前と後ろ、置き換えた先、`*` が無いか。
+type PathRule = (String, String, String, bool);
 
 type Modules = HashMap<String, Option<Arc<Module>>>;
 
@@ -51,11 +56,68 @@ struct Module {
     stars: Vec<String>,
     local_exports: HashSet<String>,
     local_export_bindings: HashMap<String, String>,
+    /// `export default` で公開した、名前のある宣言。
+    default_local: Option<String>,
+    /// `export * as 名前 from` の名前と、取り込む先。
+    namespaces: HashMap<String, String>,
+    /// import で受けた名前と、取り込む先と、その公開名。モジュール全体なら公開名は無い。
+    import_bindings: HashMap<String, (String, Option<String>)>,
     literal_exports: HashSet<String>,
     declared_functions: HashSet<String>,
     const_exports: HashSet<String>,
     dependencies: Vec<String>,
     opaque: bool,
+}
+
+/// 公開した名前をたどって着いたもの。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Exported {
+    Declaration {
+        file: String,
+        /// `file` の中での名前。
+        name: String,
+    },
+    /// モジュール全体。
+    Module(String),
+}
+
+/// 公開した名前の、このファイルに書いてある行き先。
+enum Step<'a> {
+    Declaration(&'a str),
+    Module(&'a str),
+    From(&'a str, &'a str),
+}
+
+impl Module {
+    fn step(&self, name: &str) -> Option<Step<'_>> {
+        if name == "default"
+            && let Some(local) = &self.default_local
+        {
+            return Some(self.local(local));
+        }
+        if let Some(specifier) = self.namespaces.get(name) {
+            return Some(Step::Module(specifier));
+        }
+        if let Some(local) = self.local_export_bindings.get(name) {
+            return Some(self.local(local));
+        }
+        if let Some(name) = self.local_exports.get(name) {
+            return Some(Step::Declaration(name));
+        }
+        match self.named.get(name)?.as_slice() {
+            [(specifier, imported)] => Some(Step::From(specifier, imported)),
+            _ => None,
+        }
+    }
+
+    /// 手元の名前。import した名前なら、取り込む先。
+    fn local<'a>(&'a self, name: &'a str) -> Step<'a> {
+        match self.import_bindings.get(name) {
+            Some((specifier, Some(imported))) => Step::From(specifier, imported),
+            Some((specifier, None)) => Step::Module(specifier),
+            None => Step::Declaration(name),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,17 +134,6 @@ impl TsBarrelIndex {
             return Self::default();
         }
         Self {
-            const_candidates: changes
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| is_ts(c.lang_id))
-                .flat_map(|(fc, c)| {
-                    c.affected
-                        .iter()
-                        .filter(|s| s.change_type == "modified" && s.kind == "variable")
-                        .map(move |s| (c.new_path.clone(), s.name.clone(), fc as u32))
-                })
-                .collect(),
             root: dir.to_path_buf(),
             files: files
                 .iter()
@@ -90,6 +141,7 @@ impl TsBarrelIndex {
                 .map(crate::git_support::normalize_workspace_separators)
                 .collect(),
             paths: read_paths(dir),
+            declared_paths: config_source(dir).map_or_else(Vec::new, |raw| path_rules(&raw, false)),
             ..Self::default()
         }
     }
@@ -101,13 +153,21 @@ impl TsBarrelIndex {
         let (files, resolves) = crate::commands::index_module_paths(dir).ok_or_else(|| {
             anyhow::anyhow!("Cannot enumerate staged module paths within the 64 MiB metadata limit")
         })?;
-        Ok(Self {
+        let mut index = Self {
             root: dir.into(),
             files,
             index_reader: Some(Mutex::new(crate::commands::GitBlobBatch::index(dir))),
             unresolved_index: !resolves,
             ..Self::default()
-        })
+        };
+        let configs = CONFIG_FILES.into_iter();
+        let raw = configs
+            .filter_map(|config| index.index_source(config))
+            .next();
+        if let Some(raw) = raw.and_then(|raw| String::from_utf8(raw).ok()) {
+            index.declared_paths = path_rules(&raw, false);
+        }
+        Ok(index)
     }
 
     pub(super) fn snapshot_paths(&self) -> impl Iterator<Item = &str> {
@@ -128,95 +188,108 @@ impl TsBarrelIndex {
             .read_limited(path, crate::commands::MAX_INPUT_SIZE)
     }
 
-    pub(super) fn index_changed_functions(&mut self, changes: &[FileContext]) {
-        for (fc, ctx) in changes.iter().enumerate() {
-            for name in &ctx.js_modified_direct_function_names {
-                self.changed_functions
-                    .entry(name.clone())
-                    .or_default()
-                    .insert(ctx.new_path.clone(), fc as u32);
-            }
-        }
+    pub(super) fn index_changes(&mut self, changes: &[FileContext]) {
+        let changes = changes.iter().zip(0..);
+        self.changed_files = changes
+            .filter(|(ctx, _)| is_ts(ctx.lang_id) && !ctx.cross_file_symbol_keys.is_empty())
+            .map(|(ctx, fc)| (ctx.new_path.clone(), fc))
+            .collect();
     }
 
-    pub(super) fn has_changed_functions(&self) -> bool {
-        !self.changed_functions.is_empty()
+    pub(super) fn has_changes(&self) -> bool {
+        !self.changed_files.is_empty()
     }
 
-    pub(super) fn function_alias_owner(
-        &self,
-        caller: &str,
-        module: &str,
-        name: &str,
-    ) -> Option<(u32, &str)> {
-        if self.changed_functions.is_empty() {
-            return None;
-        }
-        let mut path = self.object_read_source(caller, module)?;
-        let mut name = name.to_owned();
-        let mut visited = HashSet::new();
-        loop {
-            let module = self.module(&path)?;
-            if module.opaque {
-                return None;
-            }
-            if module.local_exports.contains(&name) {
-                let local = if module.declared_functions.contains(&name) {
-                    &name
-                } else {
-                    if module.unproven_value_exports {
-                        return None;
-                    }
-                    module.local_export_bindings.get(&name)?
-                };
-                let (changed, candidates) = self.changed_functions.get_key_value(local)?;
-                return Some((*candidates.get(&path)?, changed));
-            }
-            if module.unproven_value_exports || !visited.insert((path.clone(), name.clone())) {
-                return None;
-            }
-            let [(specifier, imported)] = module.named.get(&name)?.as_slice() else {
-                return None;
-            };
-            path = self.object_read_source(&path, specifier)?;
-            name.clone_from(imported);
-        }
+    pub(super) fn changed_file(&self, path: &str) -> Option<u32> {
+        self.changed_files.get(path).copied()
     }
 
-    pub(super) fn has_changed_variables(&self) -> bool {
-        !self.const_candidates.is_empty()
-    }
-
-    pub(super) fn alias_owner(
+    /// `caller` が `specifier` から `name` で取り込むもの。`name` が無ければ、モジュール全体。
+    pub(super) fn imported(
         &self,
         caller: &str,
         specifier: &str,
-        imported: &str,
-    ) -> Option<(u32, &str)> {
-        if self.const_candidates.is_empty() {
-            return None;
+        name: Option<&str>,
+    ) -> Option<Exported> {
+        let file = self.import_source(caller, specifier)?;
+        match name {
+            Some(name) => self.exported(&file, name),
+            None => Some(Exported::Module(file)),
         }
-        let target = self.resolve_for::<true>(caller, specifier)?;
-        let module = self.module(&target)?;
-        if module.opaque {
-            return None;
-        }
-        self.const_candidates.iter().find_map(|(path, name, fc)| {
-            if module.local_exports.contains(imported) && (path != &target || name != imported) {
+    }
+
+    /// `file` が `name` で公開するもの。行き先が 1 つに決まらなければ `None`。
+    pub(super) fn exported(&self, file: &str, name: &str) -> Option<Exported> {
+        let mut found = None;
+        let mut visited = HashSet::new();
+        let mut pending = vec![(file.to_owned(), name.to_owned())];
+        while let Some((file, name)) = pending.pop() {
+            if !visited.insert((file.clone(), name.clone())) {
+                continue;
+            }
+            let Some(module) = self.module(&file).filter(|module| !module.opaque) else {
+                continue;
+            };
+            let next = match module.step(&name) {
+                Some(Step::From(specifier, imported)) => {
+                    let source = self.import_source(&file, specifier);
+                    pending.extend(source.map(|source| (source, imported.to_owned())));
+                    continue;
+                }
+                Some(Step::Module(specifier)) => {
+                    self.import_source(&file, specifier).map(Exported::Module)
+                }
+                Some(Step::Declaration(local)) => Some(Exported::Declaration {
+                    name: local.to_owned(),
+                    file,
+                }),
+                // `export *` は、既定の公開を運ばない。
+                None if name == "default" => None,
+                None => {
+                    let sources = module.stars.iter();
+                    let sources =
+                        sources.filter_map(|specifier| self.import_source(&file, specifier));
+                    pending.extend(sources.map(|source| (source, name.clone())));
+                    continue;
+                }
+            };
+            if next.is_some() && found.is_some() && next != found {
                 return None;
             }
-            let mut visiting = HashSet::new();
-            (self.origin(
-                OriginUse::ConstAlias,
-                &target,
-                imported,
-                path,
-                name,
-                &mut visiting,
-            ) == Origin::Changed
-                && self.module(path)?.const_exports.contains(name))
-            .then_some((*fc, name.as_str()))
-        })
+            found = found.or(next);
+        }
+        found
+    }
+
+    /// import の先のファイル。設定を読み切れず (`extends` など) 証明できなければ、書いてあるとおりの
+    /// パスにあるファイルとみなす。
+    fn import_source(&self, from: &str, specifier: &str) -> Option<String> {
+        if self.root.as_os_str().is_empty() {
+            return None;
+        }
+        let directory = Path::new(from).parent()?.to_str()?.to_owned();
+        let key = (directory, specifier.to_owned());
+        if let Some(found) = self.import_sources.lock().ok()?.get(&key) {
+            return found.clone();
+        }
+        let found = self.object_read_source(from, specifier).or_else(|| {
+            self.resolve_with(from, specifier, &self.declared_paths)
+                .filter(|found| !self.has_platform_variant(found))
+        });
+        let mut sources = self.import_sources.lock().ok()?;
+        sources.insert(key, found.clone());
+        found
+    }
+
+    /// `values.ts` の隣に `values.ios.ts` があると、`moduleSuffixes` でそちらに変わることがある。
+    fn has_platform_variant(&self, path: &str) -> bool {
+        let Some((stem, _)) = path.rsplit_once('.') else {
+            return false;
+        };
+        ["ios", "android", "native", "web", "windows", "macos"]
+            .iter()
+            .flat_map(|platform| ["ts", "tsx", "js", "jsx"].map(|ext| (platform, ext)))
+            .any(|(platform, ext)| self.files.contains(&format!("{stem}.{platform}.{ext}")))
     }
 
     pub(super) fn proves_origin(&self, caller: &str, name: &str, changed: &str) -> bool {
@@ -456,7 +529,6 @@ impl TsBarrelIndex {
         }
         let resolve = |specifier: &str| match usage {
             OriginUse::Import => self.resolve_for::<false>(path, specifier),
-            OriginUse::ConstAlias => self.resolve_for::<true>(path, specifier),
             OriginUse::ObjectRead => self.object_read_source(path, specifier),
         };
         if let Some(edges) = module.named.get(name) {
@@ -484,13 +556,18 @@ impl TsBarrelIndex {
         found
     }
 
-    fn path_alias_bases(&self, from: &str, specifier: &str) -> Option<Vec<String>> {
+    fn path_alias_bases(
+        &self,
+        from: &str,
+        specifier: &str,
+        rules: &[PathRule],
+    ) -> Option<Vec<String>> {
         if !self.root_config_applies(from) {
             return None;
         }
         let mut best = 0;
         let mut matches = Vec::new();
-        for (prefix, suffix, replacement, exact) in &self.paths {
+        for (prefix, suffix, replacement, exact) in rules {
             if *exact && specifier != prefix {
                 continue;
             }
@@ -549,7 +626,7 @@ impl TsBarrelIndex {
             let relative = if specifier.starts_with('.') {
                 specifier
             } else {
-                let bases = self.path_alias_bases(from, specifier)?;
+                let bases = self.path_alias_bases(from, specifier, &self.paths)?;
                 let [base] = bases.as_slice() else {
                     return None;
                 };
@@ -570,6 +647,10 @@ impl TsBarrelIndex {
     }
 
     fn resolve(&self, from: &str, specifier: &str) -> Option<String> {
+        self.resolve_with(from, specifier, &self.paths)
+    }
+
+    fn resolve_with(&self, from: &str, specifier: &str, rules: &[PathRule]) -> Option<String> {
         if specifier.contains('?') || specifier.contains('#') || specifier.contains('\\') {
             return None;
         }
@@ -585,7 +666,7 @@ impl TsBarrelIndex {
                 format!("{parent}/{specifier}")
             }]
         } else {
-            self.path_alias_bases(from, specifier)?
+            self.path_alias_bases(from, specifier, rules)?
         };
         let mut found = None;
         for base in bases {
@@ -634,10 +715,7 @@ impl TsBarrelIndex {
     fn unique_existing(&self, candidates: Vec<String>) -> Option<Option<String>> {
         let mut found = None;
         for candidate in candidates {
-            if self.index_reader.as_ref().map_or_else(
-                || self.root.join(&candidate).is_file(),
-                |_| self.files.contains(&candidate),
-            ) {
+            if self.has_file(&candidate) {
                 if found.is_some() {
                     return None;
                 }
@@ -647,13 +725,27 @@ impl TsBarrelIndex {
         Some(found)
     }
 
+    fn has_file(&self, path: &str) -> bool {
+        if self.index_reader.is_some() {
+            self.files.contains(path)
+        } else {
+            self.root.join(path).is_file()
+        }
+    }
+
     fn root_config_applies(&self, from: &str) -> bool {
         let Some(mut dir) = Path::new(from).parent() else {
             return false;
         };
         while !dir.as_os_str().is_empty() {
-            let path = self.root.join(dir);
-            if path.join("tsconfig.json").is_file() || path.join("jsconfig.json").is_file() {
+            let Some(path) = dir.to_str() else {
+                return false;
+            };
+            let path = crate::git_support::normalize_workspace_separators(path);
+            if CONFIG_FILES
+                .iter()
+                .any(|config| self.has_file(&format!("{path}/{config}")))
+            {
                 return false;
             }
             let Some(parent) = dir.parent() else {
@@ -789,6 +881,15 @@ fn module_from_source(source: &[u8], lang: LangId) -> Option<Arc<Module>> {
                 .any(|window| window == b"exports."),
         ..Module::default()
     };
+    let bindings = &mut module.import_bindings;
+    super::ts_const_aliases::module_imports(
+        tree.root_node(),
+        source,
+        |specifier, local, imported, _, _| {
+            let imported = imported.map(|name| name.into_owned());
+            bindings.insert(local.into_owned(), (specifier.to_owned(), imported));
+        },
+    );
     let mut cursor = tree.root_node().walk();
     for node in tree.root_node().named_children(&mut cursor) {
         match node.kind() {
@@ -870,6 +971,14 @@ fn collect_export(node: tree_sitter::Node<'_>, source: &[u8], module: &mut Modul
         .children(&mut token_cursor)
         .any(|child| child.kind() == "default")
     {
+        let declaration = node.child_by_field_name("declaration");
+        let value = node.child_by_field_name("value");
+        let name = declaration
+            .and_then(|declaration| declaration.child_by_field_name("name"))
+            .or(value.filter(|value| value.kind() == "identifier"));
+        module.default_local = name
+            .and_then(|name| name.utf8_text(source).ok())
+            .map(str::to_owned);
         return;
     }
     let specifier = source_specifier(node, source);
@@ -924,6 +1033,7 @@ fn collect_export(node: tree_sitter::Node<'_>, source: &[u8], module: &mut Modul
                 && let Ok(name) = alias.utf8_text(source)
             {
                 module.local_exports.insert(name.to_owned());
+                module.namespaces.insert(name.to_owned(), specifier);
             }
             return;
         }
@@ -1009,15 +1119,19 @@ fn is_plain_name(name: &str) -> bool {
         && chars.all(|c| c == '_' || c == '$' || c.is_alphanumeric())
 }
 
-fn read_paths(dir: &Path) -> Vec<(String, String, String, bool)> {
-    let config_path = if dir.join("tsconfig.json").is_file() {
-        dir.join("tsconfig.json")
-    } else {
-        dir.join("jsconfig.json")
-    };
-    let Ok(raw) = std::fs::read_to_string(config_path) else {
-        return Vec::new();
-    };
+const CONFIG_FILES: [&str; 2] = ["tsconfig.json", "jsconfig.json"];
+
+fn read_paths(dir: &Path) -> Vec<PathRule> {
+    config_source(dir).map_or_else(Vec::new, |raw| path_rules(&raw, true))
+}
+
+fn config_source(dir: &Path) -> Option<String> {
+    let mut configs = CONFIG_FILES.iter().map(|config| dir.join(config));
+    std::fs::read_to_string(configs.find(|config| config.is_file())?).ok()
+}
+
+/// 設定 `raw` の `paths`。`is_proof` なら、ほかの設定を読まないと意味の決まらないものを除く。
+fn path_rules(raw: &str, is_proof: bool) -> Vec<PathRule> {
     let Some(json) = jsonc_to_json(raw.trim_start_matches('\u{feff}')) else {
         return Vec::new();
     };
@@ -1026,7 +1140,7 @@ fn read_paths(dir: &Path) -> Vec<(String, String, String, bool)> {
     };
     // Inherited baseUrl/paths can change the meaning of a target path. This index does not
     // resolve extends, so only standalone configs can provide positive evidence.
-    if config.get("extends").is_some() || config.get("references").is_some() {
+    if is_proof && (config.get("extends").is_some() || config.get("references").is_some()) {
         return Vec::new();
     }
     let Some(options) = config.get("compilerOptions") else {

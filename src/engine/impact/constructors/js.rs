@@ -15,7 +15,7 @@ use crate::engine::impact::import_facts::{
     RefFileFacts, path_basename, ref_file_directly_imports_source, specifier_basename,
 };
 use crate::engine::impact::lang_compat_group;
-use crate::engine::impact::ts_barrels::TsBarrelIndex;
+use crate::engine::impact::ts_barrels::{Exported, TsBarrelIndex};
 use crate::engine::impact::ts_const_aliases::module_imports;
 use crate::engine::js_string::quoted_contents;
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
@@ -319,6 +319,8 @@ struct Link {
 enum Origin {
     /// import したもの。名前は、書いた式の最後の部分。
     Import(Link, String),
+    /// import した名前の後に、名前空間のメンバーを続けて書いたもの。
+    Member(Link, Vec<String>),
     /// 変更したファイル自身のクラス。
     Own(Vec<String>),
     /// 束縛する文が見えない名前。値はクラスの名前とみなす部分。
@@ -342,6 +344,31 @@ enum Evidence {
 }
 
 impl Modules<'_> {
+    /// import したものから `members` をたどって着く、宣言のファイルと名前。
+    fn declaration(
+        &self,
+        caller: &str,
+        link: &Link,
+        members: &[String],
+    ) -> Option<(String, String)> {
+        let name = match &link.export {
+            Export::Name(name) => Some(name.as_str()),
+            Export::Default => Some("default"),
+            Export::Module => None,
+        };
+        let mut found = self.barrels.imported(caller, &link.specifier, name)?;
+        for member in members {
+            let Exported::Module(file) = found else {
+                return None;
+            };
+            found = self.barrels.exported(&file, member)?;
+        }
+        match found {
+            Exported::Declaration { file, name } => Some((file, name)),
+            Exported::Module(_) => None,
+        }
+    }
+
     fn evidence(&self, caller: &str, link: &Link, change: &Change) -> Evidence {
         let (class, exports) = (change.name(), &change.product.exports);
         let exported = match &link.export {
@@ -572,7 +599,7 @@ impl<'t> Scan<'t> {
                         (1, _) => return Origin::Import(link.clone(), last.clone()),
                         // `import rates from "./rates"` は、CommonJS のモジュール全体のことがある。
                         (2, Export::Module | Export::Default) => Export::Name(last.clone()),
-                        _ => return Origin::Unknown(last.clone()),
+                        _ => return Origin::Member(link.clone(), parts[1..].to_vec()),
                     };
                     let specifier = link.specifier.clone();
                     let link = Link {
@@ -685,7 +712,20 @@ fn matches_of(
             .named(file, name)
             .map(|(change, found)| (change, modules.imports_file(file.path, found)))
             .collect(),
+        Origin::Member(link, members) => {
+            let found = modules.declaration(file.path, link, members);
+            found.map_or_else(
+                || {
+                    let name = members.last().cloned().unwrap_or_default();
+                    matches_of(index, file, modules, &Origin::Unknown(name))
+                },
+                |found| declared(index, file, &found),
+            )
+        }
         Origin::Import(link, written) => {
+            if let Some(found) = modules.declaration(file.path, link, &[]) {
+                return declared(index, file, &found);
+            }
             let group = lang_compat_group(file.lang);
             let changes = index.changes.iter().enumerate();
             changes
@@ -707,6 +747,19 @@ fn matches_of(
                 .collect()
         }
     }
+}
+
+/// ファイルと名前で決まった宣言のうち、変更したクラス。
+fn declared(
+    index: &Index,
+    file: &CallerFile<'_>,
+    (path, name): &(String, String),
+) -> Vec<(usize, Evidence)> {
+    index
+        .named(file, name)
+        .filter(|(_, change)| change.file == *path && !change.product.is_nested)
+        .map(|(change, _)| (change, Evidence::Proven))
+        .collect()
 }
 
 fn arguments(call: Node<'_>) -> Arguments {

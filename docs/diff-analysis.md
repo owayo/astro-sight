@@ -444,6 +444,25 @@ An insertion inside an existing property value triggers a search for readers, ev
 
 When a function imported with `import { format as other } from "./layout"` gains a required parameter, `context` and `impact` report the unchanged `other("a")` call under `format`. Quoting the exported name, as in `import { "format" as other }`, gives the same result. If an intermediate module re-exports the function as `export { format as pretty } from "./layout"`, calls through `import { pretty as other }` also point back to `format` when the relative paths resolve uniquely.
 
+There are other ways to receive a declaration under a different name. In each of the following, the lines that use the name are reported. The working tree and `--staged` give the same result.
+
+| How it is exported | How it is received and used |
+|---|---|
+| `export default function convert`, `export { convert as default }` | `toYen(1)` after `import toYen from './rates'` |
+| `export { convert as toYen } from './rates'`, `export { default as toYen } from './rates'` | `toYen(1)` after `import { toYen } from './index'` |
+| `export * as rates from './rates'`, or `export { rates }` after `import * as rates` | `rates.convert(1)`, `rates['convert']`, and `const { convert } = rates` after `import { rates } from './index'` |
+| `export * from './rates'` | `api.convert(1)` after `import * as api from './index'` |
+| A class exported as the default or re-exported under another name | `new R(1)`, `new rates.Rates(1)`, and `super(1)` in `class X extends R` |
+
+Re-exports are followed through any number of modules. `export *` does not carry the default export, so a default export behind it is not counted. The imported file is found by adding an extension or `index` to a relative path, or through `paths` in the root `tsconfig.json` or `jsconfig.json`. Even when that config has `extends` or `references`, a file at the path as written is taken as the imported file.
+
+The following are not followed. The uses go to `low_confidence_callers` or are not reported.
+
+- A platform-specific file such as `values.ios.ts` next to `values.ts`
+- Two `export *` that lead to different declarations with the same name
+- A namespace assigned to another variable before use (`const api = rates`)
+- A path through a file with syntax errors
+
 An import such as `import { palette as palette }` or `import { "palette" as palette }` keeps the exported name. Its declaration is informational just like `import { palette }`. Reading a changed property or calling a function with a changed signature can still be blocking. If a use spells the local name with a Unicode escape that the reference search cannot match, the import line can remain a possible impact.
 
 Changing the type or value of `export const VALUE` can affect a line that reads `TMP` through `import { VALUE as TMP } from './values'`. The impact appears under `VALUE`, including when a relative re-export renames the constant and its origin can be resolved. A `typeof TMP` query also counts when the alias comes from `import type`. A same-name function parameter or the property name in `obj.TMP` refers to a separate binding.

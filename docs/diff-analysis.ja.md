@@ -443,6 +443,25 @@ JS / TS / TSX のトップレベル関数について、別ファイルの同名
 
 `import { format as other } from "./layout"` で取り込んだ関数に必須引数を足すと、`context` と `impact` は未修正の `other("a")` の行を `format` の影響先として報告する。`import { "format" as other }` のように公開名を引用符で囲んだ場合も同じ扱いになる。別のモジュールが `export { format as pretty } from "./layout"` として再公開しており、相対パスの解決先が一意なら、`import { pretty as other }` を経由して呼んだ行も `format` の影響先になる。
 
+宣言と違う名前で受け取る書き方は、ほかにもある。次のどれも、使った行が影響先になる。作業ツリーと `--staged` で同じ結果になる。
+
+| 公開の仕方 | 受け取り方と利用 |
+|---|---|
+| `export default function convert`、`export { convert as default }` | `import toYen from './rates'` の `toYen(1)` |
+| `export { convert as toYen } from './rates'`、`export { default as toYen } from './rates'` | `import { toYen } from './index'` の `toYen(1)` |
+| `export * as rates from './rates'`、`import * as rates` をしてからの `export { rates }` | `import { rates } from './index'` の `rates.convert(1)`・`rates['convert']`・`const { convert } = rates` |
+| `export * from './rates'` | `import * as api from './index'` の `api.convert(1)` |
+| クラスを既定で公開するか、名前を変えて再公開する | `new R(1)`・`new rates.Rates(1)`・`class X extends R` の `super(1)` |
+
+再公開は何段でもたどる。`export *` は既定の公開を運ばないので、その先の既定の公開は数えない。取り込む先は、相対パスに拡張子と `index` を補うか、ルートの `tsconfig.json`・`jsconfig.json` の `paths` で決める。`extends` や `references` のある設定でも、書いてあるとおりのパスにファイルがあれば、それを取り込む先とみなす。
+
+次のときは追わない。`low_confidence_callers` に入るか、出ない。
+
+- `values.ts` の隣に `values.ios.ts` のような端末ごとの版がある
+- 2 つの `export *` の先に、別々の同じ名前の宣言がある
+- 名前空間を別の変数に入れてから使う (`const api = rates`)
+- 構文エラーのあるファイルを通る
+
 `import { palette as palette }` や `import { "palette" as palette }` は、公開名と手元で使う名前が同じなので、`import { palette }` と同じく宣言行を情報提供に分ける。変更したプロパティの読み取りや、引数を変えた関数の呼び出しは引き続き影響先になる。利用側の識別子が Unicode エスケープで書かれ、参照検索でその行を特定できない場合は、import 行を影響候補に残すことがある。
 
 `export const VALUE` の型や値を変更すると、`import { VALUE as TMP } from './values'` を通して `TMP` を読む行も `VALUE` の影響先に含まれる。相対パスの再エクスポートで名前が変わっても、元の定数を特定できれば追跡する。`import type` の別名を使う `typeof TMP` も対象になる。同名の引数を読む行や `obj.TMP` のプロパティ名は、この定数の利用には数えない。

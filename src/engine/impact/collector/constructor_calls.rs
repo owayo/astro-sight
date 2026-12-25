@@ -35,7 +35,7 @@ impl ImpactCollector<'_> {
         };
         let mut modules = Modules {
             dir: self.dir,
-            barrels: self.ts_barrels,
+            barrels: self.import_modules,
             facts: &mut *self.import_facts_cache,
         };
         let sites = constructors.sites(&file, &mut modules);
