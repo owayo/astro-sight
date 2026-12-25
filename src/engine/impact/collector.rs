@@ -444,6 +444,9 @@ pub(super) struct ImpactCollector<'a> {
     pub(super) java_constructors: &'a super::java_constructors::Changes,
     pub(super) constructors: &'a super::constructors::Index,
     pub(super) removals: &'a super::removed::Removals,
+    pub(super) swift_targets: &'a super::swift_targets::ReadTargets,
+    /// 参照ファイルに `@testable import` があり、別のモジュールの `internal` も見える。
+    pub(super) sees_internals: bool,
     pub(super) removed_uses: &'a mut Vec<super::removed::FileUses>,
     /// このファイルで探す、消した宣言の名前。
     pub(super) removed_names: super::removed::Wanted,
@@ -615,6 +618,7 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
     }
 
     fn finish_tree(&mut self, root: tree_sitter::Node<'_>, source: &[u8], lang: LangId) {
+        self.sees_internals = memchr::memmem::find(source, b"@testable").is_some();
         self.collect_removed_uses(root, source, lang);
         if lang == LangId::Java && !self.java_constructors.is_empty() {
             let changes = self.java_constructors;
@@ -3302,6 +3306,7 @@ impl<'a> ImpactCollector<'a> {
             .reach
             .excludes_go_name(name, self.path_str, self.go_file.as_ref(), at)
             || e.alias_owner.is_none() && self.is_own_name(ctx, name, at)
+            || self.is_hidden(ctx, name)
             || ctx.reach.is_c_static(name)
                 && !self.c_includes.may_share_unit(&ctx.new_path, self.path_str)
         {
@@ -3324,6 +3329,14 @@ impl<'a> ImpactCollector<'a> {
         self.test_regions
             .get_or_init(|| TestRegions::read(self.source_path_str))
             .contains(tree_sitter::Point::new(e.line as usize, e.column as usize))
+    }
+
+    /// 変えた宣言 `name` が Swift の別のモジュールにあり、参照ファイルから見えないか。
+    fn is_hidden(&self, ctx: &FileContext, name: &str) -> bool {
+        !self.sees_internals
+            && ctx
+                .reach
+                .is_hidden_from(name, self.path_str, self.swift_targets)
     }
 
     /// `at` の `name` が、変えた関数ではなく、参照ファイル自身の変数・メンバー・関数を指すか。

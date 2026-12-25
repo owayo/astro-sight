@@ -28,6 +28,7 @@ use crate::models::impact::{AffectedSymbol, DiffFile, FileImpact, ImpactedCaller
 use crate::models::location::Range;
 
 use super::declaration::{self, DeclarationChangeInput, LazyOldSide};
+use super::swift_targets::{Targets, share_a_target};
 use super::test_context::{TestRegions, is_test_file_path};
 use super::{NewSideSource, ci_key, collector, constructors, is_safe_diff_path};
 
@@ -36,6 +37,8 @@ mod php;
 mod python;
 mod rust;
 mod swift;
+
+pub(super) use swift::names_inside_the_module as swift_names_inside_the_module;
 
 /// 消した宣言を追う言語。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -240,7 +243,7 @@ enum Place {
 
 /// 2 つの場所の宣言を、同じ書き方で指せるか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Relation {
+pub(super) enum Relation {
     Same,
     Separate,
     Unknown,
@@ -256,7 +259,7 @@ impl Place {
         }
     }
 
-    fn relation(&self, other: &Self, targets: &swift::Targets<'_>) -> Relation {
+    fn relation(&self, other: &Self, targets: &Targets<'_>) -> Relation {
         match (self, other) {
             (Self::Go(Some(a)), Self::Go(Some(b))) if a == b => Relation::Same,
             (Self::Go(Some(_)), Self::Go(Some(_))) => Relation::Separate,
@@ -303,7 +306,7 @@ impl Delta {
             is_elsewhere = match tracked {
                 Tracked::Go | Tracked::Php => old_place != new_place,
                 Tracked::Rust | Tracked::Python => is_moved,
-                Tracked::Swift => !swift::share_a_target(input.old_file_path, input.file_path),
+                Tracked::Swift => !share_a_target(input.old_file_path, input.file_path),
             };
             let old = tracked.declarations(root, source);
             removed = missing_declarations(old, if is_elsewhere { &[] } else { &added });
@@ -492,7 +495,7 @@ pub(super) fn settle(deltas: Vec<Delta>, versions: &Versions<'_>) -> (Removals, 
         return (Removals::default(), moves);
     }
     let modules = rust::Resolver::new(versions);
-    let targets = swift::Targets::new(versions);
+    let targets = Targets::new(versions.dir, versions.new_side);
     for delta in &deltas {
         for declaration in &delta.removed {
             let relation = |other: &Delta, added: &Declaration| match delta.tracked {
@@ -1112,7 +1115,7 @@ impl<'a> Versions<'a> {
 }
 
 /// `/` 区切りのパスの、ファイルの名前を除いた部分。
-fn directory(path: &str) -> &str {
+pub(super) fn directory(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(directory, _)| directory)
 }
 

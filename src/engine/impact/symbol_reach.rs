@@ -18,7 +18,8 @@ use crate::language::LangId;
 use crate::models::symbol::{Symbol, SymbolKind};
 
 use super::declaration::{DeclarationChangeInput, LazyOldSide};
-use super::removed::Moved;
+use super::removed::{Moved, Relation, swift_names_inside_the_module};
+use super::swift_targets::{self, ReadTargets};
 use super::{c_includes, ci_key, descendant_for_range};
 
 /// 宣言の見える範囲。
@@ -201,6 +202,15 @@ pub(super) struct Reach {
     /// 旧新とも、ソースに書いた C / C++ の `static` 関数だけの名前。
     c_statics: HashSet<String>,
     functions: ChangedFunctions,
+    swift: Option<SwiftReach>,
+}
+
+/// SwiftPM のターゲットに置いた Swift のファイル。
+struct SwiftReach {
+    /// 旧新のファイル。
+    paths: [String; 2],
+    /// 旧新とも、宣言したモジュールの外から見えない名前。
+    names: HashSet<String>,
 }
 
 /// 公開 API ではない宣言を変えた名前。
@@ -240,8 +250,12 @@ impl Reach {
         old_side: &LazyOldSide,
         included: &[(&Symbol, &IncludedChange)],
     ) -> Self {
+        let swift = SwiftReach::collect(input, old_side);
         if included.is_empty() {
-            return Self::default();
+            return Self {
+                swift,
+                ..Self::default()
+            };
         }
         let is_go = input.lang_id == LangId::Go;
         let is_c = matches!(input.lang_id, LangId::C | LangId::Cpp);
@@ -254,6 +268,7 @@ impl Reach {
                 HashSet::new()
             },
             functions: changed_functions(input, old_side, included),
+            swift,
         }
     }
 
@@ -302,6 +317,10 @@ impl Reach {
                     });
             }
             LangId::Swift => {
+                // 移す前のモジュールに、直していない呼び出しが残りうる。
+                if let Some(swift) = &mut self.swift {
+                    swift.names.remove(&key);
+                }
                 self.functions.insert(key, moved.owner.is_none());
             }
             _ => {}
@@ -310,6 +329,13 @@ impl Reach {
 
     pub(super) fn non_public(&self, name: &str) -> Option<&NonPublic> {
         self.non_public.get(name)
+    }
+
+    /// 別のターゲットから見えない Swift の宣言を変えたか。
+    pub(super) fn has_hidden_names(&self) -> bool {
+        self.swift
+            .as_ref()
+            .is_some_and(|swift| !swift.names.is_empty())
     }
 
     /// 参照の検索と一緒に探す所有型の名前。
@@ -334,6 +360,17 @@ impl Reach {
 
     pub(super) fn function<'a>(&'a self, name: &'a str) -> Option<ChangedFunction<'a>> {
         self.functions.get(name)
+    }
+
+    /// Swift のファイル `path` が別のモジュールに入り、`name` の宣言がそこから見えないか。
+    pub(super) fn is_hidden_from(&self, name: &str, path: &str, targets: &ReadTargets) -> bool {
+        self.swift.as_ref().is_some_and(|swift| {
+            swift.names.contains(name)
+                && swift
+                    .paths
+                    .iter()
+                    .all(|declared| targets.relation(declared, path) == Relation::Separate)
+        })
     }
 
     /// `path` のファイルから `name` の宣言を指しうるか。ファイルの中身を読まずに決める。
@@ -489,6 +526,23 @@ fn adds_only_optional(
 
 fn same_declaration(a: &Symbol, b: &Symbol) -> bool {
     a.name == b.name && a.kind == b.kind && a.container == b.container
+}
+
+impl SwiftReach {
+    fn collect(input: &DeclarationChangeInput<'_>, old_side: &LazyOldSide) -> Option<Self> {
+        let paths = [input.old_file_path, input.file_path];
+        let is_in_targets = |path: &&str| swift_targets::target(path).is_some();
+        if input.lang_id != LangId::Swift || !paths.iter().all(is_in_targets) {
+            return None;
+        }
+        let (root, source, _) = old_side.declarations(input)?;
+        let old = swift_names_inside_the_module(root, source);
+        let new = swift_names_inside_the_module(input.root, input.source);
+        Some(Self {
+            paths: paths.map(str::to_owned),
+            names: new.intersection(&old).cloned().collect(),
+        })
+    }
 }
 
 impl GoReach {

@@ -33,6 +33,7 @@ mod rust_reexport_owner;
 pub(crate) mod rust_std_origin;
 mod rust_visibility_scope;
 mod signature;
+mod swift_targets;
 mod symbol_reach;
 pub(crate) mod test_context;
 mod ts_barrels;
@@ -527,6 +528,7 @@ where
             java_constructors: &java_constructors,
             constructors,
             removals: &removals,
+            swift_targets: swift_targets::Targets::new(dir, &new_side_source),
             reexport_moves: &reexport_moves,
             cargo_graph_enabled,
             rust_project: rust_project.into_inner().unwrap_or_else(build_project),

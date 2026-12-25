@@ -210,6 +210,13 @@ Lowercase Go names often match variables and fields, so a line is dropped when i
 - When a function is rewritten as a method, or the other way around, calls in the old form are reported as well.
 - In a file with a syntax error, lines are not dropped by how the name is used.
 
+A Swift declaration that is `internal`, with or without the modifier, cannot be used outside the module that declares it. References are therefore not reported in a file known to belong to another SwiftPM target (`Sources/<name>`). The same applies when a type's `init` changes. They are still reported in the following cases, where the target is not certain or the declaration can be seen from outside.
+
+- The referencing file has an `@testable import`.
+- There is no `Package.swift`, or it moves a target with `path:` (`.package(path: …)` and `.binaryTarget(…, path: …)` do not count).
+- The declaring or referencing file is not inside a `Sources/<name>` folder.
+- The declaration is `package`, `public`, or `open` before or after the change.
+
 For Swift and PHP methods, public or not, only files that contain the name of the owning type are searched. Python methods are reported whatever the receiver is. Special methods such as `__init__` are an exception: every class has them and the name alone cannot tell the classes apart, so their callers are not searched. If the only change to a non-public Python function or method is an optional parameter added at the end, its callers go to `informational_callers`.
 
 When a `static` function in a C or C++ source file (`.c`, `.cc`, `.cpp`, `.cxx`) changes, calls to a `static` function of the same name in another source file are not reported. If a file includes the source, as in `#include "rates.c"`, references in that file and in the files included along with it are reported. Includes are followed by file name only. The target of a macro include such as `#include CONFIG_HEADER` is unknown, so references in headers it may bring in are kept too. When the change adds `static` to a function, calls in other files that could see it before are still reported.
