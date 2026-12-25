@@ -237,6 +237,7 @@ C / C++ のソース（`.c`・`.cc`・`.cpp`・`.cxx`）に書いた `static` �
 | Zig | 引数、フィールド、同じファイルの `fn convert` の呼び出し | `rates.convert(1)`、`const convert = @import("rates.zig").convert;` の後の `convert(1)` |
 | JavaScript / TypeScript | 数や文字列の型の引数と変数、リテラルや計算の結果・自前の関数を入れた変数に隠れた名前、計算の相手（`row.convert * 2`）、リテラルを書いたキー（`{ convert: 1 }`）、同じファイルの型から数と分かる `row.convert` | 型の無い引数の `convert`（変えた関数を渡されることがあるため）、関数かもしれない値を後から代入する変数（`convert = pick()`）、`{ convert }`・`xs.map(convert)`・`row.convert(1)` |
 | Swift | 引数のラベル、enum の case、呼び出しでない `.open`、変数や引数に隠れた名前、`let convert = row.convert`、`self.convert("a")` | `map(convert)`、`Shop.convert(1)` |
+| Rust（マクロと属性の引数の `default`・`gen`・`union`） | 属性の項目の名前（`#[serde(default)]`）、`default impl`・`union Raw {}`・`gen {}`、`select!` の `default => …`、`macro_rules!` の規則の左辺。自由関数を変えたときの `left.union(right)` | `assert_eq!(union(1, 2), 3)`・`vec![Bag::default()]`、属性の `=` の後の `Bag::default()` |
 
 - メンバーの利用と、そのファイル自身の関数の呼び出しを外すのは、変えたのが型に属さない関数のときだけにする。メソッドを変えたときは、受け手の型を調べないので `row.convert(1)` を残す。
 - 構文エラーのあるファイルと、変更の前か後のどちらかで関数でなかった名前（プロパティを関数に書き換えた変更など）では、何も外さない。

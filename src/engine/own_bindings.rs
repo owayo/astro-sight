@@ -23,6 +23,7 @@ mod js;
 mod kotlin;
 mod php;
 mod ruby;
+mod rust;
 #[cfg(test)]
 mod tests;
 mod zig;
@@ -62,6 +63,9 @@ impl ChangedFunctions {
         if !decides(lang) {
             return Self::default();
         }
+        let changed = changed.into_iter().filter(|symbol| {
+            lang != LangId::Rust || rust::is_weak_keyword(&normalize_identifier(lang, &symbol.name))
+        });
         // 名前 → どの宣言にも当てはまる所。関数でない宣言も変えていれば `None`。
         let mut found: HashMap<&str, Option<Home>> = HashMap::new();
         let level = FileLevel::read(lang, new);
@@ -188,8 +192,8 @@ impl FileLevel {
     }
 }
 
-/// 参照の位置から決める規則のある言語か。Go・Python・Rust は、それぞれのスコープの判定で決める。Bash の関数と
-/// 変数は、綴りで分かれない。
+/// 参照の位置から決める規則のある言語か。Go・Python は、それぞれのスコープの判定で決める。Bash の関数と変数は、
+/// 綴りで分かれない。
 fn decides(lang: LangId) -> bool {
     match lang {
         LangId::C
@@ -203,8 +207,9 @@ fn decides(lang: LangId) -> bool {
         | LangId::Javascript
         | LangId::Typescript
         | LangId::Tsx
+        | LangId::Rust
         | LangId::Swift => true,
-        LangId::Go | LangId::Python | LangId::Rust | LangId::Bash | LangId::Xojo => false,
+        LangId::Go | LangId::Python | LangId::Bash | LangId::Xojo => false,
     }
 }
 
@@ -233,11 +238,11 @@ fn file_level_kinds(lang: LangId) -> &'static [&'static str] {
             "lexical_declaration",
             "variable_declaration",
         ],
+        LangId::Rust => &["source_file", "mod_item", "declaration_list"],
         LangId::Java
         | LangId::CSharp
         | LangId::Zig
         | LangId::Go
-        | LangId::Rust
         | LangId::Python
         | LangId::Bash
         | LangId::Xojo => &[],
@@ -340,6 +345,7 @@ pub(crate) fn read(
         LangId::Php => php::visit,
         LangId::Ruby => ruby::visit,
         LangId::Zig => zig::visit,
+        LangId::Rust if rust::is_any_wanted(is_wanted) => rust::visit,
         LangId::Javascript | LangId::Typescript | LangId::Tsx => js::visit,
         LangId::Swift => {
             let names = swift_scope::names(root, source, is_wanted);

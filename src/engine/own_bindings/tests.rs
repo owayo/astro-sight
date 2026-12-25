@@ -1,15 +1,15 @@
 use super::*;
 use crate::engine::parser;
 
-fn read_source(lang: LangId, source: &str) -> (OwnBindings, Vec<Point>) {
+fn read_source(lang: LangId, name: &str, source: &str) -> (OwnBindings, Vec<Point>) {
     let tree = parser::parse_source(source.as_bytes(), lang).unwrap();
     assert!(!tree.root_node().has_error(), "{lang}: {source}");
-    let found = read(tree.root_node(), source.as_bytes(), lang, &|name| {
-        name == "convert"
+    let found = read(tree.root_node(), source.as_bytes(), lang, &|found| {
+        found == name
     });
     let is_part = |c: char| c.is_alphanumeric() || c == '_';
     let sites = source
-        .match_indices("convert")
+        .match_indices(name)
         .filter(|(start, word)| {
             !source[..*start].ends_with(is_part)
                 && !source[start + word.len()..].starts_with(is_part)
@@ -23,10 +23,10 @@ fn read_source(lang: LangId, source: &str) -> (OwnBindings, Vec<Point>) {
     (found, sites)
 }
 
-/// `source` に現れる `convert` の判定 (出現順)。`.` = 関数もメソッドも指さない、m = 型に属さない関数を指さない、
+/// `source` に現れる `name` の判定 (出現順)。`.` = 関数もメソッドも指さない、m = 型に属さない関数を指さない、
 /// u = 修飾の無い関数の名前、K = 決めずに残す。
-fn sites(lang: LangId, source: &str) -> String {
-    let (found, sites) = read_source(lang, source);
+fn sites(lang: LangId, name: &str, source: &str) -> String {
+    let (found, sites) = read_source(lang, name, source);
     sites
         .iter()
         .map(|at| {
@@ -45,7 +45,11 @@ fn sites(lang: LangId, source: &str) -> String {
 
 fn check(lang: LangId, cases: &[(&str, &str)]) {
     for (source, expected) in cases {
-        assert_eq!(sites(lang, source), *expected, "{lang}: {source}");
+        assert_eq!(
+            sites(lang, "convert", source),
+            *expected,
+            "{lang}: {source}"
+        );
     }
 }
 
@@ -667,9 +671,72 @@ fn js_names_are_dropped_only_where_no_function_can_be() {
     }
 }
 
+#[test]
+fn rust_weak_keywords_are_not_names_in_macros_and_attributes() {
+    let call = |arguments: &str| format!("fn f() {{ {arguments} }}");
+    let attribute = |arguments: &str| format!("struct S {{\n    #[{arguments}]\n    a: u8,\n}}");
+    let rule = |rule: &str| format!("macro_rules! m {{\n    {rule};\n}}");
+    for (name, source, expected) in [
+        // 関数の名前。
+        (
+            "union",
+            call("assert_eq!(sets::union(1), xs.map(union));"),
+            "KK",
+        ),
+        ("default", call("vec![T::default(), default()];"), "KK"),
+        ("gen", call("m!(gen, gen(1), x = gen);"), "KKK"),
+        ("union", call("assert!(left.union(right));"), "m"),
+        ("default", rule("($x:expr) => { $crate::default($x) }"), "K"),
+        (
+            "default",
+            attribute("builder(default = T::default())"),
+            ".K",
+        ),
+        ("union", attribute("case(sets::union(1), x = union)"), "KK"),
+        // キーワードと、`match` や `select!` の腕。
+        ("union", call("m! { union Raw { a: u8 } }"), "."),
+        (
+            "union",
+            rule("($name:ident) => { union $name { a: u8 } }"),
+            ".",
+        ),
+        (
+            "default",
+            call("m! { default impl T for U {} default unsafe fn f() {} }"),
+            "..",
+        ),
+        (
+            "gen",
+            call("m! { gen { yield 1 } gen move { yield 1 } }"),
+            "..",
+        ),
+        (
+            "default",
+            call("select! { default => 1, default(x) => 2 }"),
+            "..",
+        ),
+        // `macro_rules!` の規則の左辺。
+        ("default", rule("(default) => { 1 }"), "."),
+        ("union", rule("($(union $x:expr),*) => { 1 }"), "."),
+        // 属性の項目の名前。
+        ("default", attribute("serde(default, rename = \"x\")"), "."),
+        (
+            "default",
+            attribute("cfg_attr(x, serde(rename = \"x\", default))"),
+            ".",
+        ),
+        ("default", attribute("clap(default = 1)"), "."),
+    ] {
+        assert_eq!(sites(LangId::Rust, name, &source), expected, "{source}");
+    }
+    // ほかの名前は、ここでは決めない。
+    let source = "fn f() { m! { convert => 1 } }";
+    assert_eq!(sites(LangId::Rust, "convert", source), "K");
+}
+
 /// 修飾の無い `convert` ごとに、`place` の関数を指しうるか。
 fn reaches(lang: LangId, source: &str, place: &str) -> Vec<bool> {
-    let (found, sites) = read_source(lang, source);
+    let (found, sites) = read_source(lang, "convert", source);
     let changed = ChangedFunction {
         name: "convert",
         is_free: true,
