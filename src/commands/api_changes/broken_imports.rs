@@ -25,6 +25,7 @@ use crate::models::review::{MovedSymbol, StaleImportSite, StaleImports};
 use crate::models::truncation::TruncationInfo;
 
 mod js;
+mod names;
 mod python;
 
 /// 出力に載せる行の数。
@@ -442,6 +443,8 @@ pub(super) struct BrokenImports {
     sites: BTreeMap<Export, BTreeSet<(String, usize)>>,
     /// 公開名の種類。
     kinds: HashMap<Export, &'static str>,
+    /// 使う側の書く修飾名。宣言そのものは残るので、`api.rm` に新しく出すときの名前にする。
+    labels: HashMap<Export, String>,
     /// 無くなったファイルの、使う側が書くモジュールの名前。
     modules: HashMap<String, String>,
     /// 取り込む行の残っていない、消した再公開。
@@ -466,6 +469,7 @@ impl BrokenImports {
         let trees = Trees::new(dir, base, files.iter().chain(renames));
         found.read(&trees, js::Js::new(dir));
         found.read(&trees, python::Python);
+        names::read(&trees, &mut found);
         found
     }
 
@@ -521,10 +525,7 @@ impl BrokenImports {
                 if kind.is_some_and(|(name, kind)| L::is_left_to_impact(&name, kind)) {
                     continue;
                 }
-                if export.file != importer {
-                    let sites = self.sites.entry(export).or_default();
-                    sites.insert((importer.clone(), import.line));
-                }
+                self.add(export, &importer, import.line);
             }
         }
         for (path, loss) in losses {
@@ -548,6 +549,14 @@ impl BrokenImports {
                 }
                 self.kinds.insert(export, kind);
             }
+        }
+    }
+
+    /// `importer` の `line` 行を、直し忘れとして覚える。
+    fn add(&mut self, export: Export, importer: &str, line: usize) {
+        if export.file != importer {
+            let sites = self.sites.entry(export).or_default();
+            sites.insert((importer.to_owned(), line));
         }
     }
 
@@ -618,16 +627,17 @@ impl BrokenImports {
                 added.extend(added_before.iter().find(is_target).cloned());
                 removed.push(candidate(&symbol.from, &symbol.name, &symbol.kind));
             } else if !removed.iter().any(is_same) {
+                let export = Export {
+                    file: file.clone(),
+                    name: name.clone(),
+                };
                 let (name, kind) = match (module, &name) {
                     // 無くなったファイルは、名前ごとに分けない。
                     (Some(module), _) => (module, "module"),
-                    (None, Some(name)) => {
-                        let export = Export {
-                            file: file.clone(),
-                            name: Some(name.clone()),
-                        };
-                        (name, self.kinds.get(&export).copied().unwrap_or("export"))
-                    }
+                    (None, Some(name)) => (
+                        self.labels.get(&export).unwrap_or(name),
+                        self.kinds.get(&export).copied().unwrap_or("export"),
+                    ),
                     (None, None) => continue,
                 };
                 let is_known = |candidate: &ApiSymbolCandidate| {
@@ -715,28 +725,42 @@ fn importers<L: Language>(trees: &Trees<'_>, wanted: &Wanted) -> Vec<(String, Ve
                 || wanted.borrowed.contains(name) && L::may_name(specifier, &wanted.lenders)
         }) || L::may_name(specifier, &wanted.words)
     };
-    let read = |path: &&String| {
-        let absolute = trees.dir.join(path);
-        let source = parser::read_file(camino::Utf8Path::from_path(&absolute)?).ok()?;
-        if !has(&direct, &source) && !(has(&borrowed, &source) && has(&lenders, &source)) {
+    scan(trees, L::reads, |path, source| {
+        if !has(&direct, source) && !(has(&borrowed, source) && has(&lenders, source)) {
             return None;
         }
-        let (tree, _) = parser::parse_file(camino::Utf8Path::new(path), &source).ok()?;
-        let imports = L::imports(tree.root_node(), &source, &is_wanted);
-        (!imports.is_empty()).then(|| ((*path).clone(), imports))
+        let (tree, _) = parser::parse_file(camino::Utf8Path::new(path), source).ok()?;
+        let imports = L::imports(tree.root_node(), source, &is_wanted);
+        (!imports.is_empty()).then_some(imports)
+    })
+}
+
+/// 変更後の木の、`is_read` の言語のファイルを `read` で読み、パスの順に並べる。大きいファイルは、同時に
+/// 読む数を抑える。
+fn scan<T: Send + Sync>(
+    trees: &Trees<'_>,
+    is_read: impl Fn(LangId) -> bool,
+    read: impl Fn(&str, &[u8]) -> Option<T> + Sync,
+) -> Vec<(String, T)> {
+    let dir = trees.dir;
+    let read = |path: &&String| {
+        let absolute = dir.join(path);
+        let source = parser::read_file(camino::Utf8Path::from_path(&absolute)?).ok()?;
+        Some(((*path).clone(), read(path, &source)?))
     };
-    let is_readable =
-        |path: &&String| refs::detect_source_lang(&trees.dir.join(path)).is_some_and(L::reads);
-    let files: Vec<&String> = trees.files().iter().filter(is_readable).collect();
     let size = |path: &&String| {
-        let metadata = std::fs::metadata(trees.dir.join(path));
+        let metadata = std::fs::metadata(dir.join(path));
         metadata.map_or(0, |metadata| metadata.len())
     };
+    let is_source =
+        |path: &&String| refs::detect_source_lang(&dir.join(path)).is_some_and(&is_read);
+    let files: Vec<&String> = trees.files().iter().filter(is_source).collect();
     let pool = refs::build_bounded_pool().ok();
-    let scanned = pool.and_then(|pool| {
-        pool.install(|| map_with_budget(&files, ParseBudget::default(), size, read).ok())
-    });
-    let scanned = scanned.unwrap_or_else(|| files.iter().map(read).collect());
+    let scanned = pool
+        .and_then(|pool| {
+            pool.install(|| map_with_budget(&files, ParseBudget::default(), size, read).ok())
+        })
+        .unwrap_or_else(|| files.iter().map(read).collect());
     let mut found: Vec<_> = scanned.into_iter().flatten().collect();
     found.sort_by(|a, b| a.0.cmp(&b.0));
     found

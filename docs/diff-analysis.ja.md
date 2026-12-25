@@ -336,7 +336,7 @@ PHP の定数と Kotlin のプロパティは、別名の有無によらず変�
 
 - Kotlin の `typealias Rates = demo.internal.Rates` を、別名を付けて取り込む。
 - Zig の `pub const conv = @import("rates.zig").convert;` や、Python の `from rates import convert as conv` で名前を変えた宣言を、別のファイルから新しい名前で使う。
-- `package` か `namespace` の名前も同じ差分で変え、利用する側には古い名前の import が残っている。
+- `package` か `namespace` の名前も同じ差分で変え、利用する側には古い名前の import が残っている。`review` は、その行を [`api.rm`](#元の場所から取り込めなくなった名前) に出す。
 
 #### 別名の呼び出しも同じ差分で直した変更
 
@@ -1197,6 +1197,34 @@ import を全部直してあれば、移動は `api.moved` のままで、改名
 - 取り込む側のファイルだけを移して、その中の相対のパスを直していない import
 
 `@/rates` のような別名が設定に無いときと、リポジトリの中のパッケージを `package.json` の名前で取り込むときは、先を決められないので止めない。消えた名前を取り込んでいるように見えれば、`truncations` に `unresolved_imports` として行を載せる。
+
+#### package・namespace・module の名前で指す言語
+
+Java・Kotlin・C#・PHP・Go・Ruby・C++ では、宣言を別の package へ移すか、`package`・`namespace`・`module` の名前だけを変えたときも、元の名前のままの行を `api.rm` に出す。クラスを移しただけの変更は、宣言の名前と引数が変わらないので、宣言を比べるだけでは何も出ない。
+
+| 言語 | 元の名前を書く形 |
+| --- | --- |
+| Java・Kotlin | `import shop.Rates`、`import shop.*`、`import static shop.Rates.one`、`shop.Rates.one()`、同じ package から import なしで使う `Rates` |
+| C# | `using Lib;`、`global using Lib;`、`using C = Lib.Calc;`、`using static Lib.Calc;`、`Lib.Calc.One()`、囲む名前空間の `Calc` |
+| PHP | `use Lib\Calc;`、`use Lib\{Calc};`、`use function Lib\total;`、`\Lib\Calc::one()`、同じ名前空間の `Calc` |
+| Go | `import "example.com/m/calc"` と `calc.One()`、`import . "…"`、同じ package の `One()` |
+| Ruby | `Shop::Rates.new`、`include Shop`、開き直した `module Shop` の中の `Rates` |
+| C++ | `lib::total(1)`、`using lib::total;`、`using namespace lib;`、`int lib::total(int value) { … }`、囲む名前空間の `total(1)` |
+
+宣言の名前は、使う側の書く修飾名（`shop.Rates`、`Lib\Calc`、`Shop::Rates`）で出す。`import shop.*;` と `using Lib;` は、その名前空間が無くなったときに、名前空間の名前で 1 件にまとめる。取り込みの行が壊れているときは、それを通した利用を重ねて出さない。Java と Kotlin は、互いの宣言を使えるので一緒に調べる。
+
+元の名前で指せる宣言が 1 つでも残っていれば出さない。同じ package の中でファイルを分けた変更、Kotlin の `typealias`、C++ の `namespace lib = core;` と `using`、Ruby の `Shop = Money`、PHP の `class_alias` が当たる。Go で package の名前だけを変えたときは、別名を付けた import は壊れないので出さない。
+
+次のものは数えない。
+
+- PHP の、使わない `use` と、今の名前空間の関数や定数を修飾なしで使う行（無ければ組み込みのものを指すため）
+- 別の名前の宣言が手元にあるファイルの、修飾していない同じ名前
+- 文字列やコメントの中の名前、Ruby の `const_get` と `autoload`、C# の `[Calc]` のような属性
+- C++ で、`using namespace lib;` をヘッダーに書き、それを取り込む側で使う `total(1)`
+- 構文エラーのあるファイルの、取り込みの行を除いた利用
+- Ruby の `require_relative`、PHP の `require`、C と C++ の `#include` のように、ファイルのパスで取り込む行
+
+Swift には、ソースに書く package の名前が無いので対象にしない。Rust のモジュールの改名と移動は、`impact` の[消した宣言の残った利用](#消した宣言の残った利用)で追う。
 
 ### JavaScript / TypeScript の削除と相対でない import
 

@@ -7,25 +7,25 @@ use serde_json::Value;
 use super::support::{TestRepo, cargo_bin};
 
 /// パスと、変更前と変更後の中身。
-type File = (&'static str, Option<&'static str>, Option<&'static str>);
+pub(super) type File = (&'static str, Option<&'static str>, Option<&'static str>);
 
-fn same(path: &'static str, text: &'static str) -> File {
+pub(super) fn same(path: &'static str, text: &'static str) -> File {
     (path, Some(text), Some(text))
 }
 
-fn changed(path: &'static str, before: &'static str, after: &'static str) -> File {
+pub(super) fn changed(path: &'static str, before: &'static str, after: &'static str) -> File {
     (path, Some(before), Some(after))
 }
 
-fn added(path: &'static str, text: &'static str) -> File {
+pub(super) fn added(path: &'static str, text: &'static str) -> File {
     (path, None, Some(text))
 }
 
-fn deleted(path: &'static str, text: &'static str) -> File {
+pub(super) fn deleted(path: &'static str, text: &'static str) -> File {
     (path, Some(text), None)
 }
 
-fn repository(files: &[File]) -> TestRepo {
+pub(super) fn repository(files: &[File]) -> TestRepo {
     let repo = TestRepo::new();
     let write = |path: &str, text: Option<&str>| match text {
         Some(text) => {
@@ -48,7 +48,7 @@ fn repository(files: &[File]) -> TestRepo {
 }
 
 /// review の結果。`staged` なら、index に入れた変更を調べる。
-fn review(repo: &TestRepo, staged: bool) -> Value {
+pub(super) fn review(repo: &TestRepo, staged: bool) -> Value {
     let mut args = vec!["--git"];
     if staged {
         repo.stage_all();
@@ -58,7 +58,7 @@ fn review(repo: &TestRepo, staged: bool) -> Value {
 }
 
 /// `api.rm` の (ファイル, 名前) と、残った行。
-fn stale(result: &Value) -> BTreeMap<(String, String), Vec<String>> {
+pub(super) fn stale(result: &Value) -> BTreeMap<(String, String), Vec<String>> {
     let text = |value: &Value| value.as_str().unwrap().to_owned();
     let removed = result["api_changes"]["removed"].as_array().unwrap();
     let entry = |one: &Value| {
@@ -72,7 +72,7 @@ fn stale(result: &Value) -> BTreeMap<(String, String), Vec<String>> {
     removed.iter().map(entry).collect()
 }
 
-fn names(result: &Value, bucket: &str) -> BTreeSet<(String, String)> {
+pub(super) fn names(result: &Value, bucket: &str) -> BTreeSet<(String, String)> {
     let text = |value: &Value| value.as_str().unwrap().to_owned();
     let entries = result["api_changes"][bucket].as_array();
     let file = if bucket == "moved" { "from" } else { "file" };
@@ -82,10 +82,10 @@ fn names(result: &Value, bucket: &str) -> BTreeSet<(String, String)> {
         .collect()
 }
 
-type Expected<'a> = &'a [(&'a str, &'a str, &'a [&'a str])];
+pub(super) type Expected<'a> = &'a [(&'a str, &'a str, &'a [&'a str])];
 
 /// 作業ツリーと index の両方で、`api.rm` の全部が `expected` と一致する。
-fn assert_stale(files: &[File], expected: Expected<'_>) {
+pub(super) fn assert_stale(files: &[File], expected: Expected<'_>) {
     let repo = repository(files);
     let expected: BTreeMap<_, _> = expected
         .iter()
