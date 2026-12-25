@@ -150,6 +150,20 @@ compact 出力例:
 - Java / C# の `record`（`class` として扱う）、Go の型エイリアス（`type A = B`）
 - Rust の trait メソッド（本体のない必須メソッドを含む）。trait の可視性を継承し、`pub trait` のメソッドの削除・シグネチャ変更は api.rm / api.mod になる。dead-code の対象にはしない
 
+次の宣言は `symbols` の一覧と `metrics` にだけ出す。影響の分析・公開 API 差分・dead-code には使わない。構文から呼ばれて名前では利用を探せないか、中の宣言が別に出るため。
+
+| 宣言 | 名前 | `kind` |
+|---|---|---|
+| コンストラクター: C#、Kotlin の `constructor(…)`、Java のレコードの短い形 | クラスの名前 | `method` |
+| Swift の `init`・`deinit`・`subscript` | そのまま | `method` |
+| デストラクター: C#・C++ | `~Order` | `method` |
+| 演算子: C#・C++、Swift の `static func ==` | `operator+`・`operator bool`、Swift は `==` | `method`（型の外は `fn`） |
+| C# のインデクサー | `this[]` | `method` |
+| C# の関数の中の関数 | そのまま | `fn` |
+| 名前空間: C# の `namespace Shop.Orders;`、C++ の `namespace a::b { … }`、TypeScript の `namespace Geometry { … }`・`declare module 'x' { … }` | 書いてある名前（`declare module` は引用符を除く） | `mod` |
+| C・C++ の `typedef struct { … } point_t;`（`union`・`enum` も） | `point_t` | `struct` / `union` / `enum` |
+| Rust の trait の `type Out;` | `Out` | `type` |
+
 TypeScript の interface / abstract メソッドと Go の interface メソッドは現状抽出しない。
 
 ### 生成ファイルの除外と申告

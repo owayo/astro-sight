@@ -2643,11 +2643,11 @@ fn dead_code_cpp_union_respects_access_specifier() {
         .collect();
 
     assert!(
-        !dead.iter().any(|n| n == "unionPrivate"),
+        !dead.iter().any(|n| n.ends_with("unionPrivate")),
         "`private:` 配下の union メンバは公開 API 面ではない: {dead:?}"
     );
     // 対照: union は default public なので、公開メンバは従来どおり報告される
-    for public_member in ["unionPublic", "bareDefault"] {
+    for public_member in ["Tagged.unionPublic", "Bare.bareDefault"] {
         assert!(
             dead.iter().any(|n| n == public_member),
             "union の公開メンバ {public_member} は引き続き dead 候補 (対照): {dead:?}"

@@ -92,7 +92,7 @@ pub(crate) fn analyze(
                     "Syntax errors may make complexity and dependencies incomplete".into(),
                 ));
             }
-            let extracted = symbols::extract_symbols(root, &source, lang)?;
+            let extracted = symbols::list_symbols(root, &source, lang)?;
             let mut pending: Vec<_> = extracted.iter().rev().collect();
             while let Some(symbol) = pending.pop() {
                 if let Some(value) = symbol.complexity {

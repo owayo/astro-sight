@@ -438,7 +438,7 @@ impl AppService {
 
         let syms = match query {
             Some(q) => symbols::extract_symbols_with_custom_query(root, &source, lang_id, q)?,
-            None => symbols::extract_symbols(root, &source, lang_id)?,
+            None => symbols::list_symbols(root, &source, lang_id)?,
         };
 
         let location = LocationKey::file_only(path);

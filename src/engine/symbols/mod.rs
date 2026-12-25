@@ -17,6 +17,7 @@ mod entrypoint;
 mod exported;
 mod framework;
 mod go_test;
+mod listed;
 mod operator;
 mod overrides;
 mod python_decorator;
@@ -37,6 +38,7 @@ pub use framework::{
     php_doc_has_runtime_annotation, python_class_base_names,
 };
 pub(crate) use go_test::is_go_test_entrypoint;
+pub(crate) use listed::cpp_special_name;
 pub use operator::is_syntax_invoked_method;
 pub use overrides::is_override_method;
 pub use python_decorator::{PythonDecoratorImports, has_framework_entrypoint_decorator_python};
@@ -164,6 +166,16 @@ pub fn extract_symbols(root: Node<'_>, source: &[u8], lang_id: LangId) -> Result
     extract_builtin_symbols(root, source, lang_id, true)
 }
 
+/// `symbols` の一覧に出すシンボル。[`extract_symbols`] に、名前では利用を探せない宣言 ([`listed`]) を加える。
+pub fn list_symbols(root: Node<'_>, source: &[u8], lang_id: LangId) -> Result<Vec<Symbol>> {
+    let listed = listed::query(lang_id);
+    if listed.is_empty() {
+        return extract_symbols(root, source, lang_id);
+    }
+    let query = format!("{}{listed}", symbol_query(lang_id));
+    run_symbol_query(root, source, lang_id, &query, true)
+}
+
 /// `extract_symbols` と同じシンボルを、循環的複雑度 (`complexity`) を計算せずに抽出する。
 ///
 /// dead-code の候補抽出は名前・種別・シグネチャしか使わないのに、関数ごとの複雑度の計算
@@ -265,7 +277,24 @@ fn run_symbol_query(
         let Some(declaration) = declaration else {
             continue;
         };
+        if let Some(listed) = declaration.listed {
+            let is_callable = listed.kind != SymbolKind::Module;
+            symbols.push(Symbol {
+                name: listed.name,
+                kind: listed.kind,
+                range: Range::from(declaration.range_node.range()),
+                doc: declaration.doc,
+                complexity: (with_complexity && is_callable)
+                    .then(|| calculate_complexity(declaration.range_node, lang_id)),
+                container: None,
+                children: Vec::new(),
+                name_range: None,
+                name_span: Some(Range::from(listed.at.range())),
+            });
+            continue;
+        }
         let (node, kind) = match role {
+            CaptureRole::Listed => continue,
             CaptureRole::Pattern => {
                 push_destructured_binding_symbols(node, &declaration, source, &mut symbols);
                 continue;
@@ -316,6 +345,7 @@ enum CaptureRole {
     Pattern,
     /// C++ のクラス外定義の、修飾した名前全体。
     CppQualified,
+    Listed,
 }
 
 impl CaptureRole {
@@ -323,6 +353,7 @@ impl CaptureRole {
         match capture {
             DESTRUCTURING_PATTERN_CAPTURE => Some(Self::Pattern),
             CPP_QUALIFIED_DECLARATOR_CAPTURE => Some(Self::CppQualified),
+            listed::CAPTURE => Some(Self::Listed),
             _ => capture_name_to_kind(capture).map(Self::Name),
         }
     }
@@ -338,6 +369,8 @@ struct SymbolDeclaration<'tree> {
     range_node: Node<'tree>,
     /// 直前に続けて書いたコメント。
     doc: Option<String>,
+    /// 捕捉したノードの綴りではない名前。
+    listed: Option<listed::Listed<'tree>>,
 }
 
 /// 同じ親の子を前から順にたどるときの、いまの子の直前に続くコメント。
@@ -398,11 +431,19 @@ fn read_declarations<'tree>(
         }
         for &index in wanted.get(&node.id()).into_iter().flatten() {
             let role = captures[index].role;
-            found[index] = declaration_of(&path, lang, role).map(|(range_node, anchor)| {
+            let (declaration, listed) = if matches!(role, CaptureRole::Listed) {
+                let listed = listed::read(&path, source, lang);
+                let at = listed.as_ref().map(|listed| listed.declaration);
+                (at.map(|at| (path[at], at)), listed)
+            } else {
+                (declaration_of(&path, lang, role), None)
+            };
+            found[index] = declaration.map(|(range_node, anchor)| {
                 let comments = anchor.checked_sub(outer).map(|depth| &comments[depth]);
                 SymbolDeclaration {
                     range_node,
                     doc: comments.and_then(|comments| comments.text(source)),
+                    listed,
                 }
             });
         }
@@ -429,6 +470,7 @@ fn declaration_of<'tree>(
     let kind = match role {
         CaptureRole::Name(kind) => kind,
         CaptureRole::CppQualified => SymbolKind::Method,
+        CaptureRole::Listed => return None,
         CaptureRole::Pattern => {
             let declarator = last.checked_sub(1)?;
             let is_declarator =
@@ -674,6 +716,7 @@ fn symbol_query(lang_id: LangId) -> &'static str {
             r#"
             (function_declarator declarator: (identifier) @function.name)
             (struct_specifier name: (type_identifier) @struct.name)
+            (union_specifier name: (type_identifier) @union.name)
             (enum_specifier name: (type_identifier) @enum.name)
             "#
         }
@@ -691,6 +734,7 @@ fn symbol_query(lang_id: LangId) -> &'static str {
             (function_declarator declarator: (qualified_identifier) @method.qualified)
             (class_specifier name: (type_identifier) @class.name)
             (struct_specifier name: (type_identifier) @struct.name)
+            (union_specifier name: (type_identifier) @union.name)
             (enum_specifier name: (type_identifier) @enum.name)
             (namespace_definition name: (namespace_identifier) @module.name)
             "#

@@ -429,6 +429,9 @@ fn c_function_name_from_declarator(decl: Node<'_>, source: &[u8]) -> Option<Stri
             "identifier" | "field_identifier" => {
                 break decl.utf8_text(source).ok().map(|s| s.to_string());
             }
+            "destructor_name" | "operator_name" | "operator_cast" => {
+                break crate::engine::symbols::cpp_special_name(decl, source);
+            }
             // Foo::bar の末尾識別子を返す
             "qualified_identifier" => {
                 qualified.push(decl);
@@ -451,6 +454,7 @@ fn c_function_name_from_declarator(decl: Node<'_>, source: &[u8]) -> Option<Stri
                             | "identifier"
                             | "field_identifier"
                             | "qualified_identifier"
+                            | "operator_cast"
                     )
                 })
             }),
@@ -598,6 +602,9 @@ mod tests {
     fn c_function_name_from_declarator_recursive(decl: Node<'_>, source: &[u8]) -> Option<String> {
         match decl.kind() {
             "identifier" | "field_identifier" => decl.utf8_text(source).ok().map(|s| s.to_string()),
+            "destructor_name" | "operator_name" => {
+                crate::engine::symbols::cpp_special_name(decl, source)
+            }
             "qualified_identifier" => decl
                 .child_by_field_name("name")
                 .and_then(|n| c_function_name_from_declarator_recursive(n, source))
