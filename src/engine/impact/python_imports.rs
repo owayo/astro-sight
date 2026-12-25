@@ -400,6 +400,39 @@ impl PythonImportIndex {
         own_names::sites(root, source, names)
     }
 
+    /// `path` のファイルに書いた `from module import name` (`imports` の 1 つずつ) が取り込む関数の、定義元の
+    /// ファイル。ワークスペースの外のものなら、どのファイルとも一致しない経路 ([`EXTERNAL_MODULE`])。決められなければ
+    /// `None`。
+    pub(crate) fn imported_owners(
+        root: Node<'_>,
+        source: &[u8],
+        dir: &str,
+        path: &str,
+        imports: &[(&str, &str)],
+        cache: &PythonImportCache,
+    ) -> Vec<Option<Arc<Path>>> {
+        let Some(workspace) = cache.workspace(dir) else {
+            return vec![None; imports.len()];
+        };
+        let path = workspace.join(path);
+        let import_roots = non_method::ImportRoots::new(workspace, &path, &cache.namespaces);
+        let proof = FileProof {
+            root,
+            source,
+            dir,
+            workspace,
+            path: &path,
+            import_roots: &import_roots,
+            cache,
+            bindings: TopLevelBindings::default(),
+            lookup_is_dynamic: OnceCell::new(),
+            may_replace_modules: OnceCell::new(),
+        };
+        let owner =
+            |&(module, name): &_| proof.function_owner(&Origin::Member { module, name }, name);
+        imports.iter().map(owner).collect()
+    }
+
     /// `build` に渡した木の参照 `node` が指す関数の、定義元のファイル。ワークスペースの外のものなら、どのファイルとも
     /// 一致しない経路 ([`EXTERNAL_MODULE`]・[`EXTERNAL_VALUE`])。
     pub(crate) fn owner(&self, node: Node<'_>, _source: &[u8]) -> Option<&Path> {

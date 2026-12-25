@@ -78,6 +78,25 @@ pub(super) fn read<'a>(
     })
 }
 
+/// `const conv = @import("rates.zig").convert;` の `convert` を渡すと、宣言した `conv` を返す。型を書いた宣言と、
+/// `if` や `&` を挟む宣言は、取り込んだ値を使う式なので `None`。
+pub(crate) fn imported_as<'tree>(name: Node<'tree>, source: &[u8]) -> Option<Node<'tree>> {
+    let value = name.parent().filter(|value| is_member(name, *value))?;
+    let declaration = value
+        .parent()
+        .filter(|parent| parent.kind() == "variable_declaration")?;
+    if !matches!(chain(value, source)?.0, Base::Import(_)) {
+        return None;
+    }
+    let mut cursor = declaration.walk();
+    let mut children = declaration
+        .children(&mut cursor)
+        .filter(|child| !child.is_extra());
+    children.find(|child| child.kind() == "const")?;
+    let local = children.next()?;
+    (children.next()?.kind() == "=" && children.next() == Some(value)).then_some(local)
+}
+
 impl Origin<'_> {
     pub(super) fn uses(
         &self,
@@ -85,9 +104,8 @@ impl Origin<'_> {
         changed: &Changed<'_>,
         sources: &mut Sources<'_>,
     ) -> Option<Uses> {
-        let context = changed.context;
-        (context.lang_id == LangId::Zig
-            && self.may_reach(importer, &context.new_path, changed.member, sources))
+        (changed.lang == LangId::Zig
+            && self.may_reach(importer, changed.path, changed.member, sources))
         .then_some(Uses {
             call: false,
             member: false,
@@ -424,6 +442,7 @@ pub(super) fn node_kinds() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::parser;
     use lru::LruCache;
 
     const RATES: &str = "pub fn convert(amount: u32) u32 {\n    return amount;\n}\n\npub const Rates = struct {\n    pub fn convert(amount: u32) u32 {\n        return amount;\n    }\n};\n";
@@ -540,6 +559,46 @@ mod tests {
                 expected,
                 "{content}"
             );
+        }
+    }
+
+    #[test]
+    fn zig_import_declarations_name_the_imported_function() {
+        for (declaration, expected) in [
+            ("const conv = @import(\"rates.zig\").convert;", Some("conv")),
+            (
+                "pub const conv = @import(\"rates.zig\").Rates.convert;",
+                Some("conv"),
+            ),
+            (
+                "const convert = @import(\"rates.zig\").convert;",
+                Some("convert"),
+            ),
+            // 型か式を書いた宣言は、関数の値を使う。
+            (
+                "const conv: fn (u32) u32 = @import(\"rates.zig\").convert;",
+                None,
+            ),
+            ("const conv = &@import(\"rates.zig\").convert;", None),
+            (
+                "const conv = if (fast) @import(\"rates.zig\").convert else other;",
+                None,
+            ),
+            ("var conv = @import(\"rates.zig\").convert;", None),
+            ("const conv = rates.convert;", None),
+            ("const rate = @import(\"rates.zig\").convert.rate;", None),
+            ("const rate = @import(\"rates.zig\").convert(1);", None),
+        ] {
+            let tree = parser::parse_source(declaration.as_bytes(), LangId::Zig).unwrap();
+            assert!(!tree.root_node().has_error(), "{declaration}");
+            let start = declaration.rfind("convert").unwrap();
+            let name = tree
+                .root_node()
+                .descendant_for_byte_range(start, start + "convert".len())
+                .unwrap();
+            let local = imported_as(name, declaration.as_bytes());
+            let local = local.map(|local| local.utf8_text(declaration.as_bytes()).unwrap());
+            assert_eq!(local, expected, "{declaration}");
         }
     }
 

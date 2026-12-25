@@ -2749,11 +2749,13 @@ fn contract_for_target(
     CallContract::from_function(function, &target.source)
 }
 
-/// direct call のみ対象とする。値参照・decorator・解析エラー・展開引数は証明しない。
+/// direct call のみ対象とする。値参照・decorator・解析エラー・展開引数は証明しない。`callee_name` は呼び出しに書いた
+/// 名前で、`name` か、import で付けた別名。
 pub(super) fn changed_top_level_call_matches_signature(
     dir: &str,
     target_path: &str,
     name: &str,
+    callee_name: &str,
     reference: &SymbolReference,
     caches: &mut ApiClosureCaches,
 ) -> bool {
@@ -2785,7 +2787,7 @@ pub(super) fn changed_top_level_call_matches_signature(
     else {
         return false;
     };
-    if callee.kind() != "identifier" || node_text(callee, &caller.source) != Some(name) {
+    if callee.kind() != "identifier" || node_text(callee, &caller.source) != Some(callee_name) {
         return false;
     }
     let function = match callee.parent() {

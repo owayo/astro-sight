@@ -10,6 +10,7 @@ use super::super::git_input::{git_show_blob, validate_git_revision};
 use super::python_function_owner::ChangedFunction;
 use super::{PreparedDiffFile, bare_name};
 
+mod import_alias;
 mod java_receivers;
 mod ts_import_alias;
 pub(super) use ts_import_alias::{inventory, resolved_relative_source, unique_relative_file};
@@ -327,6 +328,15 @@ pub(crate) enum RefImportRole {
     Aliased,
 }
 
+/// 参照の名前がある、import の中の位置。
+#[derive(Clone, Copy)]
+enum ImportSite<'tree> {
+    Outside,
+    Plain,
+    /// 別名のノード。
+    Aliased(tree_sitter::Node<'tree>),
+}
+
 /// import / use 文のノード種別 (`engine::imports` の import 行集合と同じ範囲)。
 const IMPORT_STATEMENT_KINDS: &[&str] = &[
     "use_declaration",
@@ -347,7 +357,27 @@ fn node_within(node: tree_sitter::Node<'_>, ancestor: tree_sitter::Node<'_>) -> 
 
 /// 参照の名前ノードから祖先を辿り、import / use 文と別名の有無を判定する。
 fn import_role_at(node: tree_sitter::Node<'_>, source: &[u8], bare: &str) -> RefImportRole {
+    match import_site_at(node, source, bare) {
+        ImportSite::Outside => RefImportRole::Outside,
+        ImportSite::Plain => RefImportRole::Plain,
+        ImportSite::Aliased(_) => RefImportRole::Aliased,
+    }
+}
+
+fn import_site_at<'tree>(
+    node: tree_sitter::Node<'tree>,
+    source: &[u8],
+    bare: &str,
+) -> ImportSite<'tree> {
     let alias_differs = |alias: tree_sitter::Node<'_>| alias.utf8_text(source).ok() != Some(bare);
+    // Zig: `const r = @import("m.zig").run;`
+    if let Some(local) = crate::engine::impact::import_aliases::zig_imported_as(node, source) {
+        return if alias_differs(local) {
+            ImportSite::Aliased(local)
+        } else {
+            ImportSite::Plain
+        };
+    }
     let mut current = node;
     while let Some(parent) = current.parent() {
         match parent.kind() {
@@ -359,7 +389,7 @@ fn import_role_at(node: tree_sitter::Node<'_>, source: &[u8], bare: &str) -> Ref
                         .child_by_field_name("name")
                         .is_some_and(|name| node_within(node, name))
                 {
-                    return RefImportRole::Aliased;
+                    return ImportSite::Aliased(alias);
                 }
             }
             // Rust: `use m::run as r;`
@@ -370,7 +400,7 @@ fn import_role_at(node: tree_sitter::Node<'_>, source: &[u8], bare: &str) -> Ref
                         .child_by_field_name("path")
                         .is_some_and(|path| node_within(node, path))
                 {
-                    return RefImportRole::Aliased;
+                    return ImportSite::Aliased(alias);
                 }
             }
             // PHP: `use function A\run as r;`
@@ -379,29 +409,27 @@ fn import_role_at(node: tree_sitter::Node<'_>, source: &[u8], bare: &str) -> Ref
                     && alias_differs(alias)
                     && !node_within(node, alias)
                 {
-                    return RefImportRole::Aliased;
+                    return ImportSite::Aliased(alias);
                 }
             }
             // Kotlin: `import a.run as r`
             "import_header" => {
                 let mut cursor = parent.walk();
-                let aliased = parent.named_children(&mut cursor).any(|child| {
-                    child.kind() == "import_alias"
+                let alias = parent.named_children(&mut cursor).find_map(|child| {
+                    let alias = child.named_child(0).unwrap_or(child);
+                    (child.kind() == "import_alias"
                         && !node_within(node, child)
-                        && child.named_child(0).is_none_or(alias_differs)
+                        && alias_differs(alias))
+                    .then_some(alias)
                 });
-                return if aliased {
-                    RefImportRole::Aliased
-                } else {
-                    RefImportRole::Plain
-                };
+                return alias.map_or(ImportSite::Plain, ImportSite::Aliased);
             }
-            kind if IMPORT_STATEMENT_KINDS.contains(&kind) => return RefImportRole::Plain,
+            kind if IMPORT_STATEMENT_KINDS.contains(&kind) => return ImportSite::Plain,
             _ => {}
         }
         current = parent;
     }
-    RefImportRole::Outside
+    ImportSite::Outside
 }
 
 /// 参照位置 (0 始まりの行・byte 列) から、テキストが名前と一致する最小のノードを返す。
@@ -579,6 +607,8 @@ pub(crate) struct ModifiedClosureInput<'a> {
     pub(crate) dir: &'a str,
     pub(crate) name: &'a str,
     pub(crate) kind: &'a str,
+    /// 旧新のシグネチャ。
+    pub(crate) signatures: [&'a str; 2],
     pub(crate) base: &'a str,
     pub(crate) target_new_path: &'a str,
     pub(crate) diff_files: &'a [crate::models::impact::DiffFile],
@@ -633,16 +663,17 @@ pub(crate) fn is_modified_closed_in_diff(
     // 2 つのキャッシュは detect_api_changes スコープで生成して全 modified シンボルで共有する。
     // per-symbol の git diff サブプロセス起動と tree-sitter parse を unique file 単位に削減する。
     let call_refs = collect_call_refs(&target.refs, input.dir, target.bare, caches);
-    if call_refs.is_empty() && target.aliased_calls.is_empty() {
+    if call_refs.is_empty() && target.aliases.uses.is_empty() {
         return false;
     }
     if let ClosureArgEvidence::TsRemovedProps(removals) = input.arg_evidence {
         let mut rejected = false;
         for (reference, reference_name) in call_refs.iter().map(|r| (*r, target.bare)).chain(
             target
-                .aliased_calls
+                .aliases
+                .uses
                 .iter()
-                .map(|call| (&call.reference, call.local_name.as_str())),
+                .map(|used| (&used.reference, used.local_name.as_str())),
         ) {
             if reference_name == target.bare {
                 match classify_reference_owner(&input, &target, reference, caches) {
@@ -726,20 +757,20 @@ pub(crate) fn is_modified_closed_in_diff(
             return false;
         }
     }
-    for call in &target.aliased_calls {
+    for used in &target.aliases.uses {
         effective_call_refs += 1;
         if !prove_reference_updated(
             &input,
             &target,
-            &call.reference,
-            &call.local_name,
+            &used.reference,
+            &used.local_name,
             &mut diff_files,
             caches,
         ) {
             return false;
         }
     }
-    effective_call_refs > 0
+    effective_call_refs > 0 && !target.aliases.may_be_used_elsewhere(&input, caches)
 }
 
 fn record_unresolved_call(
@@ -838,8 +869,8 @@ struct ClosureTarget<'a> {
     python_function: Option<ChangedFunction>,
     rust_module_function: Option<super::rust_ref_sites::ModuleFunctionProof>,
     refs: std::borrow::Cow<'a, [crate::models::reference::SymbolReference]>,
-    /// 直接の named import を通して束縛を証明した別名側の呼び出し。
-    aliased_calls: Vec<ts_import_alias::AliasedCall>,
+    /// import で付けた別名と、その利用。
+    aliases: import_alias::Aliases,
     /// 変更対象ファイル以外にも同名の定義がある。
     has_foreign_defs: bool,
     /// (Python のメソッドで) 他ファイルの同名定義がすべてこの diff の追加行にある。
@@ -1026,6 +1057,12 @@ fn prepare_closure_target<'a>(
         .iter()
         .copied()
         .filter(|r| !std::ptr::eq(*r, target_defs[0]))
+        // Zig の `const convert = @import("rates.zig").convert;` は、import であって別の定義ではない。
+        .filter(|r| {
+            target_lang != Some(crate::language::LangId::Zig)
+                || kind != "function"
+                || !import_alias::is_zig_import(dir, r, bare, caches)
+        })
         .collect();
     let has_foreign_defs = !foreign_defs.is_empty();
     let changed_function = if python_function {
@@ -1083,7 +1120,14 @@ fn prepare_closure_target<'a>(
         return None;
     }
     // 元名の索引に現れない別名の利用も全件監査する。未対応の輸送は従来どおり閉じない。
-    let aliased_calls = ts_import_alias::collect(input, &refs, caches)?;
+    let aliases = import_alias::Aliases::collect(
+        input,
+        &refs,
+        target_lang,
+        changed_function.as_ref(),
+        has_foreign_defs,
+        caches,
+    )?;
     Some(ClosureTarget {
         java,
         bare,
@@ -1092,7 +1136,7 @@ fn prepare_closure_target<'a>(
         python_function: changed_function,
         rust_module_function: input.rust_module_function_change,
         refs,
-        aliased_calls,
+        aliases,
         has_foreign_defs,
         python_foreign_defs_updated,
     })
@@ -1277,6 +1321,7 @@ fn prove_reference_updated(
         && !super::python_call_arity::changed_top_level_call_matches_signature(
             dir,
             target_new_path,
+            target.bare,
             bare,
             r,
             caches,
@@ -1744,7 +1789,8 @@ fn collect_call_refs<'a>(
 /// (定義・import/use 行・素通し再 export を除く)。
 ///
 /// `api.mod` に残ったシンボルへ添えるトリアージ用フラグの算出。参照集合を引けない
-/// (index 未収集 / batch 失敗) 場合は `false` = 「参照ありかもしれない」に倒す
+/// (index 未収集 / batch 失敗) 場合と、利用が参照集合に現れない別名の import がある場合は、
+/// `false` = 「参照ありかもしれない」に倒す
 /// (「呼び出し側が無い」と断定して読み手を誤らせない保守側)。
 ///
 /// **分類や blocking 判定には使わない** — 参照 0 件は「未使用」ではなく「静的に解決できた
@@ -1755,10 +1801,14 @@ pub(crate) fn has_no_resolved_internal_callers(
     name: &str,
     caches: &mut ApiClosureCaches,
 ) -> bool {
-    let Some(refs) = index.refs_for(bare_name(name)) else {
+    let bare = bare_name(name);
+    let Some(refs) = index.refs_for(bare) else {
         return false;
     };
-    collect_call_refs(refs, dir, bare_name(name), caches).is_empty()
+    collect_call_refs(refs, dir, bare, caches).is_empty()
+        && !refs
+            .iter()
+            .any(|r| ref_import_role(dir, r, bare, caches) == Some(RefImportRole::Aliased))
 }
 
 /// 参照 (call の callee) が「引数に渡している共有 `const` の定義側が同一 diff 内で更新済み」
@@ -1892,6 +1942,8 @@ pub(crate) struct ApiClosureCaches {
     pub(super) ts_jsdoc_imports: Option<bool>,
     /// 別名の閉包で、名前索引の外に隠れる出現・module 輸送を監査した結果。
     pub(super) ts_alias_inventories: std::collections::HashMap<(String, String), bool>,
+    /// 別名の綴りの参照と、別名の import の先を確かめるために読んだファイル。
+    import_aliases: import_alias::AliasCache,
     /// (移動元, 移動先) → 移動先の変更行のうち、移動元に同じ行が無いもの
     /// (`ModifiedClosureInput::moved_from`)。
     moved_member_changed_lines:

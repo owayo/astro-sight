@@ -3,7 +3,7 @@ mod collector;
 mod constructors;
 mod declaration;
 mod filters;
-mod import_aliases;
+pub(crate) mod import_aliases;
 mod import_facts;
 pub(crate) mod java_constructors;
 mod java_types;
@@ -52,6 +52,9 @@ use crate::models::symbol::symbol_kind_str;
 
 use pass2::{Pass2Evidence, stream_caller_maps};
 use pass3::{build_file_impact, decode_caller_map};
+pub(crate) use python_imports::aliases::{
+    names_are_written as python_names_are_written, visit_reads as visit_python_alias_reads,
+};
 pub(crate) use python_imports::non_method::{
     ImportRoots as PythonImportRoots, NamespaceCache as PythonNamespaceCache,
     is_standard_library as is_python_standard_library, sites as python_non_method_sites,

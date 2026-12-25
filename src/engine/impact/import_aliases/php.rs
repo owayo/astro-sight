@@ -97,7 +97,7 @@ impl Origin {
             Kind::Type => is_type(kind),
             Kind::Constant => *kind == "constant",
         };
-        if changed.context.lang_id != LangId::Php || !changed.kinds.iter().any(imports) {
+        if changed.lang != LangId::Php || !changed.kinds.iter().any(imports) {
             return None;
         }
         let is_same_namespace = sources.changed(changed).is_none_or(|(tree, source, _)| {

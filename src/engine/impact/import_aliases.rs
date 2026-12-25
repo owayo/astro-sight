@@ -20,6 +20,8 @@ mod kotlin;
 mod php;
 mod zig;
 
+pub(crate) use zig::imported_as as zig_imported_as;
+
 /// 別名の利用をここで集める言語か。
 pub(super) fn follows(lang: LangId) -> bool {
     match lang {
@@ -53,7 +55,7 @@ enum Position {
 
 /// 取り込んだ宣言を使える位置。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct Uses {
+pub(crate) struct Uses {
     call: bool,
     member: bool,
     name: bool,
@@ -67,17 +69,34 @@ impl Uses {
             Position::Name => self.name,
         }
     }
+
+    /// `position` だけを含む値。
+    fn only(position: Position) -> Self {
+        Self {
+            call: matches!(position, Position::Call),
+            member: matches!(position, Position::Member),
+            name: matches!(position, Position::Name),
+        }
+    }
+
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        self.call && other.call || self.member && other.member || self.name && other.name
+    }
 }
 
 /// 変えた宣言。
-pub(super) struct Changed<'a> {
-    context: &'a FileContext,
+pub(crate) struct Changed<'a> {
+    lang: LangId,
+    /// 宣言のあるファイル。
+    path: &'a str,
     /// 言語の規則で正規化した名前。
     name: &'a str,
     /// この名前の変えた宣言の種類。
     kinds: Vec<&'a str>,
     /// 型のメンバーだけを変えたか (真)、ファイルの直下だけを変えたか (偽)。決められなければ `None`。
     member: Option<bool>,
+    /// 旧新の宣言。
+    signatures: Vec<&'a str>,
 }
 
 impl<'a> Changed<'a> {
@@ -97,25 +116,47 @@ impl<'a> Changed<'a> {
             [kind] if !is_type(kind) => Some(false),
             _ => None,
         };
+        let signatures = context
+            .sig_changes
+            .iter()
+            .filter(|change| ci_key(context.lang_id, &change.name) == name)
+            .flat_map(|change| [change.old_signature.as_str(), change.new_signature.as_str()])
+            .collect();
         Self {
-            context,
+            lang: context.lang_id,
+            path: &context.new_path,
             name,
             kinds,
             member,
+            signatures,
+        }
+    }
+
+    /// `path` のファイルの、関数かメソッド `name` だけを変えたとき。`signatures` は旧新の宣言。
+    pub(crate) fn callable(
+        lang: LangId,
+        path: &'a str,
+        name: &'a str,
+        member: Option<bool>,
+        signatures: [&'a str; 2],
+    ) -> Self {
+        Self {
+            lang,
+            path,
+            name,
+            kinds: vec!["function"],
+            member,
+            signatures: signatures.to_vec(),
         }
     }
 
     /// `price.convert(1)` の形で呼べる関数でありうるか。旧新の宣言の、名前の前に受け手の型があるかを見る。
     fn may_have_receiver(&self) -> bool {
-        let mut signatures = self
-            .context
-            .sig_changes
-            .iter()
-            .filter(|change| ci_key(self.context.lang_id, &change.name) == self.name)
-            .flat_map(|change| [&change.old_signature, &change.new_signature])
-            .peekable();
-        signatures.peek().is_none()
-            || signatures.any(|signature| names_receiver(signature, self.name))
+        self.signatures.is_empty()
+            || self
+                .signatures
+                .iter()
+                .any(|signature| names_receiver(signature, self.name))
     }
 }
 
@@ -136,23 +177,23 @@ fn is_type(kind: &str) -> bool {
 }
 
 /// 構文解析したファイル (構文木、ソース、言語)。
-pub(super) type ParsedFile = (tree_sitter::Tree, parser::SourceBuf, LangId);
+pub(crate) type ParsedFile = (tree_sitter::Tree, parser::SourceBuf, LangId);
 
 /// 変えたファイルと、import の先のファイルを読む。参照のあるファイルごとに解析し直さないよう、構文木は
 /// 上限のあるキャッシュに置く。
-pub(super) struct Sources<'a> {
+pub(crate) struct Sources<'a> {
     dir: &'a Path,
     parsed: &'a mut LruCache<String, Option<ParsedFile>>,
 }
 
 impl<'a> Sources<'a> {
-    pub(super) fn new(dir: &'a Path, parsed: &'a mut LruCache<String, Option<ParsedFile>>) -> Self {
+    pub(crate) fn new(dir: &'a Path, parsed: &'a mut LruCache<String, Option<ParsedFile>>) -> Self {
         Self { dir, parsed }
     }
 
     /// 変えたファイルを読む。読めなければ `None`。
     fn changed(&mut self, changed: &Changed<'_>) -> Option<&ParsedFile> {
-        self.parse(&self.dir.join(&changed.context.new_path))
+        self.parse(&self.dir.join(changed.path))
     }
 
     fn parse(&mut self, path: &Path) -> Option<&ParsedFile> {
@@ -167,7 +208,7 @@ impl<'a> Sources<'a> {
 }
 
 /// 別名を付けた import。
-pub(super) struct AliasImport<'a> {
+pub(crate) struct AliasImport<'a> {
     local: Cow<'a, str>,
     /// 別名の届く範囲。
     scope: Range<usize>,
@@ -199,7 +240,7 @@ impl<'a> AliasImport<'a> {
     }
 
     /// ファイル `importer` のこの import が `changed` を取り込みうるなら、それを使える位置を返す。
-    pub(super) fn uses(
+    pub(crate) fn uses(
         &self,
         importer: &str,
         changed: &Changed<'_>,
@@ -223,7 +264,7 @@ impl<'a> AliasImport<'a> {
 }
 
 /// 変えた宣言を取り込みうる、別名の import。
-pub(super) struct Alias<'a, 'tree> {
+pub(crate) struct Alias<'a, 'tree> {
     /// import に書いた、変えた宣言の名前。
     pub(super) name: Node<'tree>,
     /// 変えた宣言の番号。
@@ -235,7 +276,7 @@ pub(super) struct Alias<'a, 'tree> {
 
 /// import の中の、変えた宣言と同じ綴りの識別子 `names` (位置と宣言の番号) から、別名の import を集める。
 /// `owners` は、その import が取り込みうる変えたファイルを返す。
-pub(super) fn read<'a, 'tree>(
+pub(crate) fn read<'a, 'tree>(
     root: Node<'tree>,
     source: &'a [u8],
     lang: LangId,
@@ -270,7 +311,7 @@ fn path_to(root: Node<'_>, point: Point) -> Vec<Node<'_>> {
 }
 
 /// `aliases` の利用を探し、識別子と、変えたファイルと宣言の番号を `emit` に渡す。
-pub(super) fn visit_uses<'tree>(
+pub(crate) fn visit_uses<'tree>(
     root: Node<'tree>,
     source: &[u8],
     lang: LangId,
@@ -319,6 +360,38 @@ pub(super) fn visit_uses<'tree>(
         ancestors.push(node);
         ControlFlow::Continue(Walk::Descend)
     });
+}
+
+/// Kotlin と PHP のファイルにある別名の利用を、1 回の走査で全部集める。import に書いた名前の位置ごとに、利用した
+/// 位置の種類と識別子を返す。
+pub(crate) fn uses_by_import<'tree>(
+    root: Node<'tree>,
+    source: &[u8],
+    lang: LangId,
+) -> HashMap<Point, Vec<(Uses, Node<'tree>)>> {
+    const POSITIONS: [Position; 3] = [Position::Call, Position::Member, Position::Name];
+    let mut names = Vec::new();
+    let mut imports_end = 0;
+    let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, _| {
+        let kind = node.kind();
+        if kotlin::IMPORTS.contains(&kind) || php::IMPORTS.contains(&kind) {
+            imports_end = node.end_byte().max(imports_end);
+        } else if IDENTIFIERS.contains(&kind) && node.start_byte() < imports_end {
+            names.push(node.start_position());
+        }
+        ControlFlow::Continue(Walk::Descend)
+    });
+    let numbered = (0..).zip(&names).map(|(number, name)| (*name, number));
+    let aliases = read(root, source, lang, numbered, |_, _| {
+        let positions = POSITIONS.map(Uses::only);
+        (0..).zip(positions).collect()
+    });
+    let mut found: HashMap<Point, Vec<(Uses, Node<'tree>)>> = HashMap::new();
+    visit_uses(root, source, lang, &aliases, |node, position, name| {
+        let uses = found.entry(names[name as usize]).or_default();
+        uses.push((Uses::only(POSITIONS[position as usize]), node));
+    });
+    found
 }
 
 /// 別名を書ける識別子のノード。

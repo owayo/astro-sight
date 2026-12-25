@@ -21,7 +21,7 @@ struct Import<'tree> {
 
 /// 別名の import の行の扱い。
 #[derive(Default)]
-pub(in crate::engine::impact) struct ImportRows<'tree> {
+pub(crate) struct ImportRows<'tree> {
     /// 情報扱いにできる、複数行の import の名前の位置。
     pub(in crate::engine::impact) informational: HashSet<(u32, u32)>,
     /// 別名を読む位置を追い切れない import の名前と、取り込みうる宣言。
@@ -541,7 +541,7 @@ impl<'a, 'tree> Scan<'a, 'tree> {
 
 /// 別名を読む位置ごとに、取り込みうる変更した宣言を `emit` に渡す。`resolve` は、モジュールと名前から
 /// その宣言を返す。
-pub(in crate::engine::impact) fn visit_reads<'tree>(
+pub(crate) fn visit_reads<'tree>(
     root: Node<'tree>,
     source: &[u8],
     mut resolve: impl FnMut(&str, &str) -> Vec<(u32, u32)>,
@@ -584,11 +584,108 @@ pub(in crate::engine::impact) fn visit_reads<'tree>(
     rows
 }
 
+/// 変数を、名前を書かずに読み書きできる書き方 (`import *`・`exec`・`globals()`・`sys.modules` など) が無いか。
+/// `setattr` や `__class__` のように、変数の値を取り出さないものは数えない。
+pub(crate) fn names_are_written(root: Node<'_>, source: &[u8]) -> bool {
+    let mut has_builtin_label = false;
+    let mut reaches_builtins_module = false;
+    let mut has_modules_label = false;
+    let mut names_sys = false;
+    let opens_namespace = root.has_error()
+        || any_node(root, Children::Named, |node| {
+            if matches!(node.kind(), "wildcard_import" | "exec_statement") {
+                return true;
+            }
+            if node.kind() != "identifier" {
+                return false;
+            }
+            match &*normalized(node.utf8_text(source).unwrap_or_default()) {
+                "__builtins__" | "__dict__" | "__globals__" | "f_globals" | "f_locals" => {
+                    return true;
+                }
+                // `model.eval()` や `model.modules()` は、別のもの。
+                "exec" | "eval" | "globals" | "locals" | "vars" if is_label(node) => {
+                    has_builtin_label = true;
+                }
+                "modules" if is_label(node) => has_modules_label = true,
+                "exec" | "eval" | "globals" | "locals" | "vars" | "modules" => return true,
+                "builtins" | "__builtin__" | "import_module" | "__import__" => {
+                    reaches_builtins_module = true;
+                }
+                "sys" => names_sys = true,
+                _ => {}
+            }
+            false
+        });
+    !opens_namespace
+        && !(has_builtin_label && reaches_builtins_module)
+        && !(has_modules_label && names_sys)
+}
+
+/// 属性・キーワード引数・宣言の名前か。変数を指さない。
+fn is_label(name: Node<'_>) -> bool {
+    name.parent().is_some_and(|parent| {
+        let field = match parent.kind() {
+            "attribute" => "attribute",
+            "keyword_argument" | "function_definition" | "class_definition" => "name",
+            _ => return false,
+        };
+        parent.child_by_field_name(field) == Some(name)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::parser;
     use crate::language::LangId;
+
+    #[test]
+    fn python_names_are_written_unless_the_file_opens_a_namespace() {
+        for (source, expected) in [
+            ("from rates import convert as tax\ntax(1)\n", true),
+            // 変数の値を取り出さない操作と、同じ名前の属性や引数。
+            (
+                "class Box[T]:\n    def __setattr__(self, name, value): pass\n    def __getattr__(self, name): pass\ntype Row = int\nsetattr(box, 'a', 1)\nprint(box.__class__)\n",
+                true,
+            ),
+            (
+                "model.eval()\nmodel.modules()\ntrain(eval=True, vars=1)\ndef locals(self): pass\n",
+                true,
+            ),
+            ("import sys\nsys.exit(1)\n", true),
+            ("import importlib\nimportlib.import_module('rates')\n", true),
+            ("from rates import *\n", false),
+            ("eval('tax(1)')\n", false),
+            ("exec('tax(1)')\n", false),
+            ("globals()['tax'](1)\n", false),
+            ("vars()['tax'](1)\n", false),
+            ("run = locals\n", false),
+            ("report.__dict__['tax'](1)\n", false),
+            (
+                "import sys\ngetattr(sys.modules[__name__], 'tax')(1)\n",
+                false,
+            ),
+            (
+                "from sys import modules\ngetattr(modules[__name__], 'tax')(1)\n",
+                false,
+            ),
+            (
+                "import inspect\ninspect.currentframe().f_globals['tax'](1)\n",
+                false,
+            ),
+            ("import builtins\nbuiltins.eval('tax(1)')\n", false),
+            ("__import__('builtins').exec('tax(1)')\n", false),
+            ("def broken(\n", false),
+        ] {
+            let tree = parser::parse_source(source.as_bytes(), LangId::Python).unwrap();
+            assert_eq!(
+                names_are_written(tree.root_node(), source.as_bytes()),
+                expected,
+                "{source}"
+            );
+        }
+    }
 
     /// `rates.convert` だけを変えたとき、`# hit` を付けた行だけが載るか。
     fn assert_hits(source: &str) {

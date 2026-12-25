@@ -254,6 +254,33 @@ Uses in the following forms are not reported, because these imports are not foll
 - In Zig, `pub const conv = @import("rates.zig").convert;` used from another file under the new name. The same applies to a Python module that imports `from rates import convert as conv` and is imported by another module.
 - The same diff also renames the `package` or `namespace`, and the using file still imports the old name.
 
+#### Updating Aliased Calls in the Same Diff
+
+When a function's parameters change and the same diff updates every call through an alias, the change can count toward `api.mod_closed`, just as it does for calls without an alias. It stays a blocking `api.mod` while any line that uses the alias is left as it was. [TypeScript Named Import Aliases](#typescript-named-import-aliases) gives the conditions for TypeScript. The conditions for the other languages are as follows:
+
+| Language | Lines that must be updated | Aliases that other files can use |
+|---|---|---|
+| Python | Lines that read the alias; each must be a direct call that fits the new parameters | Aliases imported at the top level of a module or class |
+| Kotlin, PHP | The "Reported lines" in the table above | None |
+| Rust | Lines with a name spelled like the alias, except imports and method calls such as `price.conv(1)` | Aliases marked `pub`, and aliases in a module that has a child module in another file |
+| Zig | Lines with a name spelled like the alias, except imports | Aliases marked `pub` |
+
+For an alias that other files can use, review also searches the whole repository for the alias name. The change stays blocking if a line in another file may use the alias, such as `from report import conv` or `crate::report::conv(1)`.
+
+A file that introduces an alias but never uses it does not keep the change blocking. The repository must still contain at least one updated call.
+
+An alias of a different function with the same name needs no update. For Python, Kotlin, PHP, and Zig, the rules in the table above decide whether an import leads to the changed function. In Python, the change stays blocking if other functions have the same name and the import cannot be traced to a single one. In Rust, every alias that a `use` gives to the same name is treated as an alias of the changed function. In Kotlin, PHP, Rust, and Zig, another definition with the same name anywhere in the repository keeps the change blocking, with or without an alias.
+
+The change also stays blocking in the following cases, where some uses of the alias may go unseen:
+
+- The file that introduces the alias has a syntax error.
+- The Python file that introduces the alias can read variables without naming them, for example through `import *`, `eval`, `globals()`, `__dict__`, or `sys.modules`.
+- A Rust alias is given another alias, as in `use super::conv as c2;`; a macro definition in another file mentions `conv`; or another file that mentions `conv` pulls in the file with the alias through `include!`.
+- In Kotlin, PHP, and Zig, the same diff also renames the changed file or edits its `package` or `namespace` line, and an aliased import does not match the new location. That import may have pointed to the changed function before the move.
+- An aliased import refers to something other than a function, such as a class or a type.
+
+In Zig, `const convert = @import("rates.zig").convert;` counts as an import, not as another definition with the same name.
+
 ### Rust method calls and local bindings in a specific Cargo build
 
 A method call such as `task.run()` can change when a same-name free function changes. For example, an extension trait can use the free function’s type to choose its return type. Normal analysis keeps the caller blocking when it cannot establish both the receiver and a fixed method contract.

@@ -83,7 +83,7 @@ pub(super) fn read<'a>(
 
 impl Origin<'_> {
     pub(super) fn uses(&self, changed: &Changed<'_>, sources: &mut Sources<'_>) -> Option<Uses> {
-        if !matches!(changed.context.lang_id, LangId::Kotlin | LangId::Java) {
+        if !matches!(changed.lang, LangId::Kotlin | LangId::Java) {
             return None;
         }
         let places = sources
