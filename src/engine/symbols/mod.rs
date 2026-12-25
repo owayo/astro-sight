@@ -57,7 +57,7 @@ pub(crate) use exported::{
 };
 
 use containers::assign_enclosing_containers;
-use cpp::cpp_enclosing_function_definition;
+use cpp::{cpp_enclosing_function_definition, cpp_is_type_use, cpp_qualified_declarator_name};
 
 #[cfg(test)]
 use exported::is_private_class_member_js_ts;
@@ -263,6 +263,15 @@ fn run_symbol_query(
                 );
                 continue;
             }
+            // C++ のクラス外定義は、修飾の段数によらず末尾の名前をメソッドの名前にする。
+            let (node, capture_name) = if *capture_name == CPP_QUALIFIED_DECLARATOR_CAPTURE {
+                let Some(name_node) = cpp_qualified_declarator_name(node) else {
+                    continue;
+                };
+                (name_node, "method.name")
+            } else {
+                (node, *capture_name)
+            };
             let Some(kind) = capture_name_to_kind(capture_name) else {
                 continue;
             };
@@ -319,6 +328,9 @@ fn symbol_declaration<'tree>(
     } else {
         node.parent().unwrap_or(node)
     };
+    if matches!(lang, LangId::C | LangId::Cpp) && !function && cpp_is_type_use(anchor) {
+        return None;
+    }
     // Python で代入を関数とみなせるのは lambda を束縛した場合だけ。
     if lang == LangId::Python
         && kind == SymbolKind::Function
@@ -353,6 +365,10 @@ fn symbol_declaration<'tree>(
 /// 分割代入パターン全体を捕捉する capture 名。`capture_name_to_kind` の語彙とは別に、
 /// 束縛名ごとのシンボルへ展開する内部 capture として扱う (JS/TS 専用)。
 const DESTRUCTURING_PATTERN_CAPTURE: &str = "variable.pattern";
+
+/// C++ のクラス外定義の宣言子 (`qualified_identifier`) を丸ごと捕捉する内部 capture 名。
+/// 末尾の名前は `cpp_qualified_declarator_name` で求める (built-in クエリ専用)。
+const CPP_QUALIFIED_DECLARATOR_CAPTURE: &str = "method.qualified";
 
 /// `capture` がこの言語のシンボルクエリで使える capture 名か。
 /// built-in クエリとカスタムクエリ (`--query`) で同じ語彙を受け付ける。
@@ -591,6 +607,7 @@ fn symbol_query(lang_id: LangId) -> &'static str {
             // function_definition のみ採用する (extract_symbols の climb で判定)。
             // これにより `Type *foo()` のようなポインタ返り関数も拾える
             // (declarator が pointer_declarator に包まれ旧クエリではマッチしなかった)。
+            // `struct stat sb;` のように型として書いた指定子は、`symbol_declaration` で外す。
             r#"
             (function_declarator declarator: (identifier) @function.name)
             (struct_specifier name: (type_identifier) @struct.name)
@@ -602,10 +619,13 @@ fn symbol_query(lang_id: LangId) -> &'static str {
             // identifier=自由関数、field_identifier=クラス内メソッド、
             // qualified_identifier=クラス外定義 (Foo::bar)。pointer/reference 返りも
             // climb で function_definition まで辿るため拾える。
+            // 2 段以上の修飾 (`a::b::C::f`) は `name` に qualified_identifier が入れ子になり、
+            // クエリでは段数を決められないので、宣言子ごと捕捉して末尾の名前まで降りる。
+            // `struct stat sb;` のように型として書いた指定子は、`symbol_declaration` で外す。
             r#"
             (function_declarator declarator: (identifier) @function.name)
             (function_declarator declarator: (field_identifier) @method.name)
-            (function_declarator declarator: (qualified_identifier name: (identifier) @method.name))
+            (function_declarator declarator: (qualified_identifier) @method.qualified)
             (class_specifier name: (type_identifier) @class.name)
             (struct_specifier name: (type_identifier) @struct.name)
             (enum_specifier name: (type_identifier) @enum.name)

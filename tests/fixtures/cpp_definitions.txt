@@ -1,0 +1,193 @@
+=== method defined through two namespaces
+--- before engine.hpp
+namespace app::core {
+struct Engine {
+    void start(int level);
+};
+}
+--- after engine.hpp
+namespace app::core {
+struct Engine {
+    void start(int level, bool fast);
+};
+}
+--- before engine.cpp
+#include "engine.hpp"
+
+void app::core::Engine::start(int level) {
+}
+--- after engine.cpp
+#include "engine.hpp"
+
+void app::core::Engine::start(int level, bool fast) {
+}
+--- same main.cpp
+#include "engine.hpp"
+
+int main() {
+    app::core::Engine engine;
+    engine.start(1); // hit
+}
+=== function defined through two namespaces
+--- before text.cpp
+int app::util::parse(int value) {
+    return value;
+}
+--- after text.cpp
+int app::util::parse(int value, int base) {
+    return value * base;
+}
+--- same main.cpp
+#include "text.hpp"
+
+int main() {
+    return app::util::parse(1); // hit
+}
+=== method of a nested class
+--- before tree.cpp
+#include "tree.hpp"
+
+int Tree::Node::depth(int limit) {
+    return limit;
+}
+--- after tree.cpp
+#include "tree.hpp"
+
+int Tree::Node::depth(int limit, int from) {
+    return limit - from;
+}
+--- same main.cpp
+#include "tree.hpp"
+
+int measure(Tree::Node &node) {
+    return node.depth(1); // hit
+}
+=== pure virtual function
+--- before converter.hpp
+struct Converter {
+    virtual int convert(int value) = 0;
+};
+--- after converter.hpp
+struct Converter {
+    virtual int convert(int value, int rate) = 0;
+};
+--- same main.cpp
+#include "converter.hpp"
+
+int run(Converter &converter) {
+    return converter.convert(1); // hit
+}
+=== method defined through one class
+--- before engine.cpp
+#include "engine.hpp"
+
+void Engine::start(int level) {
+}
+--- after engine.cpp
+#include "engine.hpp"
+
+void Engine::start(int level, bool fast) {
+}
+--- same main.cpp
+#include "engine.hpp"
+
+void run(Engine &engine) {
+    engine.start(1); // hit
+}
+=== forward declaration of an enum
+--- before api.hpp
+enum class Mode : int;
+--- after api.hpp
+enum class Mode : long;
+--- same main.cpp
+#include "api.hpp"
+
+int run(Mode *mode) { // hit
+    return mode != nullptr;
+}
+=== variable of a struct type in C
+--- before size.c
+#include <sys/stat.h>
+
+long size_of(const char *path) {
+    struct stat sb;
+    if (stat(path, &sb) != 0) return -1;
+    return sb.st_size;
+}
+--- after size.c
+#include <sys/stat.h>
+
+long size_of(const char *path) {
+    struct stat info;
+    if (stat(path, &info) != 0) return -1;
+    return info.st_size;
+}
+--- same exists.c
+#include <sys/stat.h>
+
+int exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+=== variable of a struct type in C++
+--- before size.cpp
+#include <sys/stat.h>
+
+long size_of(const char *path) {
+    struct stat sb;
+    return stat(path, &sb);
+}
+--- after size.cpp
+#include <sys/stat.h>
+
+long size_of(const char *path) {
+    struct stat info;
+    return stat(path, &info);
+}
+--- same exists.cpp
+#include <sys/stat.h>
+
+int exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+=== variable of an enum type
+--- before run.c
+#include "mode.h"
+
+int run(void) {
+    enum mode m = MODE_A;
+    return m;
+}
+--- after run.c
+#include "mode.h"
+
+int run(void) {
+    enum mode mine = MODE_A;
+    return mine;
+}
+--- same stop.c
+#include "mode.h"
+
+int stop(enum mode m) {
+    return m == MODE_B;
+}
+=== parameter of a static function
+--- before run.c
+#include "config.h"
+
+static int twice(struct config *cfg) {
+    return cfg->level * 2;
+}
+--- after run.c
+#include "config.h"
+
+static int twice(const struct config *cfg) {
+    return cfg->level * 2;
+}
+--- same stop.c
+#include "config.h"
+
+int stop(struct config *cfg) {
+    return cfg->level;
+}
