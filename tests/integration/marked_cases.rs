@@ -23,6 +23,16 @@ pub(super) struct Case {
     pub(super) files: Vec<File>,
 }
 
+impl Case {
+    /// 変えた後の行。
+    pub(super) fn lines(&self) -> impl Iterator<Item = &str> {
+        let files = self.files.iter();
+        files
+            .filter_map(|file| file.after.as_deref())
+            .flat_map(str::lines)
+    }
+}
+
 pub(super) fn read_cases(text: &str) -> Vec<Case> {
     let mut common: Vec<File> = Vec::new();
     let mut cases: Vec<Case> = Vec::new();
@@ -188,7 +198,7 @@ impl Changed {
     }
 
     /// `impact` の終了コードは、未解決の影響に出るはずの行があるときだけ 1 になる。
-    fn assert_exit_code(&self) {
+    pub(super) fn assert_exit_code(&self) {
         let output = cargo_bin()
             .args(["impact", "--git", "--dir"])
             .arg(self.repo.root())

@@ -1,0 +1,74 @@
+=== *
+--- before shop/Rates.kt
+package demo.shop
+
+fun convert(value: Int): Int = value
+--- after shop/Rates.kt
+package demo.shop
+
+fun convert(value: Int, rate: Int): Int = value * rate
+--- before shop/Main.kt
+package demo.shop
+
+fun main() {
+    println(convert(1))
+}
+--- after shop/Main.kt
+package demo.shop
+
+fun main() {
+    println(convert(1, 2))
+}
+=== variables and properties
+--- same web/Report.kt
+package demo.web
+
+class Row(val convert: Int)
+
+fun total(row: Row, convert: Int): Int {
+    val copy = row.convert
+    return copy + convert
+}
+
+fun local(): Int {
+    val convert = 2
+    return build(convert = convert)
+}
+=== function of another package
+--- same web/Own.kt
+package demo.web
+
+fun convert(text: String): String = text
+
+fun own(): String = convert("a")
+=== call beside a variable
+--- same shop/Other.kt
+package demo.shop
+
+fun shadowed(): Int {
+    val convert = 2
+    return convert(convert) // hit
+}
+
+fun referenced(xs: List<Int>): List<Int> {
+    return xs.map(::convert) // hit
+}
+
+fun qualified(): Int {
+    return demo.shop.convert(1) // hit
+}
+=== imported from another package
+--- same web/Imported.kt
+package demo.web
+
+import demo.shop.convert
+
+fun convert(text: String): String = text
+
+fun imported(): Int = convert(1) // hit
+--- same web/All.kt
+package demo.web
+
+import demo.shop.*
+
+fun all(): Int = convert(1) // hit

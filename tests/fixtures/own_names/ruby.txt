@@ -1,0 +1,119 @@
+=== *
+--- before rates.rb
+def convert(value)
+  value
+end
+--- after rates.rb
+def convert(value, rate)
+  value * rate
+end
+--- before main.rb
+require_relative 'rates'
+
+puts convert(1)
+--- after main.rb
+require_relative 'rates'
+
+puts convert(1, 2)
+=== local variable
+--- same settings.rb
+def load_settings(row)
+  convert = row[:convert]
+  convert ? 'on' : 'off'
+end
+
+def each_row(rows)
+  rows.each { |convert| puts convert }
+  first, convert = rows
+  [first, convert]
+end
+=== attribute and keyword argument
+--- same row.rb
+class Row
+  attr_reader :convert
+
+  def initialize(convert:, label: nil)
+    @convert = convert
+    build(convert: convert, label: label)
+  end
+end
+
+def total(row, options)
+  row.convert + options[:convert] + build(:convert => 1)
+end
+=== method of the same class
+--- same shop.rb
+class Shop
+  def convert(value)
+    value
+  end
+
+  def run
+    convert(1)
+  end
+end
+=== call beside a variable
+--- same shadow.rb
+def shadowed(row)
+  convert = row[:convert]
+  puts convert(1) # hit
+  self.convert(2) # hit
+  convert 3 # hit
+  convert
+end
+
+def before_assignment
+  value = convert # hit
+  convert = value
+  convert
+end
+
+def after_block
+  [1].each { convert = 2; convert }
+  convert # hit
+end
+=== value of an omitted key
+--- same options.rb
+def options
+  build(convert:) # hit
+  method(:convert) # hit
+end
+=== method that the call does not reach
+--- same builder.rb
+class Builder
+  def convert(value)
+    value
+  end
+
+  def self.build
+    convert(1) # hit
+  end
+
+  def later
+    proc { convert(1) } # hit
+  end
+
+  class Inner
+    def run
+      convert(1) # hit
+    end
+  end
+end
+
+class Other
+  def self.convert(value)
+    value
+  end
+
+  def run
+    convert(1) # hit
+  end
+end
+=== syntax error
+--- same broken.rb
+def broken(row)
+  convert = row[:convert] # hit
+  convert # hit
+end
+
+def rest(

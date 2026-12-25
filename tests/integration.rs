@@ -87,6 +87,7 @@ mod integration {
     mod optional_param_removal;
     mod optional_props_removal;
     mod output_format;
+    mod own_names;
     mod php_member_liveness;
     mod property_removal_arrays;
     mod python_added_declarations;

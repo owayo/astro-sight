@@ -1,0 +1,65 @@
+=== *
+--- before rates.zig
+pub fn convert(value: u32) u32 {
+    return value;
+}
+
+pub fn base() u32 {
+    return 1;
+}
+--- after rates.zig
+pub fn convert(value: u32, rate: u32) u32 {
+    return value * rate;
+}
+
+pub fn base() u32 {
+    return 1;
+}
+--- before main.zig
+const rates = @import("rates.zig");
+
+pub fn main() void {
+    _ = rates.convert(1);
+}
+--- after main.zig
+const rates = @import("rates.zig");
+
+pub fn main() void {
+    _ = rates.convert(1, 2);
+}
+=== parameters and fields
+--- same report.zig
+const rates = @import("rates.zig");
+
+const Row = struct {
+    convert: u32,
+};
+
+fn total(value: u32, convert: u32) u32 {
+    return value + convert + rates.base();
+}
+
+fn build() Row {
+    return Row{ .convert = 1 };
+}
+=== function of another file
+--- same own.zig
+fn convert(x: u32) u32 {
+    return x;
+}
+
+pub fn own() u32 {
+    return convert(1);
+}
+=== call through the module
+--- same other.zig
+const rates = @import("rates.zig");
+const convert = @import("rates.zig").convert;
+
+pub fn aliased() u32 {
+    return convert(1); // hit
+}
+
+pub fn namespaced() u32 {
+    return rates.convert(2); // hit
+}

@@ -1,0 +1,33 @@
+=== *
+--- before Rates.swift
+func convert(_ value: Int) -> Int { value }
+--- after Rates.swift
+func convert(_ value: Int, _ rate: Int) -> Int { value * rate }
+--- before App.swift
+func run() -> Int { convert(1) }
+--- after App.swift
+func run() -> Int { convert(1, 2) }
+=== variable from a property
+--- same Report.swift
+func total(row: Row) -> Int {
+    let convert = row.convert
+    return convert + 1
+}
+=== method of another type
+--- same Method.swift
+struct Report {
+    func convert(_ text: String) -> String { text }
+
+    func run() -> String {
+        return self.convert("a")
+    }
+}
+=== function as a value
+--- same Other.swift
+func mapped(_ xs: [Int]) -> [Int] {
+    return xs.map(convert) // hit
+}
+
+func qualified() -> Int {
+    return Shop.convert(1) // hit
+}

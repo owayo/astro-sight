@@ -1,0 +1,60 @@
+=== *
+--- before demo/Rates.java
+package demo;
+
+public class Rates {
+    static final int BASE = 1;
+
+    public static int convert(int value) { return value; }
+}
+--- after demo/Rates.java
+package demo;
+
+public class Rates {
+    static final int BASE = 1;
+
+    public static int convert(int value, int rate) { return value * rate; }
+}
+--- before demo/Main.java
+package demo;
+
+class Main {
+    int run() { return Rates.convert(1); }
+}
+--- after demo/Main.java
+package demo;
+
+class Main {
+    int run() { return Rates.convert(1, 2); }
+}
+=== fields and variables
+--- same demo/Report.java
+package demo;
+
+public class Report {
+    private int convert;
+
+    Report(int convert) {
+        this.convert = convert;
+    }
+
+    int total(Report other) {
+        int convert = other.convert;
+        return convert + this.convert + Rates.BASE;
+    }
+}
+=== inherited call and method reference
+--- same demo/Other.java
+package demo;
+
+import java.util.function.IntUnaryOperator;
+
+public class Other extends Rates {
+    int inherited(int convert) {
+        return convert(convert); // hit
+    }
+
+    IntUnaryOperator referenced() {
+        return Rates::convert; // hit
+    }
+}

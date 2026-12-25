@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use crate::engine::go_scope::GoFile;
 use crate::engine::js_occurrence::JsSignatureSite;
 use crate::engine::lexical_binding::LexicalBinding;
+use crate::engine::own_bindings::{self, OwnBindings};
 use crate::engine::refs;
-use crate::engine::swift_scope;
-use crate::language::LangId;
+use crate::language::{LangId, normalize_identifier};
 
 use super::import_facts::{
     RefFileFacts, RustEvidence, context_line_has_macro_invocation, is_rust_local_shadow_context,
@@ -452,8 +452,8 @@ pub(super) struct ImpactCollector<'a> {
     pub(super) java_sites: super::java_types::Sites,
     /// 参照ファイルが Go のとき、名前ごとのローカルの宣言とパッケージ。
     pub(super) go_file: Option<GoFile>,
-    /// 参照ファイルが Swift のとき、関数やメソッドを指さない名前の位置。
-    pub(super) swift_non_functions: std::collections::HashSet<tree_sitter::Point>,
+    /// 参照ファイルの、変えた関数を指さないと構文だけで言い切れる位置。
+    pub(super) own_bindings: OwnBindings,
     pub(super) c_includes: &'a super::c_includes::IncludeIndex<'a>,
     pub(super) jsx_shapes: Vec<super::jsx_props::JsxShape>,
     pub(super) jsx_parse_clean: std::cell::OnceCell<bool>,
@@ -642,10 +642,12 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
             let names = self.changed_names;
             self.go_file = Some(GoFile::read(root, source, |name| names.contains_key(name)));
         }
-        if lang == LangId::Swift && !self.ref_events.is_empty() {
+        // 直接の staged 解析は参照を作業ツリーから読むので、index の新しい証拠にしない。
+        if !self.ref_events.is_empty() && (lang == LangId::Swift || self.new_side_is_worktree) {
             let names = self.changed_names;
-            self.swift_non_functions =
-                swift_scope::non_function_names(root, source, |name| names.contains_key(name));
+            self.own_bindings = own_bindings::read(root, source, lang, &|name| {
+                names.contains_key(&*normalize_identifier(lang, name))
+            });
         }
         if lang == LangId::Python && !self.ref_events.is_empty() {
             let contexts = self.file_contexts;
@@ -3299,7 +3301,7 @@ impl<'a> ImpactCollector<'a> {
         if ctx
             .reach
             .excludes_go_name(name, self.path_str, self.go_file.as_ref(), at)
-            || ctx.reach.is_swift_function(name) && self.swift_non_functions.contains(&at)
+            || e.alias_owner.is_none() && self.is_own_name(ctx, name, at)
             || ctx.reach.is_c_static(name)
                 && !self.c_includes.may_share_unit(&ctx.new_path, self.path_str)
         {
@@ -3322,6 +3324,19 @@ impl<'a> ImpactCollector<'a> {
         self.test_regions
             .get_or_init(|| TestRegions::read(self.source_path_str))
             .contains(tree_sitter::Point::new(e.line as usize, e.column as usize))
+    }
+
+    /// `at` の `name` が、変えた関数ではなく、参照ファイル自身の変数・メンバー・関数を指すか。
+    fn is_own_name(&self, ctx: &FileContext, name: &str, at: tree_sitter::Point) -> bool {
+        // Kotlin は、Java の `isReady()` を `row.isReady` と読む。
+        let is_java_property = ctx.lang_id == LangId::Java
+            && self.ref_lang == Some(LangId::Kotlin)
+            && name.starts_with("is");
+        !is_java_property
+            && ctx
+                .reach
+                .function(name)
+                .is_some_and(|function| self.own_bindings.excludes(function, at))
     }
 
     /// 参照ファイルに名前 `name` が現れたか (`name` は検索する名前に限る)。

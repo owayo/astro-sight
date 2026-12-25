@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use tree_sitter::{Node, Point};
 
+use crate::engine::callable_contract::Side;
 use crate::engine::go_scope::{self, GoFile, GoName};
+use crate::engine::own_bindings::{ChangedFunction, ChangedFunctions};
 use crate::engine::python_signature::normalize_signature_range;
 use crate::engine::symbols;
 use crate::language::LangId;
@@ -198,8 +200,7 @@ pub(super) struct Reach {
     go: Option<GoReach>,
     /// 旧新とも、ソースに書いた C / C++ の `static` 関数だけの名前。
     c_statics: HashSet<String>,
-    /// 旧新とも関数かメソッドの、Swift の名前。
-    swift_functions: HashSet<String>,
+    functions: ChangedFunctions,
 }
 
 /// 公開 API ではない宣言を変えた名前。
@@ -252,11 +253,7 @@ impl Reach {
             } else {
                 HashSet::new()
             },
-            swift_functions: if input.lang_id == LangId::Swift {
-                swift_functions(input, old_side, included)
-            } else {
-                HashSet::new()
-            },
+            functions: changed_functions(input, old_side, included),
         }
     }
 
@@ -305,7 +302,7 @@ impl Reach {
                     });
             }
             LangId::Swift => {
-                self.swift_functions.insert(key);
+                self.functions.insert(key, moved.owner.is_none());
             }
             _ => {}
         }
@@ -335,8 +332,8 @@ impl Reach {
         self.c_statics.contains(name)
     }
 
-    pub(super) fn is_swift_function(&self, name: &str) -> bool {
-        self.swift_functions.contains(name)
+    pub(super) fn function<'a>(&'a self, name: &'a str) -> Option<ChangedFunction<'a>> {
+        self.functions.get(name)
     }
 
     /// `path` のファイルから `name` の宣言を指しうるか。ファイルの中身を読まずに決める。
@@ -625,32 +622,26 @@ fn c_statics(
         .collect()
 }
 
-/// 旧新とも関数かメソッドの名前。プロパティや enum の case を関数に書き換えた変更では、`.open` のような
-/// 呼び出しでない利用が壊れる。
-fn swift_functions(
+/// 変えた宣言のうち、旧新とも関数かメソッドのもの。
+fn changed_functions(
     input: &DeclarationChangeInput<'_>,
     old_side: &LazyOldSide,
     included: &[(&Symbol, &IncludedChange)],
-) -> HashSet<String> {
-    let is_function =
-        |symbol: &Symbol| matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method);
-    let Some((_, _, before)) = old_side.declarations(input) else {
-        return HashSet::new();
+) -> ChangedFunctions {
+    let new = Side {
+        root: input.root,
+        source: input.source,
+        symbols: &[],
     };
-    let mut names: HashSet<&str> = before
-        .iter()
-        .filter(|symbol| is_function(symbol))
-        .map(|symbol| symbol.name.as_str())
-        .collect();
-    for (symbol, _) in included.iter().filter(|(symbol, _)| !is_function(symbol)) {
-        names.remove(symbol.name.as_str());
-    }
-    included
-        .iter()
-        .map(|(symbol, _)| symbol.name.as_str())
-        .filter(|name| names.contains(name))
-        .map(|name| ci_key(LangId::Swift, name))
-        .collect()
+    let changed = included.iter().map(|(symbol, _)| *symbol);
+    ChangedFunctions::of(input.lang_id, new, changed, || {
+        let (root, source, symbols) = old_side.declarations(input)?;
+        Some(Side {
+            root,
+            source,
+            symbols,
+        })
+    })
 }
 
 /// クラスの外に書いた `static` 関数の定義か (クラスの中の `static` は、別のファイルから呼べるメンバー)。

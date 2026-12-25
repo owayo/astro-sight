@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::engine::own_bindings::{self, OwnBindings};
 use crate::engine::parser;
 use crate::service::AppService;
 
@@ -623,6 +624,8 @@ pub(crate) struct ModifiedClosureInput<'a> {
     /// の行のうち移動元にも同じ行があるものは持ち込んだだけの行なので、追随の証拠にしない
     /// (rename として渡る差分では、それらは未変更の行になる)。
     pub(crate) moved_from: Option<&'a str>,
+    /// 旧新とも関数かメソッドなら、別のファイルの同じ綴りの変数・メンバー・自前の関数を外すのに使う。
+    pub(crate) function: Option<own_bindings::ChangedFunction<'a>>,
 }
 
 /// modified シンボルの全 cross-file 参照が同一 diff 内の変更 hunk で追随済みかを判定する。
@@ -1002,6 +1005,8 @@ fn prepare_closure_target<'a>(
         && !super::python_function_owner::is_type_stub(target_new_path);
     let refs = if python_function {
         super::python_function_owner::python_references(dir, refs, caches)?
+    } else if let Some(function) = input.function {
+        without_own_names(input, refs, function, caches)
     } else {
         std::borrow::Cow::Borrowed(refs)
     };
@@ -1140,6 +1145,60 @@ fn prepare_closure_target<'a>(
         has_foreign_defs,
         python_foreign_defs_updated,
     })
+}
+
+/// `refs` から、変えたファイルのほかのファイルに書いた、そのファイル自身の変数・メンバー・関数を除く。
+fn without_own_names<'a>(
+    input: &ModifiedClosureInput<'_>,
+    refs: &'a [crate::models::reference::SymbolReference],
+    function: own_bindings::ChangedFunction<'_>,
+    caches: &mut ApiClosureCaches,
+) -> std::borrow::Cow<'a, [crate::models::reference::SymbolReference]> {
+    let &ModifiedClosureInput {
+        index,
+        dir,
+        target_new_path,
+        ..
+    } = input;
+    let mut is_own = |r: &crate::models::reference::SymbolReference| {
+        let at = tree_sitter::Point::new(r.line, r.column);
+        !caches.path_ids.matches(target_new_path, &r.path, dir)
+            && own_bindings_of(index, dir, &r.path, caches)
+                .is_some_and(|own| own.excludes(function, at))
+    };
+    let kept: Vec<bool> = refs.iter().map(|r| !is_own(r)).collect();
+    if kept.iter().all(|&kept| kept) {
+        return std::borrow::Cow::Borrowed(refs);
+    }
+    let kept = refs.iter().zip(kept).filter(|(_, kept)| *kept);
+    std::borrow::Cow::Owned(kept.map(|(r, _)| r.clone()).collect())
+}
+
+/// `path` のファイルの、索引にある名前の判定。
+fn own_bindings_of(
+    index: &ApiRefIndex,
+    dir: &str,
+    path: &str,
+    caches: &mut ApiClosureCaches,
+) -> Option<std::rc::Rc<OwnBindings>> {
+    if let Some(own) = caches.own_bindings.get(path) {
+        return own.clone();
+    }
+    let own = parsed_ref_file_shared(dir, path, caches).map(|file| {
+        let is_wanted = |name: &str| {
+            let name = crate::language::normalize_identifier(file.lang_id, name);
+            index.refs_for(&name).is_some()
+        };
+        let root = file.tree.root_node();
+        std::rc::Rc::new(own_bindings::read(
+            root,
+            &file.source,
+            file.lang_id,
+            &is_wanted,
+        ))
+    });
+    caches.own_bindings.insert(path.to_owned(), own.clone());
+    own
 }
 
 /// 呼び出し参照 1 件が変更対象の定義への参照か、別の定義への参照かを決める。
@@ -1901,6 +1960,8 @@ pub(crate) struct ApiClosureCaches {
     /// 失敗 (毎回再試行しない)。同名定義が複数ある modified シンボルが多数あっても、
     /// 参照ファイル単位で 1 回だけ parse する。
     parsed_refs: std::collections::HashMap<String, Option<std::rc::Rc<ParsedRefFile>>>,
+    /// 参照ファイル → 変えた関数を指さないと言い切れる位置。
+    own_bindings: std::collections::HashMap<String, Option<std::rc::Rc<OwnBindings>>>,
     /// Python のクラス・束縛の解決結果。参照ごとに定義ファイルや呼び出し側の解析木全体を
     /// 走査し直さないよう、(ファイル, 名前) 単位で 1 回だけ計算する。
     pub(super) python_classes: super::python_call_arity::PythonClassCache,

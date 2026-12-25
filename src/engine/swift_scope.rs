@@ -8,7 +8,79 @@ use std::ops::ControlFlow;
 
 use tree_sitter::{Node, Point};
 
+use super::name_ranges::{Bound, NameRanges};
 use super::tree_walk::{Children, Walk, walk_preorder};
+
+/// 名前の判定。
+#[derive(Default)]
+pub(crate) struct Names {
+    /// 関数もメソッドも指さない位置。
+    pub(crate) non_functions: HashSet<Point>,
+    /// `row.convert` のように、値のメンバーを指す位置。型に属さない関数は指さない。
+    pub(crate) members: HashSet<Point>,
+}
+
+/// `root` のファイルに現れた `wanted` の名前の判定。
+pub(crate) fn names(root: Node<'_>, source: &[u8], wanted: impl Fn(&str) -> bool) -> Names {
+    if root.has_error() {
+        return Names::default();
+    }
+    let mut members = HashSet::new();
+    // メンバーの位置と、受け手の変数かもしれない名前。束縛が無ければ、モジュールか型の名前かもしれない。
+    let mut named = Vec::new();
+    let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, _| {
+        if node.kind() == "navigation_expression"
+            && let Some((member, target)) = member_access(node)
+            && member
+                .utf8_text(source)
+                .is_ok_and(|name| wanted(name.trim_matches('`')))
+        {
+            if target.kind() == "simple_identifier" {
+                named.push((member.start_position(), target));
+            } else {
+                members.insert(member.start_position());
+            }
+        }
+        ControlFlow::Continue(Walk::Descend)
+    });
+    let receivers: HashSet<&str> = named
+        .iter()
+        .filter_map(|(_, target)| target.utf8_text(source).ok())
+        .map(|name| name.trim_matches('`'))
+        .collect();
+    let non_functions = non_function_names(root, source, |name| {
+        wanted(name) || receivers.contains(name)
+    });
+    let bound = named
+        .into_iter()
+        .filter(|(_, target)| non_functions.contains(&target.start_position()));
+    members.extend(bound.map(|(member, _)| member));
+    Names {
+        non_functions,
+        members,
+    }
+}
+
+/// `row.convert`・`row?.convert`・`(row!).convert` の、`convert` と `row`。
+fn member_access(access: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    let suffix = access.child_by_field_name("suffix")?;
+    let member = suffix.child_by_field_name("suffix")?;
+    let mut target = access.child_by_field_name("target")?;
+    loop {
+        let inner = match target.kind() {
+            "postfix_expression" => target.child_by_field_name("target"),
+            "tuple_expression" => match children(target)[..] {
+                [_, inner, _] => Some(inner),
+                _ => None,
+            },
+            _ => None,
+        };
+        match inner {
+            Some(inner) => target = inner,
+            None => return Some((member, target)),
+        }
+    }
+}
 
 /// `root` のファイルに現れた `wanted` の名前のうち、関数やメソッドを指さないと言える位置。
 ///
@@ -49,24 +121,6 @@ struct Ancestor<'t> {
     conditions: usize,
 }
 
-/// 名前が隠れる範囲の、始まりと終わり (どちらもバイト位置)。
-#[derive(Default)]
-struct Bound {
-    starts: Vec<usize>,
-    ends: Vec<usize>,
-}
-
-impl Bound {
-    /// `from` 以降に始まった範囲が、`at` を含むか。
-    fn covers(&self, from: usize, at: usize) -> bool {
-        let passed = |points: &[usize]| {
-            points.partition_point(|&point| point <= at)
-                - points.partition_point(|&point| point < from)
-        };
-        passed(&self.starts) > passed(&self.ends)
-    }
-}
-
 /// 入れ子になったパターンの 1 段。
 struct PatternLevel<'t> {
     /// 囲む段の番号。
@@ -104,7 +158,8 @@ struct Reader<'s, 't, F> {
     /// 隠れているかによらず決まった名前 (`true` = 関数を指さない)。
     decided: HashMap<Point, bool>,
     bare: Vec<Bare<'s>>,
-    bound: HashMap<&'s str, Bound>,
+    /// 名前が隠れる範囲。
+    bound: HashMap<&'s str, NameRanges<Bound>>,
     /// `.open` の `open` の始まり。
     implicit_members: HashSet<usize>,
     /// 呼び出しの、引数の前の式の終わり。`a ?? .open { … }` の後置クロージャーは式全体に付く形で読まれる
@@ -262,14 +317,11 @@ impl<'s, 't, F: Fn(&str) -> bool> Reader<'s, 't, F> {
     }
 
     fn finish(mut self) -> HashSet<Point> {
-        for bound in self.bound.values_mut() {
-            bound.starts.sort_unstable();
-            bound.ends.sort_unstable();
-        }
+        self.bound.values_mut().for_each(NameRanges::sort);
         let hidden = self.bare.iter().filter(|bare| {
-            self.bound
-                .get(bare.name)
-                .is_some_and(|bound| bound.covers(bare.type_start, bare.start))
+            self.bound.get(bare.name).is_some_and(|bound| {
+                bound.bound(bare.type_start, bare.start) == Some(Bound::Variable)
+            })
         });
         self.decided
             .iter()
@@ -439,9 +491,10 @@ impl<'s, 't, F: Fn(&str) -> bool> Reader<'s, 't, F> {
     fn bind(&mut self, names: &[&'s str], start: usize, end: usize) {
         for &name in names {
             if start < end {
-                let bound = self.bound.entry(name).or_default();
-                bound.starts.push(start);
-                bound.ends.push(end);
+                self.bound
+                    .entry(name)
+                    .or_default()
+                    .add(start..end, Bound::Variable);
             }
         }
     }
@@ -520,6 +573,43 @@ mod tests {
             }
         }
         result
+    }
+
+    /// `source` に現れる `open` のうち、値のメンバーを指すもの (出現順の番号)。
+    fn members(source: &str) -> Vec<usize> {
+        let tree = parser::parse_source(source.as_bytes(), LangId::Swift).unwrap();
+        assert!(!tree.root_node().has_error(), "{source}");
+        let found = names(tree.root_node(), source.as_bytes(), |text| text == "open");
+        let points = source.match_indices("open").map(|(start, _)| {
+            let before = &source[..start];
+            let column = start - before.rfind('\n').map_or(0, |end| end + 1);
+            Point::new(before.matches('\n').count(), column)
+        });
+        let members = points
+            .enumerate()
+            .filter(|(_, at)| found.members.contains(at));
+        members.map(|(index, _)| index).collect()
+    }
+
+    /// 受け手が値だと分かるメンバーだけを見分ける。束縛の無い名前は、モジュールの名前かもしれない。
+    #[test]
+    fn members_of_values_are_told_apart_from_module_functions() {
+        for (body, expected) in [
+            ("let open = row.open", &[1][..]),
+            ("row.open(1)\nrow?.open(2)\n(row!).open(3)", &[0, 1, 2]),
+            ("self.open(1)\nsuper.open(2)", &[0, 1]),
+            (
+                "make().open(1)\nrow.kind.open(2)\nxs[0].open(3)",
+                &[0, 1, 2],
+            ),
+            ("Rates.open(1)\nother.open(2)\nopen(3)", &[]),
+            ("let other = make()\nother.open(1)", &[0]),
+        ] {
+            let source = format!(
+                "final class A: B {{\nfunc report(row: Row?, xs: [Row]) {{\n{body}\n}}\n}}\n"
+            );
+            assert_eq!(members(&source), expected, "{body}");
+        }
     }
 
     fn assert_sources(cases: &[(&str, &str)]) {
