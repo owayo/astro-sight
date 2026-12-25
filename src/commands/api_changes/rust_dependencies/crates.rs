@@ -6,13 +6,11 @@
 //! `path` や、`#[path]` の付いた inline module の中の `mod x;` は決められない。差分に無いパスは旧新で
 //! 同じ中身なので、索引を旧新で共有する。
 
+use super::parsed_files::{FileKey, Side};
 use super::*;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-
-/// 開いたファイルの鍵 (パス・module の経路・`mod.rs` と同じ扱いか)。
-type FileKey = (String, Vec<String>, bool);
 
 /// ファイルを開いた結果 (共有する)。
 #[derive(Clone)]
@@ -46,6 +44,8 @@ pub(crate) struct CrateVersion<'a> {
     root: String,
     /// この版のパスの中身 (無ければ None)。
     read: SourceReader<'a>,
+    /// 差分の中のパスを読む版 (旧か新か)。
+    side: Side,
     /// 差分の中のパス (旧新とも)。ほかのパスは旧新で同じ中身なので、索引を旧新で共有する。
     changed: Rc<HashSet<String>>,
     /// 差分に無いファイルの索引 (旧新で共有)。
@@ -65,18 +65,24 @@ pub(crate) struct CrateVersion<'a> {
     limit: std::cell::Cell<Option<(usize, usize)>>,
     /// 上限で開かなかったファイルがある。
     limited: std::cell::Cell<bool>,
+    /// 検出の間に読んで解析したファイル (ほかの版・用途と使い回す)。構文木を並列に解放するので、最後に捨てる。
+    parsed: Rc<ParsedFiles<'a>>,
 }
 
 impl<'a> CrateVersion<'a> {
     fn new(
         root: String,
         read: SourceReader<'a>,
+        side: Side,
+        parsed: Rc<ParsedFiles<'a>>,
         changed: Rc<HashSet<String>>,
         shared: Rc<RefCell<HashMap<FileKey, Cached>>>,
     ) -> Self {
         Self {
             root,
             read,
+            side,
+            parsed,
             changed,
             shared,
             own: RefCell::new(HashMap::new()),
@@ -101,6 +107,8 @@ impl<'a> CrateVersion<'a> {
         let target = CrateVersion::new(
             root,
             Box::new(|path| self.read(path)),
+            self.side,
+            self.parsed.clone(),
             self.changed.clone(),
             self.shared.clone(),
         );
@@ -163,19 +171,32 @@ impl<'a> CrateVersion<'a> {
         lib_extern_prelude(self.read(&manifest_path(package)))
     }
 
+    /// パス `path` の中身を読む版 (差分に無いパスは旧新で同じ)。
+    fn side_of(&self, path: &str) -> Side {
+        if self.changed.contains(path) {
+            self.side
+        } else {
+            Side::Both
+        }
+    }
+
     /// パス `path` がこの版にあるか。
     fn exists(&self, path: &str) -> bool {
         if let Some(&known) = self.exists.borrow().get(path) {
             return known;
         }
-        let found = (self.read)(path).is_some();
+        let found = self
+            .parsed
+            .exists(self.side_of(path), path)
+            .unwrap_or_else(|| (self.read)(path).is_some());
         self.exists.borrow_mut().insert(path.to_owned(), found);
         found
     }
 
     /// パス `path` のファイルを、module の経路 `module` のファイルとして開く。
     fn open(&self, path: &str, module: Vec<String>, mod_rs: bool) -> Opened {
-        let shared = !self.changed.contains(path);
+        let side = self.side_of(path);
+        let shared = side == Side::Both;
         let key = (path.to_owned(), module, mod_rs);
         let cached = if shared {
             self.shared.borrow().get(&key).cloned()
@@ -185,24 +206,31 @@ impl<'a> CrateVersion<'a> {
         let cached = if let Some(cached) = cached {
             cached
         } else {
-            let source = (self.read)(path);
+            // 解析済みのファイルは読み直さない。大きさの上限は、読んだときと同じに数える。
+            let known = self.parsed.file(side, path);
+            let source = match &known {
+                Some(_) => None,
+                None => (self.read)(path),
+            };
+            let length = known
+                .as_ref()
+                .map(|file| file.source.len())
+                .or(source.as_ref().map(Vec::len));
             // 上限を超えるファイルは解析せず、覚えない (上限を外した後の比較で開けるように)。
-            if let (Some(source), Some((per_file, total))) = (&source, self.limit.get())
-                && (source.len() > per_file || self.bytes.get() + source.len() > total)
+            if let (Some(length), Some((per_file, total))) = (length, self.limit.get())
+                && (length > per_file || self.bytes.get() + length > total)
             {
                 self.limited.set(true);
                 return Opened::Unknown;
             }
-            let opened = match source {
+            self.bytes.set(self.bytes.get() + length.unwrap_or(0));
+            let file = known.or_else(|| Some(self.parsed.parse(side, path, source?)));
+            let opened = match file {
                 None => Cached::Missing,
-                Some(source) => {
-                    self.bytes.set(self.bytes.get() + source.len());
-                    match DependencyIndex::new_in_module(&source, path, Some(key.1.clone()), mod_rs)
-                    {
-                        Some(index) => Cached::File(Rc::new(index)),
-                        None => Cached::Unparsed,
-                    }
-                }
+                Some(file) => match self.parsed.index(side, &key, &file) {
+                    Some(index) => Cached::File(index),
+                    None => Cached::Unparsed,
+                },
             };
             if shared {
                 self.shared.borrow_mut().insert(key, opened.clone());
@@ -308,6 +336,7 @@ impl<'a> CrateVersion<'a> {
         let Opened::File(root) = self.root() else {
             return None;
         };
+        self.open_ahead(&root);
         let mut pending = vec![root];
         let mut seen: HashSet<(String, Vec<String>)> = HashSet::new();
         while let Some(file) = pending.pop() {
@@ -345,6 +374,96 @@ impl<'a> CrateVersion<'a> {
             }
         }
         Some(tree)
+    }
+
+    /// crate root `root` から `mod` の宣言をたどって開くファイルを、入れ子の段ごとに並列に読んで解析しておく。
+    /// どのファイルを開くかと、開けないときの扱いは [`Self::walk_tree`] が 1 つずつ決め直す。
+    fn open_ahead(&self, root: &File) {
+        let mut seen: HashSet<FileKey> = HashSet::new();
+        let mut level = vec![root.clone()];
+        while !level.is_empty() && seen.len() <= MAX_TREE_FILES {
+            let mut declarations = Vec::new();
+            for parent in &level {
+                for scope in parent.scope_paths() {
+                    for name in parent.scope_names(scope) {
+                        for declaration in parent.module_declarations(scope, &name) {
+                            let places = (!declaration.inline)
+                                .then(|| child_places(parent, scope, &name, declaration))
+                                .flatten()
+                                .unwrap_or_default();
+                            if places.iter().any(|place| seen.insert(place.clone())) {
+                                declarations.push(
+                                    places
+                                        .into_iter()
+                                        .map(|place| (self.side_of(&place.0), place))
+                                        .collect(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            level = self.parsed.open_all(declarations, |path| (self.read)(path));
+        }
+    }
+}
+
+/// ファイル `parent` のスコープ `scope` の、中身が別のファイルの `mod name;` の宣言 `declaration` の、中身の置き場の候補
+/// (`#[path]` の 1 つか、`name.rs` と `name/mod.rs`)。場所を決められなければ None。
+fn child_places(
+    parent: &DependencyIndex,
+    scope: &[String],
+    name: &str,
+    declaration: &ModuleDeclaration,
+) -> Option<Vec<FileKey>> {
+    let parent_module = parent.file_module()?;
+    // `#[path]` の付いた inline module の中の `mod x;` は、場所の規則を確かめていない。
+    if parent.scope_has_path_attribute(scope) {
+        return None;
+    }
+    let mut module = parent_module.to_vec();
+    module.extend(scope.iter().cloned());
+    module.push(name.to_owned());
+    let dir = parent_dir(parent.path());
+    // 中の `mod x;` を探すディレクトリ: crate root・`mod.rs`・`#[path]` で開いたファイルはその
+    // ディレクトリ、ほかはファイルの名前のディレクトリ。inline module の名前を続ける。
+    let mut base = if parent.mod_rs {
+        dir.to_owned()
+    } else {
+        let stem = parent
+            .path()
+            .rsplit('/')
+            .next()
+            .and_then(|file| file.strip_suffix(".rs"))
+            .unwrap_or_default();
+        if dir.is_empty() {
+            stem.to_owned()
+        } else {
+            format!("{dir}/{stem}")
+        }
+    };
+    for segment in scope {
+        if !base.is_empty() {
+            base.push('/');
+        }
+        base.push_str(segment);
+    }
+    match &declaration.path {
+        ModuleSource::Unknown => None,
+        ModuleSource::Path(value) => {
+            // ファイル直下の `#[path]` はファイルのディレクトリから、inline module の中は上の
+            // ディレクトリから。
+            let from = if scope.is_empty() { dir } else { base.as_str() };
+            Some(vec![(join_path(from, value)?, module, true)])
+        }
+        ModuleSource::Default => Some(vec![
+            (
+                join_path(&base, &format!("{name}.rs"))?,
+                module.clone(),
+                false,
+            ),
+            (join_path(&base, &format!("{name}/mod.rs"))?, module, true),
+        ]),
     }
 }
 
@@ -389,64 +508,16 @@ impl CrateFiles for CrateVersion<'_> {
         name: &str,
         declaration: &ModuleDeclaration,
     ) -> Opened {
-        let Some(parent_module) = parent.file_module() else {
+        let Some(mut places) = child_places(parent, scope, name, declaration) else {
             return Opened::Unknown;
         };
-        // `#[path]` の付いた inline module の中の `mod x;` は、場所の規則を確かめていない。
-        if parent.scope_has_path_attribute(scope) {
-            return Opened::Unknown;
+        // 2 つの候補 (`name.rs` と `name/mod.rs`) は、片方だけがあるときに決まる。
+        if places.len() > 1 {
+            places.retain(|(path, ..)| self.exists(path));
         }
-        let mut module = parent_module.to_vec();
-        module.extend(scope.iter().cloned());
-        module.push(name.to_owned());
-        let dir = parent_dir(parent.path());
-        // 中の `mod x;` を探すディレクトリ: crate root・`mod.rs`・`#[path]` で開いたファイルはその
-        // ディレクトリ、ほかはファイルの名前のディレクトリ。inline module の名前を続ける。
-        let mut base = if parent.mod_rs {
-            dir.to_owned()
-        } else {
-            let stem = parent
-                .path()
-                .rsplit('/')
-                .next()
-                .and_then(|file| file.strip_suffix(".rs"))
-                .unwrap_or_default();
-            if dir.is_empty() {
-                stem.to_owned()
-            } else {
-                format!("{dir}/{stem}")
-            }
-        };
-        for segment in scope {
-            if !base.is_empty() {
-                base.push('/');
-            }
-            base.push_str(segment);
-        }
-        match &declaration.path {
-            ModuleSource::Unknown => Opened::Unknown,
-            ModuleSource::Path(value) => {
-                // ファイル直下の `#[path]` はファイルのディレクトリから、inline module の中は上の
-                // ディレクトリから。
-                let from = if scope.is_empty() { dir } else { base.as_str() };
-                match join_path(from, value) {
-                    Some(path) => self.open(&path, module, true),
-                    None => Opened::Unknown,
-                }
-            }
-            ModuleSource::Default => {
-                let (Some(as_file), Some(as_mod)) = (
-                    join_path(&base, &format!("{name}.rs")),
-                    join_path(&base, &format!("{name}/mod.rs")),
-                ) else {
-                    return Opened::Unknown;
-                };
-                match (self.exists(&as_file), self.exists(&as_mod)) {
-                    (true, false) => self.open(&as_file, module, false),
-                    (false, true) => self.open(&as_mod, module, true),
-                    _ => Opened::Unknown,
-                }
-            }
+        match <[FileKey; 1]>::try_from(places) {
+            Ok([(path, module, mod_rs)]) => self.open(&path, module, mod_rs),
+            Err(_) => Opened::Unknown,
         }
     }
 }
@@ -522,6 +593,8 @@ pub(crate) struct RustCrates<'a> {
     /// package → 入力の変化を問わない旧新の lib crate (Issue #315。lib の root が旧新で同じ package。
     /// ファイルは必要になったときに読む)。
     libraries: HashMap<String, LibraryVersions<'a>>,
+    /// 読んで解析したファイル (版と用途の間で使い回す)。
+    parsed: Rc<ParsedFiles<'a>>,
 }
 
 /// 旧新の lib crate (束縛や置き場の入力の変化を問わない。Issue #315)。
@@ -535,7 +608,42 @@ pub(crate) struct LibraryVersions<'a> {
 /// `src/bin/`・`tests/`・`examples/`・`benches/`・`build.rs`) のソースでなければ、`src/` の外のファイル
 /// (`#[path]` で読む) も含める。
 pub(crate) fn crate_package(dir: &str, path: &str) -> Option<String> {
-    let package = package_of(dir, path)?;
+    library_source(package_of(dir, path)?, path)
+}
+
+/// 多くのパスを続けて調べる [`crate_package`]。package はディレクトリごとに 1 度だけ探す。
+pub(crate) struct CratePackages<'a> {
+    dir: &'a str,
+    directories: HashMap<String, Option<String>>,
+}
+
+impl<'a> CratePackages<'a> {
+    pub(crate) fn new(dir: &'a str) -> Self {
+        Self {
+            dir,
+            directories: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn of(&mut self, path: &str) -> Option<String> {
+        if !path.ends_with(".rs") {
+            return None;
+        }
+        let directory = parent_dir(path);
+        let package = match self.directories.get(directory) {
+            Some(known) => known.clone(),
+            None => {
+                let found = package_of(self.dir, path);
+                self.directories.insert(directory.to_owned(), found.clone());
+                found
+            }
+        };
+        library_source(package?, path)
+    }
+}
+
+/// package `package` のパス `path` が lib crate のソースになり得るなら、その package ([`crate_package`])。
+fn library_source(package: String, path: &str) -> Option<String> {
     let relative = if package.is_empty() {
         path
     } else {
@@ -631,11 +739,20 @@ impl<'a> RustCrates<'a> {
         packages.dedup();
         // 差分のパスの集合は package の間で共有する (package ごとに複製しない。Issue #315)。
         let paths = DiffPaths::new(&all);
+        let parsed = Rc::new(ParsedFiles::new(dir, paths.old.clone(), paths.new.clone()));
         let mut pairs = HashMap::new();
         let mut module_gaps = Vec::new();
         let mut reexport_gaps = member_gaps;
         for package in packages.iter().cloned() {
-            match build_pair(dir, &all, &paths, &rename_pairs, base_blobs, &package) {
+            match build_pair(
+                dir,
+                &all,
+                &paths,
+                &parsed,
+                &rename_pairs,
+                base_blobs,
+                &package,
+            ) {
                 Built::Pair(pair) => {
                     pairs.insert(package, *pair);
                 }
@@ -669,11 +786,12 @@ impl<'a> RustCrates<'a> {
             if let (Some(old_root), Some(new_root)) = (old_root, new_root)
                 && old_root == new_root
             {
-                let (old, new) = library_pair(dir, &paths, base_blobs, old_root);
+                let (old, new) = library_pair(dir, &paths, &parsed, base_blobs, old_root);
                 libraries.insert(package.clone(), LibraryVersions { old, new });
             }
         }
         Self {
+            parsed,
             pairs,
             module_gaps,
             reexport_gaps,
@@ -703,7 +821,17 @@ impl<'a> RustCrates<'a> {
     /// パス `path` の package の旧新の lib crate (束縛や置き場の入力の変化を問わない。Issue #315)。lib の root
     /// が旧新で違う・差分にソースの無い package は None。
     pub(crate) fn library_versions(&self, path: &str) -> Option<&LibraryVersions<'a>> {
-        self.libraries.get(&crate_package(self.dir, path)?)
+        self.library_of(&crate_package(self.dir, path)?)
+    }
+
+    /// package `package` の [`Self::library_versions`]。
+    pub(crate) fn library_of(&self, package: &str) -> Option<&LibraryVersions<'a>> {
+        self.libraries.get(package)
+    }
+
+    /// 検出の間に読んで解析したファイル。
+    pub(crate) fn parsed_files(&self) -> &ParsedFiles<'a> {
+        &self.parsed
     }
 
     /// パス `path` の package の旧新の lib crate。束縛の入力が旧新で変わらない (ファイルの外へ出る
@@ -721,10 +849,14 @@ impl<'a> RustCrates<'a> {
 
     /// 束縛が変わった package の、crate root のパスと旧新の lib crate。
     pub(crate) fn pairs(&self) -> impl Iterator<Item = (String, &CratePair<'a>)> {
-        self.pairs
+        let mut pairs: Vec<(String, &CratePair<'a>)> = self
+            .pairs
             .iter()
             .filter(|(_, pair)| pair.dependencies)
             .map(|(package, pair)| (library_root(package), pair))
+            .collect();
+        pairs.sort_by(|left, right| left.0.cmp(&right.0));
+        pairs.into_iter()
     }
 
     /// module の置き場の条件に効く入力が変わった package の、crate root のパスと旧新の lib crate
@@ -814,6 +946,7 @@ impl DiffPaths {
 fn library_pair<'a>(
     dir: &'a str,
     paths: &DiffPaths,
+    parsed: &Rc<ParsedFiles<'a>>,
     base_blobs: &'a crate::commands::git_input::GitBlobBatch,
     root: String,
 ) -> (CrateVersion<'a>, CrateVersion<'a>) {
@@ -868,10 +1001,19 @@ fn library_pair<'a>(
     let old = CrateVersion::new(
         root.clone(),
         read_old,
+        Side::Old,
+        parsed.clone(),
         paths.changed.clone(),
         shared.clone(),
     );
-    let new = CrateVersion::new(root, read_new, paths.changed.clone(), shared);
+    let new = CrateVersion::new(
+        root,
+        read_new,
+        Side::New,
+        parsed.clone(),
+        paths.changed.clone(),
+        shared,
+    );
     (old, new)
 }
 
@@ -883,6 +1025,7 @@ fn build_pair<'a>(
     dir: &'a str,
     diff_files: &[crate::models::impact::DiffFile],
     paths: &DiffPaths,
+    parsed: &Rc<ParsedFiles<'a>>,
     rename_pairs: &[(String, String)],
     base_blobs: &'a crate::commands::git_input::GitBlobBatch,
     package: &str,
@@ -992,7 +1135,7 @@ fn build_pair<'a>(
         }
         _ => return Built::Nothing,
     };
-    let (old, new) = library_pair(dir, paths, base_blobs, root);
+    let (old, new) = library_pair(dir, paths, parsed, base_blobs, root);
     // lib が旧新の両方に無ければ扱わない (公開面ごと現れる・消える)。読めない・構文エラーなら、
     // module の置き場の条件を比べられない。
     let (old_root, new_root) = (old.root(), new.root());

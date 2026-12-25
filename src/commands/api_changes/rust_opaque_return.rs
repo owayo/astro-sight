@@ -36,20 +36,28 @@
 //! 変わった束縛名は、束縛を名指せる module の範囲 (可視性の修飾の無い束縛は置いた module と子孫) の宣言にだけ届け
 //! ([`Branch::within`])、外の crate (extern prelude に入り得る crate の名前) から始まる経路の束縛は、経路の先頭の
 //! 名前の変化でだけ変わるとする。束縛は edition が 2018 以降と決まる版でだけ解く。
+//!
+//! 出すのは公開の関数の変化と不足の申告だけなので、漏れる関数の候補が旧新のどちらにも無く、ファイルを全て読めた package
+//! は、宣言を集める前に終える ([`source_files`]、Issue #863)。ほかの package の宣言は、旧新で同じファイルは 1 度だけ
+//! ([`Snapshot::share`])、ファイルごとに並列に集める。変化を伝える処理は [`propagation`] にある。
 
 mod clap_help;
 mod field_iterators;
 mod outside_files;
+mod propagation;
 mod receivers;
+mod source_files;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
+use std::rc::Rc;
 
 use super::rust_dependencies::crates::{CrateVersion, LibraryVersions};
 use super::rust_dependencies::placements::Placements;
 use super::rust_dependencies::test_scopes::TestScopes;
 use super::rust_dependencies::{
-    Candidate, CrateFiles, Opened, Resolver, Target, candidates_cover, candidates_in_context,
+    Candidate, CrateFiles, DependencyIndex, Opened, Resolver, Target, candidates_cover,
+    candidates_in_context,
 };
 use super::*;
 use crate::engine::rust_use_tree::{RustPubUseEdge, UsePathOrigin, expand_rust_use_bindings};
@@ -132,7 +140,7 @@ type ChangedNames = BTreeMap<String, Vec<Branch>>;
 /// 名前の変化の 1 つの分岐 (有る条件と、変化の元の種類)。
 #[derive(Clone)]
 struct Branch {
-    conditions: Vec<AvailabilityAttr>,
+    conditions: Rc<[AvailabilityAttr]>,
     /// 変化が局所の値の束縛 ([`Declaration::local_names`]) を経ずに済むと言える範囲 (Issue #682)。
     functions: Functions,
     /// 名前の変化が届く module とその子孫。None なら crate 全体。
@@ -145,10 +153,15 @@ impl Branch {
     /// module `module` (crate root からの経路。1 つに決まらなければ None) の宣言に、この分岐の変化が届き得るか
     /// (Issue #697)。置いた module の決まらない宣言には届き得るとする。
     fn reaches(&self, module: Option<&[String]>) -> bool {
-        self.within.as_ref().is_none_or(|within| {
-            module.is_none_or(|module| within.iter().any(|scope| module.starts_with(scope)))
-        })
+        within_reaches(self.within.as_ref(), module)
     }
+}
+
+/// 範囲 `within` (範囲と子孫の module。None なら crate 全体) の変化が、module `module` の宣言に届き得るか。
+fn within_reaches(within: Option<&BTreeSet<Vec<String>>>, module: Option<&[String]>) -> bool {
+    within.is_none_or(|within| {
+        module.is_none_or(|module| within.iter().any(|scope| module.starts_with(scope)))
+    })
 }
 
 /// 値の名前空間の変化と、そのうち局所の値の束縛を経ずに済む範囲 (Issue #682・#748)。局所の値の束縛は関数を
@@ -196,6 +209,7 @@ impl Functions {
 }
 
 /// 関数の宣言の置き場と形 (Issue #682)。変化が局所の値の束縛を経ずに済む範囲 ([`Functions`]) を決める。
+#[derive(Clone)]
 struct FunctionPlace {
     /// 置いた module (crate root からの経路。決まらなければ None)。
     module: Option<Vec<String>>,
@@ -233,6 +247,7 @@ struct Scope {
     modules: Option<Vec<blake3::Hash>>,
 }
 
+#[derive(Clone)]
 struct PublicFunction {
     name: String,
     kind: String,
@@ -245,6 +260,7 @@ struct PublicFunction {
     qualified: BTreeSet<Qualified>,
 }
 
+#[derive(Clone)]
 struct Declaration {
     fingerprint: blake3::Hash,
     /// 同じ module 内の直接呼び出し先を特定できる自由関数について、可視性以外の宣言を比較する。
@@ -325,6 +341,7 @@ impl Declaration {
 /// glob なら、置いた module のメソッドの解決の印も入れる。束縛ごとに比べられない use 宣言 (束縛を展開できない、
 /// 展開の見えない属性が付く、置いた module が 1 つに決まらない、置いた module の展開を確かめ切れない) は、今までどおり
 /// 置いた module の取り込みの印と全ての束縛名を入れる。
+#[derive(Clone)]
 struct Imports {
     /// 置いた module の取り込みの印 ([`import_markers`])。
     markers: BTreeSet<String>,
@@ -374,6 +391,7 @@ impl Imports {
 }
 
 /// use 宣言の束縛 1 つ (glob も。Issue #697)。
+#[derive(Clone)]
 struct ImportBinding {
     /// 束縛名・経路の起点 ([`UsePathOrigin`])・経路・可視性と、`self` の取り込み (型の名前空間の名前だけを作る) か。
     /// 旧新で同じ識別の束縛は同じものを取り込む。
@@ -393,6 +411,7 @@ struct ImportBinding {
 /// 外へ効き得る構成 (入れ子の impl・module・`macro_rules!`、マクロの呼び出し、展開の見えない属性) が無く、関数と
 /// 囲む impl・trait と置いた module に属性マクロが付いていなければ、本体の変更も本体が参照する名前の変化も、
 /// ほかの宣言の型や漏れる auto trait を変えない。
+#[derive(Clone)]
 struct Stable {
     /// 置いた module の、crate root からの経路 (属性マクロと文字列のパスでの取り込みを確かめる)。
     module: Vec<String>,
@@ -406,6 +425,7 @@ struct Stable {
 /// と組み込みでない属性 (属性マクロ・derive が付いた型以外にも項目を作り得る) は、展開が見えない。
 /// 参照する名前と置いた位置の印のどれかが範囲の glob の変化に入れば、その変化が届き得る。展開の見えない構成は、
 /// 範囲の glob で意味の変わる宣言があれば、名前を書いていなくても展開がそれを名指し得るので届き得る。
+#[derive(Clone)]
 struct Transmitter {
     references: BTreeSet<String>,
     /// 有る条件 (属性は付いた項目の条件)。
@@ -417,6 +437,7 @@ struct Transmitter {
 /// auto trait ([`AUTO_TRAITS`]) の impl (否定の impl も。Issue #687)。対象の型の auto trait を決め、その型を
 /// 隠れた型に含む不透明な戻り値から外へ漏れる。impl は宣言でないので名前の変化にならず、旧新の片方にだけある
 /// impl を、対象の型の名前の変化として伝える ([`auto_impl_changes`])。
+#[derive(Clone)]
 struct AutoImpl {
     /// 対象の型の名前 (見出しの型の最後の名前。generics を除く)。書いた名前のまま伝える (型別名や use の `as` の
     /// 別名で書いた対象から、元の型の名前はたどらない。元の型の変化は今までどおり別名へ伝わる)。
@@ -431,7 +452,7 @@ struct AutoImpl {
 /// 同じ名前の自作の trait の impl も数える (保守的に変化を多く出すだけ)。
 const AUTO_TRAITS: [&str; 5] = ["Send", "Sync", "Unpin", "UnwindSafe", "RefUnwindSafe"];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Snapshot {
     field_iterators: field_iterators::Candidates,
     declarations: BTreeMap<Key, Vec<Declaration>>,
@@ -450,6 +471,8 @@ struct Snapshot {
     /// 中身を全て読んだか、テストの module として比べないファイル (Issue #381)。lib crate のファイルを全て
     /// 読めたかを確かめる。
     added: BTreeSet<String>,
+    /// 旧新で中身も置き場も同じで、1 度だけ宣言を集めたファイル ([`Self::share`]。Issue #863)。
+    unchanged: HashSet<String>,
     /// マクロの呼び出しと属性の文字列のパスで読み得るファイル (小文字にそろえたパス。Issue #381)。中の glob は、
     /// 展開した先の module の束縛も変え得るので範囲に絞れない。
     included: BTreeSet<String>,
@@ -474,7 +497,7 @@ struct Snapshot {
 }
 
 /// module の、展開の見えない構成 (Issue #697)。
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Expansions {
     /// 展開を確かめられない構成 (item 位置のマクロの呼び出し、std の外のマクロの呼び出し、属性マクロ、std の外の
     /// derive、中身の属性) がある。
@@ -511,21 +534,28 @@ impl Expansions {
 }
 
 /// 版での、ファイルの置き場とテストの module の判定。
-struct FilePlacement<'t, 'v, 'a> {
+struct FilePlacement<'v> {
     /// ファイルを置いた module の全て (crate root からの経路)。版の lib crate の木をたどれなければ None、
     /// どの module にも使われていなければ空 (木に無いファイルは、lib 側から取り込み得るときだけ比べる。
     /// Issue #684)。
     modules: Option<Vec<Vec<String>>>,
     /// テストの module の判定 (Issue #382)。公開の契約はテストでない build のものなので、旧新の両方で
     /// テストの module のスコープにある宣言は、依存の変化の起点にも伝播の中継にも入れない
-    /// (`rust_dependencies/dependents.rs` と同じ約束)。置いた module が 1 つに決まるときだけ使う。
-    tests: Option<&'t TestScopes<'v, 'a>>,
-    index: Option<super::rust_dependencies::File>,
+    /// (`rust_dependencies/dependents.rs` と同じ約束)。テストの module に当たる、ファイルの中の inline module の
+    /// 経路を持つ (確かめるのは、ファイル直下と `test` を書いた属性の付く module だけ)。
+    tests: Option<BTreeSet<Vec<String>>>,
+    index: Option<&'v DependencyIndex>,
 }
 
-impl<'t, 'v, 'a> FilePlacement<'t, 'v, 'a> {
-    /// 版 `version` でのファイル `path` の置き場。`#[path]` もたどった木で引く。
-    fn of(tests: Option<&'t TestScopes<'v, 'a>>, version: &CrateVersion<'_>, path: &str) -> Self {
+impl<'v> FilePlacement<'v> {
+    /// 版 `version` でのファイル `path` の置き場。`#[path]` もたどった木で引く。`inline` は、ファイルの中で
+    /// テストの module かを確かめる inline module の経路。
+    fn of(
+        tests: &TestScopes<'_, '_>,
+        version: &'v CrateVersion<'_>,
+        path: &str,
+        inline: &[Vec<String>],
+    ) -> Self {
         let modules = version.tree_modules(path);
         let index = (|| {
             let [module] = modules.as_deref()? else {
@@ -539,14 +569,37 @@ impl<'t, 'v, 'a> FilePlacement<'t, 'v, 'a> {
                     .clauses
                     .iter()
                     .any(|clause| clause.attributes.as_deref() == Some(&[])))
-            .then(|| placement.index.clone())
+            .then_some(placement.index.as_deref())
             .flatten()
         })();
-        Self {
+        let mut placement = Self {
             modules,
-            tests,
+            tests: None,
             index,
-        }
+        };
+        placement.tests = Some(
+            std::iter::once(&Vec::new())
+                .chain(inline)
+                .filter(|inline| {
+                    placement
+                        .scope_module(inline)
+                        .is_some_and(|module| tests.contains(&module))
+                })
+                .cloned()
+                .collect(),
+        );
+        placement
+    }
+
+    /// `other` と同じ置き場か (同じ中身のファイルなら、集める宣言も同じ)。
+    fn same(&self, other: &Self) -> bool {
+        self.modules == other.modules
+            && self.tests == other.tests
+            && match (self.index, other.index) {
+                (Some(index), Some(other)) => std::ptr::eq(index, other),
+                (None, None) => true,
+                _ => false,
+            }
     }
 
     /// lib crate に置いたファイルか、置き場の分からないファイルか (どの module にも使われていないファイルで
@@ -577,8 +630,8 @@ impl<'t, 'v, 'a> FilePlacement<'t, 'v, 'a> {
     /// ファイルの中の inline module の経路 `inline` のスコープが、テストの module の中か。
     fn excludes(&self, inline: &[String]) -> bool {
         self.tests
-            .zip(self.scope_module(inline))
-            .is_some_and(|(tests, module)| tests.contains(&module))
+            .as_ref()
+            .is_some_and(|tests| tests.contains(inline))
     }
 
     /// ファイルの中の inline module の経路 `inline` のスコープの、crate root からの経路 (置いた module が
@@ -947,7 +1000,7 @@ fn import_bound_names(
     source: &[u8],
     path: &str,
     inline: &[String],
-    file: &FilePlacement<'_, '_, '_>,
+    file: &FilePlacement<'_>,
     keys: Option<&[blake3::Hash]>,
 ) -> ImportBindings {
     let normalize = |name: &str| {
@@ -2230,7 +2283,7 @@ fn item_fingerprint(
     help: Option<tree_sitter::Node<'_>>,
     omit_child: Option<tree_sitter::Node<'_>>,
 ) -> blake3::Hash {
-    let mut tokens = Vec::new();
+    let mut tokens = TokenHasher::default();
     let omitted = if matches!(node.kind(), "mod_item" | "trait_item") {
         node.child_by_field_name("body")
     } else {
@@ -2239,38 +2292,118 @@ fn item_fingerprint(
     if let Some(omitted) = omitted {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor).filter(|child| *child != omitted) {
-            push_tokens(child, source, &mut tokens);
+            tokens.node(child, source);
         }
     } else {
-        push_tokens(node, source, &mut tokens);
+        tokens.node(node, source);
     }
     let mut previous = node.prev_named_sibling();
     while let Some(attribute) = previous {
         match attribute.kind() {
             "attribute_item" if Some(attribute) == help => {
-                tokens.push("@clap-about-literal".into())
+                tokens.token(None, "@clap-about-literal");
             }
-            "attribute_item" => push_tokens(attribute, source, &mut tokens),
+            "attribute_item" => tokens.node(attribute, source),
             "line_comment" | "block_comment" => {}
             _ => break,
         }
         previous = attribute.prev_named_sibling();
     }
-    let mut hash = blake3::Hasher::new();
-    for token in tokens {
-        let token = match token.split_once(':') {
-            Some((kind @ ("identifier" | "type_identifier" | "field_identifier"), name)) => {
-                format!(
-                    "{kind}:{}",
-                    crate::language::normalize_identifier(crate::language::LangId::Rust, name)
-                )
+    tokens.finish()
+}
+
+/// トークンの並び ([`push_tokens`]) の指紋。大きい宣言でトークンごとに文字列を作らないよう、つないで指紋に入れる。
+#[derive(Default)]
+struct TokenHasher {
+    hash: blake3::Hasher,
+    buffer: Vec<u8>,
+}
+
+impl TokenHasher {
+    /// ためてから指紋に入れる大きさ。
+    const CHUNK: usize = 16 * 1024;
+
+    /// ノード `node` のトークン。識別子の `r#` は外す。
+    fn node(&mut self, node: tree_sitter::Node<'_>, source: &[u8]) {
+        // マクロの入力 (トークン木) の中の doc コメントは、マクロに渡る属性なので入れる。
+        let mut macro_input: Option<usize> = None;
+        let _: ControlFlow<()> = walk_preorder(node, Children::All, |node, depth| {
+            if macro_input.is_some_and(|level| depth <= level) {
+                macro_input = None;
             }
-            _ => token,
-        };
-        hash.update(&(token.len() as u64).to_le_bytes());
-        hash.update(token.as_bytes());
+            let kind = node.kind();
+            let comment = matches!(kind, "line_comment" | "block_comment");
+            if comment && !(macro_input.is_some() && doc_comment(node)) {
+                return ControlFlow::Continue(Walk::Skip);
+            }
+            let literal = matches!(
+                kind,
+                "string_literal"
+                    | "raw_string_literal"
+                    | "char_literal"
+                    | "integer_literal"
+                    | "float_literal"
+                    | "boolean_literal"
+            );
+            if comment || literal || node.child_count() == 0 {
+                let text = node.utf8_text(source).unwrap_or_default();
+                if !text.is_empty() {
+                    self.token(node.is_named().then_some(kind), text);
+                }
+                return ControlFlow::Continue(Walk::Skip);
+            }
+            if kind == "token_tree" && macro_input.is_none() {
+                macro_input = Some(depth);
+            }
+            ControlFlow::Continue(Walk::Descend)
+        });
     }
-    hash.finalize()
+
+    /// トークン 1 つ (種類 `kind` は名前付きのノードのもの)。
+    fn token(&mut self, kind: Option<&str>, text: &str) {
+        let composed: String;
+        let text = match kind {
+            Some(kind) if kind.ends_with("identifier") => {
+                let text = if text.is_ascii() {
+                    text
+                } else {
+                    composed = unicode_normalization::UnicodeNormalization::nfc(text).collect();
+                    &composed
+                };
+                let named = matches!(kind, "identifier" | "type_identifier" | "field_identifier");
+                text.strip_prefix("r#").filter(|_| named).unwrap_or(text)
+            }
+            _ => text,
+        };
+        let prefix = kind.map_or(0, |kind| kind.len() + 1);
+        self.buffer
+            .extend_from_slice(&((prefix + text.len()) as u64).to_le_bytes());
+        if let Some(kind) = kind {
+            self.buffer.extend_from_slice(kind.as_bytes());
+            self.buffer.push(b':');
+        }
+        self.buffer.extend_from_slice(text.as_bytes());
+        if self.buffer.len() >= Self::CHUNK {
+            self.hash.update(&self.buffer);
+            self.buffer.clear();
+        }
+    }
+
+    fn finish(mut self) -> blake3::Hash {
+        self.hash.update(&self.buffer);
+        self.hash.finalize()
+    }
+}
+
+/// コメント `node` が doc コメント (`///`・`//!`・`/** */`・`/*! */`) か。
+fn doc_comment(node: tree_sitter::Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|child| {
+        matches!(
+            child.kind(),
+            "outer_doc_comment_marker" | "inner_doc_comment_marker" | "doc_comment"
+        )
+    })
 }
 
 fn opaque_function(node: tree_sitter::Node<'_>) -> bool {
@@ -2416,34 +2549,109 @@ fn local_names(
         .collect()
 }
 
+/// 公開の関数の (qualname, 種類, signature) と宣言の文脈。
+type ExportedFunction = ((String, String, String), RustDeclarationContext);
+
+/// ファイル `path` の公開の宣言のうち、位置 `starts` から始まる関数を、開始位置ごとに返す。
+fn exported_functions(
+    path: &str,
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    starts: &[(usize, usize)],
+) -> Option<BTreeMap<(usize, usize), ExportedFunction>> {
+    let lang = crate::language::LangId::Rust;
+    let mut symbols =
+        crate::engine::symbols::extract_symbols_without_complexity(root, source, lang).ok()?;
+    // 関数の持ち主になる型・trait・impl と、調べる関数だけを残す。
+    symbols.retain(|symbol| {
+        let start = (symbol.range.start.line, symbol.range.start.column);
+        starts.contains(&start)
+            || matches!(
+                symbol.kind,
+                SymbolKind::Class
+                    | SymbolKind::Struct
+                    | SymbolKind::Trait
+                    | SymbolKind::Interface
+                    | SymbolKind::Enum
+                    | SymbolKind::Union
+                    | SymbolKind::Type
+            )
+    });
+    let facts =
+        filter_exported_file_facts(&symbols, root, source, lang, true, false, Some(path), false);
+    let declarations = facts.symbols.into_iter().zip(facts.rust_declarations?);
+    Some(
+        declarations
+            .map(|(symbol, context)| (context.start, (symbol, context)))
+            .collect(),
+    )
+}
+
 impl Snapshot {
-    /// ファイル `path` の宣言を足す。置いた module が分かれば、テストの module のスコープにある宣言を
-    /// 足さない。
+    /// 版のファイル `path` の宣言。読めない (大きさの上限を超えるか構文エラーの) ファイルは None。
+    fn of_file(
+        path: &str,
+        version: &source_files::Version,
+        file: &FilePlacement<'_>,
+    ) -> Option<Self> {
+        if version.oversized() {
+            return None;
+        }
+        let mut snapshot = Self::default();
+        // ファイルを置いた module がテストの module なら、中の宣言を比べない。
+        if file.excludes(&[]) {
+            snapshot.added.insert(path.to_owned());
+            return Some(snapshot);
+        }
+        let parsed = version.file();
+        let opaque_functions = &version.survey()?.opaque_functions;
+        snapshot.add_tree(
+            path,
+            parsed.tree.as_ref()?.root_node(),
+            &parsed.source,
+            opaque_functions,
+            file,
+        )?;
+        Some(snapshot)
+    }
+
+    #[cfg(test)]
     fn add(
         &mut self,
         path: &str,
         source: &[u8],
-        strip: &ts_strip_internal::StripInternal,
-        file: &FilePlacement<'_, '_, '_>,
+        _strip: &ts_strip_internal::StripInternal,
+        file: &FilePlacement<'_>,
     ) -> Option<()> {
-        // ファイルを置いた module がテストの module なら、中の宣言を比べない。
-        if file.excludes(&[]) {
-            self.added.insert(path.to_owned());
-            return Some(());
-        }
         let tree = parser::parse_source(source, crate::language::LangId::Rust).ok()?;
-        let root = tree.root_node();
-        if root.has_error() {
-            return None;
-        }
+        let survey = source_files::Survey::of(tree.root_node(), source);
+        self.add_tree(
+            path,
+            tree.root_node(),
+            source,
+            &survey.opaque_functions,
+            file,
+        )
+    }
+
+    /// 構文木 `root` のファイル `path` の宣言を足す。テストの module のスコープにある宣言は足さない。
+    /// `opaque_functions` は、公開の関数になり得る関数 ([`opaque_function`]) の開始位置。
+    fn add_tree(
+        &mut self,
+        path: &str,
+        root: tree_sitter::Node<'_>,
+        source: &[u8],
+        opaque_functions: &[(usize, usize)],
+        file: &FilePlacement<'_>,
+    ) -> Option<()> {
+        // 公開の宣言は、公開の関数になり得る関数の分だけ調べる。
+        let mut exported = if opaque_functions.is_empty() {
+            BTreeMap::new()
+        } else {
+            exported_functions(path, root, source, opaque_functions)?
+        };
         self.field_iterators.scan(root, source, path, file);
         self.sources.scan(root, source, path);
-        let (symbols, contexts) = extract_deleted_exported_facts(path, source, strip)?;
-        let mut exported: BTreeMap<_, _> = symbols
-            .into_iter()
-            .zip(contexts?)
-            .map(|(symbol, context)| (context.start, (symbol, context)))
-            .collect();
         // 深さとともにスコープを戻す。各ノードから祖先をたどり直さない。
         let mut scopes: Vec<Scope> = Vec::new();
         let file_conditions = super::rust_declarations::file_availability(root, source);
@@ -2583,9 +2791,7 @@ impl Snapshot {
             // 増えて変化が多く出るだけで、見落としにはならない)。
             if kind == "mod_item"
                 && file.tests.is_some()
-                && super::rust_declarations::conditions_after(&preceding, source)
-                    .iter()
-                    .any(|token| matches!(token.as_str(), "identifier:test" | "identifier:r#test"))
+                && source_files::mentions_test(&preceding, source)
                 && file.excludes(&inline_modules(&scopes))
             {
                 return ControlFlow::Continue(Walk::Skip);
@@ -2885,7 +3091,7 @@ impl Snapshot {
             let mut private_key = None;
             if kind == "function_item"
                 && !associated
-                && let (Some(index), Some([module])) = (&file.index, keys.as_deref())
+                && let (Some(index), Some([module])) = (file.index, keys.as_deref())
             {
                 let mut candidates: BTreeMap<_, _> = references
                     .iter()
@@ -3100,7 +3306,7 @@ impl Snapshot {
             }
             if kind == "struct_item"
                 && unconditional
-                && let Some(index) = &file.index
+                && let Some(index) = file.index
                 && let Some(help) = clap_help::about(&preceding, source)
             {
                 let inline = inline_modules(&scopes);
@@ -3228,11 +3434,11 @@ impl Snapshot {
 
     /// 範囲の glob の変化 `glob` (範囲の印から伝播した変化) が、宣言の変化を経ずに外へ効き得る構成に届くか
     /// (Issue #381)。構成が変化した名前 (module の名前も) か位置の印を参照すれば届く。展開の見えない構成は、
-    /// 範囲の glob で意味の変わった項目 `items` (`mod` でない宣言の名前) があれば、名前を書いていなくても展開が
-    /// それを名指し得るので届く。範囲の外のコードは範囲の private な glob の束縛を名指せないので、意味の変わった
+    /// 範囲の glob で意味の変わった項目 (`mod` でない宣言の名前。`items` はその有る条件) があれば、名前を書いていなくても
+    /// 展開がそれを名指し得るので届く。範囲の外のコードは範囲の private な glob の束縛を名指せないので、意味の変わった
     /// 項目が無ければ観測できるものが無い (展開が crate のソースファイルを読んで範囲の中身を別の場所に作ることは、
     /// `include!` の名前と、1 つの文字列リテラルで書いたパス ([`record_includes`]) でだけ数える)。
-    fn transmits(&self, glob: &ChangedNames, items: &ChangedNames) -> bool {
+    fn transmits(&self, glob: &ChangedNames, items: &[Rc<[AvailabilityAttr]>]) -> bool {
         // 構成のトークンは束縛を証明しないので、局所の値の束縛だけの名前は無い。
         let locals = BTreeSet::new();
         self.transmitters.iter().any(|transmitter| {
@@ -3244,16 +3450,14 @@ impl Snapshot {
                 &transmitter.conditions,
                 glob,
             ) || (transmitter.opaque
-                && items.values().any(|branches| {
-                    branches.iter().any(|branch| {
-                        let combined: Vec<_> = transmitter
-                            .conditions
-                            .iter()
-                            .chain(&branch.conditions)
-                            .cloned()
-                            .collect();
-                        !super::rust_availability::unsatisfiable(&combined)
-                    })
+                && items.iter().any(|conditions| {
+                    let combined: Vec<_> = transmitter
+                        .conditions
+                        .iter()
+                        .chain(conditions.iter())
+                        .cloned()
+                        .collect();
+                    !super::rust_availability::unsatisfiable(&combined)
                 }))
         })
     }
@@ -3281,8 +3485,41 @@ impl Snapshot {
                 .all(|placement| placement.index.is_some() && self.added.contains(&placement.file))
     }
 
-    /// lib crate の木に無いファイルの宣言 `other` (別に読んだもの) を足す (Issue #684)。
+    /// 旧新で中身も置き場も同じファイル `path` の `self` を旧い版の分とし、新しい版の分を返す。版ごとに解く use 宣言と、
+    /// ファイルと module の事実は、旧新の両方が持つ。ほかの宣言と構成は旧い版だけが持ち、[`paired`] が新しい版の
+    /// 宣言としても渡す。auto trait の impl は旧新で同じ数だけあるので、増減を数える分から外す。
+    fn share(&mut self, path: &str) -> Self {
+        self.unchanged.insert(path.to_owned());
+        self.auto_impls.clear();
+        let declarations = self
+            .declarations
+            .iter()
+            .filter(|((_, _, kind, _), _)| kind == "use_declaration")
+            .map(|(key, imports)| (key.clone(), imports.clone()))
+            .collect();
+        Self {
+            field_iterators: self.field_iterators.clone(),
+            declarations,
+            other_members: BTreeSet::new(),
+            transmitters: Vec::new(),
+            auto_impls: Vec::new(),
+            attributed: self.attributed.clone(),
+            added: self.added.clone(),
+            unchanged: self.unchanged.clone(),
+            included: self.included.clone(),
+            unconfined: self.unconfined,
+            scope_children: self.scope_children.clone(),
+            local_functions: self.local_functions.clone(),
+            clap_help: BTreeMap::new(),
+            opaque_aliases: self.opaque_aliases,
+            sources: self.sources.clone(),
+            expansions: self.expansions.clone(),
+        }
+    }
+
+    /// 別に集めたファイルの宣言 `other` を足す。
     fn absorb(&mut self, other: Snapshot) {
+        self.field_iterators.merge(other.field_iterators);
         for (key, declarations) in other.declarations {
             self.declarations
                 .entry(key)
@@ -3294,6 +3531,7 @@ impl Snapshot {
         self.other_members.extend(other.other_members);
         self.attributed.extend(other.attributed);
         self.added.extend(other.added);
+        self.unchanged.extend(other.unchanged);
         self.included.extend(other.included);
         self.unconfined |= other.unconfined;
         for (marker, children) in other.scope_children {
@@ -3389,19 +3627,24 @@ fn confine(old: &mut Snapshot, new: &mut Snapshot, library: Option<&LibraryVersi
     }
 }
 
-/// 名前 `name` の、有る条件 `conditions` での変化 (元の種類 `functions`) を覚える。伝え直す分岐を返す: 新しい
-/// 分岐か、分岐の局所の束縛を経ずに済む範囲が狭まったとき (届かなかった宣言にも伝え直す。Issue #682)。
+/// `_` (名前のない定数・`as _` の束縛) は名前で項目を指さないので、変化の名前にしない (Issue #685)。関連項目の
+/// 名前の形 ([`member_name`]) も同じ。
+fn unnamed(name: &str) -> bool {
+    matches!(name, "_" | "._")
+}
+
+/// 名前 `name` の、有る条件 `conditions` での変化 (元の種類 `functions`) を覚える。
 fn remember(
     changes: &mut ChangedNames,
     name: &str,
     conditions: &[AvailabilityAttr],
     functions: &Functions,
-) -> Option<Branch> {
-    remember_within(changes, name, conditions, functions, None, true)
+) {
+    remember_within(changes, name, conditions, functions, None, true);
 }
 
 /// [`remember`] の、変化が届き得る module の範囲 `within` (範囲と子孫。None なら crate 全体) を限るもの (Issue #697)。
-/// 同じ条件の分岐の範囲は合わせ、広がったときも伝え直す。
+/// 同じ条件の分岐は 1 つにし、種類と範囲を合わせる。
 fn remember_within(
     changes: &mut ChangedNames,
     name: &str,
@@ -3409,40 +3652,28 @@ fn remember_within(
     functions: &Functions,
     within: Option<&[String]>,
     item_macros: bool,
-) -> Option<Branch> {
-    // `_` (名前のない定数・`as _` の束縛) は名前で項目を指さないので、変化の名前にしない (Issue #685)。関連項目の
-    // 名前の形 ([`member_name`]) も同じ。
-    if matches!(name, "_" | "._") {
-        return None;
+) {
+    if unnamed(name) {
+        return;
     }
     let branches = changes.entry(name.to_owned()).or_default();
     match branches
         .iter_mut()
-        .find(|known| known.conditions == conditions && known.item_macros == item_macros)
+        .find(|known| *known.conditions == *conditions && known.item_macros == item_macros)
     {
         Some(known) => {
-            let merged = known.functions.merge(functions);
-            let widened = known.within.as_ref().zip(within).map(|(scopes, scope)| {
-                let mut scopes = scopes.clone();
+            known.functions = known.functions.merge(functions);
+            known.within = known.within.take().zip(within).map(|(mut scopes, scope)| {
                 scopes.insert(scope.to_vec());
                 scopes
             });
-            (merged != known.functions || widened != known.within).then(|| {
-                known.functions = merged;
-                known.within = widened;
-                known.clone()
-            })
         }
-        None => {
-            let branch = Branch {
-                conditions: conditions.to_vec(),
-                functions: functions.clone(),
-                within: within.map(|scope| BTreeSet::from([scope.to_vec()])),
-                item_macros,
-            };
-            branches.push(branch.clone());
-            Some(branch)
-        }
+        None => branches.push(Branch {
+            conditions: conditions.into(),
+            functions: functions.clone(),
+            within: within.map(|scope| BTreeSet::from([scope.to_vec()])),
+            item_macros,
+        }),
     }
 }
 
@@ -3465,20 +3696,19 @@ fn conjunction(a: &[AvailabilityAttr], b: &[AvailabilityAttr]) -> Vec<Availabili
     all
 }
 
-/// 名前 `names` を、有る条件 `conditions` と元の種類 `functions` の変化として覚えて伝える。
+/// 名前 `names` を、有る条件 `conditions` と元の種類 `functions` の変化として覚える。
 fn remember_names<'d>(
     changes: &mut ChangedNames,
-    pending: &mut VecDeque<(String, Branch)>,
     names: impl IntoIterator<Item = &'d String>,
     conditions: &[AvailabilityAttr],
     functions: &Functions,
-    macros: MacroReach<'_>,
 ) {
     for name in names {
-        enqueue_name(changes, pending, name, conditions, functions, None, macros);
+        remember(changes, name, conditions, functions);
     }
 }
 
+/// 宣言の名前の変化を、項目マクロの見えない生成項目にまで広げる範囲。
 #[derive(Clone, Copy)]
 enum MacroReach<'a> {
     Any,
@@ -3486,31 +3716,19 @@ enum MacroReach<'a> {
     None,
 }
 
-/// 通常の名前は解決できない修飾パスや属性マクロにも伝える。生成項目に広げる経路では、
-/// 非公開関数の名前をその可視範囲に限り、同名のトークンだけから module 全体を変化にしない。
-fn enqueue_name(
-    changes: &mut ChangedNames,
-    pending: &mut VecDeque<(String, Branch)>,
-    name: &str,
-    conditions: &[AvailabilityAttr],
-    functions: &Functions,
-    within: Option<&[String]>,
-    macros: MacroReach<'_>,
-) {
-    let mut enqueue = |scope: Option<&[String]>, item_macros| {
-        if let Some(branch) =
-            remember_within(changes, name, conditions, functions, scope, item_macros)
-        {
-            pending.push_back((name.to_owned(), branch));
+impl MacroReach<'_> {
+    /// 可視範囲 `within` の名前の変化を覚える範囲と、生成項目にまで広げるかの組ごとに `remember` を呼ぶ。通常の名前は
+    /// 解決できない修飾パスや属性マクロにも伝える。生成項目に広げる経路では、非公開関数の名前をその可視範囲に
+    /// 限り、同名のトークンだけから module 全体を変化にしない。
+    fn each(self, within: Option<&[String]>, mut remember: impl FnMut(Option<&[String]>, bool)) {
+        match self {
+            MacroReach::Within(scope) => {
+                remember(within, false);
+                remember(Some(scope), true);
+            }
+            MacroReach::Any => remember(within, true),
+            MacroReach::None => remember(within, false),
         }
-    };
-    match macros {
-        MacroReach::Within(scope) => {
-            enqueue(within, false);
-            enqueue(Some(scope), true);
-        }
-        MacroReach::Any => enqueue(within, true),
-        MacroReach::None => enqueue(within, false),
     }
 }
 
@@ -3588,7 +3806,7 @@ fn affected(
             branches.iter().any(|branch| {
                 let combined: Vec<_> = conditions
                     .iter()
-                    .chain(&branch.conditions)
+                    .chain(branch.conditions.iter())
                     .cloned()
                     .collect();
                 !(path_only.contains(name) && branch.functions != Functions::No)
@@ -3603,16 +3821,36 @@ fn affected(
 /// 変化を伝える先 (旧新の両方)。
 struct Dependents<'s> {
     has_item_macros: bool,
-    /// 名前 → それを参照する宣言。
-    declarations: BTreeMap<&'s str, Vec<(&'s str, &'s Declaration)>>,
-    /// module の範囲の印 → 子の module の範囲の印 (Issue #381)。宣言は自分の module の範囲の印だけを参照するので、
-    /// 範囲の印の変化を子孫の範囲の印へ伝える。
+    /// module の範囲の印 → 子の module の範囲の印 (Issue #381)。
     scope_children: BTreeMap<&'s str, BTreeSet<&'s str>>,
     /// 旧新の版。
     snapshots: [&'s Snapshot; 2],
+    /// 名前とそれを参照する宣言 (伝える変化があるときにだけ作る)。
+    graph: std::cell::OnceCell<propagation::Graph<'s>>,
 }
 
-impl Dependents<'_> {
+impl<'s> Dependents<'s> {
+    /// 旧新の版の宣言とそのファイル (旧新で同じものは 1 度だけ)。
+    fn declarations(&self) -> impl Iterator<Item = (&'s str, &'s Declaration)> + use<'s> {
+        self.snapshots.into_iter().flat_map(|snapshot| {
+            snapshot
+                .declarations
+                .iter()
+                .flat_map(|((path, ..), declarations)| {
+                    declarations
+                        .iter()
+                        .map(move |declaration| (path.as_str(), declaration))
+                })
+        })
+    }
+
+    /// 変化 `changes` を、参照する宣言へ伝える。
+    fn propagate(&self, changes: ChangedNames) -> propagation::Propagated {
+        self.graph
+            .get_or_init(|| propagation::Graph::new(self))
+            .propagate(changes)
+    }
+
     /// 非公開関数の束縛を一意に確かめた場合だけ、その可視範囲で生成項目に伝える。
     /// confine が置き場を確定できなかった関数には、名前から局所の鍵への辺がある。
     fn macro_reach<'d>(&self, declaration: &'d Declaration) -> MacroReach<'d> {
@@ -3711,32 +3949,14 @@ impl Dependents<'_> {
 
 fn dependents<'s>(old: &'s Snapshot, new: &'s Snapshot) -> Dependents<'s> {
     let mut dependents = Dependents {
-        has_item_macros: false,
-        declarations: BTreeMap::new(),
+        has_item_macros: [old, new].into_iter().any(|snapshot| {
+            let mut keys = snapshot.declarations.keys();
+            keys.any(|(.., name)| name == ITEM_MACROS)
+        }),
         scope_children: BTreeMap::new(),
         snapshots: [old, new],
+        graph: std::cell::OnceCell::new(),
     };
-    for ((path, ..), declarations) in old.declarations.iter().chain(&new.declarations) {
-        for declaration in declarations {
-            dependents.has_item_macros |= declaration.name == ITEM_MACROS;
-            // 型が本体に依存しない関数は、宣言の分の参照だけで変化を受ける (Issue #682)。
-            let body = dependents
-                .stable(path, declaration)
-                .is_none()
-                .then_some(&declaration.body_references);
-            for name in declaration
-                .references
-                .iter()
-                .chain(body.into_iter().flatten())
-            {
-                dependents
-                    .declarations
-                    .entry(name)
-                    .or_default()
-                    .push((path, declaration));
-            }
-        }
-    }
     for (parent, children) in old.scope_children.iter().chain(&new.scope_children) {
         dependents
             .scope_children
@@ -3747,136 +3967,21 @@ fn dependents<'s>(old: &'s Snapshot, new: &'s Snapshot) -> Dependents<'s> {
     dependents
 }
 
-/// 変更名から逆向きに伝播し、逆順の長い依存連鎖でも全宣言を繰り返し走査しない。変化の届いた宣言ごとに、
-/// 宣言と変化に入れる名前 ([`reached_names`]) とその有る条件で `visit` を呼ぶ。届いた宣言の名前は、宣言の
-/// 有る条件と届いた変化の条件の両方が成り立つ条件 ([`conjunction`]) で変わる: 条件の付いた変化 (cfg の付いた
-/// auto trait の impl など) が、条件の無い宣言 (自身の名前を参照する型の宣言や再公開) を経ても全ての設定の変化に
-/// 広がらない (Issue #687)。届いた use 宣言の束縛名は、束縛を名指せる module の範囲 ([`Imports::within`]) の宣言に
-/// だけ届ける (Issue #697)。
-fn propagate(
-    dependents: &Dependents<'_>,
-    changes: &mut ChangedNames,
-    pending: &mut VecDeque<(String, Branch)>,
-    mut visit: impl FnMut(&Declaration, &[&String], &[AvailabilityAttr], &Functions),
-) {
-    while let Some((name, branch)) = pending.pop_front() {
-        // module の範囲の印の変化は、子の module の範囲にも及ぶ (Issue #381)。
-        for child in dependents
-            .scope_children
-            .get(name.as_str())
-            .into_iter()
-            .flatten()
-        {
-            if let Some(branch) = remember_within(
-                changes,
-                child,
-                &branch.conditions,
-                &branch.functions,
-                None,
-                branch.item_macros,
-            ) {
-                pending.push_back(((*child).to_owned(), branch));
-            }
-        }
-        if let Some(declarations) = dependents.declarations.get(name.as_str()) {
-            for &(path, declaration) in declarations {
-                if !branch.item_macros && declaration.name == ITEM_MACROS {
-                    continue;
-                }
-                // 可視範囲が分かる束縛の変化は、範囲と子孫の外の宣言に届かない。
-                if !branch.reaches(declaration.place.as_deref())
-                    || (branch.functions != Functions::No && declaration.path_only.contains(&name))
-                {
-                    continue;
-                }
-                // 局所の値の束縛だけの名前には、局所の束縛を経ずに済む変化は届かない (Issue #682)。
-                if declaration.local_names.contains(&name)
-                    && branch.functions.bypasses(
-                        declaration
-                            .function
-                            .as_ref()
-                            .and_then(|place| place.module.as_deref()),
-                    )
-                {
-                    continue;
-                }
-                let combined: Vec<_> = declaration
-                    .conditions
-                    .iter()
-                    .chain(&branch.conditions)
-                    .cloned()
-                    .collect();
-                if !super::rust_availability::unsatisfiable(&combined) {
-                    let names = reached_names(declaration, &name);
-                    let conditions = conjunction(&declaration.conditions, &branch.conditions);
-                    let functions = dependents.reached(path, declaration);
-                    visit(declaration, &names, &conditions, &functions);
-                    // 束縛の可視範囲を、参照する側への伝播にも引き継ぐ。
-                    let macros = if branch.item_macros {
-                        dependents.macro_reach(declaration)
-                    } else {
-                        MacroReach::None
-                    };
-                    for name in names {
-                        enqueue_name(
-                            changes,
-                            pending,
-                            name,
-                            &conditions,
-                            &functions,
-                            declaration.name_scope(name),
-                            macros,
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// 範囲の glob の変化 (変化 `changes` の範囲の印) だけから伝播した変化と、そのうち意味の変わった項目 (`mod` で
-/// ない宣言の、印でない名前) (Issue #381)。範囲の glob と関係の無い変更が外へ効き得る構成に届いても、package
-/// 全体には戻さない。
-fn glob_changes(
-    dependents: &Dependents<'_>,
-    changes: &ChangedNames,
-) -> (ChangedNames, ChangedNames) {
-    let mut glob = ChangedNames::new();
-    let mut items = ChangedNames::new();
-    let mut pending = VecDeque::new();
-    for (name, branches) in changes
+/// 範囲の glob の変化 (変化 `changes` の範囲の印) だけから伝播した変化と、そのうち意味の変わった項目の有る条件
+/// (Issue #381)。範囲の glob と関係の無い変更が外へ効き得る構成に届いても、package 全体には戻さない。
+fn glob_changes(dependents: &Dependents<'_>, changes: &ChangedNames) -> propagation::Propagated {
+    let seeds = changes
         .iter()
         .filter(|(name, _)| name.starts_with(GLOB_SCOPE) || name.as_str() == ANY_GLOB_SCOPE)
-    {
-        for branch in branches {
-            if let Some(branch) = remember_within(
-                &mut glob,
-                name,
-                &branch.conditions,
-                &branch.functions,
-                None,
-                branch.item_macros,
-            ) {
-                pending.push_back((name.clone(), branch));
-            }
-        }
-    }
-    propagate(
-        dependents,
-        &mut glob,
-        &mut pending,
-        |declaration, names, conditions, functions| {
-            if declaration.module {
-                return;
-            }
-            for name in names {
-                if !name.starts_with('@') {
-                    remember(&mut items, name, conditions, functions);
-                }
-            }
-        },
-    );
-    (glob, items)
+        .map(|(name, branches)| {
+            let branches = branches.iter().map(|branch| Branch {
+                within: None,
+                ..branch.clone()
+            });
+            (name.clone(), branches.collect())
+        })
+        .collect();
+    dependents.propagate(seeds)
 }
 
 #[cfg(test)]
@@ -3884,21 +3989,50 @@ fn changed_names(old: &Snapshot, new: &Snapshot) -> ChangedNames {
     changed_names_with(old, new, &dependents(old, new))
 }
 
+/// 旧新の宣言を鍵の順に組にする。旧い版にだけ持つ、旧新で同じファイルの宣言 ([`Snapshot::share`]) は、新しい版の宣言と
+/// しても渡す。
+fn paired<'s>(
+    old: &'s Snapshot,
+    new: &'s Snapshot,
+) -> impl Iterator<Item = (&'s Key, &'s [Declaration], &'s [Declaration])> {
+    let unchanged = &new.unchanged;
+    let mut olds = old.declarations.iter().peekable();
+    let mut news = new.declarations.iter().peekable();
+    std::iter::from_fn(move || {
+        let order = match (olds.peek(), news.peek()) {
+            (Some((old, _)), Some((new, _))) => old.cmp(new),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => return None,
+        };
+        let old = order.is_le().then(|| olds.next()).flatten();
+        let new = order.is_ge().then(|| news.next()).flatten();
+        let (key, _) = old.or(new)?;
+        let shared = new.is_none() && unchanged.contains(&key.0);
+        let declarations = |side: Option<(&Key, &'s Vec<Declaration>)>| {
+            side.map_or(&[][..], |(_, declarations)| declarations.as_slice())
+        };
+        let new = if shared { old } else { new };
+        Some((key, declarations(old), declarations(new)))
+    })
+}
+
 fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_>) -> ChangedNames {
     let mut changes = ChangedNames::new();
     let mut direct = Vec::new();
-    let mut pending = VecDeque::new();
-    let keys: BTreeSet<_> = old
-        .declarations
-        .keys()
-        .chain(new.declarations.keys())
-        .collect();
-    for key in keys {
-        let olds = old.declarations.get(key).map_or(&[][..], Vec::as_slice);
-        let news = new.declarations.get(key).map_or(&[][..], Vec::as_slice);
+    for (key, olds, news) in paired(old, new) {
+        // 文面の変わらない宣言は変化の起点にならない。
+        if olds.len() == news.len()
+            && olds
+                .iter()
+                .zip(news)
+                .all(|(before, after)| before.fingerprint == after.fingerprint)
+        {
+            continue;
+        }
         // 文面の変わった use 宣言は、束縛ごとに比べる (Issue #697)。
         if key.2 == "use_declaration" {
-            import_changes(olds, news, &mut changes, &mut pending);
+            import_changes(olds, news, &mut changes);
             continue;
         }
         if let ([before], [after]) = (olds, news)
@@ -3924,27 +4058,20 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
                 let functions = dependents
                     .functions(&key.0, before, Some(after))
                     .merge(&dependents.functions(&key.0, after, Some(before)));
-                if let Some(branch) =
-                    remember(&mut changes, &before.name, &before.conditions, &functions)
-                {
-                    pending.push_back((before.name.clone(), branch));
-                }
+                remember(&mut changes, &before.name, &before.conditions, &functions);
                 continue;
             }
         }
-        let fingerprint = |snapshot: &Snapshot| {
-            let mut hashes: Vec<_> = snapshot
-                .declarations
-                .get(key)
-                .into_iter()
-                .flatten()
+        let fingerprints = |declarations: &[Declaration]| {
+            let mut hashes: Vec<_> = declarations
+                .iter()
                 .map(|declaration| *declaration.fingerprint.as_bytes())
                 .collect();
             hashes.sort();
             hashes
         };
-        let before = fingerprint(old);
-        let after = fingerprint(new);
+        let before = fingerprints(olds);
+        let after = fingerprints(news);
         if before != after {
             // 旧新で 1 つずつの宣言は、互いを同じ宣言の前後として比べる (Issue #682)。
             let counterpart = |declaration: &Declaration| match (olds, news) {
@@ -3959,16 +4086,18 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
                 {
                     let functions =
                         dependents.functions(&key.0, declaration, counterpart(declaration));
+                    let macros = dependents.macro_reach(declaration);
                     for name in declaration.names() {
-                        enqueue_name(
-                            &mut changes,
-                            &mut pending,
-                            name,
-                            &declaration.conditions,
-                            &functions,
-                            declaration.name_scope(name),
-                            dependents.macro_reach(declaration),
-                        );
+                        macros.each(declaration.name_scope(name), |within, item_macros| {
+                            remember_within(
+                                &mut changes,
+                                name,
+                                &declaration.conditions,
+                                &functions,
+                                within,
+                                item_macros,
+                            );
+                        });
                     }
                 }
             }
@@ -3977,16 +4106,16 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
     // auto trait の impl の追加・削除・変更は、対象の型の auto trait を変える (Issue #687)。型の名前の変化として、
     // その型を含む宣言と、隠れた型に含み得る不透明な戻り値へ伝える。
     for auto_impl in auto_impl_changes(&old.auto_impls, &new.auto_impls) {
-        if let Some(branch) = remember(
+        remember(
             &mut changes,
             &auto_impl.target,
             &auto_impl.conditions,
             &Functions::No,
-        ) {
-            pending.push_back((auto_impl.target.clone(), branch));
-        }
+        );
     }
-    propagate(dependents, &mut changes, &mut pending, |_, _, _, _| {});
+    if !changes.is_empty() {
+        changes = dependents.propagate(changes).changes;
+    }
     // 本体だけが変わった関数を直接参照する候補は残す。use の束縛や戻り値の型の変化としては広げない。
     for declaration in direct {
         for name in declaration.names() {
@@ -4009,12 +4138,7 @@ fn changed_names_with(old: &Snapshot, new: &Snapshot, dependents: &Dependents<'_
 /// (書き方を変えた・宣言の間を移った・付いた属性を変えた束縛) は変化にしない。束縛ごとに比べられない宣言
 /// ([`Imports::comparable`]) があれば、今までどおり文面の変わった宣言の名前 (置いた module の取り込みの印と全ての
 /// 束縛名) と、メソッドの解決の印と束縛の印を入れる。
-fn import_changes(
-    olds: &[Declaration],
-    news: &[Declaration],
-    changes: &mut ChangedNames,
-    pending: &mut VecDeque<(String, Branch)>,
-) {
+fn import_changes(olds: &[Declaration], news: &[Declaration], changes: &mut ChangedNames) {
     // 指紋ごとの旧新の宣言の数。use 宣言の多いスコープ (glob を並べる module) でも、宣言の数に比例する手間で数える。
     let mut counts: HashMap<[u8; 32], [usize; 2]> = HashMap::new();
     for (side, declarations) in [olds, news].into_iter().enumerate() {
@@ -4045,14 +4169,7 @@ fn import_changes(
             let names = declaration
                 .names()
                 .chain(imports.flat_map(|imports| imports.methods.iter().chain(&imports.exports)));
-            remember_names(
-                changes,
-                pending,
-                names,
-                &declaration.conditions,
-                &Functions::No,
-                MacroReach::Any,
-            );
+            remember_names(changes, names, &declaration.conditions, &Functions::No);
         }
         return;
     }
@@ -4087,16 +4204,14 @@ fn import_changes(
                 Some(name) if name == "_" => Vec::new(),
                 // 束縛名は、束縛を名指せる module の範囲にだけ届ける。
                 Some(name) => {
-                    if let Some(branch) = remember_within(
+                    remember_within(
                         changes,
                         name,
                         &declaration.conditions,
                         &Functions::No,
                         imports.within(),
                         true,
-                    ) {
-                        pending.push_back((name.clone(), branch));
-                    }
+                    );
                     Vec::new()
                 }
                 // glob は束縛名の印 (置き場で範囲に絞れなければ package 全体の印)。
@@ -4112,14 +4227,12 @@ fn import_changes(
                 .is_none_or(|name| imports.may_be_trait(name));
             remember_names(
                 changes,
-                pending,
                 globs
                     .into_iter()
                     .chain(&imports.exports)
                     .chain(methods.then_some(&imports.methods).into_iter().flatten()),
                 &declaration.conditions,
                 &Functions::No,
-                MacroReach::Any,
             );
         }
     }
@@ -4571,9 +4684,12 @@ fn resolve_qualified(
     }
     // 旧新の両方で同じ型の inherent メソッドが呼べる場合だけ、所有型の鍵で照合する。
     if !element_methods.is_empty() {
-        for (index, snapshot) in [&*old, &*new].into_iter().enumerate() {
-            for declaration in snapshot.declarations.values().flatten() {
-                for key in &declaration.bound_names {
+        for (_, olds, news) in paired(old, new) {
+            for (index, declarations) in [olds, news].into_iter().enumerate() {
+                for key in declarations
+                    .iter()
+                    .flat_map(|declaration| &declaration.bound_names)
+                {
                     if let Some(versions) = element_methods.get_mut(key) {
                         versions[index] = true;
                     }
@@ -5008,12 +5124,60 @@ fn incomplete(state: &mut DetectionState<'_>, path: Option<&str>, reason: &str) 
         format!("Rust opaque return bodies and their declaration dependencies were not all compared: {reason}")));
 }
 
+/// ファイルの旧新の版の置き場と、集めた宣言。
+struct Collected<'v> {
+    path: String,
+    package: String,
+    placements: [FilePlacement<'v>; 2],
+    /// 版の宣言。版に無いか比べないファイルは None、読めないファイルは Some(None)。
+    snapshots: [Option<Option<Snapshot>>; 2],
+    /// 作業ツリーにあるのに読めなかった。
+    unread: bool,
+}
+
+impl<'v> Collected<'v> {
+    /// ファイル `file` の旧新の版の宣言を集める。構文木はここで手放す (lib crate の版も使う木は版が持つ)。
+    fn new(file: source_files::SourceFile, placements: [FilePlacement<'v>; 2]) -> Self {
+        let versions = file.versions.unwrap_or_default();
+        let [old_placement, new_placement] = &placements;
+        let of_file = |version: &source_files::Version, placement: &FilePlacement<'_>| {
+            Snapshot::of_file(&file.path, version, placement)
+        };
+        let snapshots = match (&versions.old, &versions.new) {
+            // 旧新で中身も置き場も同じファイルは、1 度だけ集める。木に無いファイルは、比べるかを版ごとに決めるので
+            // 旧新の両方に持つ。
+            (Some(old), Some(new)) if old.same(new) && old_placement.same(new_placement) => {
+                let mut old = of_file(old, old_placement);
+                let new = if old_placement.in_library() {
+                    old.as_mut().map(|old| old.share(&file.path))
+                } else {
+                    old.clone()
+                };
+                [Some(old), Some(new)]
+            }
+            (old, new) => [
+                old.as_ref().map(|old| of_file(old, old_placement)),
+                new.as_ref().map(|new| of_file(new, new_placement)),
+            ],
+        };
+        Self {
+            path: file.path,
+            package: file.package,
+            placements,
+            snapshots,
+            unread: versions.unread,
+        }
+    }
+}
+
 /// 隠れた型の変化は、呼び出しが差分内で追随していても外部の auto trait 契約の変更として残す。
 pub(super) fn record(
     inputs: &DetectionInputs<'_>,
     state: &mut DetectionState<'_>,
     moved: &[MovedSymbol],
 ) {
+    use rayon::prelude::*;
+
     let packages: BTreeSet<_> = inputs
         .diff_files
         .iter()
@@ -5044,138 +5208,124 @@ pub(super) fn record(
     );
     paths.sort();
     paths.dedup();
-    let canonical = std::fs::canonicalize(inputs.dir).ok();
-    let resolver = canonical
-        .as_deref()
-        .map(crate::engine::gitattributes::AttributeResolver::open);
-    let mut lookup = resolver.as_ref().map(|resolver| resolver.lookup());
-    let mut undetermined = Vec::new();
+    let mut listing = source_files::read(inputs, &packages, paths);
+    listing.retain_compared();
+    // package ごとの旧新の lib crate (開ける package だけ) と、テストの module の判定 (Issue #382)。
+    let mut libraries: BTreeMap<String, (&LibraryVersions<'_>, TestScopes<'_, '_>)> =
+        BTreeMap::new();
+    // 解析した木を、lib crate の版と使い回す。
+    let parsed = inputs.rust_crates.parsed_files();
+    for file in &listing.files {
+        let Some(library) = inputs.rust_crates.library_of(&file.package) else {
+            continue;
+        };
+        if !libraries.contains_key(&file.package) {
+            let tests = TestScopes::new(&library.old, &library.new);
+            libraries.insert(file.package.clone(), (library, tests));
+        }
+        let versions = file.versions.as_ref();
+        if let Some(old) = versions.and_then(|versions| versions.old.as_ref()?.kept()) {
+            parsed.keep_base(&file.path, old);
+        }
+        if let Some(new) = versions.and_then(|versions| versions.new.as_ref()?.kept()) {
+            parsed.keep_worktree(&file.path, new);
+        }
+    }
+    // 旧新の版でファイルを置いた module (glob の範囲と宣言の位置。Issue #381)。一意に決まれば、
+    // テストの module の宣言を比べない (Issue #382)。
+    let placed: Vec<_> = std::mem::take(&mut listing.files)
+        .into_iter()
+        .map(|file| {
+            let Some((library, tests)) = libraries.get(&file.package) else {
+                return (file, [FilePlacement::unknown(), FilePlacement::unknown()]);
+            };
+            let versions = file.versions.as_ref();
+            let placements = [
+                (
+                    &library.old,
+                    versions.and_then(|versions| versions.old.as_ref()),
+                ),
+                (
+                    &library.new,
+                    versions.and_then(|versions| versions.new.as_ref()),
+                ),
+            ]
+            .map(|(version, source)| {
+                let inline = source
+                    .and_then(source_files::Version::survey)
+                    .map_or(&[][..], |survey| &survey.test_modules);
+                FilePlacement::of(tests, version, &file.path, inline)
+            });
+            // 木に無いファイルは版が開かないので、宣言を集め終えたら構文木を手放せるようにする。
+            if !placements.iter().any(FilePlacement::in_library) {
+                parsed.forget(&file.path);
+            }
+            (file, placements)
+        })
+        .collect();
+    // 大きいファイルが続いても 1 つのスレッドに片寄らないよう、1 つずつ配る。
+    let collected: Vec<Collected<'_>> = placed
+        .into_par_iter()
+        .with_max_len(1)
+        .map(|(file, placements)| Collected::new(file, placements))
+        .collect();
     let mut snapshots: BTreeMap<String, (Snapshot, Snapshot)> = BTreeMap::new();
-    // package ごとの旧新の lib crate (開ける package だけ)。
-    let mut libraries: BTreeMap<String, &LibraryVersions<'_>> = BTreeMap::new();
-    // package ごとのテストの module の判定 (旧新の lib crate を開ける package だけ。Issue #382)。
-    let mut test_scopes: BTreeMap<String, TestScopes<'_, '_>> = BTreeMap::new();
     // package ごと、旧新の版ごとの、lib crate の木に無いファイル (Issue #684)。
     let mut outside: BTreeMap<String, [Vec<outside_files::Outside>; 2]> = BTreeMap::new();
-    let mut files = 0usize;
-    let mut bytes = 0usize;
-    for path in paths {
-        if !path.ends_with(".rs") || !crate::engine::impact::is_safe_diff_path(&path) {
-            continue;
-        }
-        let Some(package) = super::rust_dependencies::crates::crate_package(inputs.dir, &path)
-            .filter(|package| packages.contains(package))
-        else {
-            continue;
-        };
-        // 旧新の版でファイルを置いた module (glob の範囲と宣言の位置。Issue #381)。一意に決まれば、
-        // テストの module の宣言を比べない (Issue #382)。
-        let library = inputs.rust_crates.library_versions(&path);
-        if let Some(library) = library {
-            libraries.entry(package.clone()).or_insert(library);
-        }
-        let scopes = library.map(|library| {
-            &*test_scopes
-                .entry(package.clone())
-                .or_insert_with(|| TestScopes::new(&library.old, &library.new))
-        });
-        let contexts = match library {
-            Some(library) => [
-                FilePlacement::of(scopes, &library.old, &path),
-                FilePlacement::of(scopes, &library.new, &path),
-            ],
-            None => [FilePlacement::unknown(), FilePlacement::unknown()],
-        };
-        let pair = snapshots.entry(package.clone()).or_default();
-        // テストの module に置いたファイルは、テストのパスや生成物で飛ばしても読んだことにする (lib crate の
-        // ファイルを全て読めたかの確かめ。Issue #381)。テストのパスのファイルは比べない。
-        for (snapshot, file) in [&mut pair.0, &mut pair.1].into_iter().zip(&contexts) {
-            if file.excludes(&[]) {
+    for file in collected {
+        let path = &file.path;
+        let pair = snapshots.entry(file.package.clone()).or_default();
+        for (version, ((snapshot, placement), collected)) in [&mut pair.0, &mut pair.1]
+            .into_iter()
+            .zip(&file.placements)
+            .zip(file.snapshots)
+            .enumerate()
+        {
+            // テストの module に置いたファイルは、テストのパスや生成物で飛ばしても読んだことにする (lib crate の
+            // ファイルを全て読めたかの確かめ。Issue #381)。テストのパスのファイルは比べない。
+            if placement.excludes(&[]) {
                 snapshot.added.insert(path.clone());
             }
-        }
-        if is_test_path(std::path::Path::new(&path)) {
-            continue;
-        }
-        let exists = std::path::Path::new(inputs.dir).join(&path).is_file();
-        let df = crate::models::impact::DiffFile {
-            old_path: path.clone(),
-            new_path: if exists {
-                path.clone()
-            } else {
-                "/dev/null".to_owned()
-            },
-            hunks: Vec::new(),
-            deleted_old_source: None,
-        };
-        if should_skip_diff_file(
-            &df,
-            lookup.as_mut(),
-            canonical.as_deref(),
-            &mut undetermined,
-        ) {
-            continue;
-        }
-        files += 1;
-        if files > MAX_FILES {
-            incomplete(state, Some(&package), "more than 10000 source files");
-            break;
-        }
-        let old = inputs.base_blobs.read(&path);
-        let new = exists.then(|| load_new_source(inputs.dir, &path)).flatten();
-        bytes += old.as_ref().map_or(0, Vec::len) + new.as_ref().map_or(0, |source| source.len());
-        if bytes > MAX_BYTES {
-            incomplete(state, Some(&package), "more than 64 MiB of source text");
-            break;
-        }
-        for (version, ((snapshot, source), file)) in
-            [(&mut pair.0, old.as_deref()), (&mut pair.1, new.as_deref())]
-                .into_iter()
-                .zip(&contexts)
-                .enumerate()
-        {
-            let Some(source) = source else {
+            let Some(collected) = collected else {
                 continue;
             };
             // lib crate の木に無いファイルは別に読み、lib 側から取り込み得ると分かったときだけ比べる (Issue #684)。
-            if !file.in_library() {
-                let mut alone = Snapshot::default();
-                let read = source.len() <= MAX_FILE_BYTES
-                    && alone
-                        .add(&path, source, inputs.strip_internal, file)
-                        .is_some();
-                outside.entry(package.clone()).or_default()[version].push(outside_files::Outside {
-                    path: path.clone(),
-                    snapshot: read.then_some(alone),
-                });
+            if !placement.in_library() {
+                outside.entry(file.package.clone()).or_default()[version].push(
+                    outside_files::Outside {
+                        path: path.clone(),
+                        snapshot: collected,
+                    },
+                );
                 continue;
             }
-            if source.len() > MAX_FILE_BYTES
-                || snapshot
-                    .add(&path, source, inputs.strip_internal, file)
-                    .is_none()
-            {
-                // 読めないファイルがほかのファイルを取り込むかは分からない。
-                snapshot.sources.unresolve();
-                incomplete(
-                    state,
-                    Some(&path),
-                    "a source exceeds 2 MiB or could not be parsed",
-                );
+            match collected {
+                Some(collected) => snapshot.absorb(collected),
+                None => {
+                    // 読めないファイルがほかのファイルを取り込むかは分からない。
+                    snapshot.sources.unresolve();
+                    incomplete(
+                        state,
+                        Some(path),
+                        "a source exceeds 2 MiB or could not be parsed",
+                    );
+                }
             }
         }
-        if exists && new.is_none() {
-            incomplete(state, Some(&path), "a current source could not be read");
+        if file.unread {
+            incomplete(state, Some(path), "a current source could not be read");
         }
     }
-    if let Some(root) = canonical.as_deref() {
+    if let Some((package, reason)) = &listing.stopped {
+        incomplete(state, Some(package), reason);
+    }
+    if let Ok(root) = std::fs::canonicalize(inputs.dir) {
         state.buckets.parse_truncations.extend(
-            crate::engine::refs::generated_undetermined_truncations(root, &undetermined),
+            crate::engine::refs::generated_undetermined_truncations(&root, &listing.undetermined),
         );
     }
-    // module の範囲の glob は、旧新の版の置き場で範囲を確かめ切れなければ package 全体に戻す (Issue #381)。
     for (package, (old, new)) in &mut snapshots {
-        let library = libraries.get(package).copied();
+        let library = libraries.get(package).map(|(library, _)| *library);
         // lib crate の木に無いファイルは、版ごとに lib 側から取り込み得るものだけを比べる (Issue #684)。
         let [old_outside, new_outside] = outside.remove(package).unwrap_or_default();
         for (snapshot, files, version) in [
@@ -5190,6 +5340,14 @@ pub(super) fn record(
                 );
             }
         }
+    }
+    // 不透明な戻り値の公開の関数が新しい版に 1 つも無い package は、比べても何も出さない (Issue #863)。
+    snapshots.retain(|_, (old, new)| {
+        paired(old, new).any(|(_, _, current)| !public_functions(current).is_empty())
+    });
+    // module の範囲の glob は、旧新の版の置き場で範囲を確かめ切れなければ package 全体に戻す (Issue #381)。
+    for (package, (old, new)) in &mut snapshots {
+        let library = libraries.get(package).map(|(library, _)| *library);
         // 前の部分を後から解く修飾パスは、比べるファイルを全てそろえてから旧新の版の crate で解く (Issue #696)。
         let dependencies = library.and_then(|_| {
             super::rust_dependencies::crates::manifest_dependency_names(
@@ -5216,12 +5374,14 @@ pub(super) fn record(
         // (Issue #381)。届くかは範囲の印から伝播した変化だけで決める。範囲の glob の変化が無ければ、今までどおり
         // 宣言の名前だけで比べる。
         if changes.keys().any(|name| name.starts_with(GLOB_SCOPE)) {
-            let (glob, items) = glob_changes(&dependents, &changes);
-            if old.transmits(&glob, &items) || new.transmits(&glob, &items) {
+            let glob = glob_changes(&dependents, &changes);
+            if old.transmits(&glob.changes, &glob.items)
+                || new.transmits(&glob.changes, &glob.items)
+            {
                 remember(&mut changes, UNKNOWN_IMPORTS, &[], &Functions::No);
             }
         }
-        for (key, current) in &new.declarations {
+        for (key, _, current) in paired(old, new) {
             let after = public_functions(current);
             let Some(&new_function) = after.first() else {
                 continue;
@@ -9432,6 +9592,57 @@ pub fn wide() -> impl Copy {
             &[("src/model.rs", &changed)],
         );
         assert!(modified(&api, "get"), "{api:?}");
+    }
+
+    /// Issue #863: 宣言の指紋は、字面を比べるトークンの並び ([`push_tokens`]) の識別子の `r#` を外したものと、同じ違いを
+    /// 見る。
+    #[test]
+    fn token_hashes_follow_the_token_sequence() {
+        let rows: String = (0..2_000)
+            .map(|row| format!("    ({row}, 0x{row:X}),\n"))
+            .collect();
+        let source = format!(
+            "/// 宣言の doc は比べない\n#[derive(Clone)]\npub struct r#Row<'a, T: ?Sized> {{\n    /* 比べない */ pub r#type: &'a T,\n    cafe\u{301}: [u8; 4],\n}}\n\nfn build(r#type: &str) -> Row<'_, str> {{\n    let _raw = r#\"a \"b\" c\"#;\n    let _text = \"a  b\\n\";\n    Row {{ r#type, cafe\u{301}: *b\"abcd\" }}\n}}\n\nmacros! {{\n    /// 渡る doc\n    // 渡らない\n    pub struct Made {{ /** 中の doc */ r#type: u8 }}\n}}\n\npub static ROWS: &[(u32, u32)] = &[\n{rows}];\n"
+        );
+        let tree = parser::parse_source(source.as_bytes(), crate::language::LangId::Rust).unwrap();
+        assert!(!tree.root_node().has_error());
+        let expected = |node: tree_sitter::Node<'_>| {
+            let mut tokens = Vec::new();
+            push_tokens(node, source.as_bytes(), &mut tokens);
+            let mut hash = blake3::Hasher::new();
+            for token in tokens {
+                let token = match token.split_once(':') {
+                    Some((
+                        kind @ ("identifier" | "type_identifier" | "field_identifier"),
+                        name,
+                    )) => {
+                        let name = crate::language::normalize_identifier(
+                            crate::language::LangId::Rust,
+                            name,
+                        );
+                        format!("{kind}:{name}")
+                    }
+                    _ => token,
+                };
+                hash.update(&(token.len() as u64).to_le_bytes());
+                hash.update(token.as_bytes());
+            }
+            hash.finalize()
+        };
+        let mut nodes = 0;
+        let _: ControlFlow<()> = walk_preorder(tree.root_node(), Children::Named, |node, _| {
+            let mut tokens = TokenHasher::default();
+            tokens.node(node, source.as_bytes());
+            assert_eq!(tokens.finish(), expected(node), "{}", node.kind());
+            nodes += 1;
+            // 表の行は同じ形なので、全体の指紋だけで確かめる
+            ControlFlow::Continue(if node.kind() == "static_item" {
+                Walk::Skip
+            } else {
+                Walk::Descend
+            })
+        });
+        assert!(nodes > 60, "{nodes}");
     }
 
     /// Issue #697 (批評 B2・B3): メソッドの解決の印は、スコープの trait で解決が変わり得る出現 (メソッドの呼び出し、

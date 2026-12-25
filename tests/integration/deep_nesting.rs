@@ -1638,3 +1638,66 @@ fn review_checks_hundreds_of_changed_typescript_functions_in_time() {
         ),
     );
 }
+
+/// 64 個の module に `functions` 個ずつ関数のある Rust の crate で、1 つの module の `helper` の本体だけを変えて
+/// `review --hook` を実行する。`returns` は `helper` の戻り値の型。
+fn review_changed_rust_helper(functions: usize, returns: &str) -> Output {
+    const MODULES: usize = 64;
+    let module = |index: usize, value: u8| {
+        let next = format!("crate::m{}", (index + 1) % MODULES);
+        let steps: String = (0..functions)
+            .map(|k| {
+                format!(
+                    "pub fn step_{k}(value: u32) -> u32 {{\n    let row = Row {{ count: value + {k} }};\n    let next = {next}::Row {{ count: row.count }};\n    next.count + {next}::step_{k}(value) + {next}::helper()\n}}\n\n"
+                )
+            })
+            .collect();
+        format!(
+            "pub struct Row {{\n    pub count: u32,\n}}\n\n{steps}pub fn helper() -> {returns} {{\n    {value}u32\n}}\n"
+        )
+    };
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.create_dir_all("src");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let modules = (0..MODULES).map(|index| format!("pub mod m{index};\n"));
+    repo.write("src/lib.rs", modules.collect::<String>());
+    for index in 0..MODULES {
+        repo.write(format!("src/m{index}.rs"), module(index, 1));
+    }
+    repo.commit_all("init");
+    repo.write("src/m1.rs", module(1, 2));
+    let mut command = cargo_bin();
+    command
+        .args(["review", "--git", "--hook", "--dir"])
+        .arg(repo.root());
+    run_within(command, None, MANY_CALLS_LIMIT)
+}
+
+/// review --hook: 不透明な戻り値も async も無い数 MB の Rust の crate では、関数の本体を 1 行変えただけのときに、
+/// crate の全体から宣言と依存を集めず、期限内に終わる (Issue #863)。
+#[test]
+fn review_checks_thousands_of_rust_functions_without_opaque_returns_in_time() {
+    let output = review_changed_rust_helper(450, "u32");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let head: String = stderr.chars().take(400).collect();
+    assert_eq!(output.status.code(), Some(0), "{head}");
+}
+
+/// review --hook: 同じ形の crate で、変えた関数が不透明な型を返すなら、隠れた型が変わり得るので報告する
+/// (Issue #863 の対照)。
+#[test]
+fn review_checks_thousands_of_rust_functions_behind_opaque_returns() {
+    let output = review_changed_rust_helper(40, "impl Into<u32>");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let head: String = stderr.chars().take(400).collect();
+    assert_eq!(output.status.code(), Some(1), "{head}");
+    let json: serde_json::Value = serde_json::from_str(&stderr).expect("hook JSON");
+    let modified = json["api"]["mod"].as_array().expect("api.mod");
+    assert_eq!(modified.len(), 1, "{head}");
+    assert_eq!(modified[0]["n"], "helper", "{head}");
+    assert_eq!(modified[0]["f"], "src/m1.rs", "{head}");
+}

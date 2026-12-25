@@ -53,7 +53,7 @@ const NAMED_ITEMS: [&str; 10] = [
 ];
 
 /// lib 側のファイルの、ほかのファイルを lib に取り込み得る構成 (Issue #684)。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Sources {
     /// 組み込みの `include!` の文字列のパスの取り込み先 (dir 相対、小文字)。読んだファイルでなければ、中の構成が
     /// 分からないので決め切れない。
