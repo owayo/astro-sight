@@ -182,6 +182,35 @@ fn constructor(init: Node<'_>, source: &[u8]) -> Constructor {
     }
 }
 
+/// 関数 `function` の引数の並び。読み取れなければ `None`。
+pub(in crate::engine::impact) fn parameters(function: Node<'_>, source: &[u8]) -> Option<Contract> {
+    constructor(function, source).contract
+}
+
+/// 関数の呼び出し `call` に書いた引数。`outer` は、`call` を囲む節。
+pub(in crate::engine::impact) fn call_arguments(
+    call: Node<'_>,
+    outer: Option<Node<'_>>,
+    source: &[u8],
+) -> Arguments {
+    let parts = children(call);
+    let Some(suffix) = parts.get(1) else {
+        return Arguments::unknown();
+    };
+    let mut found = arguments(*suffix, source);
+    found.items.extend(following_closures(call, outer));
+    found
+}
+
+/// `Rates(1) { ... }` は、`Rates(1)` の結果を呼ぶ形に読まれる。
+fn following_closures(call: Node<'_>, outer: Option<Node<'_>>) -> Vec<Argument> {
+    let outer = outer.filter(|outer| outer.kind() == "call_expression");
+    match outer.map(children).as_deref() {
+        Some([inner, closure, ..]) if *inner == call => closures(*closure),
+        _ => Vec::new(),
+    }
+}
+
 fn parameter(node: Node<'_>, source: &[u8]) -> Parameter {
     let field = |name| node.child_by_field_name(name).map(|n| text(n, source));
     let name = field("name");
@@ -300,14 +329,8 @@ fn called(call: Node<'_>, ancestors: &[Node<'_>], source: &[u8]) -> Option<(Call
         self::callee(*callee, source)?
     };
     let mut arguments = arguments(*suffix, source);
-    // `Rates(1) { ... }` は、`Rates(1)` の結果を呼ぶ形に読まれる。
-    if let Some(outer) = ancestors.last()
-        && outer.kind() == "call_expression"
-        && let [inner, closure, ..] = children(*outer).as_slice()
-        && *inner == call
-    {
-        arguments.items.extend(closures(*closure));
-    }
+    let closures = following_closures(call, ancestors.last().copied());
+    arguments.items.extend(closures);
     Some((ty, arguments))
 }
 

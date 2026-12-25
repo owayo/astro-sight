@@ -79,6 +79,8 @@ pub(super) struct StreamCallerMaps {
     pub(super) low_caller_maps: Vec<TypedCallerMap>,
     pub(super) informational_caller_maps: Vec<TypedCallerMap>,
     pub(super) string_pool: StringPool,
+    /// 消した宣言の名前が残ったファイル。
+    pub(super) removed_uses: Vec<super::removed::FileUses>,
 }
 
 /// Pass 2 の走査で使う sym_ix ベースの索引 2 本。どちらも入力から純粋に導出される。
@@ -106,6 +108,7 @@ pub(super) struct Pass2Evidence<'a> {
     pub(super) cargo_graph_enabled: bool,
     pub(super) java_constructors: &'a super::java_constructors::Changes,
     pub(super) constructors: Vec<super::constructors::Change>,
+    pub(super) removals: &'a super::removed::Removals,
     pub(super) rust_project: super::rust_path_owner::RustPathOwnerProjectProof,
     pub(super) rust_diff_files: &'a [crate::models::impact::DiffFile],
     pub(super) rust_diff_input: &'a str,
@@ -317,6 +320,7 @@ fn new_worker_state(n_fc: usize, n_sym: usize) -> WorkerState {
         ref_hit: vec![false; n_sym],
         ref_events: Vec::new(),
         def_events: Vec::new(),
+        removed_uses: Vec::new(),
     }
 }
 
@@ -360,6 +364,7 @@ pub(super) fn stream_caller_maps(
         cargo_graph_enabled,
         java_constructors,
         constructors,
+        removals,
         rust_project: mut rust_path_owner_project,
         rust_diff_files,
         rust_diff_input,
@@ -374,6 +379,7 @@ pub(super) fn stream_caller_maps(
         low_caller_maps: (0..n_fc).map(|_| new_typed_caller_map()).collect(),
         informational_caller_maps: (0..n_fc).map(|_| new_typed_caller_map()).collect(),
         string_pool: StringPool::new(),
+        removed_uses: Vec::new(),
     };
 
     // case-insensitive 言語 (Xojo 等) のみで構成された diff では cross-file 解析を
@@ -577,6 +583,7 @@ pub(super) fn stream_caller_maps(
         (0..n_fc).map(|_| new_typed_caller_map()).collect();
     let mut global_informational_maps: Vec<TypedCallerMap> =
         (0..n_fc).map(|_| new_typed_caller_map()).collect();
+    let mut removed_uses = Vec::new();
 
     for chunk in files.chunks(CHUNK_SIZE) {
         let chunk_state = rayon_pool.install(|| {
@@ -612,6 +619,7 @@ pub(super) fn stream_caller_maps(
                             ref_hit,
                             ref_events,
                             def_events,
+                            removed_uses,
                         } = &mut state;
                         let ref_lang = crate::language::LangId::from_path(utf8_path).ok();
                         let dir_str = dir.to_str().unwrap_or("");
@@ -620,6 +628,10 @@ pub(super) fn stream_caller_maps(
                                 == crate::models::impact::DiffNewSide::WorkingTree,
                             java_constructors,
                             constructors: &constructors,
+                            removals,
+                            removed_uses,
+                            removed_names: Default::default(),
+                            removed_seen: Default::default(),
                             java_types: &java_types,
                             java_sites: Default::default(),
                             go_file: None,
@@ -721,6 +733,7 @@ pub(super) fn stream_caller_maps(
                         &mut acc.local_informational_maps,
                         local.local_informational_maps,
                     );
+                    acc.removed_uses.extend(local.removed_uses);
                     acc
                 })
         });
@@ -732,6 +745,7 @@ pub(super) fn stream_caller_maps(
             &mut global_informational_maps,
             chunk_state.local_informational_maps,
         );
+        removed_uses.extend(chunk_state.removed_uses);
     }
 
     let pool = string_pool
@@ -746,6 +760,7 @@ pub(super) fn stream_caller_maps(
         low_caller_maps: global_low_maps,
         informational_caller_maps: global_informational_maps,
         string_pool: pool,
+        removed_uses,
     })
 }
 

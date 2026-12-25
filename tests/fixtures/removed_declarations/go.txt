@@ -1,0 +1,557 @@
+=== func renamed
+--- before rates.go
+package shop
+
+func convert(v int) int { return v }
+--- after rates.go
+package shop
+
+func convertAll(v int) int { return v }
+--- same app.go
+package shop
+
+func show() int {
+	return convert(1) // hit
+}
+=== func deleted, value use
+--- before rates.go
+package shop
+
+func convert(v int) int { return v }
+
+func keep() {}
+--- after rates.go
+package shop
+
+func keep() {}
+--- same app.go
+package shop
+
+var table = map[string]func(int) int{
+	"a": convert, // hit
+}
+=== type renamed
+--- before rates.go
+package shop
+
+type rates struct{ total int }
+
+func (r *rates) apply(v int) int { return v }
+--- after rates.go
+package shop
+
+type fees struct{ total int }
+
+func (r *fees) apply(v int) int { return v }
+--- same app.go
+package shop
+
+func show(r *rates) int { // hit
+	return r.apply(1) // hit
+}
+
+func build() any {
+	return &rates{total: 1} // hit
+}
+=== method renamed
+--- before rates.go
+package shop
+
+type rates struct{}
+
+func (r rates) apply(v int) int { return v }
+--- after rates.go
+package shop
+
+type rates struct{}
+
+func (r rates) applyAll(v int) int { return v }
+--- same app.go
+package shop
+
+func show(r rates) int {
+	return r.apply(1) // hit
+}
+=== const renamed
+--- before rates.go
+package shop
+
+const base = 1
+
+var level = 2
+--- after rates.go
+package shop
+
+const baseRate = 1
+
+var level = 2
+--- same app.go
+package shop
+
+func show() int {
+	return base + level // hit
+}
+
+var table = map[int]string{base: "a"} // hit
+=== grouped const and var
+--- before rates.go
+package shop
+
+const (
+	low = iota
+	high
+)
+
+var (
+	a, b = 1, 2
+)
+--- after rates.go
+package shop
+
+const (
+	low = iota
+	top
+)
+
+var (
+	a, c = 1, 2
+)
+--- same app.go
+package shop
+
+func show() int {
+	return high + b // hit
+}
+=== fixed uses
+--- before rates.go
+package shop
+
+func convert(v int) int { return v }
+--- after rates.go
+package shop
+
+func convertAll(v int) int { return v }
+--- before app.go
+package shop
+
+func show() int {
+	return convert(1)
+}
+--- after app.go
+package shop
+
+func show() int {
+	return convertAll(1)
+}
+=== no uses
+--- before rates.go
+package shop
+
+func convert(v int) int { return v }
+
+func keep() {}
+--- after rates.go
+package shop
+
+func keep() {}
+--- same app.go
+package shop
+
+func show() {}
+=== moved in package
+--- before rates.go
+package shop
+
+func convert(v int) int { return v }
+
+func keep() {}
+--- after rates.go
+package shop
+
+func keep() {}
+--- before calc.go
+package shop
+--- after calc.go
+package shop
+
+func convert(v int) int { return v }
+--- same app.go
+package shop
+
+func show() int {
+	return convert(1)
+}
+=== moved in package, parameter renamed
+--- before rates.go
+package shop
+
+func convert(v int) int { return v }
+
+func keep() {}
+--- after rates.go
+package shop
+
+func keep() {}
+--- before calc.go
+package shop
+--- after calc.go
+package shop
+
+func convert(amount int) int { return v }
+--- same app.go
+package shop
+
+func show() int {
+	return convert(1)
+}
+=== moved with argument
+--- before rates.go
+package shop
+
+func convert(v int) int { return v }
+
+func keep() {}
+--- after rates.go
+package shop
+
+func keep() {}
+--- before calc.go
+package shop
+--- after calc.go
+package shop
+
+func convert(v, r int) int { return v * r }
+--- same app.go
+package shop
+
+func show() int {
+	return convert(1) // hit
+}
+=== moved with argument, public
+--- before rates.go
+package shop
+
+func Convert(v int) int { return v }
+
+func keep() {}
+--- after rates.go
+package shop
+
+func keep() {}
+--- before calc.go
+package shop
+--- after calc.go
+package shop
+
+func Convert(v, r int) int { return v * r }
+--- same app.go
+package shop
+
+func show() int {
+	return Convert(1) // hit
+}
+=== moved method with argument
+--- before rates.go
+package shop
+
+type rates struct{}
+
+func (r rates) apply(v int) int { return v }
+--- after rates.go
+package shop
+
+type rates struct{}
+--- before calc.go
+package shop
+--- after calc.go
+package shop
+
+func (r rates) apply(v, w int) int { return v }
+--- same app.go
+package shop
+
+func show(r rates) int {
+	return r.apply(1) // hit
+}
+=== moved to another package
+--- before rates/rates.go
+package rates
+
+func convert(v int) int { return v }
+
+func keep() {}
+--- after rates/rates.go
+package rates
+
+func keep() {}
+--- same rates/app.go
+package rates
+
+func show() int {
+	return convert(1) // hit
+}
+--- before calc/calc.go
+package calc
+--- after calc/calc.go
+package calc
+
+func convert(v int) int { return v }
+=== another package has the name
+--- before rates/rates.go
+package rates
+
+func convert(v int) int { return v }
+--- after rates/rates.go
+package rates
+
+func convertAll(v int) int { return v }
+--- same calc/calc.go
+package calc
+
+func convert(v int) int { return v }
+--- same calc/app.go
+package calc
+
+func show() int {
+	return convert(1)
+}
+=== local names and strings
+--- before rates.go
+package shop
+
+func convert(v int) int { return v }
+
+const base = 1
+--- after rates.go
+package shop
+--- same app.go
+package shop
+
+func show(base int) int {
+	convert := func(v int) int { return v }
+	println("convert(1) base")
+	return convert(base)
+}
+
+// convert(1) base
+type row struct{ base int }
+
+func fill() row { return row{base: 1} }
+=== file deleted
+--- deleted rates.go
+package shop
+
+func convert(v int) int { return v }
+--- same app.go
+package shop
+
+func show() int {
+	return convert(1) // hit
+}
+=== file renamed in package
+--- deleted rates.go
+package shop
+
+func convert(v int) int { return v }
+
+func a() {}
+
+func b() {}
+
+func c() {}
+--- same app.go
+package shop
+
+func show() int {
+	return convert(1)
+}
+--- added calc.go
+package shop
+
+func convert(v int) int { return v }
+
+func a() {}
+
+func b() {}
+
+func d() {}
+=== method of other type
+--- before rates.go
+package shop
+
+type rates struct{}
+
+func (r rates) apply(v int) int { return v }
+--- after rates.go
+package shop
+
+type rates struct{}
+--- same fees.go
+package shop
+
+type fees struct{}
+
+func (f fees) apply(v int) int { return v }
+--- same app.go
+package shop
+
+func show(f fees, r *rates, x interface{ apply(int) int }) int {
+	f.apply(1)
+	r.apply(1) // hit
+	s := rates{}
+	s.apply(2) // hit
+	return x.apply(1) // low
+}
+=== field with the same name
+--- before rates.go
+package shop
+
+type rates struct{}
+
+func (r rates) apply(v int) int { return v }
+--- after rates.go
+package shop
+
+type rates struct{}
+--- same fees.go
+package shop
+
+type fees struct{ apply func(int) int }
+--- same app.go
+package shop
+
+func show(f fees) int {
+	return f.apply(1)
+}
+=== build tagged variants
+--- before rates_linux.go
+package shop
+
+func convert(v int) int { return v }
+--- after rates_linux.go
+package shop
+--- same rates_windows.go
+package shop
+
+func convert(v int) int { return v }
+--- same app.go
+package shop
+
+func show() int {
+	return convert(1) // low
+}
+=== builtin takes over
+--- before rates.go
+package shop
+
+func max(a, b int) int { return a }
+
+func keep() {}
+--- after rates.go
+package shop
+
+func keep() {}
+--- same app.go
+package shop
+
+func show() int {
+	return max(1, 2) // low
+}
+=== test files
+--- before rates.go
+package shop
+
+func convert(v int) int { return v }
+
+func keep() {}
+--- after rates.go
+package shop
+
+func keep() {}
+--- same rates_test.go
+package shop
+
+func check() int { return convert(1) }
+=== changed line still uses it
+--- before rates.go
+package shop
+
+func convert(v int) int { return v }
+--- after rates.go
+package shop
+
+func convertAll(v int) int { return v }
+--- before app.go
+package shop
+
+func show() int {
+	return convert(1)
+}
+--- after app.go
+package shop
+
+func show() int {
+	return convert(2) // hit
+}
+=== interface method
+--- before rates.go
+package shop
+
+type settler interface {
+	settle(v int) int
+	other()
+}
+--- after rates.go
+package shop
+
+type settler interface {
+	other()
+}
+--- same app.go
+package shop
+
+func show(s settler) int {
+	return s.settle(1) // hit
+}
+=== embedding type
+--- before rates.go
+package shop
+
+type rates struct{}
+
+func (r rates) apply(v int) int { return v }
+--- after rates.go
+package shop
+
+type rates struct{}
+--- same app.go
+package shop
+
+type report struct{ rates }
+
+func show(p report) int {
+	return p.apply(1) // hit
+}
+=== unrelated change is still resolved in file with removal only
+--- before rates.go
+package shop
+
+func convert(v int) int { return v }
+
+func tax(v int) int { return v }
+--- after rates.go
+package shop
+
+func convert(v int) int { return v }
+
+func tax(v, w int) int { return v }
+--- before app.go
+package shop
+
+var x = tax(1) // hit
+
+func gone() {}
+--- after app.go
+package shop
+
+var x = tax(1) // hit

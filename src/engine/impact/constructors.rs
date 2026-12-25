@@ -28,8 +28,10 @@ mod swift;
 #[cfg(test)]
 mod tests;
 
-use contract::{Arguments, Contract, MAX_PARAMETERS};
+use contract::MAX_PARAMETERS;
+pub(super) use contract::{Arguments, Contract};
 use js::Modules;
+pub(super) use swift::{call_arguments as swift_call_arguments, parameters as swift_parameters};
 
 /// 点でつないだ名前として読む長さの上限。
 const MAX_NAME_BYTES: usize = 512;

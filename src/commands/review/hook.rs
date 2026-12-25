@@ -573,22 +573,30 @@ fn impact_groups(groups: &BTreeMap<String, HookImpactGroup>) -> Vec<HookImpact<'
 /// impacted / informational の 2 経路は「caller を走査し、diff 外の caller の symbols を
 /// 述語で絞って `BTreeMap<changed_path, group>` に積む」構造が同一で、残す symbol の条件
 /// (`keep_symbol`) だけが異なるため、述語を渡して共通化する。
+///
+/// 消した宣言の利用は、残っていること自体が直し忘れなので、diff で触れた行にあっても残す。ほかの変更の
+/// 分類 (`keep_symbol`) では決めず、`keep_removed` のとき (`impacts`) だけ載せる。
 fn accumulate_hook_impacts(
     target: &mut BTreeMap<String, HookImpactGroup>,
     change_path: &str,
     callers: &[ImpactedCaller],
     resolution: &DiffCallerResolution,
     dir: &str,
+    keep_removed: bool,
     keep_symbol: impl Fn(&str) -> bool,
 ) {
     for caller in callers {
-        if resolution.is_resolved(dir, &caller.path, caller.line) {
-            continue;
-        }
+        let is_resolved = resolution.is_resolved(dir, &caller.path, caller.line);
         let causal_syms: Vec<String> = caller
             .symbols
             .iter()
-            .filter(|sym| keep_symbol(sym.as_str()))
+            .filter(|sym| {
+                if caller.removed_symbols.contains(sym) {
+                    keep_removed
+                } else {
+                    !is_resolved && keep_symbol(sym.as_str())
+                }
+            })
             .cloned()
             .collect();
         if causal_syms.is_empty() {
@@ -786,6 +794,7 @@ fn collect_hook_impact_groups(
             &change.impacted_callers,
             resolution,
             dir,
+            true,
             |symbol| policy.blocks(path, flags(symbol), symbol),
         );
         accumulate_hook_impacts(
@@ -794,6 +803,7 @@ fn collect_hook_impact_groups(
             &change.impacted_callers,
             resolution,
             dir,
+            false,
             |symbol| policy.informs(path, flags(symbol), symbol),
         );
         // informational: modified 由来のみを低信号として残す。
@@ -803,6 +813,7 @@ fn collect_hook_impact_groups(
             &change.informational_callers,
             resolution,
             dir,
+            false,
             |symbol| flags(symbol).is_some_and(|flags| flags.has_modified),
         );
     }
@@ -985,11 +996,7 @@ fn build_review_hook_json_with_compatibility(
         .collect();
     let resolution = DiffCallerResolution::build(
         dir,
-        result
-            .impact
-            .changes
-            .iter()
-            .map(|c| c.path.as_str())
+        DiffCallerResolution::affected_paths(&result.impact.changes)
             .filter(|p| !constructor_files.contains(p)),
         diff_input,
         diff_files,

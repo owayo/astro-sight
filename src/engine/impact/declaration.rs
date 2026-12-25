@@ -121,6 +121,11 @@ impl DeclarationHeader {
         };
         (display(self), display(new))
     }
+
+    /// 出力用のヘッダ文字列。
+    pub(super) fn into_display(self) -> String {
+        self.display
+    }
 }
 
 /// シンボルの宣言ヘッダを取り出す。判定対象外の宣言や名前ノードが見つからない場合は `None`。
@@ -139,6 +144,16 @@ pub(super) fn declaration_header(
         column: symbol.range.end.column,
     };
     let decl = root.descendant_for_point_range(start, end)?;
+    header_of(decl, &symbol.name, source, lang_id)
+}
+
+/// 宣言 `decl` の、`name` の宣言ヘッダ。
+pub(super) fn header_of(
+    decl: Node<'_>,
+    name: &str,
+    source: &[u8],
+    lang_id: LangId,
+) -> Option<DeclarationHeader> {
     let body = declaration_body(decl, lang_id)?;
     let (header_end, last_line) = match body {
         Some(body) => {
@@ -187,10 +202,7 @@ pub(super) fn declaration_header(
             }
         }
         if !skip_subtree && node.child_count() == 0 {
-            if name_node.is_none()
-                && node.is_named()
-                && node.utf8_text(source).ok() == Some(symbol.name.as_str())
-            {
+            if name_node.is_none() && node.is_named() && node.utf8_text(source).ok() == Some(name) {
                 name_node = Some(node);
             }
             leaves.push(node);

@@ -1122,6 +1122,7 @@ pub(crate) fn visit_refs_and_defs_in_source_cb<V: RefVisitor>(
     let num = symbol_names.len();
     let mut present_indices = ac_present_indices(ac, source.as_bytes(), num);
     extend_rust_nfc_candidates(path, source.as_bytes(), symbol_names, &mut present_indices);
+    visitor.begin(&present_indices, source.as_bytes());
     present_indices.retain(|&index| visitor.wants(index));
     let alias_scan =
         LangId::from_path(path).is_ok_and(|lang| visitor.needs_alias_scan(lang, source.as_bytes()));

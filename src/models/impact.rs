@@ -45,6 +45,10 @@ pub struct ImpactedCaller {
     /// receiver-aware 確信度。`exact` / `inferred` / `bare` のいずれか。互換のため省略可。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub confidence: Option<String>,
+    /// `symbols` のうち、消した宣言の名前。利用が残っていること自体が直し忘れなので、差分で触れた
+    /// 行やファイルにあっても解決済みにしない。
+    #[serde(skip)]
+    pub removed_symbols: Vec<String>,
 }
 
 /// 変更内容と hunk 情報を含む解析済み diff ファイル。
@@ -80,6 +84,14 @@ pub struct FileImpact {
     /// 空の場合は出力に含めない (互換維持)。
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub informational_callers: Vec<ImpactedCaller>,
+}
+
+impl FileImpact {
+    /// 宣言を消しただけで、残っているシンボルの変更が無いか。
+    pub(crate) fn only_removes(&self) -> bool {
+        let symbols = &self.affected_symbols;
+        !symbols.is_empty() && symbols.iter().all(|symbol| symbol.change_type == "removed")
+    }
 }
 
 /// context（影響分析）のレスポンスエンベロープ。

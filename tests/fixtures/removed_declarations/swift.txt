@@ -1,0 +1,282 @@
+=== func renamed
+--- before Rates.swift
+func convert(_ v: Int) -> Int { v }
+--- after Rates.swift
+func convertAll(_ v: Int) -> Int { v }
+--- same App.swift
+func show() -> Int {
+    convert(1) // hit
+}
+let all = [1].map(convert) // hit
+=== type renamed
+--- before Rates.swift
+struct Rates {
+    func apply(_ v: Int) -> Int { v }
+    static let base = 1
+}
+--- after Rates.swift
+struct Fees {
+    func apply(_ v: Int) -> Int { v }
+    static let base = 1
+}
+--- same App.swift
+func show(_ r: Rates) -> Int { // hit
+    let s = Rates() // hit
+    return s.apply(1)
+}
+extension Rates {} // hit
+=== method renamed
+--- before Rates.swift
+struct Rates {
+    func apply(_ v: Int) -> Int { v }
+    static let base = 1
+}
+--- after Rates.swift
+struct Rates {
+    func applyAll(_ v: Int) -> Int { v }
+    static let base = 1
+}
+--- same App.swift
+func show(_ r: Rates, q: Rates?, list: [Rates]) -> Int {
+    let s = Rates()
+    q?.apply(1) // hit
+    if let q { q.apply(3) } // hit
+    guard let w = q else { return 0 }
+    w.apply(1) // hit
+    for z in list { z.apply(1) } // hit
+    return r.apply(1) + s.apply(2) // hit
+}
+final class Screen {
+    let rates: Rates
+    func go() -> Int { self.rates.apply(1) + rates.apply(2) } // hit
+}
+=== static constant renamed
+--- before Rates.swift
+struct Rates {
+    func apply(_ v: Int) -> Int { v }
+    static let base = 1
+}
+--- after Rates.swift
+struct Rates {
+    func apply(_ v: Int) -> Int { v }
+    static let standard = 1
+}
+--- same App.swift
+let x = Rates.base // hit
+let y = "base"
+let base = 3
+let z = base
+=== global constant renamed
+--- before Rates.swift
+let base = 1
+var level = 1
+--- after Rates.swift
+let baseRate = 1
+var level = 1
+--- same App.swift
+func show() -> Int {
+    base + level // hit
+}
+func local(base: Int) -> Int { base }
+func other() -> Int {
+    let base = 2
+    return base
+}
+=== typealias renamed
+--- before Rates.swift
+typealias Amount = Int
+--- after Rates.swift
+typealias Money = Int
+--- same App.swift
+func show(_ v: Amount) -> Int { v } // hit
+=== protocol renamed
+--- before Rates.swift
+protocol Shape { func area() -> Int }
+--- after Rates.swift
+protocol Form { func area() -> Int }
+--- same App.swift
+struct Box: Shape { // hit
+    func area() -> Int { 1 }
+}
+=== fixed
+--- before Rates.swift
+func convert(_ v: Int) -> Int { v }
+--- after Rates.swift
+func convertAll(_ v: Int) -> Int { v }
+--- before App.swift
+func show() -> Int { convert(1) }
+--- after App.swift
+func show() -> Int { convertAll(1) }
+=== moved
+--- before Rates.swift
+func convert(_ v: Int) -> Int { v }
+func keep() {}
+--- after Rates.swift
+func keep() {}
+--- before Calc.swift
+--- after Calc.swift
+func convert(_ v: Int) -> Int { v }
+--- same App.swift
+func show() -> Int { convert(1) }
+=== moved with argument
+--- before Rates.swift
+func convert(_ v: Int) -> Int { v }
+func keep() {}
+--- after Rates.swift
+func keep() {}
+--- before Calc.swift
+import Foundation
+--- after Calc.swift
+import Foundation
+func convert(_ v: Int, by r: Int) -> Int { v * r }
+--- same App.swift
+func show() -> Int { convert(1) } // hit
+=== moved method with argument
+--- before Rates.swift
+struct Rates {
+    func apply(_ v: Int) -> Int { v }
+    static let base = 1
+}
+--- after Rates.swift
+struct Rates {
+    static let base = 1
+}
+--- before Calc.swift
+import Foundation
+--- after Calc.swift
+import Foundation
+extension Rates {
+    func apply(_ v: Int, by r: Int) -> Int { v * r }
+}
+--- same App.swift
+func show(_ r: Rates) -> Int { r.apply(1) } // hit
+=== private is not tracked
+--- before Rates.swift
+private func convert(_ v: Int) -> Int { v }
+func keep() -> Int { convert(1) }
+--- after Rates.swift
+func keep() -> Int { 1 }
+--- same App.swift
+private func convert(_ v: Int) -> Int { v }
+func show() -> Int { convert(1) }
+=== member with the same name in the enclosing type
+--- before Rates.swift
+func convert(_ v: Int) -> Int { v }
+--- after Rates.swift
+func convertAll(_ v: Int) -> Int { v }
+--- same App.swift
+struct Screen {
+    func convert(_ v: Int) -> Int { v }
+    func show() -> Int { convert(1) } // low
+}
+func top() -> Int { convert(1) } // hit
+=== method on another type
+--- before Rates.swift
+struct Rates {
+    func apply(_ v: Int) -> Int { v }
+    static let base = 1
+}
+--- after Rates.swift
+struct Rates {
+    func applyAll(_ v: Int) -> Int { v }
+    static let base = 1
+}
+--- same Fees.swift
+struct Fees {
+    func apply(_ v: Int) -> Int { v }
+}
+--- same App.swift
+func show(_ f: Fees, _ r: Rates, x: Any) -> Int {
+    f.apply(1)
+    make().apply(1) // low
+    return r.apply(1) // hit
+}
+=== labels, cases, strings
+--- before Rates.swift
+func convert(_ v: Int) -> Int { v }
+--- after Rates.swift
+func convertAll(_ v: Int) -> Int { v }
+--- same App.swift
+enum Mode { case convert, other }
+func show(convert: Int) -> Int { convert }
+let a = show(convert: 1)
+let b: Mode = .convert
+let c = "convert(1)"
+=== subclass uses the method
+--- before Rates.swift
+class Base {
+    func load() {}
+}
+--- after Rates.swift
+class Base {
+    func reloadAll() {}
+}
+--- same App.swift
+final class Screen: Base {
+    func show() {
+        load() // hit
+        self.load() // hit
+    }
+}
+final class Other {
+    func show(_ s: Screen) { s.load() } // hit
+}
+class Base2 {}
+=== other SwiftPM target
+--- same Package.swift
+// swift-tools-version:5.9
+let package = Package(name: "a", targets: [.target(name: "A"), .target(name: "B")])
+--- before Sources/A/Rates.swift
+func convert(_ v: Int) -> Int { v }
+--- after Sources/A/Rates.swift
+func convertAll(_ v: Int) -> Int { v }
+--- same Sources/A/App.swift
+func show() -> Int { convert(1) } // hit
+--- same Sources/B/App.swift
+import Darwin
+func run() -> Int { convert(1) }
+=== package declaration used from another target
+--- same Package.swift
+// swift-tools-version:5.9
+let package = Package(name: "a", targets: [.target(name: "A"), .target(name: "B", dependencies: ["A"])])
+--- before Sources/A/Rates.swift
+package func convert(_ v: Int) -> Int { v }
+func scale(_ v: Int) -> Int { v }
+--- after Sources/A/Rates.swift
+package func convertAll(_ v: Int) -> Int { v }
+func scaleAll(_ v: Int) -> Int { v }
+--- same Sources/B/App.swift
+import A
+func run() -> Int { convert(1) } // hit
+func other() -> Int { scale(1) }
+--- same Sources/B/Check.swift
+@testable import A
+func check() -> Int { scale(1) } // hit
+=== standard function takes over
+--- before Rates.swift
+func max(_ a: Int, _ b: Int) -> Int { a }
+func keep() {}
+--- after Rates.swift
+func keep() {}
+--- same App.swift
+func show() -> Int { max(1, 2) } // low
+=== file deleted
+--- deleted Rates.swift
+func convert(_ v: Int) -> Int { v }
+--- same App.swift
+func show() -> Int { convert(1) } // hit
+=== no uses
+--- before Rates.swift
+func convert(_ v: Int) -> Int { v }
+func keep() {}
+--- after Rates.swift
+func keep() {}
+--- same App.swift
+func show() {}
+=== public type only in api.rm
+--- before Rates.swift
+public func convert(_ v: Int) -> Int { v }
+--- after Rates.swift
+public func convertAll(_ v: Int) -> Int { v }
+--- same App.swift
+func show() -> Int { convert(1) }

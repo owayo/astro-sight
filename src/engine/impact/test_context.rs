@@ -418,6 +418,17 @@ impl TestRegions {
         Self::Items(items)
     }
 
+    /// 構文解析した `path` のファイルの範囲を求める。
+    pub(super) fn in_tree(path: &str, root: Node<'_>, source: &[u8], lang_id: LangId) -> Self {
+        if is_test_file_path(path) {
+            Self::WholeFile
+        } else if supports_ast_test_context(lang_id) {
+            Self::Items(test_item_ranges(root, source, lang_id))
+        } else {
+            Self::Items(Vec::new())
+        }
+    }
+
     /// 参照の位置 `point` がテストコンテキスト内にあるか。
     pub(super) fn contains(&self, point: Point) -> bool {
         match self {

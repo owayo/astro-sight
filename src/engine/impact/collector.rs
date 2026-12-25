@@ -30,6 +30,7 @@ use super::types::{StringPool, SymEntries, TypedCallerMap};
 use super::{FileContext, ci_key, filters, lang_compat_group};
 
 mod constructor_calls;
+mod removed_uses;
 
 /// per-worker の中間状態。per-file バッファ (`ref_hit` / `ref_events` / `def_events`) は
 /// `finish_file` / `reset_buffers` で再利用されるため、巨大ファイルでも再割当ては発生しない。
@@ -51,6 +52,8 @@ pub(super) struct WorkerState {
     pub(super) ref_hit: Vec<bool>,
     pub(super) ref_events: Vec<RefEventMini>,
     pub(super) def_events: Vec<u32>,
+    /// 消した宣言の名前が残ったファイル。
+    pub(super) removed_uses: Vec<super::removed::FileUses>,
 }
 
 /// 1 件の reference event を最小サイズで表現する。
@@ -440,6 +443,11 @@ pub(super) struct ImpactCollector<'a> {
     pub(super) new_side_is_worktree: bool,
     pub(super) java_constructors: &'a super::java_constructors::Changes,
     pub(super) constructors: &'a super::constructors::Index,
+    pub(super) removals: &'a super::removed::Removals,
+    pub(super) removed_uses: &'a mut Vec<super::removed::FileUses>,
+    /// このファイルで探す、消した宣言の名前。
+    pub(super) removed_names: super::removed::Wanted,
+    pub(super) removed_seen: super::removed::SeenNames,
     pub(super) java_types: &'a super::java_types::Project,
     pub(super) java_sites: super::java_types::Sites,
     /// 参照ファイルが Go のとき、名前ごとのローカルの宣言とパッケージ。
@@ -541,9 +549,19 @@ pub(super) struct ImpactCollector<'a> {
 }
 
 impl<'a> refs::RefVisitor for ImpactCollector<'a> {
+    fn begin(&mut self, present: &std::collections::HashSet<usize>, source: &[u8]) {
+        self.find_removed_names(present, source);
+    }
+
     /// 言語の系統とファイルの場所だけで影響先にならないと分かる名前は探さない。`get` や `run` のような
     /// 小文字の Go の関数を変えたとき、ほかのパッケージのファイルをすべて構文解析しないで済む。
     fn wants(&self, sym_ix: usize) -> bool {
+        if self.removed_names.contains(&self.all_symbol_names[sym_ix]) {
+            return true;
+        }
+        if self.removals.is_only_reason(sym_ix) {
+            return false;
+        }
         let Some(ref_lang) = self.ref_lang else {
             return true;
         };
@@ -588,10 +606,16 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
     }
 
     fn on_ref(&mut self, event: refs::RefVisitEvent<'_>) {
+        self.see_removed_name(&event);
+        if self.removals.is_only_reason(event.sym_ix as usize) {
+            self.ref_hit[event.sym_ix as usize] = true;
+            return;
+        }
         self.collect_ref(event, None);
     }
 
     fn finish_tree(&mut self, root: tree_sitter::Node<'_>, source: &[u8], lang: LangId) {
+        self.collect_removed_uses(root, source, lang);
         if lang == LangId::Java && !self.java_constructors.is_empty() {
             let changes = self.java_constructors;
             super::java_constructors::visit_calls(root, source, |call| {

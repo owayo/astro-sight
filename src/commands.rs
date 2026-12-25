@@ -742,7 +742,7 @@ pub fn cmd_impact(service: &AppService, opts: &CmdImpactOpts<'_>) -> Result<()> 
     let diff_files = crate::engine::diff::parse_unified_diff(&diff_input);
     let resolution = DiffCallerResolution::build(
         dir,
-        result.changes.iter().map(|c| c.path.as_str()),
+        DiffCallerResolution::affected_paths(&result.changes),
         &diff_input,
         &diff_files,
     );
@@ -781,23 +781,24 @@ pub fn cmd_impact(service: &AppService, opts: &CmdImpactOpts<'_>) -> Result<()> 
 
         for caller in &change.impacted_callers {
             // caller が diff 内で未解決か (変更ファイル内 / 更新済みの呼び出し行でないか) を判定
-            if resolution.is_resolved(dir, &caller.path, caller.line) {
-                continue;
-            }
+            let is_resolved = resolution.is_resolved(dir, &caller.path, caller.line);
 
             // 1 つの caller が複数の変更シンボルを参照することがある。互換と証明できた
             // シンボルだけを除き、残るシンボル (または空の証拠) は blocking のままにする。
+            // 消した宣言の利用は、残っていること自体が直し忘れなので、触れた行でも除かない。
             let unresolved_symbols: Vec<String> = caller
                 .symbols
                 .iter()
                 .filter(|symbol| {
-                    !compatible_symbols
-                        .get(&change.path)
-                        .is_some_and(|names| names.contains(*symbol))
+                    caller.removed_symbols.contains(symbol)
+                        || !is_resolved
+                            && !compatible_symbols
+                                .get(&change.path)
+                                .is_some_and(|names| names.contains(*symbol))
                 })
                 .cloned()
                 .collect();
-            if !caller.symbols.is_empty() && unresolved_symbols.is_empty() {
+            if unresolved_symbols.is_empty() && (is_resolved || !caller.symbols.is_empty()) {
                 continue;
             }
             unresolved

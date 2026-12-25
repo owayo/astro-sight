@@ -216,6 +216,34 @@ For Swift and PHP methods, public or not, only files that contain the name of th
 
 When a `static` function in a C or C++ source file (`.c`, `.cc`, `.cpp`, `.cxx`) changes, calls to a `static` function of the same name in another source file are not reported. If a file includes the source, as in `#include "rates.c"`, references in that file and in the files included along with it are reported. Includes are followed by file name only. The target of a macro include such as `#include CONFIG_HEADER` is unknown, so references in headers it may bring in are kept too. When the change adds `static` to a function, calls in other files that could see it before are still reported.
 
+### Leftover uses of removed declarations
+
+When a declaration outside the public API is removed or renamed and another file still uses the old name, that line is reported as an unresolved impact in `impact` and under `impacts` in `review`. This covers functions, methods, types, constants, and variables. On the changed side, the declaration appears in `affected_symbols` with `change_type: "removed"`. A removal with no uses left is not reported.
+
+| Language | Declarations covered | Where uses are searched |
+| --- | --- | --- |
+| Go | Lowercase names | The same package (same directory and package clause) |
+| Swift | Declarations without an access modifier, `internal`, `package` | The same module. Files known to belong to another target under SwiftPM's `Sources/<name>` are skipped |
+| Rust | Declarations without `pub`, `pub(crate)`, `pub(super)`, and `pub` in a private module or a bin crate | Files whose `use` declarations and paths resolve to the removed declaration |
+| Python | Names such as `_convert` or missing from `__all__`, module variables, methods such as `_load` | Files whose imports resolve to the removed declaration |
+| PHP | `protected` methods, `private` methods of a trait | Classes connected to the declaring type by inheritance or `use` |
+
+Removing public API is still reported as `api.rm` in `review`, and so are the declarations of the other languages that another file can see. `review` does not repeat the uses of a declaration under `impacts` when it is already in `api.rm`.
+
+A leftover use is reported even if the diff touched its line or file. Uses in the same file and in tests are not reported, just as when parameters change.
+
+Moving a declaration to another file in the same scope is not reported as long as its name and parameters stay the same. In Rust, the original module must also re-export it. If the parameters change along with the move, the calls that were not updated are reported as a parameter change of the moved function.
+
+The following uses cannot be tied to the removed declaration for certain, so they go to `low_confidence_callers` and do not block:
+
+- A method call whose receiver type is unknown, when another type has a method of the same name or the name is also common in standard types, such as `append` or `load`.
+- The removed name is also a built-in or standard library function, such as `max` in Go.
+- A declaration of the same name remains in another file with a build constraint.
+- A macro, a derive, `Deref`, or a module-level `__getattr__` may supply the same name.
+- The file with the use, or the changed file, has a syntax error.
+
+Fields, enum cases, macros, uppercase constants and variables in Go, and PHP constants are not covered.
+
 ### Aliased Imports
 
 When a declaration imported under another name changes, as in `import demo.convert as conv`, the lines that use the alias are reported as callers of the original name, `convert`. `refs --name convert` returns the spelling as written, so it does not list those lines.
@@ -749,7 +777,7 @@ If a type stub (`.pyi`) has a definition with the same name, or another language
 
 ## impact: Detect Unresolved Impacts (for Stop Hooks)
 
-From the result of `context`, `impact` flags impacts on files outside the diff as "unresolved". It is meant for the Stop hook of an AI agent: when affected code is left untouched, it blocks and prompts the agent to continue. `impact` only follows symbols that still exist in the changed tree, so deleted symbols are not detected (exit 0 even if calls remain). To stop on deletions too, use `review --dir . --git --hook`, which detects removed public APIs as `api.rm`.
+From the result of `context`, `impact` flags impacts on files outside the diff as "unresolved". It is meant for the Stop hook of an AI agent: when affected code is left untouched, it blocks and prompts the agent to continue. `impact` does not detect removed public API (exit 0 even if calls remain). To stop on that too, use `review --dir . --git --hook`, which reports it as `api.rm`. When a declaration outside the public API is removed or renamed, `impact` reports its [leftover uses](#leftover-uses-of-removed-declarations).
 
 Signature changes are matched on identifier boundaries as in `context`, so a change to a test helper or a derived name does not spread as if the base function had changed. Local symbols declared inside a function are not used as starting points of cross-file impacts. [Declarations outside the public API](#declarations-outside-the-public-api) describes how far other declarations are searched. TypeScript/JavaScript, Rust, Python, Go, Java, and Kotlin are supported, and nested Kotlin functions are told apart from top-level functions with the same name.
 

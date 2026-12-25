@@ -1,0 +1,271 @@
+=== protected method
+--- before Base.php
+<?php
+abstract class Base
+{
+    protected function load(int $v): int
+    {
+        return $v;
+    }
+
+    public function keep(): void
+    {
+    }
+}
+--- after Base.php
+<?php
+abstract class Base
+{
+    protected function loadAll(int $v): int
+    {
+        return $v;
+    }
+
+    public function keep(): void
+    {
+    }
+}
+--- same Report.php
+<?php
+class Report extends Base
+{
+    public function show(): int
+    {
+        return $this->load(1) // hit
+            + self::load(2) // hit
+            + parent::load(3); // hit
+    }
+}
+=== grandchild
+--- before Base.php
+<?php
+abstract class Base
+{
+    protected function load(int $v): int
+    {
+        return $v;
+    }
+
+    public function keep(): void
+    {
+    }
+}
+--- after Base.php
+<?php
+abstract class Base
+{
+    protected function loadAll(int $v): int
+    {
+        return $v;
+    }
+
+    public function keep(): void
+    {
+    }
+}
+--- same Middle.php
+<?php
+class Middle extends Base
+{
+}
+--- same Report.php
+<?php
+class Report extends Middle
+{
+    public function show(): int
+    {
+        return $this->load(1); // hit
+    }
+}
+=== trait private method
+--- before Loads.php
+<?php
+trait Loads
+{
+    private function load(int $v): int
+    {
+        return $v;
+    }
+}
+--- after Loads.php
+<?php
+trait Loads
+{
+}
+--- same Report.php
+<?php
+class Report
+{
+    use Loads;
+
+    public function show(): int
+    {
+        return $this->load(1); // hit
+    }
+}
+=== own method
+--- before Base.php
+<?php
+abstract class Base
+{
+    protected function load(int $v): int
+    {
+        return $v;
+    }
+
+    public function keep(): void
+    {
+    }
+}
+--- after Base.php
+<?php
+abstract class Base
+{
+    protected function loadAll(int $v): int
+    {
+        return $v;
+    }
+
+    public function keep(): void
+    {
+    }
+}
+--- same Report.php
+<?php
+class Report extends Base
+{
+    private function load(int $v): int
+    {
+        return 1;
+    }
+
+    public function show(): int
+    {
+        return $this->load(1); // low
+    }
+}
+
+class Other
+{
+    public function show(): int
+    {
+        return $this->load(1);
+    }
+}
+=== fixed
+--- before Base.php
+<?php
+abstract class Base
+{
+    protected function load(int $v): int
+    {
+        return $v;
+    }
+
+    public function keep(): void
+    {
+    }
+}
+--- after Base.php
+<?php
+abstract class Base
+{
+    protected function loadAll(int $v): int
+    {
+        return $v;
+    }
+
+    public function keep(): void
+    {
+    }
+}
+--- before Report.php
+<?php
+class Report extends Base
+{
+    public function show(): int
+    {
+        return $this->load(1);
+    }
+}
+--- after Report.php
+<?php
+class Report extends Base
+{
+    public function show(): int
+    {
+        return $this->loadAll(1);
+    }
+}
+=== private method
+--- before Base.php
+<?php
+abstract class Base
+{
+    private function load(int $v): int
+    {
+        return $v;
+    }
+
+    public function keep(): void
+    {
+    }
+}
+--- after Base.php
+<?php
+abstract class Base
+{
+    private function loadAll(int $v): int
+    {
+        return $v;
+    }
+
+    public function keep(): void
+    {
+    }
+}
+--- same Report.php
+<?php
+class Report extends Base
+{
+    public function show(): int
+    {
+        return $this->load(1);
+    }
+}
+=== public method stays in api
+--- before Base.php
+<?php
+abstract class Base
+{
+    public function load(int $v): int
+    {
+        return $v;
+    }
+
+    public function keep(): void
+    {
+    }
+}
+--- after Base.php
+<?php
+abstract class Base
+{
+    public function loadAll(int $v): int
+    {
+        return $v;
+    }
+
+    public function keep(): void
+    {
+    }
+}
+--- same Report.php
+<?php
+class Report extends Base
+{
+    public function show(): int
+    {
+        return $this->load(1);
+    }
+}

@@ -1,0 +1,370 @@
+=== function
+--- before rates.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+--- after rates.py
+def _convert_all(v):
+    return v
+
+
+def keep():
+    pass
+--- same report.py
+from rates import _convert  # hit
+
+
+def show():
+    return _convert(1)  # hit
+=== module attribute
+--- same pkg/__init__.py
+--- before pkg/rates.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+--- after pkg/rates.py
+def _convert_all(v):
+    return v
+
+
+def keep():
+    pass
+--- same pkg/report.py
+from . import rates
+from .rates import _convert as c  # hit
+
+
+def show():
+    return rates._convert(1) + c(2)  # hit
+=== absolute package import
+--- same pkg/__init__.py
+--- before pkg/rates.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+--- after pkg/rates.py
+def _convert_all(v):
+    return v
+
+
+def keep():
+    pass
+--- same app.py
+import pkg.rates
+import pkg.rates as r
+
+print(pkg.rates._convert(1))  # hit
+print(r._convert(1))  # hit
+=== class
+--- before rates.py
+class _Loader:
+    pass
+--- after rates.py
+class _Reader:
+    pass
+--- same report.py
+from rates import _Loader  # hit
+
+
+class Report(_Loader):  # hit
+    pass
+=== constant
+--- before rates.py
+_BASE = 1
+LEVEL = 2
+--- after rates.py
+_BASE_RATE = 1
+LEVELS = 2
+--- same report.py
+from rates import _BASE, LEVEL  # hit
+
+print(_BASE, LEVEL)  # hit
+=== not in __all__
+--- before rates.py
+__all__ = ["keep"]
+
+
+def keep():
+    pass
+
+
+def convert(v):
+    return v
+--- after rates.py
+__all__ = ["keep"]
+
+
+def keep():
+    pass
+--- same report.py
+from rates import convert  # hit
+
+print(convert(1))  # hit
+=== fixed
+--- before rates.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+--- after rates.py
+def _convert_all(v):
+    return v
+
+
+def keep():
+    pass
+--- before report.py
+from rates import _convert
+
+print(_convert(1))
+--- after report.py
+from rates import _convert_all
+
+print(_convert_all(1))
+=== moved and imported back
+--- before rates.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+--- after rates.py
+from calc import _convert
+
+
+def keep():
+    pass
+--- before calc.py
+--- after calc.py
+def _convert(v):
+    return v
+--- same report.py
+from rates import _convert
+
+print(_convert(1))
+=== moved
+--- before rates.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+--- after rates.py
+def keep():
+    pass
+--- before calc.py
+--- after calc.py
+def _convert(v):
+    return v
+--- same report.py
+from rates import _convert  # hit
+
+print(_convert(1))  # hit
+=== same name in another module
+--- before rates.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+--- after rates.py
+def _convert_all(v):
+    return v
+
+
+def keep():
+    pass
+--- same other.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+--- same report.py
+from other import _convert
+
+print(_convert(1))
+=== local names
+--- before rates.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+--- after rates.py
+def _convert_all(v):
+    return v
+
+
+def keep():
+    pass
+--- same report.py
+import rates
+
+
+def show(_convert):
+    print("_convert")
+    return _convert(1)
+
+
+def _load(_convert=None):
+    pass
+=== optional import
+--- before rates.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+--- after rates.py
+def _convert_all(v):
+    return v
+
+
+def keep():
+    pass
+--- same report.py
+try:
+    from rates import _convert  # low
+except ImportError:
+    _convert = None
+
+if _convert:  # low
+    pass
+=== lazy module
+--- before rates.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+--- after rates.py
+def __getattr__(name):
+    return load(name)
+
+
+def keep():
+    pass
+--- same report.py
+from rates import _convert  # low
+=== method through self
+--- before rates.py
+class Loader:
+    def _load(self, v):
+        return v
+
+    def go(self):
+        pass
+--- after rates.py
+class Loader:
+    def _load_all(self, v):
+        return v
+
+    def go(self):
+        pass
+--- same report.py
+from rates import Loader
+
+
+class Report(Loader):
+    def show(self, other):
+        self._load(1)  # hit
+        super()._load(1)  # hit
+        other._load(1)  # low
+        Loader()._load(1)  # hit
+        x = Loader()
+        return x._load(1)  # hit
+=== method overridden
+--- before rates.py
+class Loader:
+    def _load(self, v):
+        return v
+
+    def go(self):
+        pass
+--- after rates.py
+class Loader:
+    def _load_all(self, v):
+        return v
+
+    def go(self):
+        pass
+--- same report.py
+from rates import Loader
+
+
+class Report(Loader):
+    def _load(self, v):
+        return v
+
+    def show(self):
+        return self._load(1)  # low
+
+
+class Other:
+    def show(self):
+        return self._load(1)
+=== module deleted
+--- deleted rates.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+--- same report.py
+from rates import _convert  # hit
+=== module to package
+--- deleted rates.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+
+
+def a():
+    pass
+--- same report.py
+from rates import _convert
+--- added rates/__init__.py
+def _convert(v):
+    return v
+
+
+def keep():
+    pass
+
+
+def a():
+    pass
+=== public function stays in api
+--- before rates.py
+def convert(v):
+    return v
+--- after rates.py
+def convert_all(v):
+    return v
+--- same report.py
+from rates import convert
+
+print(convert(1))
