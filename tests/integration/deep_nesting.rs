@@ -1005,7 +1005,7 @@ fn api_rust_reexport_graph_handles_deep_module_file() {
 
 /// 同一 diff で追随済みかの判定で、別ファイルの同名ローカル関数を見分ける処理 (字句スコープの
 /// 束縛の探索) が、深い初期化子で落ちない。深い初期化子の後ろの `function startRecording` に
-/// 束縛される呼び出しは対象外なので追随済み、`const` の束縛なら証明できず blocking (対照)。
+/// 束縛される呼び出しは対象外なので追随済み、分割代入で取り出した束縛なら証明できず blocking (対照)。
 #[test]
 fn api_closure_shadow_resolution_handles_deep_initializer() {
     for (local, bucket) in [
@@ -1013,7 +1013,7 @@ fn api_closure_shadow_resolution_handles_deep_initializer() {
             "function startRecording() { return D; }",
             "modified_closed_in_diff",
         ),
-        ("const startRecording = () => D;", "modified"),
+        ("const { startRecording } = D;", "modified"),
     ] {
         let repo = TestRepo::new();
         repo.init_git();

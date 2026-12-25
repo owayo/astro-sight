@@ -595,6 +595,7 @@ fn calls_inside_require_arguments_are_blocking_in_every_language() {
         (
             KOTLIN,
             &[
+                (Other, "package demo"),
                 (Other, "fun report() {"),
                 (Use, "    require(convert(1) > 0)"),
                 (Other, "}"),
@@ -603,6 +604,7 @@ fn calls_inside_require_arguments_are_blocking_in_every_language() {
         (
             KOTLIN,
             &[
+                (Other, "package demo"),
                 (Other, "fun report() {"),
                 (Use, "    val rate = require(convert(1))"),
                 (Use, "    val note = convert(1) // = require(x)"),
@@ -681,6 +683,7 @@ fn references_evaluated_on_import_like_lines_are_blocking() {
             PHP,
             &[
                 (Other, "<?php"),
+                (Other, "namespace Demo;"),
                 (Use, "require(convert('a'));"),
                 (Use, "require convert('a');"),
                 (Use, "require __DIR__ . convert('a');"),

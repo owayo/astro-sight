@@ -1,6 +1,8 @@
 //! 宣言の形・場所で決まらなかったシグネチャ変更の、互換と呼び出し側の追随の判定。
 
 use super::*;
+use crate::engine::callable_contract::Side;
+use crate::engine::own_bindings::ChangedFunctions;
 
 /// 分類の段階を記述順に評価し、最初に確定した段階の結果を返す。段階の順序がそのまま
 /// 分類の優先順位になる (型契約の変更を互換判定や同一 diff での追随より先に確定させる等)。
@@ -552,6 +554,9 @@ pub(super) fn closure_or_blocking_decision(
     .and_then(|pair| {
         super::rust_ref_sites::prove_pair(pair, site.name, site.old_sig, site.new_sig)
     });
+    let functions = sources
+        .get(site)
+        .and_then(|pair| changed_functions(site, pair));
     // 全 cross-file 参照が同一 diff 内で追随済みなら informational
     if is_modified_closed_in_diff(
         ModifiedClosureInput {
@@ -568,6 +573,9 @@ pub(super) fn closure_or_blocking_decision(
             js_direct_function_change,
             rust_module_function_change,
             moved_from,
+            function: functions
+                .as_ref()
+                .and_then(|functions| functions.get(bare_name(site.name))),
         },
         caches,
     ) {
@@ -599,4 +607,39 @@ pub(super) fn closure_or_blocking_decision(
     } else {
         SignatureDecision::Blocking(None)
     }
+}
+
+/// 旧新のファイルの両方で、関数かメソッドの名前。1 組のファイルにつき 1 度だけ集める。
+fn changed_functions(
+    site: &CompatibleModSite<'_>,
+    pair: &super::source_pair::OldNewSources,
+) -> Option<std::rc::Rc<ChangedFunctions>> {
+    let lang = site.lang_id?;
+    let (old, new) = pair.parse_pair(lang)?;
+    Some(pair.fact(lang, || {
+        let symbols = |tree: &tree_sitter::Tree, source: &[u8]| {
+            crate::engine::symbols::extract_symbols_without_complexity(
+                tree.root_node(),
+                source,
+                lang,
+            )
+        };
+        let (Ok(old_symbols), Ok(new_symbols)) =
+            (symbols(&old, &pair.old), symbols(&new, &pair.new))
+        else {
+            return ChangedFunctions::default();
+        };
+        let new = Side {
+            root: new.root_node(),
+            source: &pair.new,
+            symbols: &new_symbols,
+        };
+        ChangedFunctions::of(lang, new, new.symbols, || {
+            Some(Side {
+                root: old.root_node(),
+                source: &pair.old,
+                symbols: &old_symbols,
+            })
+        })
+    }))
 }

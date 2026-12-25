@@ -210,11 +210,33 @@ Lowercase Go names often match variables and fields, so a line is dropped when i
 - When a function is rewritten as a method, or the other way around, calls in the old form are reported as well.
 - In a file with a syntax error, lines are not dropped by how the name is used.
 
-For a changed Swift function or method, argument labels, enum cases, `.open` without a call, and the names of variables and parameters (including the reads they hide) are dropped, while forms that can pass the function as a value, such as `map(convert)` and `rates.convert`, are reported even without a call.
-
 For Swift and PHP methods, public or not, only files that contain the name of the owning type are searched. Python methods are reported whatever the receiver is. Special methods such as `__init__` are an exception: every class has them and the name alone cannot tell the classes apart, so their callers are not searched. If the only change to a non-public Python function or method is an optional parameter added at the end, its callers go to `informational_callers`.
 
 When a `static` function in a C or C++ source file (`.c`, `.cc`, `.cpp`, `.cxx`) changes, calls to a `static` function of the same name in another source file are not reported. If a file includes the source, as in `#include "rates.c"`, references in that file and in the files included along with it are reported. Includes are followed by file name only. The target of a macro include such as `#include CONFIG_HEADER` is unknown, so references in headers it may bring in are kept too. When the change adds `static` to a function, calls in other files that could see it before are still reported.
+
+### Names spelled like the changed function
+
+When you change a function's parameters, a line that only uses a variable, parameter, or member of the same spelling is not an impact, and neither is a line that only calls the file's own function. Such lines are dropped from the impacts of `context`, `impact`, and `review`, and from the check behind `api.mod_closed` that every call was updated. The output of `refs` does not change.
+
+A line is dropped only when the syntax alone shows that it does not refer to the changed function.
+
+| Language | Dropped | Kept |
+| --- | --- | --- |
+| C / C++ | Members (`r->convert`), names hidden by a parameter or variable. In C, calls to a `static` function of the same file | `&convert`, `run(convert)`, calls when the `static` function is inside an `#ifndef`, calls to a C++ file's own function (because of overloading and argument-dependent lookup) |
+| Java | Variables, fields, parameters | `convert(1)`, `Rates::convert` |
+| C# | Names hidden by a parameter or variable, property declarations, named arguments, operands and assignment targets (`row.Convert * 2`) | `Rates.Convert` or `row.Convert` passed as a value (either can be the method) |
+| Kotlin | Names outside a call or `::convert`, and `convert("a")` in another package that does not import the changed function | `convert(1)` next to a `val convert` |
+| PHP | `$convert`, `->convert`, `convert: 1`, and `convert("a")` in another namespace that has no `use function` for the changed function | `convert(1)` next to a `$convert` |
+| Ruby | A bare `convert` after an assignment, `attr_reader :convert`, `convert: 1`, `row.convert`, calls to an instance method of the same class | `convert(1)`, `convert 1`, and `self.convert` next to a variable (they all call the method), `convert:` with its value omitted |
+| Zig | Parameters, fields, calls to `fn convert` of the same file | `rates.convert(1)`, `convert(1)` after `const convert = @import("rates.zig").convert;` |
+| JavaScript / TypeScript | Names hidden by a parameter or variable of a number or string type, or by a variable holding a literal, the result of a calculation, or the file's own function, operands (`row.convert * 2`), keys with a literal (`{ convert: 1 }`), `row.convert` when a type in the same file shows that it is a number | `convert` as an untyped parameter (it may be handed the changed function), a variable later assigned a value that may be a function (`convert = pick()`), `{ convert }`, `xs.map(convert)`, `row.convert(1)` |
+| Swift | Argument labels, enum cases, `.open` without a call, names hidden by a variable or parameter, `let convert = row.convert`, `self.convert("a")` | `map(convert)`, `Shop.convert(1)` |
+
+- Members and calls to the file's own function are dropped only when the changed function does not belong to a type. For a changed method, `row.convert(1)` is kept because the receiver's type is not checked.
+- Nothing is dropped in a file with a syntax error, or for a name that was not a function both before and after the change, such as a property rewritten as a function.
+- With `--staged`, `context` and `impact` read references from the working tree, so they drop lines only for Swift. `review --staged` analyzes the contents of the index and drops them.
+
+The rules for Go are in the previous section, those for Python under [Python Variables and Argument Names](#python-variables-and-argument-names), and those for Rust under [context](#context-smart-context-diff--impact-analysis).
 
 ### Leftover uses of removed declarations
 

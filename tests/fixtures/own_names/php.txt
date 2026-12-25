@@ -1,0 +1,95 @@
+=== *
+--- before rates.php
+<?php
+namespace Demo\Shop;
+
+function convert(int $value): int
+{
+    return $value;
+}
+--- after rates.php
+<?php
+namespace Demo\Shop;
+
+function convert(int $value, int $rate): int
+{
+    return $value * $rate;
+}
+--- before main.php
+<?php
+namespace Demo\Shop;
+
+echo convert(1);
+--- after main.php
+<?php
+namespace Demo\Shop;
+
+echo convert(1, 2);
+=== variables and properties
+--- same report.php
+<?php
+namespace Demo\Shop;
+
+class Row
+{
+    public int $convert = 0;
+
+    public function total(int $convert): int
+    {
+        $copy = $this->convert;
+        return $copy + $convert + build(convert: 1);
+    }
+}
+=== function of another namespace
+--- same own.php
+<?php
+namespace Demo\Web;
+
+function convert(string $text): string
+{
+    return $text;
+}
+
+echo convert('a');
+=== method of a class
+--- same method.php
+<?php
+namespace Demo\Shop;
+
+class Shop
+{
+    public function convert(string $text): string
+    {
+        return $text;
+    }
+
+    public function run(): string
+    {
+        return $this->convert('a');
+    }
+}
+=== call beside a variable
+--- same other.php
+<?php
+namespace Demo\Shop;
+
+function shadowed(): int
+{
+    $convert = 2;
+    return convert($convert); // hit
+}
+
+$f = convert(...); // hit
+=== imported from another namespace
+--- same imported.php
+<?php
+namespace Demo\Web;
+
+use function Demo\Shop\convert;
+
+echo convert(1); // hit
+--- same alias.php
+<?php
+namespace Demo\Web;
+
+echo \Demo\Shop\convert(1); // hit

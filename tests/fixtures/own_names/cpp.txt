@@ -1,0 +1,56 @@
+=== *
+--- before rates.hpp
+inline int convert(int value) { return value; }
+--- after rates.hpp
+inline int convert(int value, int rate) { return value * rate; }
+--- before main.cpp
+#include "rates.hpp"
+
+int main() { return convert(1); }
+--- after main.cpp
+#include "rates.hpp"
+
+int main() { return convert(1, 2); }
+=== variables and members
+--- same report.cpp
+struct Row {
+    int convert;
+    int twice() { return this->convert * 2; }
+};
+
+int total(Row &r, int convert)
+{
+    auto f = [](int convert) { return convert + 1; };
+    return r.convert + convert + f(1);
+}
+
+int local()
+{
+    int convert = 2;
+    return convert;
+}
+=== call beside a variable
+--- same scoped.cpp
+#include "rates.hpp"
+
+void run(int (*f)(int, int));
+
+int scoped()
+{
+    {
+        int convert = 1;
+        (void)convert;
+    }
+    run(&convert); // hit
+    run(convert); // hit
+    return convert(2); // hit
+}
+=== function of another namespace
+--- same own.cpp
+#include "rates.hpp"
+
+namespace own {
+int convert(const char *text); // hit
+
+int run() { return convert("a"); } // hit
+}

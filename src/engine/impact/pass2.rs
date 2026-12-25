@@ -635,7 +635,7 @@ pub(super) fn stream_caller_maps(
                             java_types: &java_types,
                             java_sites: Default::default(),
                             go_file: None,
-                            swift_non_functions: Default::default(),
+                            own_bindings: Default::default(),
                             c_includes: &c_includes,
                             jsx_shapes: Vec::new(),
                             jsx_parse_clean: std::cell::OnceCell::new(),

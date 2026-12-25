@@ -1,0 +1,93 @@
+=== *
+--- before rates.ts
+export const BASE = 1;
+
+export function convert(value: number): number {
+    return value;
+}
+--- after rates.ts
+export const BASE = 1;
+
+export function convert(value: number, rate: number): number {
+    return value * rate;
+}
+--- before main.ts
+import { convert } from './rates';
+
+console.log(convert(1));
+--- after main.ts
+import { convert } from './rates';
+
+console.log(convert(1, 2));
+=== keys and parameters
+--- same report.ts
+import { BASE } from './rates';
+
+interface Row {
+    convert: number;
+}
+
+export function total(row: Row, convert: number): number {
+    const copy = { convert: 1 };
+    console.log(row.convert, copy.convert, convert);
+    return row.convert + copy.convert + convert + BASE;
+}
+
+export function twice(row) {
+    return row.convert * 2;
+}
+
+export const build = (convert: number): Row => ({ convert });
+=== parameter in a file that imports the function
+--- same mixed.ts
+import { convert } from './rates';
+
+export function total(convert: number): number {
+    return convert + 1;
+}
+
+export function build(): Record<string, number> {
+    return { convert: 1 };
+}
+
+export function real(): number {
+    return convert(3); // hit
+}
+=== parameter that may hold the function
+--- same handed.ts
+import { BASE } from './rates';
+
+export function apply(convert): number { // hit
+    return convert(BASE); // hit
+}
+=== function as a value
+--- same other.ts
+import { convert } from './rates';
+import * as rates from './rates';
+
+export function shorthand() {
+    return { convert }; // hit
+}
+
+export function mapped(xs: number[]): number[] {
+    return xs.map(convert); // hit
+}
+
+export function namespaced(): number {
+    return rates.convert(1); // hit
+}
+
+export function outside(): number {
+    return convert(inner(2)); // hit
+}
+
+function inner(convert: number): number {
+    return convert;
+}
+=== renamed by destructuring
+--- same taken.ts
+import * as rates from './rates';
+
+const { convert } = rates;
+
+export const value = convert(1); // hit

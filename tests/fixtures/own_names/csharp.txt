@@ -1,0 +1,80 @@
+=== *
+--- before Rates.cs
+namespace Demo
+{
+    public static class Rates
+    {
+        public const int Base = 1;
+
+        public static int Convert(int value) => value;
+    }
+}
+--- after Rates.cs
+namespace Demo
+{
+    public static class Rates
+    {
+        public const int Base = 1;
+
+        public static int Convert(int value, int rate) => value * rate;
+    }
+}
+--- before Main.cs
+namespace Demo
+{
+    public class Main
+    {
+        public int Run() => Rates.Convert(1);
+    }
+}
+--- after Main.cs
+namespace Demo
+{
+    public class Main
+    {
+        public int Run() => Rates.Convert(1, 2);
+    }
+}
+=== properties and variables
+--- same Report.cs
+namespace Demo
+{
+    public class Row
+    {
+        public int Convert { get; set; }
+    }
+
+    public class Report
+    {
+        public int Total(int Convert)
+        {
+            return Convert + Rates.Base;
+        }
+
+        public int Twice(Row row) => row.Convert * 2 + Rates.Base;
+
+        public Row Build()
+        {
+            int Convert = 2;
+            Scale(Convert: Convert);
+            return new Row { Convert = Convert };
+        }
+    }
+}
+=== method as a value
+--- same Other.cs
+using System;
+using System.Linq;
+
+namespace Demo
+{
+    public class Other
+    {
+        public int[] Run(int[] xs)
+        {
+            Func<int, int> f = Rates.Convert; // hit
+            var name = nameof(Rates.Convert); // hit
+            return xs.Select(Rates.Convert).ToArray(); // hit
+        }
+    }
+}

@@ -1,0 +1,75 @@
+=== *
+--- before rates.h
+int convert(int value);
+--- after rates.h
+int convert(int value, int rate);
+--- before rates.c
+#include "rates.h"
+
+int convert(int value) { return value; }
+--- after rates.c
+#include "rates.h"
+
+int convert(int value, int rate) { return value * rate; }
+--- before main.c
+#include "rates.h"
+
+int main(void) { return convert(1); }
+--- after main.c
+#include "rates.h"
+
+int main(void) { return convert(1, 2); }
+=== variables and members
+--- same report.c
+struct row {
+    int convert;
+};
+
+int total(struct row *r, int convert)
+{
+    struct row copy = { .convert = 1 };
+    return r->convert + copy.convert + convert;
+}
+
+int local(void)
+{
+    int convert = 2;
+    for (int i = 0; i < convert; i++) {
+        convert--;
+    }
+    return convert;
+}
+=== static function of another source
+--- same own.c
+static int convert(int x) { return x; }
+
+int own(void) { return convert(1); }
+=== call beside a variable
+--- same scoped.c
+#include "rates.h"
+
+void run(int (*f)(int, int));
+
+struct row {
+    int (*convert)(int, int);
+};
+
+int scoped(struct row *r)
+{
+    {
+        int convert = 1;
+        (void)convert;
+    }
+    r->convert = convert; // hit
+    run(&convert); // hit
+    return convert(2); // hit
+}
+=== static function that a build may omit
+--- same portable.c
+#include "rates.h"
+
+#ifndef HAVE_CONVERT
+static int convert(int x) { return x; }
+#endif
+
+int portable(void) { return convert(1); } // hit
