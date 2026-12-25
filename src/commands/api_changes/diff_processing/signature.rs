@@ -1,6 +1,7 @@
 //! シグネチャの変わった宣言の判定: ファイルの組の文脈・宣言ごとの材料・順序付きの規則。
 
 use super::*;
+use crate::engine::callable_contract::{Side, UnchangedContracts};
 use crate::engine::swift_signature;
 
 /// シグネチャの変わったシンボルを判定する、旧新のファイルの組ごとの文脈。
@@ -34,6 +35,10 @@ pub(super) struct ChangedSignatureFiles<'a> {
     pub(super) rust_moved_const_additions: std::collections::HashSet<String>,
     swift_changes:
         std::cell::OnceCell<Option<std::collections::HashMap<String, swift_signature::Change>>>,
+    /// signature の字面が変わった関数・メソッドの名前 (所有する型を除く)。同じパスの変更だけが持つ。
+    pub(super) rewritten_callables: std::collections::HashSet<String>,
+    /// `rewritten_callables` のうち、呼び出し方と戻り値の契約が同じもの。
+    unchanged_contracts: std::cell::OnceCell<UnchangedContracts>,
 }
 
 /// シグネチャの変わった宣言 1 件の判定材料。
@@ -99,6 +104,8 @@ impl<'a> ChangedSignatureFiles<'a> {
             rust_const_additions: None,
             rust_moved_const_additions: std::collections::HashSet::new(),
             swift_changes: std::cell::OnceCell::new(),
+            rewritten_callables: std::collections::HashSet::new(),
+            unchanged_contracts: std::cell::OnceCell::new(),
         }
     }
 
@@ -242,6 +249,12 @@ impl<'a> ChangedSignatureFiles<'a> {
                     .unwrap_or(SignatureDecision::Blocking(None));
             return (change, decision);
         }
+        // 折り返しや引数の名前など、見出しの書き方だけの変更は、signature が同じ場合と同じに扱う。
+        if self.keeps_contract(inputs, &candidate) {
+            let site = self.compatible_site(inputs, &candidate);
+            let mut sources = SignatureSourceCache::for_inputs(inputs);
+            return (change, unchanged_signature_decision(&site, &mut sources));
+        }
         // closed-in-diff: 同一ファイル内でしか呼ばれていない関数のシグネチャ変更は除外。
         //
         // ただし Python の TypedDict `total=` 変更候補だけはここで落とさない。
@@ -297,6 +310,67 @@ impl<'a> ChangedSignatureFiles<'a> {
         let decision =
             decide_signature_change(inputs, state.closure_caches, &site, self.type_dependencies);
         (site.change, decision)
+    }
+
+    /// 見出しを書き換えても、呼び出し方と戻り値の契約が変わらないか。
+    pub(super) fn keeps_contract(
+        &self,
+        inputs: &DetectionInputs<'_>,
+        candidate: &SignatureCandidate<'_>,
+    ) -> bool {
+        if !matches!(
+            candidate.kind,
+            "function" | "method" | "variable" | "constant"
+        ) || !self.rewritten_callables.contains(bare_name(candidate.name))
+        {
+            return false;
+        }
+        self.unchanged_contracts
+            .get_or_init(|| {
+                self.compare_contracts(&self.compatible_site(inputs, candidate), inputs)
+                    .unwrap_or_default()
+            })
+            .contains_member(candidate.name)
+    }
+
+    fn compare_contracts(
+        &self,
+        site: &CompatibleModSite<'_>,
+        inputs: &DetectionInputs<'_>,
+    ) -> Option<UnchangedContracts> {
+        let mut sources = SignatureSourceCache::for_inputs(inputs);
+        let pair = sources.get(site)?;
+        let lang = self
+            .lang_id
+            .or_else(|| crate::language::LangId::from_shebang_source(&pair.new))?;
+        let (old, new) = pair.parse_pair(lang)?;
+        let symbols = |tree: &tree_sitter::Tree, source: &[u8]| {
+            crate::engine::symbols::extract_symbols_without_complexity(
+                tree.root_node(),
+                source,
+                lang,
+            )
+            .ok()
+        };
+        let (old_symbols, new_symbols) = (symbols(&old, &pair.old)?, symbols(&new, &pair.new)?);
+        Some(UnchangedContracts::compare(
+            lang,
+            Side {
+                root: old.root_node(),
+                source: &pair.old,
+                symbols: &old_symbols,
+            },
+            Side {
+                root: new.root_node(),
+                source: &pair.new,
+                symbols: &new_symbols,
+            },
+            &self
+                .rewritten_callables
+                .iter()
+                .map(String::as_str)
+                .collect(),
+        ))
     }
 
     /// `candidate` の互換判定器の共通入力。参照を束ねるだけで、読み込みや解析は始めない。
@@ -509,13 +583,21 @@ impl<'a> ChangedSignatureFiles<'a> {
         let site = self.compatible_site(inputs, candidate);
         let name = candidate.name;
         let mut sources = SignatureSourceCache::for_inputs(inputs);
-        let shape_change = site.lang_id.and_then(|lang| {
+        let shapes = site.lang_id.and_then(|lang| {
             let pair = sources.get(&site)?.js_pair(lang)?;
-            Some(super::ts_class_api::classify_class(
-                &super::ts_class_api::unique_class_shape(pair.old_tree(), name)?,
-                &super::ts_class_api::unique_class_shape(pair.new_tree(), name)?,
+            Some((
+                super::ts_class_api::unique_class_shape(pair.old_tree(), name)?,
+                super::ts_class_api::unique_class_shape(pair.new_tree(), name)?,
             ))
         });
+        // コンストラクタの引数の名前だけの変更では、signature の字面が違っても形は同じ。
+        if shapes.as_ref().is_some_and(|(old, new)| old == new)
+            && self.type_dependencies.and_then(|types| types.get(name))
+                != Some(&super::ts_signature::DependencyStatus::Changed)
+        {
+            return Some(SignatureDecision::Omit);
+        }
+        let shape_change = shapes.map(|(old, new)| super::ts_class_api::classify_class(&old, &new));
         match shape_change {
             Some(super::ts_class_api::ClassChange::HeaderOnly) => None,
             // optional のフィールドの追加だけでも、メンバーの型が名指す同じファイルの型が

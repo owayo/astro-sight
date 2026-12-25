@@ -450,6 +450,26 @@ pub(super) fn collect_removed_symbols(
     }
 }
 
+/// 旧新の signature の組が違う関数・メソッドと、関数を束縛する変数の名前 (所有する型を除く)。
+fn rewritten_callables(facts: &ModifiedFileFacts<'_>) -> std::collections::HashSet<String> {
+    fn callables(symbols: &[(String, String, String)]) -> std::collections::HashSet<(&str, &str)> {
+        symbols
+            .iter()
+            .filter(|(_, kind, _)| {
+                matches!(
+                    kind.as_str(),
+                    "function" | "method" | "variable" | "constant"
+                )
+            })
+            .map(|(name, _, signature)| (name.as_str(), signature.as_str()))
+            .collect()
+    }
+    callables(facts.old_syms)
+        .symmetric_difference(&callables(facts.new_syms))
+        .map(|(name, _)| bare_name(name).to_owned())
+        .collect()
+}
+
 /// 新旧どちらにも存在しシグネチャが変わったシンボルを分類する。
 pub(super) fn collect_modified_symbols(
     inputs: &DetectionInputs<'_>,
@@ -478,6 +498,9 @@ pub(super) fn collect_modified_symbols(
         collect_rust_modified_symbols(inputs, state, df, facts, pairing, declarations, &mut files);
         return;
     }
+    if df.old_path == df.new_path {
+        files.rewritten_callables = rewritten_callables(facts);
+    }
     let recovered = super::ts_namespace::recover_root_changes(inputs, df, facts);
 
     // 同一 (file, qualname) の modified を重複排除するためのキーセット
@@ -487,6 +510,9 @@ pub(super) fn collect_modified_symbols(
         // Java のコンストラクタは一致する宣言を除いてから残った組だけを比較する。
         if files.lang_id == Some(crate::language::LangId::Java) && kind == "method" {
             if !seen_modified.insert((df.new_path.clone(), name.clone())) {
+                continue;
+            }
+            if files.keeps_contract(inputs, &SignatureCandidate::new(name, kind, "", new_sig)) {
                 continue;
             }
             let mut removed = facts
@@ -553,11 +579,7 @@ pub(super) fn collect_modified_symbols(
                 local_props_alias_decision(inputs, state.closure_caches, &site, &mut sources)
                     .unwrap_or(SignatureDecision::Blocking(None))
             } else {
-                match type_annotation_decision(&site, &mut sources) {
-                    Some(decision) => decision,
-                    None => static_const_decision(&site, &mut sources)
-                        .unwrap_or(SignatureDecision::Omit),
-                }
+                unchanged_signature_decision(&site, &mut sources)
             };
             let change = ApiSymbolChange::new(
                 name.clone(),

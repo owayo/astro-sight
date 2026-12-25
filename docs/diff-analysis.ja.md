@@ -570,6 +570,42 @@ object 型リテラルの union も、全要素で一意な文字列リテラル
 
 受け口は、上記と同じ関数の必須引数に限る。渡す値は残る要素に合う object literal か証明済み引数だけで、全プロパティの有無と値の型を確認する。判別プロパティの直接の読み出しによる比較・switch と、既知の consumer への受け渡しを扱う。配列・Record・payload の利用・computed access・別名・持ち出し・書き込み・assertion は保留する。補助走査は文字列 union と共有し、削除した判別値が比較・case・値の構築などに残れば blocking を保つ。通常・hook・staged に同じ証明を適用する。
 
+### 関数の見出しの書き換え
+
+関数やメソッドの見出しを書き換えても、呼び出し方と戻り値が変わらなければ、`impact` の未解決の影響と `review` の `api.mod` には出ない。折り返し、空白、コメント、末尾のカンマ、`{` の位置、修飾子の順だけの変更が当たる。宣言と同じ行に書いた本体だけの変更（Kotlin と C# の式の本体や、Ruby の endless def を含む）も出ない。変えた宣言は、これまでどおり `affected_symbols` に残る。
+
+次の書き換えも、呼び出し方を変えないとみなす。
+
+| 書き換え | 言語 |
+| --- | --- |
+| 呼び出す側が書けない引数の名前 | TypeScript・JavaScript・Go・Java・C・C++・Zig・Rust、Ruby の位置引数、Swift の内側の名前 |
+| 同じ型の引数をまとめる書き方（`a, b int`）と、受け手・戻り値の名前 | Go |
+| 書かないときと同じ公開範囲 | TypeScript・Kotlin・PHP の `public`、C# の `private`、Swift の `internal`、Java と C# のインターフェースの `public` |
+| 呼び出しに効かない修飾子 | Java の `synchronized`・`strictfp` と引数の `final`、TypeScript と C++ の `override`、C と C++ の値で渡す組み込み型の引数の `const` |
+| 呼び出しに効かない注釈と属性 | 下の一覧 |
+
+付け外ししても出さない注釈と属性は次のとおり。
+
+- Java: `@SuppressWarnings`・`@Override`
+- Kotlin: `@Suppress`
+- C#: 最適化を指定する `[MethodImpl]`、`[SuppressMessage]`・`[ExcludeFromCodeCoverage]`・`[DebuggerStepThrough]`・`[DebuggerHidden]`・`[DebuggerNonUserCode]`
+- PHP: `#[\Override]`・`#[\ReturnTypeWillChange]`・`#[\SensitiveParameter]`
+- Swift: `@inlinable`・`@inline(…)`
+- C・C++: `[[maybe_unused]]`
+
+Swift の `@discardableResult` と Java の `@SafeVarargs` は、呼び出す側の警告を止めるので、足したときだけ出さない。外すと警告が出るので、変更として出す。`@Deprecated`・`[Obsolete]`・`#[\Deprecated]`・`[[nodiscard]]`・`[[deprecated]]`・`@available(*, deprecated)` のように、呼び出す側に警告を出すものも、変更として出す。警告をエラーにするビルドでは、呼び出しが通らなくなるため。
+
+ほかの違いは、すべて契約の変更として出す。引数の数・並び・型・既定値・可変長・参照渡し、戻り値、型引数、`throws`、`static`・`async`・`abstract`・`final` などの修飾子と、上に無い注釈・デコレーターが入る。Python・Kotlin・C#・PHP の引数の名前、Ruby のキーワード引数、Swift の外側のラベル、JavaScript の分割代入のキーは、呼び出す側が書くので比べる。C++ の `noexcept` は関数の型とオーバーライドの条件を変え、後置の戻り値の型は型の名前を探す範囲を変えるので、どちらも比べる。
+
+TypeScript の関数や Kotlin の `= a * 2` のように、戻り値の型を書かない関数では、本体が型を決める。見出しと一緒に本体も変えたときは、引数の名前を付け替えただけなら出さず、ほかは出す。
+
+契約が同じだと確かめられないときも、変更として出す。
+
+- 旧新のどちらかのファイルに構文エラーがある。ファイルのパスも変えた。
+- 同じ名前の宣言を足したか消した。同じ名前のメソッドがいくつかあれば、囲む型と並ぶ順で対応づける。
+- 見出しに書いた型の import・別名・宣言を同時に変えた。`#include` や `import a.*` のように名前を書かない import は、足しただけでも指す先が変わりうるので、見出しに型の名前があれば出す。
+- 上に無い注釈の付いた関数で、引数の名前を変えた。`@RequestParam` のように、引数の名前を使う注釈があるため。
+
 ### Rust の引数パターン
 
 Rust の型付き通常引数では、名前や分解パターンだけを変えても呼び出し方は変わりません。`fn double(_n: i32)` → `fn double(n: i32)` や、同じタプル型の分解パターンの名前変更は、新旧の宣言と import 環境を確認できれば `api.mod` と関数シグネチャの影響から外します。本体を同時に変更した場合も対象です。表示用のシグネチャには引数名を残します。

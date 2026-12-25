@@ -31,6 +31,7 @@ mod integration {
     mod function_value_handoff;
     mod git_invocations;
     mod git_non_ascii;
+    mod header_rewrites;
     mod hidden_and_angular_liveness;
     mod identifier_spellings;
     mod impact;

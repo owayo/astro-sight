@@ -153,6 +153,16 @@ pub(super) fn decide_signature_change(
     )
 }
 
+/// signature の変わっていない宣言の扱い。型注釈と静的 container の整形だけは、見つけたことを残す。
+pub(super) fn unchanged_signature_decision(
+    site: &CompatibleModSite<'_>,
+    sources: &mut SignatureSourceCache<'_>,
+) -> SignatureDecision {
+    type_annotation_decision(site, sources)
+        .or_else(|| static_const_decision(site, sources))
+        .unwrap_or(SignatureDecision::Omit)
+}
+
 /// 型注釈だけの変更か。
 pub(super) fn type_annotation_decision(
     site: &CompatibleModSite<'_>,

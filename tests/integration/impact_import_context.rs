@@ -515,7 +515,11 @@ const RUBY: Language = Language {
 const BASH: Language = Language {
     producer: "rates.sh",
     before: "convert() {\n  echo \"$1\"\n}\n",
-    edits: &[("convert() {", "function convert {")],
+    // 引数を宣言しないので、2 つ目の定義を足して、どちらが使われるかを変える。
+    edits: &[
+        ("convert() {", "function convert {"),
+        ("\n}\n", "\n}\n\nfunction convert {\n  echo \"$2\"\n}\n"),
+    ],
     consumer: "report.sh",
 };
 const JAVASCRIPT: Language = Language {

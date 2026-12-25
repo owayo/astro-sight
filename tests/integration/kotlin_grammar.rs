@@ -171,7 +171,7 @@ fn kotlin_member_impact_requires_the_declaring_type_in_the_reference_file() {
         repo.commit_all("initial");
         repo.write(
             "reader.kt",
-            "package example\nclass SettingShelf {\n    fun getProperty(key: String): String = key.uppercase()\n}\n",
+            "package example\nclass SettingShelf {\n    fun getProperty(key: String, fallback: String): String = key\n}\n",
         );
         let review = repo.run_json("review", &["--git"]);
         let has_member_caller = review["impact"]["changes"]
