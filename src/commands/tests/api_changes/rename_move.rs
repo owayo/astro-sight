@@ -1431,8 +1431,18 @@ fn detect_api_changes_rename_to_unsupported_extension_is_removal() {
     );
     git_in(repo, &["checkout", "--", "src/api.ts.bak"]);
 
-    // 対照: 対応言語への rename は内容が同じなら API の削除にしない。
+    // 対応言語への rename では、元のファイルを指す import だけを直し忘れとして報告する。
     git_in(repo, &["mv", "src/api.ts.bak", "src/client.ts"]);
+    let api = detect_api_changes_from_worktree(repo);
+    let module = vec![("api".to_string(), "src/api.ts".to_string())];
+    assert_eq!(removed_of(&api), module);
+
+    // 対照: import も直した rename は、内容が同じなら API の削除にしない。
+    fs::write(
+        repo.join("src/app.ts"),
+        "import { fetchUser } from \"./client\";\n\nexport function main(): string {\n  return fetchUser(\"1\");\n}\n",
+    )
+    .expect("write app.ts");
     let api = detect_api_changes_from_worktree(repo);
     assert!(
         api.removed.is_empty() && api.removed_dead.is_empty(),

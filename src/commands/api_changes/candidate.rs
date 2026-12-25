@@ -23,6 +23,7 @@ impl ApiSymbolCandidate {
             refs_internal: 0,
             cfg_availability: None,
             name_lookups: None,
+            stale_imports: None,
         }
     }
 

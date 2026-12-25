@@ -317,6 +317,7 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
             .partition(|candidate| !unverified_deleted_paths.contains(&candidate.file));
     let (verified_removed, import_rebindings) =
         python_import_rebinding::partition(&inputs, state.buckets, verified_removed);
+    let added_before = state.buckets.added.clone();
     let (added, removed, moved, ambiguous_relation_keys) = reconcile_with_moves(
         std::mem::take(&mut state.buckets.added),
         verified_removed,
@@ -430,7 +431,7 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
             .map(|file| std::path::PathBuf::from(&file.old_path))
             .collect(),
     };
-    let (mut removed_kept, removed_dead, removed_unresolved, name_lookups) =
+    let (mut removed_kept, mut removed_dead, removed_unresolved, name_lookups) =
         partition_removed_dead_candidates(
             dir,
             base_blobs,
@@ -442,6 +443,18 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
         );
     source_exports.settle(&mut moved, &mut removed_kept);
     removed_kept.extend(unverified_removed);
+    // 宣言は残っても、元の場所から取り込めなくなった名前を使うファイルがあれば、削除として扱う。
+    let mut added = added;
+    let broken_imports = broken_imports::BrokenImports::find(dir, base_blobs, diff_files, renames);
+    let notices = &mut state.buckets.parse_truncations;
+    notices.extend(broken_imports.notices());
+    let stale_imports = broken_imports.settle(
+        &added_before,
+        &mut added,
+        &mut moved,
+        &mut removed_kept,
+        &mut removed_dead,
+    );
     // 有る設定の一部から消えた Rust の項目 (Issue #291) は、項目そのものは残るので移動の相殺に
     // かけず、名前の参照が repo に残れば removed、無ければ removed_dead にする。
     let cfg_removed = std::mem::take(&mut state.buckets.cfg_removed);
@@ -517,6 +530,10 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
                     .map(|(file, name)| (file, name)),
             ),
     );
+    let js_targets = broken_imports::JsTargets::new(dir, base_blobs, diff_files, renames);
+    retargeted_exports.forget_moves(&moved, |side, importer, specifier| {
+        js_targets.only(side, importer, specifier)
+    });
     retargeted_exports.record(&mut buckets.modified);
     fill_modification_diagnostics(&mut buckets.modified);
     let added_reference_summary = added_reference_summary::collect(
@@ -538,6 +555,9 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
             .into_iter()
             .map(|c| ApiSymbol {
                 name_lookups: name_lookups.get(&(c.file.clone(), c.name.clone())).cloned(),
+                stale_imports: stale_imports
+                    .get(&(c.file.clone(), c.name.clone()))
+                    .cloned(),
                 ..c.into_api_symbol()
             })
             .chain(cfg_removed_kept)
@@ -1051,6 +1071,7 @@ pub(crate) fn fill_modification_diagnostics(changes: &mut [ApiSymbolChange]) {
 }
 
 pub(crate) mod added_reference_summary;
+mod broken_imports;
 mod candidate;
 mod cargo_files;
 pub(crate) mod diff_processing;

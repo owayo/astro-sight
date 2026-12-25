@@ -5,10 +5,11 @@ use std::ops::ControlFlow;
 
 use tree_sitter::Node;
 
+use super::moved_members::Side;
 use super::prepare::ApiChangeBuckets;
 use crate::engine::js_string::decoded;
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
-use crate::models::review::ApiSymbolChange;
+use crate::models::review::{ApiSymbolChange, MovedSymbol};
 
 mod moves;
 
@@ -19,6 +20,19 @@ enum Target {
         module: String,
         name: Option<String>,
     },
+}
+
+impl Target {
+    /// 別のモジュールの名前なら、その経路と名前。
+    fn remote(&self) -> Option<(String, String)> {
+        match self {
+            Self::Remote {
+                module,
+                name: Some(name),
+            } => Some((module.clone(), name.clone())),
+            Self::Remote { name: None, .. } | Self::Local(_) => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -323,9 +337,19 @@ impl Exports {
     }
 }
 
+/// 公開名と、変更前と変更後の取り込む先 (モジュールの経路と名前)。
+struct Retarget {
+    file: String,
+    public: String,
+    before: (String, String),
+    after: (String, String),
+}
+
 #[derive(Default)]
 pub(crate) struct RetargetedExports {
     changes: Vec<ApiSymbolChange>,
+    /// `changes` のうち、別のモジュールの名前を公開し直すもの。
+    retargets: Vec<Retarget>,
     moved_exports: BTreeMap<String, BTreeMap<String, Vec<(String, bool)>>>,
     replaced_locals: HashMap<String, HashSet<String>>,
     replacement_locals: HashMap<String, HashSet<String>>,
@@ -367,6 +391,17 @@ impl RetargetedExports {
             }
             if let Target::Local(local) = &after.target {
                 replacement_locals.insert(local.as_str());
+            }
+            let is_same_kind = before.type_only == after.type_only;
+            if let (Some(before), Some(after)) = (before.target.remote(), after.target.remote())
+                && is_same_kind
+            {
+                self.retargets.push(Retarget {
+                    file: new_path.to_owned(),
+                    public: public.clone(),
+                    before,
+                    after,
+                });
             }
             self.changes.push(ApiSymbolChange::new(
                 public.clone(),
@@ -415,6 +450,33 @@ impl RetargetedExports {
                         .get(&c.file)
                         .is_some_and(|names| names.contains(&c.name))
                 });
+            }
+        }
+    }
+
+    /// 宣言の移動に合わせて元を変えただけの再公開は、同じ宣言を公開し続けるので外す。`target` は、差分の
+    /// 前か後に、ファイルに書いた経路の指すファイルを返す。
+    pub(super) fn forget_moves(
+        &mut self,
+        moved: &[MovedSymbol],
+        target: impl Fn(Side, &str, &str) -> Option<String>,
+    ) {
+        for retarget in std::mem::take(&mut self.retargets) {
+            let Retarget {
+                file,
+                public,
+                before: (before, name),
+                after: (after, new_name),
+            } = retarget;
+            let is_followed = moved.iter().any(|symbol| {
+                symbol.name == name
+                    && name == new_name
+                    && target(Side::Old, &file, &before).as_ref() == Some(&symbol.from)
+                    && target(Side::New, &file, &after).as_ref() == Some(&symbol.to)
+            });
+            if is_followed {
+                self.changes
+                    .retain(|change| change.file != file || change.name != public);
             }
         }
     }

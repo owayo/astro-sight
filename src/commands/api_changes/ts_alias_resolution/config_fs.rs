@@ -178,7 +178,7 @@ impl BaseTree {
         }
         configs.sort_unstable();
         let fs = ConfigFs::Base(tree);
-        let (projects, ordinary) = super::load_projects(&root, &configs, fs.clone())?;
+        let (projects, ordinary) = super::load_projects(&root, &configs, fs.clone(), false)?;
         (ordinary && projects.iter().all(Option::is_some)).then_some((root, fs))
     }
 

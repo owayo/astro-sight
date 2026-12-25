@@ -67,7 +67,8 @@ impl HookBlockingCategory {
             | TruncationReason::SourceAnalysisFailed
             | TruncationReason::TsExtensionProofUnavailable
             | TruncationReason::GeneratedDetectionUnavailable
-            | TruncationReason::TsStripInternalUnavailable => None,
+            | TruncationReason::TsStripInternalUnavailable
+            | TruncationReason::UnresolvedImports => None,
         }
     }
 }
@@ -122,6 +123,9 @@ struct HookNameFile<'a> {
     /// 文字列で名前を引く式を理由に残した Python の関数の、その位置 (rm。Issue #826)。
     #[serde(skip_serializing_if = "Option::is_none")]
     name_lookups: Option<&'a crate::models::review::NameLookups>,
+    /// 元の場所から取り込んだままの行 (rm)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_imports: Option<&'a crate::models::review::StaleImports>,
 }
 
 /// api.add 用 DTO。`HookNameFile` と分けるのは、同一ファイル内参照数を持つのが added だけで、
@@ -375,6 +379,7 @@ impl<'a> HookApi<'a> {
                 f: file.as_str(),
                 cfg: None,
                 name_lookups: None,
+                stale_imports: None,
             };
         let added: Vec<HookAddedSymbol<'a>> = api
             .added
@@ -438,6 +443,7 @@ impl<'a> HookApi<'a> {
                 .map(|change| HookNameFile {
                     cfg: change.cfg_availability.as_ref(),
                     name_lookups: change.name_lookups.as_ref(),
+                    stale_imports: change.stale_imports.as_ref(),
                     ..name_file(&change.name, change.inline_module.as_deref(), &change.file)
                 })
                 .collect(),

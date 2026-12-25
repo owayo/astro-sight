@@ -115,12 +115,21 @@ pub(super) fn ordinary_relative_imports(dir: &str) -> bool {
     let Some(walked) = walk(&root) else {
         return false;
     };
-    load_projects(&root, &walked.configs, ConfigFs::Current)
+    load_projects(&root, &walked.configs, ConfigFs::Current, false)
         .is_some_and(|(projects, ordinary)| ordinary && projects.iter().all(Option::is_some))
 }
 
 impl TsAliasResolver {
     pub(crate) fn load(dir: &str, removed_files: HashSet<String>) -> Self {
+        Self::load_with(dir, removed_files, false)
+    }
+
+    /// 入っていないパッケージの設定を継承する設定も、自身に書いてあるとおりに読む。
+    pub(super) fn load_as_written(dir: &str) -> Self {
+        Self::load_with(dir, HashSet::new(), true)
+    }
+
+    fn load_with(dir: &str, removed_files: HashSet<String>, skips_missing: bool) -> Self {
         let root = std::path::absolute(Path::new(dir))
             .ok()
             .and_then(|path| path.canonicalize().ok());
@@ -140,7 +149,7 @@ impl TsAliasResolver {
         };
         resolver.packages = read_packages(&root, &walked.manifests);
         if let Some((projects, relative_unchanged)) =
-            load_projects(&root, &walked.configs, ConfigFs::Current)
+            load_projects(&root, &walked.configs, ConfigFs::Current, skips_missing)
         {
             resolver.projects = Some(projects);
             resolver.relative_unchanged = relative_unchanged;
@@ -171,6 +180,34 @@ impl TsAliasResolver {
         let resolution = self.resolve_uncached(&key.0, spec);
         self.memo.insert(key, resolution.clone());
         resolution
+    }
+
+    /// `paths` と `baseUrl` から `spec` を解くときに試すファイル (`dir` 相対)。無いファイルも含む。読めない
+    /// 設定は数えない。
+    pub(super) fn declared_candidates(&self, spec: &str) -> HashSet<String> {
+        let projects = self.projects.iter().flatten().flatten();
+        projects
+            .filter_map(|project| project.substitutions(spec))
+            .flatten()
+            .filter_map(|substitution| self.probe(&substitution))
+            .flat_map(|probe| probe.candidates)
+            .collect()
+    }
+
+    /// `ref_path` のファイルが、`spec` で依存のパッケージを取り込むか。
+    pub(super) fn is_dependency(&self, ref_path: &str, spec: &str) -> bool {
+        let from = Path::new(ref_path).parent().and_then(Path::to_str);
+        let from = normalize_workspace_separators(from.unwrap_or_default());
+        package_name(spec)
+            .zip(self.packages.as_ref())
+            .is_some_and(|(name, packages)| packages.declares_registry(&from, name))
+    }
+
+    /// `spec` が、リポジトリの中のパッケージの名前で始まるか。
+    pub(super) fn is_workspace_package(&self, spec: &str) -> bool {
+        package_name(spec)
+            .zip(self.packages.as_ref())
+            .is_some_and(|(name, packages)| packages.names.contains(name))
     }
 
     fn resolve_uncached(&self, from: &str, spec: &str) -> AliasResolution {
@@ -1023,6 +1060,8 @@ struct ConfigLoader {
     fs: ConfigFs,
     /// 相対 import の証明では継承・参照した設定と JS の有無だけを読み、重複キーを認めない。
     relative_only: bool,
+    /// 入っていないパッケージの設定の `extends` を、無いものとして読む。
+    skips_missing: bool,
     bytes: usize,
     raw: HashMap<PathBuf, Option<Rc<Map<String, Value>>>>,
     /// (設定, 辿ってよい範囲) → 合わせた結果。同じ親を何度も書いた `extends` で、探索が指数的に
@@ -1060,6 +1099,7 @@ fn load_projects(
     root: &Path,
     configs: &[PathBuf],
     fs: ConfigFs,
+    skips_missing: bool,
 ) -> Option<(Vec<Option<Effective>>, bool)> {
     let mut relative_unchanged = true;
     let projects = map_projects(
@@ -1067,6 +1107,7 @@ fn load_projects(
         configs,
         ConfigLoader {
             fs,
+            skips_missing,
             ..Default::default()
         },
         |loader, path, area, leaf| {
@@ -1361,8 +1402,13 @@ impl ConfigLoader {
         };
         // 配列の extends は後ろの設定が優先し、最後に自身の設定が優先する。
         for parent in parents {
-            let parent = self.extended_path(&directory, parent, area)?;
-            let inherited = self.chain(&parent, area, depth + 1, visiting)?;
+            let Some(path) = self.extended_path(&directory, parent, area) else {
+                if self.skips_missing && !points_inside(&directory, parent, area) {
+                    continue;
+                }
+                return None;
+            };
+            let inherited = self.chain(&path, area, depth + 1, visiting)?;
             chain.options.extend(inherited.options);
         }
         if let Some(options) = raw.get("compilerOptions") {

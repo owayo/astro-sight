@@ -758,7 +758,11 @@ fn python_receiver_base_identifier(mut object: tree_sitter::Node) -> Option<tree
 /// 位置にあるか。代入・引数・ループ変数・辞書の値など、読み取りと確定できない出現が 1 件でも
 /// あれば false (値が別のものに差し替わる・モジュールが別の名前へ渡る可能性を否定できない)。
 /// `from x import *` はどの名前でも束縛し得るので false。
-fn python_name_bound_only_by_import(root: tree_sitter::Node, source: &[u8], name: &str) -> bool {
+pub(super) fn python_name_bound_only_by_import(
+    root: tree_sitter::Node,
+    source: &[u8],
+    name: &str,
+) -> bool {
     let mut imported = false;
     let mut nodes = vec![root];
     while let Some(node) = nodes.pop() {

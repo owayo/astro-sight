@@ -573,7 +573,7 @@ fn has_no_live_reference(
 }
 
 /// 現在の index が所有する gitlink。取得失敗・未マージ・上限超過なら除外しない。
-fn current_gitlinks(dir: &str) -> Option<Vec<std::path::PathBuf>> {
+pub(super) fn current_gitlinks(dir: &str) -> Option<Vec<std::path::PathBuf>> {
     use std::process::Stdio;
     let mut child = crate::git_support::git_command_for_dir(dir)
         .args(["ls-files", "--stage", "-z"])

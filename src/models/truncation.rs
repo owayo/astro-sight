@@ -83,6 +83,9 @@ pub enum TruncationReason {
     /// glob・上限・lib crate を開けない、Issue #306・#318)。再公開した名前の削除を見逃し得るので、hook は
     /// 止める。
     RustReexportsIncomplete,
+    /// 公開名を消したか移したファイルを指すように見える import の先を決められず (設定に無い別名・
+    /// リポジトリの中のパッケージの名前)、直し忘れかを確かめられなかった。
+    UnresolvedImports,
 }
 
 impl TruncationInfo {
@@ -150,6 +153,19 @@ impl TruncationInfo {
             Some(path.to_string()),
             TruncationReason::SourceAnalysisFailed,
             message,
+        )
+    }
+
+    /// `path` から消えた公開名を指すように見えて、先を決められない import。
+    pub fn unresolved_imports(path: &str, count: usize, examples: &[String]) -> Self {
+        Self::new(
+            Some(path.to_owned()),
+            TruncationReason::UnresolvedImports,
+            format!(
+                "{count} import(s) may still use names this file no longer provides; their \
+                 targets could not be resolved (e.g. {})",
+                examples.join(", ")
+            ),
         )
     }
 

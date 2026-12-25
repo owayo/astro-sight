@@ -37,6 +37,7 @@ pub(super) fn record_signature_decision(
                 refs_internal: 0,
                 cfg_availability: None,
                 name_lookups: None,
+                stale_imports: None,
             });
         }
         SignatureDecision::TypeAnnotationOnly => {
@@ -58,6 +59,7 @@ pub(super) fn record_signature_decision(
                 refs_internal: 0,
                 cfg_availability: None,
                 name_lookups: None,
+                stale_imports: None,
             });
         }
         SignatureDecision::Compatible(mut compat)
