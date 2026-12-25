@@ -170,7 +170,7 @@ When a Rust free function named `imports` changes, `debug!(imports = result.impo
 
 Callers fall into 3 groups by confidence and by how breaking they are. "Blocking" here means a finding that makes `impact` or `review --hook` return exit 1.
 
-- `impacted_callers`: actual call sites. Those left outside the diff are blocking for `impact`. References to symbols whose number of arguments changed, and references that cannot be decided, also stay here
+- `impacted_callers`: actual call sites. Those left outside the diff, and [stale calls](#stale-calls-left-in-the-changed-files) whose arguments no longer fit, are blocking for `impact`. References to symbols whose number of arguments changed, and references that cannot be decided, also stay here
 - `low_confidence_callers`: generic names whose owner (the class or type a method belongs to) cannot be determined, and same-name references in TS/Rust without evidence of a direct import
 - `informational_callers`: function-value references to symbols whose name and number of arguments did not change, and import lines of modified symbols whose name did not change. Not blocking
 
@@ -878,7 +878,7 @@ If a type stub (`.pyi`) has a definition with the same name, or another language
 
 ## impact: Detect Unresolved Impacts (for Stop Hooks)
 
-From the result of `context`, `impact` flags impacts on files outside the diff as "unresolved". It is meant for the Stop hook of an AI agent: when affected code is left untouched, it blocks and prompts the agent to continue. `impact` does not detect removed public API (exit 0 even if calls remain). To stop on that too, use `review --dir . --git --hook`, which reports it as `api.rm`. When a declaration outside the public API is removed or renamed, `impact` reports its [leftover uses](#leftover-uses-of-removed-declarations).
+From the result of `context`, `impact` flags impacts that have not been handled yet as "unresolved": callers in files outside the diff, and [stale calls](#stale-calls-left-in-the-changed-files) whose arguments no longer fit in files inside the diff. It is meant for the Stop hook of an AI agent: when affected code is left untouched, it blocks and prompts the agent to continue. `impact` does not detect removed public API (exit 0 even if calls remain). To stop on that too, use `review --dir . --git --hook`, which reports it as `api.rm`. When a declaration outside the public API is removed or renamed, `impact` reports its [leftover uses](#leftover-uses-of-removed-declarations).
 
 Signature changes are matched on identifier boundaries as in `context`, so a change to a test helper or a derived name does not spread as if the base function had changed. Local symbols declared inside a function are not used as starting points of cross-file impacts. [Declarations outside the public API](#declarations-outside-the-public-api) describes how far other declarations are searched. TypeScript/JavaScript, Rust, Python, Go, Java, and Kotlin are supported, and nested Kotlin functions are told apart from top-level functions with the same name.
 
@@ -992,6 +992,45 @@ condition = { command_exists = "astro-sight" }
 ```
 
 If you register the command directly in the Claude Code hooks settings, exit 1 on a finding is treated as a non-blocking error and Claude does not stop. With `stop_hooks` that have a `condition`, as in the example above, claw-hooks returns the command failure to Claude as a block, and Claude stops.
+
+### Stale calls left in the changed files
+
+Callers in a file that has changed symbols are taken as reviewed in the same diff and are not reported as unresolved. A call that meets all three conditions below was missed, though, so `impact` and the `impacts` of `review --hook` report it and block. Calls in the same file as the declaration, recursive calls, and calls outside any function are checked as well.
+
+1. The syntax and the imports settle that it refers to the changed function, method, or constructor.
+2. Its arguments fit the declaration before the change and fit none of the declarations with that name after the change.
+3. The diff does not touch the lines from the name to the end of the arguments. The body of a function passed as an argument does not count.
+
+```python
+# rates.py
+def convert(value, rate):    # rate was added
+    return value * rate
+
+
+def show():
+    return convert(1)        # rates.py:7 [convert]
+```
+
+This works for Python, JavaScript, TypeScript, Ruby, Go, Java, Kotlin, C#, PHP, C, Rust, Swift, and Zig. C++ is not covered (`api.mod` of `review` blocks the same change).
+
+These forms settle what the call refers to:
+
+| Form | Example |
+|---|---|
+| Unqualified name | `convert(1)`, or `conv(1)` after `from rates import convert as conv` |
+| Member of the object itself | `self.total(1)`, `this.total(1)`, `$this->total(1)`, and `total(1)` in Java, Kotlin, C#, Swift, and Ruby |
+| Name of a type or a module | `Rates.convert(1)`, `Rates::make(1)`, or `rates.convert(1)` after `import rates` |
+| Construction | `Rates(1)`, `new Rates(1)`, `Rates.new(1)` |
+
+The following cannot be shown to break, so they are taken as reviewed:
+
+- Methods on a receiver of unknown type (`rates.total(1)`) and functions passed as values (`map(convert, rows)`)
+- Unpacked arguments (`convert(*args)`, `convert(...rest)`)
+- Declarations with something that may change how they are called, such as a decorator, an attribute macro, or `override`. Ones that keep the arguments, such as `staticmethod` and `functools.lru_cache`, are checked
+- Changes to parameter types only, and reordered parameters
+- Calls that may refer to another declaration of the same name elsewhere in the repository that accepts the arguments
+- Calls in tests, calls inside `#if`, and files with syntax errors
+- JavaScript parameters that may be omitted. A parameter counts as required only when the body relies on its value (`value * rate`, `options.mode`) and does not handle a missing one (`rate || 1`, `if (!rate)`, `typeof rate`, `arguments`)
 
 ### Skipping Directories Outside Git
 

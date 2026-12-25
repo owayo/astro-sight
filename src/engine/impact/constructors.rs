@@ -17,6 +17,7 @@ use crate::language::LangId;
 use crate::models::location::Range;
 use crate::models::symbol::{Symbol, SymbolKind};
 
+mod callables;
 mod contract;
 mod csharp;
 pub(super) mod js;
@@ -28,6 +29,7 @@ mod swift;
 #[cfg(test)]
 mod tests;
 
+pub(super) use callables::{arguments, parameters};
 use contract::MAX_PARAMETERS;
 pub(super) use contract::{Arguments, Contract};
 use js::Modules;
@@ -171,6 +173,25 @@ impl Change {
             .iter()
             .filter(|constructor| scope >= constructor.scope)
             .any(|old| is_replaced(old, self.current.as_deref(), call, scope))
+    }
+
+    /// 変える前は受け付けた `call` を、変えた後のどのコンストラクターも受け付けないか。型と、引数の役割の
+    /// 変化は見ない。
+    fn rejects(&self, call: &Arguments, scope: Scope) -> bool {
+        let usable = |constructor: &&Constructor| scope >= constructor.scope;
+        let takes = |constructor: &Constructor| {
+            let contract = constructor.contract.as_ref();
+            contract.map(|contract| contract.may_take(call))
+        };
+        let current = self.current.as_ref().map(|current| {
+            let mut usable = current.iter().filter(usable);
+            // 読み取れない並びは、受け付けるかもしれない。
+            usable.all(|constructor| takes(constructor) == Some(false))
+        });
+        let mut previous = self.previous.iter().filter(usable);
+        call.is_known()
+            && current == Some(true)
+            && previous.any(|constructor| takes(constructor) == Some(true))
     }
 
     /// 作るクラスの名前。生成の呼び出しのあるファイルに現れる。
@@ -452,6 +473,11 @@ pub(super) struct Site {
     pub(super) column: usize,
     /// 変更したクラスを指すことを、import で確かめられなかった (JavaScript と TypeScript)。
     pub(super) is_unproven: bool,
+    /// 書いた引数を、変えた後のどのコンストラクターも受け付けないか。
+    pub(super) is_rejected: bool,
+    /// 呼び出しの始まりから終わりまで。
+    pub(super) bytes: std::ops::Range<usize>,
+    pub(super) end_row: usize,
 }
 
 /// 言語ごとに集めた、変更したクラスを指しうる生成の呼び出し。
@@ -462,6 +488,8 @@ struct Call {
     row: usize,
     column: usize,
     is_unproven: bool,
+    bytes: std::ops::Range<usize>,
+    end_row: usize,
 }
 
 impl Call {
@@ -474,7 +502,16 @@ impl Call {
             row: start.row,
             column: start.column,
             is_unproven: false,
+            bytes: at.byte_range(),
+            end_row: at.end_position().row,
         }
+    }
+
+    /// `at` が名前だけを指すとき、呼び出しの終わりを `call` に合わせる。
+    fn up_to(mut self, call: Node<'_>) -> Self {
+        self.bytes.end = call.end_byte();
+        self.end_row = call.end_position().row;
+        self
     }
 }
 
@@ -570,7 +607,7 @@ impl Index {
         };
         calls
             .into_iter()
-            .filter(|call| {
+            .filter_map(|call| {
                 let change = &self.changes[call.change];
                 // 非公開のコンストラクターも、宣言したファイルの中では使える。
                 let scope = if change.file == file.path {
@@ -578,13 +615,15 @@ impl Index {
                 } else {
                     call.scope
                 };
-                change.breaks(&call.arguments, scope)
-            })
-            .map(|call| Site {
-                change: call.change,
-                row: call.row,
-                column: call.column,
-                is_unproven: call.is_unproven,
+                change.breaks(&call.arguments, scope).then(|| Site {
+                    change: call.change,
+                    row: call.row,
+                    column: call.column,
+                    is_unproven: call.is_unproven,
+                    is_rejected: change.rejects(&call.arguments, scope),
+                    bytes: call.bytes,
+                    end_row: call.end_row,
+                })
             })
             .collect()
     }

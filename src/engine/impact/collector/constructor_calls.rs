@@ -5,6 +5,7 @@ use tree_sitter::Node;
 use super::{CallerRoute, ImpactCollector, confidence_filter_disabled};
 use crate::engine::calls::EnclosingCallers;
 use crate::engine::impact::constructors::{CallerFile, js::Modules};
+use crate::engine::impact::stale_calls::RejectedCall;
 use crate::engine::impact::test_context::is_in_test_context;
 use crate::language::LangId;
 use crate::models::location::{Point, Range};
@@ -70,6 +71,16 @@ impl ImpactCollector<'_> {
             } else {
                 CallerRoute::Normal
             };
+            if site.is_rejected && !site.is_unproven {
+                self.rejected_calls.push(RejectedCall {
+                    context: change.context,
+                    path: self.path_str.to_owned(),
+                    name: change.symbol.clone(),
+                    at: tree_sitter::Point::new(site.row, site.column),
+                    bytes: site.bytes,
+                    rows: site.row..=site.end_row,
+                });
+            }
             self.record_caller(
                 self.changed_names[&change.symbol] as u32,
                 site.row,

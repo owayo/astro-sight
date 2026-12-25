@@ -32,6 +32,8 @@ use crate::models::symbol::Symbol;
 pub(super) struct AffectedSymbolCollection {
     pub(super) java_constructors: super::java_constructors::Changes,
     pub(super) constructors: Vec<super::constructors::Change>,
+    /// 引数の並びを変えた関数。
+    pub(super) callables: Vec<super::stale_calls::Change>,
     /// 消した宣言。残った利用を、参照の走査と一緒に探す。
     pub(super) removals: Removals,
     pub(super) file_contexts: Vec<FileContext>,
@@ -89,6 +91,7 @@ struct AnalyzedChangedFile {
     constructors: Vec<(String, super::java_constructors::Arity)>,
     /// Java のほかの言語の、引数の並びを変えたコンストラクター。
     constructor_changes: Vec<super::constructors::Change>,
+    callable_changes: Vec<super::stale_calls::Change>,
     /// 別のファイルから見える宣言の増減。
     delta: Option<removed::Delta>,
     context: FileContext,
@@ -156,6 +159,7 @@ pub(super) fn collect<'a>(
     let mut file_contexts = Vec::new();
     let mut java_constructors = super::java_constructors::Changes::new();
     let mut constructors = Vec::new();
+    let mut callables = Vec::new();
     let mut registry = CrossFileSymbolRegistry::default();
     let mut const_exports = crate::commands::ts_const_rebinding::AddedExports::default();
     let mut deltas = Vec::new();
@@ -184,6 +188,10 @@ pub(super) fn collect<'a>(
             registry.push_name(change.name().to_owned());
             change.context = file_contexts.len();
             constructors.push(change);
+        }
+        for mut change in analyzed.callable_changes {
+            change.context = file_contexts.len();
+            callables.push(change);
         }
         registry.register(analyzed.registrations);
         file_contexts.push(analyzed.context);
@@ -227,6 +235,7 @@ pub(super) fn collect<'a>(
         file_contexts,
         java_constructors,
         constructors,
+        callables,
         removals,
         search_names: registry.names,
         included_count,
@@ -1207,6 +1216,7 @@ fn analyze_changed_file(
         has_error: root.has_error(),
         constructors: old_side.changed_constructors(&declaration_input),
         constructor_changes,
+        callable_changes: old_side.callable_changes(&declaration_input, &affected),
         delta: removed::Delta::compare(&declaration_input, &old_side),
         context: FileContext {
             rebound_const_callers: HashMap::new(),

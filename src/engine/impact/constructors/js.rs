@@ -186,15 +186,20 @@ fn access(member: Node<'_>, source: &[u8]) -> Scope {
 }
 
 fn contract(parameters: Node<'_>, source: &[u8], rules: Rules) -> Option<Contract> {
-    let parameters = children(parameters)
-        .into_iter()
+    read(&children(parameters), source, rules)
+}
+
+/// 引数を並べた `list` の並び。
+pub(super) fn read(list: &[Node<'_>], source: &[u8], rules: Rules) -> Option<Contract> {
+    let parameters = list
+        .iter()
         .map(|parameter| {
             let field = |name| parameter.child_by_field_name(name);
             let (pattern, is_optional) = match parameter.kind() {
                 "assignment_pattern" => (field("left")?, true),
                 "required_parameter" => (field("pattern")?, field("value").is_some()),
                 "optional_parameter" => (field("pattern")?, true),
-                _ => (parameter, false),
+                _ => (*parameter, false),
             };
             // 分割代入には名前が無いので、綴りで見分ける。
             let (kind, name) = match pattern.kind() {
@@ -645,7 +650,7 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>, modules: &mut Modules<
         });
         for (&change, &evidence) in targets.iter() {
             if evidence != Evidence::Another {
-                let mut call = Call::new(change, arguments(node), scope, at);
+                let mut call = Call::new(change, arguments(node), scope, at).up_to(node);
                 call.is_unproven = evidence == Evidence::Unproven;
                 found.push(call);
             }
@@ -721,7 +726,7 @@ fn declared(
         .collect()
 }
 
-fn arguments(call: Node<'_>) -> Arguments {
+pub(super) fn arguments(call: Node<'_>) -> Arguments {
     let mut found = Arguments::default();
     let arguments = call.child_by_field_name("arguments");
     for argument in arguments.into_iter().flat_map(children) {

@@ -785,12 +785,12 @@ pub fn cmd_impact(service: &AppService, opts: &CmdImpactOpts<'_>) -> Result<()> 
 
             // 1 つの caller が複数の変更シンボルを参照することがある。互換と証明できた
             // シンボルだけを除き、残るシンボル (または空の証拠) は blocking のままにする。
-            // 消した宣言の利用は、残っていること自体が直し忘れなので、触れた行でも除かない。
+            // 直し忘れと言い切れる利用は、触れた行やファイルにあっても除かない。
             let unresolved_symbols: Vec<String> = caller
                 .symbols
                 .iter()
                 .filter(|symbol| {
-                    caller.removed_symbols.contains(symbol)
+                    caller.is_unfixed(symbol)
                         || !is_resolved
                             && !compatible_symbols
                                 .get(&change.path)

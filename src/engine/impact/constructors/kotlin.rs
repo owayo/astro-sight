@@ -12,7 +12,7 @@ use super::{
 };
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 
-fn child_of<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+pub(super) fn child_of<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
     children(node)
         .into_iter()
         .find(|child| child.kind() == kind)
@@ -107,7 +107,7 @@ fn constructors(declaration: Node<'_>, source: &[u8]) -> Vec<Constructor> {
         .collect()
 }
 
-fn contract(parameters: Node<'_>, source: &[u8]) -> Contract {
+pub(super) fn contract(parameters: Node<'_>, source: &[u8]) -> Contract {
     let mut found: Vec<Parameter> = Vec::new();
     let mut gathers = false;
     let mut free = Kind::Either;
@@ -298,24 +298,15 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
             }
             "call_expression" => {
                 let parts = children(node);
-                if let [callee, suffix, ..] = parts.as_slice()
+                if let [callee, _, ..] = parts.as_slice()
                     && matches!(callee.kind(), "simple_identifier" | "navigation_expression")
                     && let Some(parts) = name_of(*callee, source)
                     && names.may_construct(index, &parts)
                 {
-                    let mut arguments = arguments(*suffix, source);
-                    // `Rates(1) { ... }` は、`Rates(1)` の結果を呼ぶ形に読まれる。
-                    if let Some(outer) = ancestors.last()
-                        && outer.kind() == "call_expression"
-                        && let [inner, closure, ..] = children(*outer).as_slice()
-                        && *inner == node
-                    {
-                        arguments.items.extend(closure_of(*closure));
-                    }
                     requests.push(Request {
                         parts,
                         scope: scope(),
-                        arguments,
+                        arguments: call_arguments(node, ancestors.last().copied(), source),
                         reach: Scope::Outside,
                         at: node,
                     });
@@ -371,6 +362,23 @@ fn supertypes(declaration: Node<'_>, source: &[u8]) -> Vec<Vec<String>> {
 
 fn closure_of(suffix: Node<'_>) -> Option<Argument> {
     child_of(suffix, "annotated_lambda").map(|_| Argument::Trailing)
+}
+
+/// 呼び出し `call` に書いた引数。`outer` は、`call` を囲む節。
+pub(super) fn call_arguments(call: Node<'_>, outer: Option<Node<'_>>, source: &[u8]) -> Arguments {
+    let parts = children(call);
+    let Some(suffix) = parts.get(1) else {
+        return Arguments::unknown();
+    };
+    let mut found = arguments(*suffix, source);
+    // `Rates(1) { ... }` は、`Rates(1)` の結果を呼ぶ形に読まれる。
+    if let Some(outer) = outer.filter(|outer| outer.kind() == "call_expression")
+        && let [inner, closure, ..] = children(outer).as_slice()
+        && *inner == call
+    {
+        found.items.extend(closure_of(*closure));
+    }
+    found
 }
 
 /// `node` の直下の引数の並び。

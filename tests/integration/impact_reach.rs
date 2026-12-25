@@ -128,8 +128,14 @@ fn impact_reports_callers_of_non_public_declarations() {
             ("python/rates.py", "amount)", "amount, percent)"),
             ("php/Rates.php", "$amount)", "$amount, $percent)"),
             ("php/Rounding.php", "$amount)", "$amount, $percent)"),
-            ("c/rates.c", "int amount)", "int amount, int percent)"),
         ],
+    );
+    // 変えたファイルの中の呼び出しは直してあり、別のファイルの `static` 関数は関係ない。
+    repo.write(
+        "c/rates.c",
+        c_rates
+            .replace("int amount)", "int amount, int percent)")
+            .replace("convert(1)", "convert(1, 2)"),
     );
     assert_unresolved(
         &repo,
@@ -484,9 +490,15 @@ class Rates {
                 "amount: Int)",
                 "amount: Int, _ percent: Int)",
             ),
-            ("python/loader.py", "amount)", "amount, percent)"),
             ("php/Rates.php", "$amount)", "$amount, $percent)"),
         ],
+    );
+    // 変えたファイルの中の呼び出しは直してある。
+    repo.write(
+        "python/loader.py",
+        python
+            .replace("amount)", "amount, percent)")
+            .replace("(1)", "(1, 2)"),
     );
     assert_unresolved(&repo, &[]);
 }

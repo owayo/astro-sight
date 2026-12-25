@@ -468,6 +468,18 @@ impl LazyOldSide {
         })
     }
 
+    /// 引数の並びを変えた関数。
+    pub(super) fn callable_changes(
+        &self,
+        input: &DeclarationChangeInput<'_>,
+        affected: &[AffectedSymbol],
+    ) -> Vec<super::stale_calls::Change> {
+        super::stale_calls::changes(input, affected, || {
+            let old = self.get(input)?;
+            Some((old.tree.root_node(), old.source.as_slice()))
+        })
+    }
+
     /// `symbol` の参照を、生成の呼び出しと一緒に引数で確かめるか。変更前を復元できなければ、名前で探す。
     pub(super) fn checks_constructor_arguments(
         &self,

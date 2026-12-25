@@ -180,7 +180,7 @@ fn otherwise(class: Node<'_>, source: &[u8], names: &Names) -> Otherwise {
     }
 }
 
-fn constructor(method: Node<'_>, source: &[u8]) -> Option<Constructor> {
+pub(super) fn constructor(method: Node<'_>, source: &[u8]) -> Option<Constructor> {
     let parameters = method.child_by_field_name("parameters")?;
     let mut found = Vec::new();
     for parameter in children(parameters) {
@@ -342,7 +342,7 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
         let targets = path.map_or_else(Vec::new, |path| targets(index, file, &classes, path));
         found.extend(targets.into_iter().map(|change| {
             let arguments = arguments(request.call, source);
-            Call::new(change, arguments, request.reach, request.at)
+            Call::new(change, arguments, request.reach, request.at).up_to(request.call)
         }));
     }
     found
@@ -380,7 +380,7 @@ fn targets(
     Vec::new()
 }
 
-fn arguments(call: Node<'_>, source: &[u8]) -> Arguments {
+pub(super) fn arguments(call: Node<'_>, source: &[u8]) -> Arguments {
     let mut found = Arguments::default();
     let list = children(call)
         .into_iter()

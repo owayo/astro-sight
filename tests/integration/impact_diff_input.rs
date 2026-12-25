@@ -443,7 +443,7 @@ fn impact_hook_keeps_caller_in_file_sharing_path_suffix() {
     repo.commit_all("initial");
     repo.write(
         "src/util.ts",
-        "export function helper(a: number, b: number): number {\n  return a + b;\n}\nexport function selfUse(): number {\n  return helper(1);\n}\n",
+        "export function helper(a: number, b: number): number {\n  return a + b;\n}\nexport function selfUse(): number {\n  return helper(1, 2);\n}\n",
     );
 
     let (ok, stderr) = impact_hook(&repo, &[]);
@@ -451,10 +451,10 @@ fn impact_hook_keeps_caller_in_file_sharing_path_suffix() {
         !ok && stderr.contains("packages/app/src/util.ts:3"),
         "末尾が同じ別ファイルの呼び出し側でブロックすべき: {stderr}"
     );
-    // 対照: 変更ファイル自身の中の呼び出しは従来どおり cross-file の caller にしない。
+    // 対照: 変更ファイル自身の中の、直した呼び出しは caller にしない。
     assert!(
         !stderr.contains("→ src/util.ts"),
-        "変更ファイル自身の参照は caller にしない: {stderr}"
+        "変更ファイル自身の、直した呼び出しは caller にしない: {stderr}"
     );
 }
 

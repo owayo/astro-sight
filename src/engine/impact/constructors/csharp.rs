@@ -152,7 +152,7 @@ fn declared<'t>(declaration: Node<'t>, source: &[u8]) -> Vec<Node<'t>> {
         .collect()
 }
 
-fn contract(parameters: Node<'_>, source: &[u8]) -> Option<Contract> {
+pub(super) fn contract(parameters: Node<'_>, source: &[u8]) -> Option<Contract> {
     let mut found = Vec::new();
     // `params int[] rest` は、引数のノードに包まれず、並びの直下に型と名前が出る。
     let mut gathered = None;
@@ -300,6 +300,8 @@ struct Request<'t> {
     /// 使う側の近さ。
     reach: Scope,
     at: Node<'t>,
+    /// 引数の終わりまでの節。
+    call: Node<'t>,
 }
 
 pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
@@ -333,6 +335,7 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
                         arguments,
                         reach: Scope::Derived,
                         at,
+                        call: at,
                     }));
                 }
                 open.push((depth, base));
@@ -349,6 +352,7 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
                     arguments: arguments(node, source),
                     reach: Scope::Derived,
                     at: node,
+                    call: node,
                 }));
             }
             "object_creation_expression" | "implicit_object_creation_expression" => {
@@ -361,6 +365,7 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
                         arguments: arguments(node, source),
                         reach: Scope::Outside,
                         at: ty.unwrap_or(node),
+                        call: node,
                     });
                 }
             }
@@ -373,7 +378,8 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
     for request in requests {
         for change in names.targets(index, file, &request.name, &request.scope) {
             let arguments = request.arguments.clone();
-            found.push(Call::new(change, arguments, request.reach, request.at));
+            let call = Call::new(change, arguments, request.reach, request.at);
+            found.push(call.up_to(request.call));
         }
     }
     found
@@ -447,7 +453,7 @@ fn expected_type<'t>(ancestors: &[Node<'t>]) -> Option<Node<'t>> {
 }
 
 /// `node` の直下の引数の並び。無ければ (`new Rates { A = 1 }`) 引数なし。
-fn arguments(node: Node<'_>, source: &[u8]) -> Arguments {
+pub(super) fn arguments(node: Node<'_>, source: &[u8]) -> Arguments {
     let mut found = Arguments::default();
     let list = children(node)
         .into_iter()

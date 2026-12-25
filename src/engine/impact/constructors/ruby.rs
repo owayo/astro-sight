@@ -116,7 +116,7 @@ fn defines_new(singleton: Node<'_>, source: &[u8]) -> bool {
     })
 }
 
-fn constructor(method: Node<'_>, source: &[u8]) -> Constructor {
+pub(super) fn constructor(method: Node<'_>, source: &[u8]) -> Constructor {
     let Some(parameters) = method.child_by_field_name("parameters") else {
         let mut constructor = Constructor::new(method, method, source)
             .with_contract(method, Some(Contract::empty(RULES)));
@@ -415,7 +415,7 @@ fn forwarded(method: Node<'_>, source: &[u8]) -> Arguments {
     found
 }
 
-fn arguments(call: Node<'_>, source: &[u8]) -> Arguments {
+pub(super) fn arguments(call: Node<'_>, source: &[u8]) -> Arguments {
     let mut found = Arguments::default();
     let list = call.child_by_field_name("arguments");
     for argument in list.into_iter().flat_map(children) {

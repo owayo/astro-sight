@@ -1019,6 +1019,7 @@ impl<'a> Impacts<'a> {
                         symbols: Vec::new(),
                         confidence: (!is_blocking).then(|| "low".to_owned()),
                         removed_symbols: Vec::new(),
+                        stale_symbols: Vec::new(),
                     });
                     callers.len() - 1
                 });

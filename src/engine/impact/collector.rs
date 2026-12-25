@@ -61,6 +61,8 @@ pub(super) struct WorkerState {
     pub(super) def_events: Vec<u32>,
     /// 消した宣言の名前が残ったファイル。
     pub(super) removed_uses: Vec<super::removed::FileUses>,
+    /// 引数の並びを変えたコンストラクターの受け付けない、生成の呼び出し。
+    pub(super) rejected_calls: Vec<super::stale_calls::RejectedCall>,
 }
 
 /// 1 件の reference event を最小サイズで表現する。
@@ -472,6 +474,7 @@ pub(super) struct ImpactCollector<'a> {
     /// 参照ファイルに `@testable import` があり、別のモジュールの `internal` も見える。
     pub(super) sees_internals: bool,
     pub(super) removed_uses: &'a mut Vec<super::removed::FileUses>,
+    pub(super) rejected_calls: &'a mut Vec<super::stale_calls::RejectedCall>,
     /// このファイルで探す、消した宣言の名前。
     pub(super) removed_names: super::removed::Wanted,
     pub(super) removed_seen: super::removed::SeenNames,

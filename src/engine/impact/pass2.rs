@@ -81,6 +81,7 @@ pub(super) struct StreamCallerMaps {
     pub(super) string_pool: StringPool,
     /// 消した宣言の名前が残ったファイル。
     pub(super) removed_uses: Vec<super::removed::FileUses>,
+    pub(super) rejected_calls: Vec<super::stale_calls::RejectedCall>,
 }
 
 /// Pass 2 の走査で使う sym_ix ベースの索引 2 本。どちらも入力から純粋に導出される。
@@ -324,6 +325,7 @@ fn new_worker_state(n_fc: usize, n_sym: usize) -> WorkerState {
         ref_events: Vec::new(),
         def_events: Vec::new(),
         removed_uses: Vec::new(),
+        rejected_calls: Vec::new(),
     }
 }
 
@@ -384,6 +386,7 @@ pub(super) fn stream_caller_maps(
         informational_caller_maps: (0..n_fc).map(|_| new_typed_caller_map()).collect(),
         string_pool: StringPool::new(),
         removed_uses: Vec::new(),
+        rejected_calls: Vec::new(),
     };
 
     // case-insensitive 言語 (Xojo 等) のみで構成された diff では cross-file 解析を
@@ -608,6 +611,7 @@ pub(super) fn stream_caller_maps(
         (0..n_fc).map(|_| new_typed_caller_map()).collect();
     let mut rivals = std::collections::HashSet::new();
     let mut removed_uses = Vec::new();
+    let mut rejected_calls = Vec::new();
 
     for chunk in files.chunks(CHUNK_SIZE) {
         let chunk_state = rayon_pool.install(|| {
@@ -646,6 +650,7 @@ pub(super) fn stream_caller_maps(
                             ref_events,
                             def_events,
                             removed_uses,
+                            rejected_calls,
                         } = &mut state;
                         let ref_lang = crate::language::LangId::from_path(utf8_path).ok();
                         let dir_str = dir.to_str().unwrap_or("");
@@ -658,6 +663,7 @@ pub(super) fn stream_caller_maps(
                             swift_targets: &swift_targets,
                             sees_internals: false,
                             removed_uses,
+                            rejected_calls,
                             removed_names: Default::default(),
                             removed_seen: Default::default(),
                             java_types: &java_types,
@@ -770,6 +776,7 @@ pub(super) fn stream_caller_maps(
                     merge_typed_maps(&mut acc.local_unaffected_maps, local.local_unaffected_maps);
                     acc.rivals.extend(local.rivals);
                     acc.removed_uses.extend(local.removed_uses);
+                    acc.rejected_calls.extend(local.rejected_calls);
                     acc
                 })
         });
@@ -784,6 +791,7 @@ pub(super) fn stream_caller_maps(
         merge_typed_maps(&mut unaffected_maps, chunk_state.local_unaffected_maps);
         rivals.extend(chunk_state.rivals);
         removed_uses.extend(chunk_state.removed_uses);
+        rejected_calls.extend(chunk_state.rejected_calls);
     }
     settle_unaffected(
         unaffected_maps,
@@ -805,6 +813,7 @@ pub(super) fn stream_caller_maps(
         informational_caller_maps: global_informational_maps,
         string_pool: pool,
         removed_uses,
+        rejected_calls,
     })
 }
 
