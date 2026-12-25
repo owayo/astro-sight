@@ -48,13 +48,22 @@ pub fn lint_file(
     lang_id: LangId,
     rules: &[Rule],
 ) -> Result<(Vec<PatternMatch>, Vec<String>)> {
-    let lang_name = lang_id.to_string();
     let mut matches = Vec::new();
     let mut warnings = Vec::new();
 
     for rule in rules {
-        // 異なる言語のルールをスキップ
-        if rule.language != lang_name {
+        // 知らない言語名は「違反なし」と見分けられないので、黙って飛ばさず申告する
+        let Some(rule_lang) = resolve_rule_language(&rule.language) else {
+            warnings.push(format!(
+                "Rule '{}': unknown language '{}'; skipped (known: {})",
+                rule.id,
+                rule.language,
+                known_language_names().join(", ")
+            ));
+            continue;
+        };
+        // 別の言語のルールは当てない (複数の言語のルールを 1 か所に置ける)
+        if !rule_applies_to(rule_lang, lang_id) {
             continue;
         }
 
@@ -106,11 +115,78 @@ pub fn lint_file(
             }
         } else if let Some(pattern) = &rule.pattern {
             // モード 2: identifier ノードへのテキストパターンマッチ
-            collect_pattern_matches(root, source, pattern, rule, &mut matches);
+            collect_pattern_matches(root, source, lang_id, pattern, rule, &mut matches);
         }
     }
 
     Ok((matches, warnings))
+}
+
+/// ルールの `language` に書いた名前を言語に解決する。知らない名前は `None`。
+///
+/// 名前は `LangId` の表示名 (`lang` に出る値) と同じ綴りだけを受け付ける。
+fn resolve_rule_language(name: &str) -> Option<LangId> {
+    LangId::ALL_TREE_SITTER
+        .iter()
+        .copied()
+        .chain(std::iter::once(LangId::Xojo))
+        .find(|lang| lang.to_string() == name)
+}
+
+/// 警告に載せる言語名の一覧 (対応言語として案内するものだけ。順は固定)。
+fn known_language_names() -> Vec<String> {
+    LangId::ALL_TREE_SITTER
+        .iter()
+        .map(|lang| lang.to_string())
+        .collect()
+}
+
+/// `rule_lang` のルールを `file_lang` のファイルに当てるか。
+///
+/// TSX の文法は TypeScript の構文をほぼ含むので、`typescript` のルールは `.tsx` にも当てる。
+/// TSX に無いノードを使うクエリは、コンパイルの失敗として警告に出る。
+/// `tsx` のルールは JSX のノードを前提にできるので、`.tsx` だけに当てる。
+fn rule_applies_to(rule_lang: LangId, file_lang: LangId) -> bool {
+    rule_lang == file_lang || (rule_lang == LangId::Typescript && file_lang == LangId::Tsx)
+}
+
+/// pattern と照らす、どの言語にも共通の識別子ノード。
+const COMMON_PATTERN_KINDS: &[&str] = &[
+    "identifier",
+    "field_identifier",
+    "type_identifier",
+    "property_identifier",
+    "simple_identifier",
+    "word",
+    "name",
+];
+
+/// pattern と照らす識別子ノードのうち、言語ごとに足すもの。
+///
+/// 足すのは葉のノードだけにする。pattern は部分一致で比べるので、入れ物のノード
+/// (`qualified_name`、PHP の `variable_name`) を足すと、中の葉と二重に当たる。
+fn extra_pattern_kinds(lang_id: LangId) -> &'static [&'static str] {
+    match lang_id {
+        LangId::Javascript | LangId::Typescript | LangId::Tsx => &[
+            "shorthand_property_identifier",
+            "shorthand_property_identifier_pattern",
+            "private_property_identifier",
+        ],
+        LangId::Rust => &["shorthand_field_identifier"],
+        LangId::Cpp => &["namespace_identifier"],
+        LangId::Go => &["package_identifier"],
+        LangId::Ruby => &["constant"],
+        LangId::Bash => &["variable_name"],
+        LangId::C
+        | LangId::Python
+        | LangId::Php
+        | LangId::Java
+        | LangId::Kotlin
+        | LangId::Swift
+        | LangId::CSharp
+        | LangId::Zig
+        | LangId::Xojo => &[],
+    }
 }
 
 /// AST を走査し、identifier ノードをテキストパターンと照合する。
@@ -120,6 +196,7 @@ pub fn lint_file(
 fn collect_pattern_matches(
     root: Node<'_>,
     source: &[u8],
+    lang_id: LangId,
     pattern: &str,
     rule: &Rule,
     matches: &mut Vec<PatternMatch>,
@@ -128,16 +205,12 @@ fn collect_pattern_matches(
 
     use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 
+    let extra_kinds = extra_pattern_kinds(lang_id);
+
     let _: ControlFlow<()> = walk_preorder(root, Children::All, |node, _| {
         let kind = node.kind();
         // identifier 系ノードをチェック
-        let is_identifier = kind == "identifier"
-            || kind == "field_identifier"
-            || kind == "type_identifier"
-            || kind == "property_identifier"
-            || kind == "simple_identifier"
-            || kind == "word"
-            || kind == "name";
+        let is_identifier = COMMON_PATTERN_KINDS.contains(&kind) || extra_kinds.contains(&kind);
 
         if is_identifier
             && let Ok(text) = node.utf8_text(source)
@@ -431,6 +504,7 @@ mod tests {
         collect_pattern_matches(
             tree.root_node(),
             source.as_bytes(),
+            LangId::Rust,
             "arget",
             &rule,
             &mut actual,
@@ -449,5 +523,256 @@ mod tests {
             expected.iter().map(key).collect::<Vec<_>>()
         );
         assert!(actual.len() >= 7, "{}", actual.len());
+    }
+
+    // --- #898: 言語名の解決と、pattern が照らすノードの種類 ---
+
+    fn parse(lang_id: LangId, source: &str) -> tree_sitter::Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&lang_id.ts_language()).unwrap();
+        parser.parse(source.as_bytes(), None).unwrap()
+    }
+
+    /// (行, 列, 一致したテキスト) の列にして比べる。
+    fn lint_positions(
+        lang_id: LangId,
+        source: &str,
+        rule: Rule,
+    ) -> (Vec<(usize, usize, String)>, Vec<String>) {
+        let tree = parse(lang_id, source);
+        let (matches, warnings) =
+            lint_file(tree.root_node(), source.as_bytes(), lang_id, &[rule]).unwrap();
+        (
+            matches
+                .into_iter()
+                .map(|m| (m.line, m.column, m.matched_text))
+                .collect(),
+            warnings,
+        )
+    }
+
+    const TS_SOURCE: &str = "import { danger } from './lib';
+const opts = { danger };
+class A { #danger = 1; f() { return this.#danger; } }
+danger();
+";
+
+    fn ts_expected() -> Vec<(usize, usize, String)> {
+        vec![
+            (0, 9, "danger".to_string()),
+            (1, 15, "danger".to_string()),
+            (2, 10, "#danger".to_string()),
+            (2, 41, "#danger".to_string()),
+            (3, 0, "danger".to_string()),
+        ]
+    }
+
+    /// `typescript` のルールは `.ts` でも `.tsx` でも同じ箇所に当たる。
+    /// 省略形のプロパティと private 名も pattern の対象になる。
+    #[test]
+    fn typescript_rule_applies_to_ts_and_tsx() {
+        for lang_id in [LangId::Typescript, LangId::Tsx] {
+            let rule = make_rule(
+                "no-danger",
+                "typescript",
+                Severity::Warning,
+                None,
+                Some("danger"),
+            );
+            let (positions, warnings) = lint_positions(lang_id, TS_SOURCE, rule);
+            assert!(warnings.is_empty(), "{lang_id}: {warnings:?}");
+            assert_eq!(positions, ts_expected(), "{lang_id}");
+        }
+    }
+
+    /// 対照: `tsx` のルールは `.tsx` だけに当たり、`.ts` には警告なしで当たらない。
+    #[test]
+    fn tsx_rule_applies_only_to_tsx() {
+        let rule = || make_rule("no-danger", "tsx", Severity::Warning, None, Some("danger"));
+        let (positions, warnings) = lint_positions(LangId::Tsx, TS_SOURCE, rule());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(positions, ts_expected());
+
+        let (positions, warnings) = lint_positions(LangId::Typescript, TS_SOURCE, rule());
+        assert!(positions.is_empty(), "{positions:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// `typescript` の query も `.tsx` に当たる。TSX の文法に無いノードを使う query は、
+    /// 0 件ではなく警告になる。
+    #[test]
+    fn typescript_query_rule_on_tsx_matches_or_warns() {
+        let rule = make_rule(
+            "calls",
+            "typescript",
+            Severity::Info,
+            Some("(call_expression function: (identifier) @callee)"),
+            None,
+        );
+        let (positions, warnings) = lint_positions(LangId::Tsx, TS_SOURCE, rule);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(positions, vec![(3, 0, "danger".to_string())]);
+
+        let rule = make_rule(
+            "assertion",
+            "typescript",
+            Severity::Info,
+            Some("(type_assertion) @x"),
+            None,
+        );
+        let (positions, warnings) = lint_positions(LangId::Tsx, TS_SOURCE, rule);
+        assert!(positions.is_empty(), "{positions:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("invalid tree-sitter query"),
+            "{warnings:?}"
+        );
+    }
+
+    /// 知らない言語名のルールは、どの言語のファイルでも警告に出る。
+    #[test]
+    fn unknown_language_name_is_reported() {
+        for (lang_id, source) in [
+            (LangId::Typescript, TS_SOURCE),
+            (LangId::Rust, "fn danger() {}"),
+        ] {
+            for name in ["ts", "TypeScript", ""] {
+                let rule = make_rule("typo", name, Severity::Warning, None, Some("danger"));
+                let (positions, warnings) = lint_positions(lang_id, source, rule);
+                assert!(positions.is_empty(), "{lang_id} {name:?}: {positions:?}");
+                assert_eq!(warnings.len(), 1, "{lang_id} {name:?}: {warnings:?}");
+                assert!(
+                    warnings[0].contains("Rule 'typo'")
+                        && warnings[0].contains(&format!("unknown language '{name}'"))
+                        && warnings[0].contains("typescript"),
+                    "{warnings:?}"
+                );
+                // 対応言語として案内しない名前は一覧に出さない
+                assert!(!warnings[0].contains("xojo"), "{warnings:?}");
+            }
+        }
+    }
+
+    /// 対照: 表示名はどれも知っている名前として解決でき、別の言語のファイルでは警告なしで飛ぶ。
+    #[test]
+    fn every_display_name_is_a_known_language() {
+        for &lang_id in LangId::ALL_TREE_SITTER {
+            assert_eq!(resolve_rule_language(&lang_id.to_string()), Some(lang_id));
+        }
+        assert_eq!(resolve_rule_language("xojo"), Some(LangId::Xojo));
+        assert_eq!(resolve_rule_language("ts"), None);
+        assert!(rule_applies_to(LangId::Typescript, LangId::Tsx));
+        assert!(!rule_applies_to(LangId::Tsx, LangId::Typescript));
+        assert!(!rule_applies_to(LangId::Javascript, LangId::Typescript));
+        assert!(!rule_applies_to(LangId::Javascript, LangId::Tsx));
+    }
+
+    /// JavaScript の分割代入の束縛と、オブジェクトの省略形のプロパティに当たる。
+    #[test]
+    fn pattern_matches_javascript_shorthand_properties() {
+        let source = "const { danger } = require('./lib');
+module.exports = { danger };
+";
+        let rule = make_rule(
+            "no-danger",
+            "javascript",
+            Severity::Warning,
+            None,
+            Some("danger"),
+        );
+        let (positions, warnings) = lint_positions(LangId::Javascript, source, rule);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            positions,
+            vec![(0, 8, "danger".to_string()), (1, 19, "danger".to_string())]
+        );
+    }
+
+    /// Ruby の定数と Bash の変数 (代入の左辺と展開の中) に当たる。
+    #[test]
+    fn pattern_matches_ruby_constants_and_bash_variables() {
+        let rule = make_rule("r", "ruby", Severity::Warning, None, Some("DANGER"));
+        let (positions, _) = lint_positions(LangId::Ruby, "DANGER = 1\nputs DANGER\n", rule);
+        assert_eq!(
+            positions,
+            vec![(0, 0, "DANGER".to_string()), (1, 5, "DANGER".to_string())]
+        );
+
+        let rule = make_rule("b", "bash", Severity::Warning, None, Some("danger_var"));
+        let source = "danger_var=1\necho \"$danger_var\"\necho ${danger_var}\n";
+        let (positions, _) = lint_positions(LangId::Bash, source, rule);
+        assert_eq!(
+            positions,
+            vec![
+                (0, 0, "danger_var".to_string()),
+                (1, 7, "danger_var".to_string()),
+                (2, 7, "danger_var".to_string()),
+            ]
+        );
+    }
+
+    /// Rust の構造体パターンの省略形、C++ の名前空間、Go のパッケージ名に当たる。
+    #[test]
+    fn pattern_matches_rust_cpp_go_leaf_identifiers() {
+        let rule = make_rule("r", "rust", Severity::Warning, None, Some("danger"));
+        let source =
+            "struct Cfg { danger: u32 }\nfn f(c: Cfg) -> u32 { let Cfg { danger } = c; danger }\n";
+        let (positions, _) = lint_positions(LangId::Rust, source, rule);
+        assert_eq!(
+            positions,
+            vec![
+                (0, 13, "danger".to_string()),
+                (1, 32, "danger".to_string()),
+                (1, 46, "danger".to_string()),
+            ]
+        );
+
+        let rule = make_rule("c", "cpp", Severity::Warning, None, Some("danger_ns"));
+        let source = "namespace danger_ns { int f(); }\nint g() { return danger_ns::f(); }\n";
+        let (positions, _) = lint_positions(LangId::Cpp, source, rule);
+        assert_eq!(
+            positions,
+            vec![
+                (0, 10, "danger_ns".to_string()),
+                (1, 17, "danger_ns".to_string())
+            ]
+        );
+
+        let rule = make_rule("g", "go", Severity::Warning, None, Some("danger_pkg"));
+        let (positions, _) = lint_positions(LangId::Go, "package danger_pkg\n", rule);
+        assert_eq!(positions, vec![(0, 8, "danger_pkg".to_string())]);
+    }
+
+    /// 対照: PHP の変数と修飾名は、入れ物のノードと中の名前とで二重に当たらない。
+    #[test]
+    fn php_variable_and_qualified_name_match_once() {
+        let rule = make_rule("p", "php", Severity::Warning, None, Some("anger"));
+        let source = "<?php\n$danger = 1;\necho \\App\\Danger::class;\n";
+        let (positions, warnings) = lint_positions(LangId::Php, source, rule);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            positions,
+            vec![(1, 1, "danger".to_string()), (2, 10, "Danger".to_string())]
+        );
+    }
+
+    /// 言語ごとに足したノード名は、その言語の文法に実在する。
+    /// 存在しない名前は 1 つも当たらないだけで、エラーにならない。
+    #[test]
+    fn extra_pattern_kinds_exist_in_every_grammar() {
+        for &lang_id in LangId::ALL_TREE_SITTER {
+            let language = lang_id.ts_language();
+            for kind in extra_pattern_kinds(lang_id) {
+                assert_ne!(
+                    language.id_for_node_kind(kind, true),
+                    0,
+                    "{lang_id}: {kind} は文法に無い"
+                );
+                assert!(
+                    !COMMON_PATTERN_KINDS.contains(kind),
+                    "{lang_id}: {kind} は共通の一覧と重なる"
+                );
+            }
+        }
     }
 }
