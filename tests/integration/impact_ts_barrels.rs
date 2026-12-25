@@ -213,7 +213,8 @@ fn ts_barrel_ambiguity_and_local_export_do_not_prove_origin() {
     let impacted = paths(&context, "impacted_callers");
     assert!(!impacted.contains(&"src/a.ts".to_owned()), "{context}");
     assert!(!impacted.contains(&"src/b.ts".to_owned()), "{context}");
-    assert!(!impacted.contains(&"src/c.ts".to_owned()), "{context}");
+    // 解決できない `export *` も同じ名前を公開していれば import はエラーになるので、取り込む先は決まる。
+    assert!(impacted.contains(&"src/c.ts".to_owned()), "{context}");
     assert!(!impacted.contains(&"src/d.ts".to_owned()), "{context}");
     assert!(!impacted.contains(&"src/e.ts".to_owned()), "{context}");
     assert!(!impacted.contains(&"src/f.ts".to_owned()), "{context}");

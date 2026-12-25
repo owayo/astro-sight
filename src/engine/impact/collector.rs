@@ -595,30 +595,40 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
     }
 
     fn needs_alias_scan(&self, lang: LangId, source: &[u8]) -> bool {
-        (self.ts_barrels.has_changed_variables() || self.import_modules.has_changed_functions())
-            && matches!(lang, LangId::Typescript | LangId::Tsx | LangId::Javascript)
+        self.import_modules.has_changes()
+            && lang_is_ts_family(lang)
             && memchr::memmem::find(source, b"import").is_some()
-            && memchr::memmem::find(source, b"as").is_some()
     }
 
     fn on_tree(&mut self, root: tree_sitter::Node<'_>, source: &[u8]) {
-        let barrels = self.ts_barrels;
+        if root.has_error() {
+            return;
+        }
         let modules = self.import_modules;
         let path = self.path_str;
-        let names = self.changed_names;
+        let mut mentioned = Vec::new();
+        let uses = super::js_import_uses::read(root, source, path, modules, |file, name, used| {
+            let fc = modules.changed_file(file)?;
+            let &symbol = self.changed_names.get(name)?;
+            mentioned.push(symbol);
+            // 宣言と同じ名前で、取り込む先も確かめられる利用は、名前の走査で集まる。
+            let is_found_by_name = used == name
+                && (ref_file_directly_imports_source(
+                    self.dir,
+                    path,
+                    file,
+                    self.import_facts_cache,
+                ) || modules.proves_origin(path, name, file));
+            (!is_found_by_name && self.sym_to_fc[symbol].contains(&fc))
+                .then_some((fc, symbol as u32))
+        });
+        for symbol in mentioned {
+            self.ref_hit[symbol] = true;
+        }
         let mut lines = None;
-        super::ts_const_aliases::visit(
-            root,
-            source,
-            true,
-            |module, imported| {
-                let (fc, name) = modules
-                    .function_alias_owner(path, module, imported)
-                    .or_else(|| barrels.alias_owner(path, module, imported))?;
-                Some((fc, *names.get(name)? as u32))
-            },
-            |node, (fc, sym)| self.collect_alias_ref(node, source, &mut lines, fc, sym),
-        );
+        for (node, (fc, symbol)) in uses {
+            self.collect_alias_ref(node, source, &mut lines, fc, symbol);
+        }
     }
 
     fn on_ref(&mut self, event: refs::RefVisitEvent<'_>) {
@@ -730,7 +740,6 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
             super::ts_const_aliases::visit(
                 root,
                 source,
-                false,
                 |specifier, name| {
                     let i = *self.changed_names.get(name)?;
                     let contexts = &self.sym_to_fc[i];
@@ -3460,7 +3469,7 @@ impl<'a> ImpactCollector<'a> {
                 path_str: self.path_str,
                 import_facts_cache: &mut *self.import_facts_cache,
                 reexport_moves: self.reexport_moves,
-                ts_barrels: self.ts_barrels,
+                ts_barrels: self.import_modules,
                 rust_readers: ReaderAccess {
                     verdict: &self.rust_reader_verdict,
                     staged: (!self.rust_path_owner_enabled).then_some(self.rust_path_owner_project),

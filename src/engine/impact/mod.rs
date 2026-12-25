@@ -8,6 +8,7 @@ pub(crate) mod import_aliases;
 mod import_facts;
 pub(crate) mod java_constructors;
 mod java_types;
+mod js_import_uses;
 mod jsx_props;
 mod object_members;
 mod pass1;
