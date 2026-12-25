@@ -90,8 +90,7 @@ pub(super) fn extract(
             })
             .collect());
     }
-    let mut imports = crate::engine::imports::extract_imports(root, source, lang)?;
-    // 再 export は既存 imports の出力を変えず、このグラフの辺として加える。
+    let imports = crate::engine::imports::extract_imports(root, source, lang)?;
     let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, _| {
         if matches!(lang, LangId::Javascript | LangId::Typescript | LangId::Tsx)
             && node.kind() == "call_expression"
@@ -118,16 +117,25 @@ pub(super) fn extract(
                 ));
             }
         }
-        if matches!(lang, LangId::Javascript | LangId::Typescript | LangId::Tsx)
-            && node.kind() == "export_statement"
-            && let Some(target) = node.child_by_field_name("source")
+        // 式展開を含む require は依存に出ないので、落としたことを申告する。
+        if lang == LangId::Ruby
+            && node.kind() == "call"
+            && let Some(method) = node.child_by_field_name("method")
+            && matches!(text(method, source), "require" | "require_relative")
+            && let Some(arguments) = node.child_by_field_name("arguments")
         {
-            imports.push(crate::models::import::ImportEdge {
-                source: text(target, source).trim_matches(['\'', '"']).to_string(),
-                line: node.start_position().row,
-                kind: crate::models::import::ImportKind::Import,
-                context: text(node, source).to_string(),
-            });
+            let mut cursor = arguments.walk();
+            let is_dynamic = arguments
+                .named_children(&mut cursor)
+                .any(crate::engine::imports::has_interpolation);
+            if is_dynamic {
+                diagnostics.push(diagnostic(
+                    path,
+                    Some(node.start_position().row),
+                    "dynamic_import",
+                    "Import target is not a static string; no dependency edge was inferred".into(),
+                ));
+            }
         }
         ControlFlow::Continue(Walk::Descend)
     });
@@ -185,11 +193,7 @@ pub(super) fn extract(
             source: import.source,
             line: import.line,
             tiers,
-            kind: if import.context.trim_start().starts_with("export") {
-                "reexport".into()
-            } else {
-                format!("{:?}", import.kind).to_lowercase()
-            },
+            kind: format!("{:?}", import.kind).to_lowercase(),
             rule: js_rule,
             failure: js_failure,
         });

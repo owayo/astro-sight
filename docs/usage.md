@@ -223,7 +223,11 @@ astro-sight imports --path src/main.ts
 astro-sight imports --paths src/main.ts,src/worker.ts
 ```
 
-The import / use / include / require statements of all 16 languages are extracted from the tree-sitter AST, with `src`, `ln`, `kind`, and `ctx`. For JavaScript / TypeScript / TSX, besides ordinary import statements and `require()`, `import("./module")` and `` import(`./module`) `` without substitutions are recognized too. Template literals containing `${expr}` are left out because their target cannot be determined statically, and for call forms only the first argument is treated as the dependency.
+The import / use / include / require statements of all 16 languages are extracted from the tree-sitter AST, with `src`, `ln`, `kind`, and `ctx`. `kind` is `import`, `use`, `include`, `require`, or `reexport`. `reexport` marks `export … from` in JavaScript / TypeScript / TSX.
+
+For JavaScript / TypeScript / TSX, besides ordinary import statements and `require()`, `import("./module")`, `` import(`./module`) `` without substitutions, and TypeScript's `import x = require("./module")` are recognized too. For call forms, only the first argument is treated as the dependency.
+
+A target that is only known at run time is left out. That covers template literals containing `${expr}`, Ruby strings containing `#{expr}`, and PHP such as `require __DIR__ . '/x.php'` or `require "$dir/x.php"`. Python's `from __future__ import annotations` is left out as well, because it is an instruction to the compiler rather than a dependency.
 
 ## refs: Search References Across Files
 
