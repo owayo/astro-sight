@@ -5,7 +5,7 @@
 | <img src="https://img.shields.io/badge/-000000?logo=rust&amp;logoColor=white" height="16" alt="Rust logo" aria-hidden="true"> Rust | `.rs` | `tree-sitter-rust` | 0.24 |
 | <img src="https://img.shields.io/badge/-A8B9CC?logo=c&amp;logoColor=white" height="16" alt="C logo" aria-hidden="true"> C | `.c`, `.h` (default) | `tree-sitter-c` | 0.24 |
 | <img src="https://img.shields.io/badge/-00599C?logo=cplusplus&amp;logoColor=white" height="16" alt="C++ logo" aria-hidden="true"> C++ | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.h` (when C++ syntax is detected) | `tree-sitter-cpp` | 0.23 |
-| <img src="https://img.shields.io/badge/-3776AB?logo=python&amp;logoColor=white" height="16" alt="Python logo" aria-hidden="true"> Python | `.py`, `.pyi` | `tree-sitter-python` | 0.25 |
+| <img src="https://img.shields.io/badge/-3776AB?logo=python&amp;logoColor=white" height="16" alt="Python logo" aria-hidden="true"> Python | `.py`, `.pyi`, `.pyw` | `tree-sitter-python` | 0.25 |
 | <img src="https://img.shields.io/badge/-F7DF1E?logo=javascript&amp;logoColor=black" height="16" alt="JavaScript logo" aria-hidden="true"> JavaScript | `.js`, `.mjs`, `.cjs`, `.jsx` | `tree-sitter-javascript` | 0.25 |
 | <img src="https://img.shields.io/badge/-3178C6?logo=typescript&amp;logoColor=white" height="16" alt="TypeScript logo" aria-hidden="true"> TypeScript | `.ts`, `.mts`, `.cts` | `tree-sitter-typescript` | 0.23 |
 | <img src="https://img.shields.io/badge/-61DAFB?logo=react&amp;logoColor=black" height="16" alt="React logo" aria-hidden="true"> TSX | `.tsx` | `tree-sitter-typescript` | 0.23 |

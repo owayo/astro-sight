@@ -267,7 +267,7 @@ fn shadows_unittest(directory: &std::path::Path) -> bool {
                     std::path::Path::new(name)
                         .extension()
                         .and_then(|extension| extension.to_str()),
-                    Some("py" | "pyi" | "pyc" | "pyd" | "so")
+                    Some("py" | "pyi" | "pyw" | "pyc" | "pyd" | "so")
                 ))
     })
 }

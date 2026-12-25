@@ -564,7 +564,8 @@ fn reads(importer: &str, module: &str, file: &str) -> Option<bool> {
         } else {
             format!("{module}/__init__.py")
         };
-        [format!("{module}.py"), package]
+        // Windows では、`.pyw` のファイルも import できる。
+        [format!("{module}.py"), format!("{module}.pyw"), package]
     };
     if dots > 0 {
         let folder = Path::new(directory(importer)).ancestors().nth(dots - 1)?;

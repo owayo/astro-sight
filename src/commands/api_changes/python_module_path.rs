@@ -21,8 +21,8 @@ fn exact_entry(parent: &Path, name: &str) -> Option<Option<PathBuf>> {
     Some(result)
 }
 
-/// `parent` の直下に、`name` を拡張モジュール・バイトコード・スタブ (`.so`・`.pyd`・`.pyc`・`.pyi`) と
-/// して持つ項目があるか。大文字小文字を区別しないファイルシステムでは `HELPERS.PYI` も `helpers` の
+/// `parent` の直下に、`name` を拡張モジュール・バイトコード・スタブなど (`.so`・`.pyd`・`.pyc`・`.pyi`・
+/// `.pyw`) として持つ項目があるか。大文字小文字を区別しないファイルシステムでは `HELPERS.PYI` も `helpers` の
 /// スタブになるので、大文字小文字を区別せずに比べる。
 fn competing_module(parent: &Path, name: &str) -> Option<bool> {
     let prefix = format!("{}.", name.to_ascii_lowercase());
@@ -33,7 +33,7 @@ fn competing_module(parent: &Path, name: &str) -> Option<bool> {
         if file.starts_with(&prefix)
             && matches!(
                 Path::new(&file).extension().and_then(|e| e.to_str()),
-                Some("so" | "pyd" | "pyc" | "pyi")
+                Some("so" | "pyd" | "pyc" | "pyi" | "pyw")
             )
         {
             return Some(true);
@@ -209,7 +209,7 @@ fn record_module(relative: &Path, kind: EntryKind, names: &mut std::collections:
         Path::new(name)
             .extension()
             .and_then(|extension| extension.to_str()),
-        Some("py" | "pyc" | "so" | "pyd")
+        Some("py" | "pyw" | "pyc" | "so" | "pyd")
     );
     if !module {
         return;
@@ -382,6 +382,7 @@ mod tests {
             "HELPERS.PYI",
             "Helpers.pyi",
             "helpers.PYD",
+            "helpers.pyw",
             "HELPERS.cpython-312-x86_64-linux-gnu.so",
         ] {
             let dir = tempfile::tempdir().unwrap();

@@ -102,6 +102,7 @@ mod integration {
     mod python_method_closure;
     mod python_optional_removal;
     mod python_private_owner_removal;
+    mod python_pyw;
     mod reference_evidence;
     mod refs;
     mod refs_declaration_budget;

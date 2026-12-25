@@ -80,7 +80,8 @@ impl LangId {
             "rs" => Ok(Self::Rust),
             "c" | "h" => Ok(Self::C),
             "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Ok(Self::Cpp),
-            "py" | "pyi" => Ok(Self::Python),
+            // `.pyw` は Windows で画面を持つスクリプトの拡張子で、中身は `.py` と同じ。
+            "py" | "pyi" | "pyw" => Ok(Self::Python),
             "js" | "mjs" | "cjs" | "jsx" => Ok(Self::Javascript),
             "ts" | "mts" | "cts" => Ok(Self::Typescript),
             "tsx" => Ok(Self::Tsx),
@@ -537,6 +538,21 @@ pub fn identifier_prefilter_pattern(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 対照: `.pyx`・`.pyc`・`.pyd` は判定しない。
+    #[test]
+    fn detect_python_pyw() {
+        for path in ["report.pyw", "tools/REPORT.PYW", "a.py", "a.pyi"] {
+            assert_eq!(
+                LangId::from_path(Utf8Path::new(path)).ok(),
+                Some(LangId::Python),
+                "{path}"
+            );
+        }
+        for path in ["notes.pyx", "cache.pyc", "ext.pyd"] {
+            assert!(LangId::from_path(Utf8Path::new(path)).is_err(), "{path}");
+        }
+    }
 
     #[test]
     fn detect_rust() {
