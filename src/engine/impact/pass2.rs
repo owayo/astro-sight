@@ -109,6 +109,7 @@ pub(super) struct Pass2Evidence<'a> {
     pub(super) java_constructors: &'a super::java_constructors::Changes,
     pub(super) constructors: Vec<super::constructors::Change>,
     pub(super) removals: &'a super::removed::Removals,
+    pub(super) swift_targets: super::swift_targets::Targets<'a>,
     pub(super) rust_project: super::rust_path_owner::RustPathOwnerProjectProof,
     pub(super) rust_diff_files: &'a [crate::models::impact::DiffFile],
     pub(super) rust_diff_input: &'a str,
@@ -365,6 +366,7 @@ pub(super) fn stream_caller_maps(
         java_constructors,
         constructors,
         removals,
+        swift_targets,
         rust_project: mut rust_path_owner_project,
         rust_diff_files,
         rust_diff_input,
@@ -572,6 +574,18 @@ pub(super) fn stream_caller_maps(
         Default::default()
     };
     let c_includes = super::c_includes::IncludeIndex::new(&files);
+    let has_hidden_names = |ctx: &FileContext| ctx.reach.has_hidden_names();
+    let swift_targets = if file_contexts.iter().any(has_hidden_names) {
+        let changed = file_contexts.iter().map(|ctx| ctx.new_path.clone());
+        let swift = files
+            .iter()
+            .filter(|path| path.extension() == Some("swift".as_ref()));
+        let swift = swift.filter_map(|path| path.strip_prefix(dir).ok()?.to_str());
+        swift_targets
+            .read_all(changed.chain(swift.map(crate::git_support::normalize_workspace_separators)))
+    } else {
+        Default::default()
+    };
     let changed_paths = rust_diff_files
         .iter()
         .flat_map(|file| [file.old_path.as_str(), file.new_path.as_str()]);
@@ -629,6 +643,8 @@ pub(super) fn stream_caller_maps(
                             java_constructors,
                             constructors: &constructors,
                             removals,
+                            swift_targets: &swift_targets,
+                            sees_internals: false,
                             removed_uses,
                             removed_names: Default::default(),
                             removed_seen: Default::default(),

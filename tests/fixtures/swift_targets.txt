@@ -1,0 +1,107 @@
+=== *
+--- same Package.swift
+// swift-tools-version:5.9
+import PackageDescription
+
+let package = Package(
+    name: "Shop",
+    dependencies: [.package(path: "../Core")],
+    targets: [.target(name: "Rates"), .target(name: "Labels")]
+)
+--- before Sources/Rates/Convert.swift
+func convert(_ amount: Int) -> Int { amount * 2 }
+func total() -> Int { convert(1) }
+--- after Sources/Rates/Convert.swift
+func convert(_ amount: Int, _ rate: Int) -> Int { amount * rate }
+func total() -> Int { convert(1, 2) }
+=== another target with its own function
+--- same Sources/Labels/Convert.swift
+func convert(_ width: Int) -> String { String(width) }
+--- same Sources/Labels/Title.swift
+func title() -> String { convert(3) }
+=== another target without the function
+--- same Sources/Labels/Title.swift
+import Rates
+
+func title() -> Int { convert(3) }
+=== the same target
+--- same Sources/Rates/More.swift
+func more() -> Int { convert(3) } // hit
+--- same Sources/Rates/Tools/Tool.swift
+func tool() -> Int { convert(4) } // hit
+=== testable import
+--- same Sources/Labels/Title.swift
+@testable import Rates
+
+func title() -> Int { convert(3) } // hit
+=== target placed with a path
+--- same Package.swift
+// swift-tools-version:5.9
+import PackageDescription
+
+let package = Package(
+    name: "Shop",
+    targets: [.target(name: "Rates", path: "Sources")]
+)
+--- same Sources/Labels/Title.swift
+func title() -> Int { convert(3) } // hit
+=== file outside the target folders
+--- same Sources/Title.swift
+func title() -> Int { convert(3) } // hit
+=== public function
+--- before Sources/Rates/Convert.swift
+public func convert(_ amount: Int) -> Int { amount * 2 }
+--- after Sources/Rates/Convert.swift
+public func convert(_ amount: Int, _ rate: Int) -> Int { amount * rate }
+--- same Sources/Labels/Title.swift
+import Rates
+
+func title() -> Int { convert(3) } // hit
+=== package function
+--- before Sources/Rates/Convert.swift
+package func convert(_ amount: Int) -> Int { amount * 2 }
+--- after Sources/Rates/Convert.swift
+package func convert(_ amount: Int, _ rate: Int) -> Int { amount * rate }
+--- same Sources/Labels/Title.swift
+import Rates
+
+func title() -> Int { convert(3) } // hit
+=== package function made internal
+--- before Sources/Rates/Convert.swift
+package func convert(_ amount: Int) -> Int { amount * 2 }
+--- after Sources/Rates/Convert.swift
+func convert(_ amount: Int, _ rate: Int) -> Int { amount * rate }
+--- same Sources/Labels/Title.swift
+import Rates
+
+func title() -> Int { convert(3) } // hit
+=== member and initializer of a type in another target
+--- before Sources/Rates/Convert.swift
+struct Rates {
+    let base: Int
+
+    init(base: Int) { self.base = base }
+
+    func convert(_ amount: Int) -> Int { amount * base }
+}
+--- after Sources/Rates/Convert.swift
+struct Rates {
+    let base: Int
+
+    init(base: Int, scale: Int) { self.base = base * scale }
+
+    func convert(_ amount: Int, _ rate: Int) -> Int { amount * base * rate }
+}
+--- same Sources/Labels/Title.swift
+struct Rates {
+    let base: Int
+
+    func convert(_ amount: Int) -> Int { amount }
+}
+
+func title() -> Int { Rates(base: 1).convert(3) }
+--- same Sources/Rates/More.swift
+func more() -> Int {
+    let rates = Rates(base: 1) // hit
+    return rates.convert(3) // hit
+}

@@ -44,6 +44,10 @@ impl ImpactCollector<'_> {
         }
         let callers = EnclosingCallers::collect(root, source, lang);
         for site in sites {
+            let change = constructors.change(site.change);
+            if self.is_hidden(&self.file_contexts[change.context], change.name()) {
+                continue;
+            }
             let point = Point {
                 line: site.row,
                 column: site.column,
@@ -61,7 +65,6 @@ impl ImpactCollector<'_> {
                     .expect("string pool mutex poisoned")
                     .intern(name)
             });
-            let change = constructors.change(site.change);
             let route = if site.is_unproven && !confidence_filter_disabled() {
                 CallerRoute::Low
             } else {

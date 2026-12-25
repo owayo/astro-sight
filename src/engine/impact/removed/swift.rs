@@ -4,7 +4,6 @@
 //! 型の中の裸の名前は、その型と継承元のメンバーを先に探す。値のメンバーは、書かれた型・型の名前での生成・
 //! 同じファイルのプロパティから受け手の型が分かるときだけ、消したメンバーを指すと言い切る。
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
@@ -14,8 +13,8 @@ use super::constructors::{
     Arguments, Contract as Parameters, swift_call_arguments, swift_parameters,
 };
 use super::{
-    Declaration, Found, Inheritance, Kinship, LocalTypes, Read, Relation, Removal, Removals, Side,
-    Site, SourceFile, Tracked, Versions, children, compact, directory,
+    Declaration, Found, Inheritance, Kinship, LocalTypes, Read, Relation, Removal, Removals, Site,
+    SourceFile, Targets, Tracked, Versions, children, ci_key, compact,
 };
 use crate::engine::swift_scope::non_function_names;
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
@@ -137,71 +136,6 @@ const COMMON_METHODS: &[&str] = &[
 const INSTANCES: &[&str] = &[
     "shared", "default", "standard", "current", "main", "instance",
 ];
-
-/// SwiftPM のターゲットのフォルダ (`Sources/Shop`)。
-fn target(path: &str) -> Option<&str> {
-    let mut start = 0;
-    let mut found = None;
-    let mut pieces = path.split('/').peekable();
-    while let Some(piece) = pieces.next() {
-        let end = start + piece.len();
-        if matches!(piece, "Sources" | "Tests")
-            && let Some(name) = pieces.peek()
-        {
-            let target = end + 1 + name.len();
-            found = (target < path.len()).then(|| &path[..target]);
-        }
-        start = end + 1;
-    }
-    found
-}
-
-/// 2 つのファイルが、同じモジュールになると言えるか。同じフォルダのファイルは、1 つのターゲットに入る。
-pub(super) fn share_a_target(a: &str, b: &str) -> bool {
-    directory(a) == directory(b) || target(a).is_some() && target(a) == target(b)
-}
-
-/// ターゲットの分かれ方。
-pub(super) struct Targets<'a> {
-    versions: &'a Versions<'a>,
-    /// `Package.swift` のパスから、ターゲットの置き場所を変えていないかへ。
-    plain: RefCell<HashMap<String, bool>>,
-}
-
-impl<'a> Targets<'a> {
-    pub(super) fn new(versions: &'a Versions<'a>) -> Self {
-        Self {
-            versions,
-            plain: RefCell::default(),
-        }
-    }
-
-    /// 2 つのファイルのモジュールの関係。SwiftPM の決まった置き場所でなければ、分からない。
-    pub(super) fn relation(&self, a: &str, b: &str) -> Relation {
-        if share_a_target(a, b) {
-            return Relation::Same;
-        }
-        match (target(a), target(b)) {
-            (Some(a), Some(b)) if self.is_plain(a) && self.is_plain(b) => Relation::Separate,
-            _ => Relation::Unknown,
-        }
-    }
-
-    fn is_plain(&self, target: &str) -> bool {
-        let root = directory(directory(target));
-        let manifest = if root.is_empty() {
-            "Package.swift".to_owned()
-        } else {
-            format!("{root}/Package.swift")
-        };
-        let mut plain = self.plain.borrow_mut();
-        *plain.entry(manifest).or_insert_with_key(|manifest| {
-            self.versions
-                .read(Side::New, manifest)
-                .is_some_and(|source| memchr::memmem::find(&source, b"path:").is_none())
-        })
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Access {
@@ -409,6 +343,17 @@ fn bound_names(pattern: Node<'_>) -> Vec<Node<'_>> {
         }
     }
     names
+}
+
+/// どの宣言も、モジュールの外から見えない名前。
+pub(in super::super) fn names_inside_the_module(root: Node<'_>, source: &[u8]) -> HashSet<String> {
+    let name = |item: &Item<'_>| Some(ci_key(LangId::Swift, item.name.utf8_text(source).ok()?));
+    let (inside, outside): (Vec<_>, Vec<_>) = items(root, source)
+        .into_iter()
+        .partition(|item| matches!(item.access, Access::File | Access::Module));
+    let outside: HashSet<String> = outside.iter().filter_map(name).collect();
+    let inside = inside.iter().filter_map(name);
+    inside.filter(|name| !outside.contains(name)).collect()
 }
 
 /// モジュールの中から見える宣言。値ごとのプロパティと enum の case は追わない。
@@ -1106,7 +1051,7 @@ pub(super) fn judge(
         rivals: HashMap::new(),
         types: Inheritance::default(),
         properties: HashMap::new(),
-        targets: Targets::new(versions),
+        targets: Targets::new(versions.dir, versions.new_side),
     };
     for file in files {
         for rival in &file.content.declared {
