@@ -37,6 +37,7 @@ use crate::engine::rust_use_tree::{RustPubUseEdge, UsePathOrigin, expand_rust_us
 pub(crate) mod crates;
 pub(crate) mod dependents;
 pub(crate) mod exports;
+pub(crate) mod parsed_files;
 pub(crate) mod placements;
 mod private_macro_bodies;
 mod resolver;
@@ -45,6 +46,7 @@ pub(crate) mod use_scan;
 
 pub(crate) use crates::RustCrates;
 pub(crate) use dependents::{ChangeSet, MoveMap};
+pub(crate) use parsed_files::ParsedFiles;
 pub(crate) use resolver::{
     Candidate, CrateFiles, File, Opened, Resolver, Target, candidates_cover, candidates_in_context,
     conditions_never_hold,
@@ -583,9 +585,27 @@ pub(crate) struct DependencyIndex {
     /// ファイルの先頭の内側の条件の属性のトークン (Issue #314)。
     file_conditions: Vec<String>,
     tree: tree_sitter::Tree,
-    source: Vec<u8>,
+    source: std::sync::Arc<Vec<u8>>,
     /// 既知の local macro が作る private メソッド本体。束縛の指紋からだけ除く。
     private_macro_bodies: Vec<std::ops::Range<usize>>,
+}
+
+/// 読んだ Rust のファイルの中身と構文木。
+#[derive(Clone)]
+pub(crate) struct ParsedFile {
+    pub(crate) source: std::sync::Arc<Vec<u8>>,
+    /// 解析できないか構文エラーなら None。
+    pub(crate) tree: Option<tree_sitter::Tree>,
+}
+
+impl ParsedFile {
+    /// ソース `source` を解析する。
+    pub(crate) fn parse(source: std::sync::Arc<Vec<u8>>) -> Self {
+        let tree = parser::parse_source(&source, crate::language::LangId::Rust)
+            .ok()
+            .filter(|tree| !tree.root_node().has_error());
+        Self { source, tree }
+    }
 }
 
 /// 旧新の比較の結果。
@@ -774,11 +794,19 @@ impl DependencyIndex {
         file_module: Option<Vec<String>>,
         mod_rs: bool,
     ) -> Option<Self> {
-        let tree = parser::parse_source(source, crate::language::LangId::Rust).ok()?;
-        if tree.root_node().has_error() {
-            return None;
-        }
-        let private_macro_bodies = private_macro_bodies::ranges(tree.root_node(), source);
+        let parsed = ParsedFile::parse(std::sync::Arc::new(source.to_vec()));
+        Self::of_parsed(&parsed, file, file_module, mod_rs)
+    }
+
+    /// 解析済みのファイル `parsed` の [`Self::new_in_module`]。
+    fn of_parsed(
+        parsed: &ParsedFile,
+        file: &str,
+        file_module: Option<Vec<String>>,
+        mod_rs: bool,
+    ) -> Option<Self> {
+        let tree = parsed.tree.clone()?;
+        let private_macro_bodies = private_macro_bodies::ranges(tree.root_node(), &parsed.source);
         let mut index = Self {
             scopes: HashMap::new(),
             file_module,
@@ -788,7 +816,7 @@ impl DependencyIndex {
             file_availability: None,
             file_conditions: Vec::new(),
             tree,
-            source: source.to_vec(),
+            source: parsed.source.clone(),
             private_macro_bodies,
         };
         let root = index.tree.root_node();

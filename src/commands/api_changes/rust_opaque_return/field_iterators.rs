@@ -4,19 +4,24 @@ use tree_sitter::Node;
 
 type Position = (usize, usize);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Candidates {
     target: Vec<String>,
     by_module: HashMap<Vec<String>, (String, Methods)>,
 }
 
 impl Candidates {
+    pub(super) fn merge(&mut self, other: Self) {
+        self.target.extend(other.target);
+        self.by_module.extend(other.by_module);
+    }
+
     pub(super) fn scan(
         &mut self,
         root: Node<'_>,
         source: &[u8],
         path: &str,
-        file: &FilePlacement<'_, '_, '_>,
+        file: &FilePlacement<'_>,
     ) {
         let Some([module]) = file.modules.as_deref() else {
             return;
@@ -49,7 +54,7 @@ impl Candidates {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Methods {
     fields: HashMap<String, (blake3::Hash, Vec<blake3::Hash>)>,
     iterators: HashMap<String, (String, Position)>,

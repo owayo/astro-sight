@@ -648,6 +648,60 @@ fn unparsable_files_naming_changed_bindings_are_reported() {
     );
 }
 
+/// 比べ切れなかった package の申告は、実行ごとに変わらず、crate root のパスの順に並ぶ。
+#[test]
+fn incomplete_packages_are_reported_in_path_order() {
+    let packages: Vec<String> = (0..8).map(|index| format!("crates/p{index}")).collect();
+    let mut base = vec![(
+        "Cargo.toml".to_owned(),
+        "[workspace]\nmembers = [\"crates/*\"]\n".to_owned(),
+    )];
+    let alias =
+        |error: &str| format!("pub(crate) type Result<T> = std::result::Result<T, {error}>;\n");
+    for (index, package) in packages.iter().enumerate() {
+        base.extend([
+            (
+                format!("{package}/Cargo.toml"),
+                format!("[package]\nname = \"p{index}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            ),
+            (
+                format!("{package}/src/lib.rs"),
+                "pub mod api;\nmod error;\n".to_owned(),
+            ),
+            (format!("{package}/src/error.rs"), alias("String")),
+            (
+                format!("{package}/src/api.rs"),
+                "use crate::error::Result;\n\npub fn run() -> Result<()> {\n    Ok(())\n}\n\nfn broken( {\n"
+                    .to_owned(),
+            ),
+        ]);
+    }
+    let base: Vec<(&str, &str)> = base
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let api = api_changes_after(&base, |repo| {
+        for package in &packages {
+            fs::write(repo.join(package).join("src/error.rs"), alias("u8")).expect("write");
+        }
+    });
+    let roots: Vec<_> = api
+        .parse_truncations
+        .iter()
+        .filter(|truncation| {
+            truncation.reason
+                == crate::models::truncation::TruncationReason::RustDependentsIncomplete
+        })
+        .filter_map(|truncation| truncation.path.clone())
+        .filter(|path| path.ends_with("/src/lib.rs"))
+        .collect();
+    let expected: Vec<_> = packages
+        .iter()
+        .map(|package| format!("{package}/src/lib.rs"))
+        .collect();
+    assert_eq!(roots, expected, "{api:?}");
+}
+
 /// 内容を変えずに rename したファイル (`#[path]` で読む) の公開関数も、名指す束縛が変われば比べる。
 #[test]
 fn renamed_files_without_content_changes_are_compared() {

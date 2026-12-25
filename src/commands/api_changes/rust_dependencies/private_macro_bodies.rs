@@ -419,8 +419,8 @@ mod tests {
         let old = index(SOURCE);
         let new = index(&changed);
         assert!(!old.private_macro_bodies.is_empty());
-        assert_eq!(old.source, SOURCE.as_bytes());
-        assert_eq!(new.source, changed.as_bytes());
+        assert_eq!(old.source.as_slice(), SOURCE.as_bytes());
+        assert_eq!(new.source.as_slice(), changed.as_bytes());
         assert_eq!(old.fingerprint(), new.fingerprint());
         assert_eq!(old.tree.root_node().end_byte(), SOURCE.len());
         for changed in [
