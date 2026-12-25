@@ -952,6 +952,11 @@ fn find_parent_type_name(
             {
                 return Some(name);
             }
+            // Python の `module` はファイル全体の根で、型ではなく名前も持たない。直下の文を
+            // シンボルごとに調べ直さない。
+            if lang_id == LangId::Python && n.kind() == "module" {
+                return None;
+            }
             // Ruby `class Foo` / `module Foo` は name フィールドではなく
             // 子ノードの constant / scope_resolution として配置される。
             // Kotlin の型名も name フィールドを持たず、直下の type_identifier にある。

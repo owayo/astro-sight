@@ -50,9 +50,9 @@ pub(crate) use cpp::{
     is_trait_impl_method_rust,
 };
 pub(crate) use exported::{
-    PythonModuleExportPolicy, collect_js_ts_named_export_surface_names,
+    NamedExports, PythonModuleExportPolicy, collect_js_ts_named_export_surface_names,
     collect_rust_reexported_names, is_python_symbol_exported_with_policy,
-    is_rust_trait_declared_method, python_module_export_policy,
+    is_rust_trait_declared_method, is_symbol_exported_among, python_module_export_policy,
     rust_node_has_unrestricted_pub_visibility, visit_js_ts_export_clause_specifiers,
 };
 

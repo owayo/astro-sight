@@ -12,7 +12,8 @@
 //! 漏れなく追えない形 (別名や関数への受け渡し・再代入・入れ子のスコープ・`locals()` など) や、
 //! 旧版を読めない・解析できないときは証拠にせず、呼び出しの行で見る従来の判定のままにする。
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -20,10 +21,7 @@ use std::rc::Rc;
 use tree_sitter::Node;
 
 use super::ref_index::{ApiClosureCaches, parsed_ref_file_shared};
-use super::{
-    CompatibleModSite, SignatureSourceCache, find_python_function_by_name,
-    python_function_signature_parts,
-};
+use super::{CompatibleModSite, SignatureSourceCache, python_function_signature_parts};
 use crate::commands::git_input::GitBlobBatch;
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 use crate::language::LangId;
@@ -105,22 +103,23 @@ pub(crate) fn prepare<'a>(
         return None;
     }
     let pair = sources.get(site)?;
-    let (old_tree, new_tree) = pair.parse_pair(lang)?;
-    let (old_root, new_root) = (old_tree.root_node(), new_tree.root_node());
-    if old_root.has_error() || new_root.has_error() {
+    let trees = pair.python_pair(lang)?;
+    let (old_tree, new_tree) = (trees.old_tree(), trees.new_tree());
+    if old_tree.root.has_error() || new_tree.root.has_error() {
         return None;
     }
-    let old = find_python_function_by_name(old_root, &pair.old, site.name)?;
-    let new = find_python_function_by_name(new_root, &pair.new, site.name)?;
+    let old = old_tree.function_named(site.name)?;
+    let new = new_tree.function_named(site.name)?;
     if !python_function_signature_parts(old, &pair.old)?
         .differs_only_in_return_annotation(&python_function_signature_parts(new, &pair.new)?)
     {
         return None;
     }
     let returns = ReturnType::of(new, &pair.new)?;
+    let rebound = pair.fact(lang, ReboundBuiltins::default);
     if returns
         .builtin_name()
-        .is_some_and(|name| may_rebind(new_root, &pair.new, name))
+        .is_some_and(|name| rebound.contains(new_tree.root, &pair.new, name))
         || is_generator(new)
     {
         return None;
@@ -593,6 +592,20 @@ fn is_generator(function: Node<'_>) -> bool {
         _ => ControlFlow::Continue(Walk::Descend),
     })
     .is_break()
+}
+
+/// 新版のモジュールで束縛し得る組み込み型の名前。名前ごとに 1 度だけモジュール全体を調べる。
+#[derive(Default)]
+struct ReboundBuiltins(RefCell<HashMap<&'static str, bool>>);
+
+impl ReboundBuiltins {
+    fn contains(&self, root: Node<'_>, source: &[u8], name: &'static str) -> bool {
+        *self
+            .0
+            .borrow_mut()
+            .entry(name)
+            .or_insert_with(|| may_rebind(root, source, name))
+    }
 }
 
 /// モジュールのどこかで `name` を束縛し得るか。束縛の位置 (代入・for・with / except の as・walrus・

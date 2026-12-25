@@ -458,9 +458,7 @@ pub(super) fn collect_modified_symbols(
     facts: &ModifiedFileFacts<'_>,
     maps: &SymbolMaps<'_>,
 ) {
-    let &DetectionInputs {
-        dir, base_blobs, ..
-    } = inputs;
+    let &DetectionInputs { dir, .. } = inputs;
     let &ModifiedFileFacts {
         new_syms,
         in_file_callees,
@@ -547,8 +545,7 @@ pub(super) fn collect_modified_symbols(
                 new_sig,
                 lang_id: files.lang_id,
             };
-            let mut sources =
-                SignatureSourceCache::with_base_blobs(base_blobs, inputs.strip_internal);
+            let mut sources = SignatureSourceCache::for_inputs(inputs);
             // signature が同じなので、型注釈と静的 container の段階だけを見る。
             let decision = if facts.type_dependencies.get(name)
                 == Some(&super::ts_signature::DependencyStatus::Changed)

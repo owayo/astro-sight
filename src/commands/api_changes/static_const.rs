@@ -4,7 +4,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use tree_sitter::Node;
 
-use super::js_const::unique_top_level_const;
+use super::js_const::indexed_top_level_const;
+use super::js_names::JsTree;
 use super::signature_tokens::{SigTokens, signature_tokens_in_range};
 use super::source_pair::{CompatibleModSite, SignatureSourceCache};
 use crate::language::LangId;
@@ -138,12 +139,12 @@ pub(super) fn classify_static_const_change(
     let Some(source) = sources.get(site) else {
         return StaticConstChange::NotApplicable;
     };
-    let Some((old_tree, new_tree)) = source.parse_pair(lang) else {
+    let Some(pair) = source.js_pair(lang) else {
         return StaticConstChange::NotApplicable;
     };
     let (Some((old, old_value)), Some((new, new_value))) = (
-        static_const_contract(old_tree.root_node(), &source.old, site.name, lang),
-        static_const_contract(new_tree.root_node(), &source.new, site.name, lang),
+        static_const_contract(pair.old_tree(), site.name, lang),
+        static_const_contract(pair.new_tree(), site.name, lang),
     ) else {
         return StaticConstChange::NotApplicable;
     };
@@ -241,13 +242,13 @@ fn widened_shape(shape: &StaticShape) -> Option<WidenedShape> {
 }
 
 fn static_const_contract<'tree>(
-    root: Node<'tree>,
-    source: &[u8],
+    tree: JsTree<'tree>,
     name: &str,
     lang: LangId,
 ) -> Option<(StaticConstContract, Node<'tree>)> {
+    let source = tree.source;
     // 全木の構文エラー、一意性、const、単一 declarator を共通の証明で確認する。
-    let (declarator, statement) = unique_top_level_const(root, source, name)?;
+    let (declarator, statement) = indexed_top_level_const(tree, name)?;
     if declarator.child_by_field_name("type").is_some() {
         return None;
     }
@@ -560,13 +561,13 @@ fn array_shape(node: Node<'_>, source: &[u8], lang: LangId, depth: usize) -> Opt
 
 #[cfg(test)]
 mod tests {
+    use super::super::js_names::with_js_tree;
     use super::*;
-    use crate::engine::parser;
 
     fn contract(source: &str, lang: LangId) -> Option<StaticConstContract> {
-        let tree = parser::parse_source(source.as_bytes(), lang).unwrap();
-        static_const_contract(tree.root_node(), source.as_bytes(), "VALUE", lang)
-            .map(|(contract, _)| contract)
+        with_js_tree(source, lang, |tree| {
+            static_const_contract(tree, "VALUE", lang).map(|(contract, _)| contract)
+        })
     }
 
     fn initializer(value: &str, lang: LangId) -> Option<StaticConstContract> {
@@ -667,16 +668,9 @@ mod tests {
             }
         }
         let fixture = include_str!("../../../tests/fixtures/static_const_shapes.ts");
-        let tree = parser::parse_source(fixture.as_bytes(), LangId::Typescript).unwrap();
-        assert!(
-            static_const_contract(
-                tree.root_node(),
-                fixture.as_bytes(),
-                "SHAPES",
-                LangId::Typescript
-            )
-            .is_some()
-        );
+        assert!(with_js_tree(fixture, LangId::Typescript, |tree| {
+            static_const_contract(tree, "SHAPES", LangId::Typescript).is_some()
+        }));
     }
 
     #[test]
@@ -684,11 +678,10 @@ mod tests {
         for lang in [LangId::Javascript, LangId::Typescript, LangId::Tsx] {
             let values = |value: &str| {
                 let source = format!("export const VALUE = {value};");
-                let tree = parser::parse_source(source.as_bytes(), lang).unwrap();
-                let (_, initializer) =
-                    static_const_contract(tree.root_node(), source.as_bytes(), "VALUE", lang)
-                        .unwrap();
-                primitive_value_tokens(initializer, source.as_bytes()).unwrap()
+                with_js_tree(&source, lang, |tree| {
+                    let (_, initializer) = static_const_contract(tree, "VALUE", lang).unwrap();
+                    primitive_value_tokens(initializer, tree.source).unwrap()
+                })
             };
             let original = "{ a: [- 1, \"a\", true, null], b: { n: 2n } }";
             let formatted = "({ \"a\":[-1,(\"a\"),true,null,], /* ordinary */ \"b\":{n:2n,},})";

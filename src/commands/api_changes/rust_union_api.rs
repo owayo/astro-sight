@@ -449,9 +449,12 @@ pub(crate) fn union_signature(
 }
 
 /// ソースの中で名前が `name` の union が 1 つだけなら、その公開の形。
-pub(crate) fn unique_union_shape(source: &[u8], name: &str) -> Option<RustUnionShape> {
-    let tree = crate::engine::parser::parse_source(source, crate::language::LangId::Rust).ok()?;
-    let items = rust_items_named(tree.root_node(), source, "union_item", name);
+pub(crate) fn unique_union_shape(
+    root: Node<'_>,
+    source: &[u8],
+    name: &str,
+) -> Option<RustUnionShape> {
+    let items = rust_items_named(root, source, "union_item", name);
     let [item] = items.as_slice() else {
         return None;
     };
@@ -464,7 +467,9 @@ mod tests {
     use super::*;
 
     fn shape(source: &str) -> RustUnionShape {
-        unique_union_shape(source.as_bytes(), "Value").expect("shape")
+        let lang = crate::language::LangId::Rust;
+        let tree = crate::engine::parser::parse_source(source.as_bytes(), lang).expect("parse");
+        unique_union_shape(tree.root_node(), source.as_bytes(), "Value").expect("shape")
     }
 
     fn change(old: &str, new: &str) -> ShapeChange {

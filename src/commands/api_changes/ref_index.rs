@@ -617,7 +617,7 @@ pub(crate) fn is_modified_closed_in_diff(
     input: ModifiedClosureInput<'_>,
     caches: &mut ApiClosureCaches,
 ) -> bool {
-    let mut diff_files = DiffFileLookup::new(input.diff_files, input.dir);
+    let mut diff_files = DiffFileLookup::new(input.diff_files, input.dir, caches);
     let Some(target) = prepare_closure_target(&input, &mut diff_files, caches) else {
         return false;
     };
@@ -784,7 +784,8 @@ pub(super) fn java_constructor_closed(
         return false;
     };
     let new = modification.and_then(|(sig, _, _)| arity(sig));
-    let mut lookup = DiffFileLookup::new(modification.map_or(&[], |(_, _, files)| files), dir);
+    let mut lookup =
+        DiffFileLookup::new(modification.map_or(&[], |(_, _, files)| files), dir, caches);
     let mut seen = HashSet::new();
     let mut updated = false;
     for r in refs {
@@ -857,20 +858,25 @@ pub(super) enum ReferenceOwner {
     Unknown,
 }
 
-/// 参照パス → 一致する diff ファイル (diff の並びで最初に一致したもの) のメモ。
-/// `diff_path_matches_ref` は一致しない組で canonicalize を 2 回呼ぶため、参照ごとに
-/// diff ファイルを先頭から照合し直さず、参照パスごとに 1 回だけ照合する。
+/// 参照パス → 一致する diff ファイル (diff の並びで最初に一致したもの) を引く。
 pub(super) struct DiffFileLookup<'a> {
     diff_files: &'a [crate::models::impact::DiffFile],
     dir: &'a str,
+    /// パスの実体 (変更したシンボルの間で共有する)。
+    path_ids: std::rc::Rc<PathIds>,
     memo: std::collections::HashMap<String, Option<usize>>,
 }
 
 impl<'a> DiffFileLookup<'a> {
-    fn new(diff_files: &'a [crate::models::impact::DiffFile], dir: &'a str) -> Self {
+    fn new(
+        diff_files: &'a [crate::models::impact::DiffFile],
+        dir: &'a str,
+        caches: &ApiClosureCaches,
+    ) -> Self {
         Self {
             diff_files,
             dir,
+            path_ids: std::rc::Rc::clone(&caches.path_ids),
             memo: std::collections::HashMap::new(),
         }
     }
@@ -881,13 +887,46 @@ impl<'a> DiffFileLookup<'a> {
             None => {
                 let index = self.diff_files.iter().position(|df| {
                     df.new_path != "/dev/null"
-                        && diff_path_matches_ref(&df.new_path, ref_path, self.dir)
+                        && self.path_ids.matches(&df.new_path, ref_path, self.dir)
                 });
                 self.memo.insert(ref_path.to_string(), index);
                 index
             }
         };
         index.map(|index| &self.diff_files[index])
+    }
+}
+
+/// パスの実体の番号。[`diff_path_matches_ref`] と同じ判定を、canonicalize をパスごとに 1 回だけ呼んで
+/// 行う (1 回の検出では `dir` は同じ)。
+#[derive(Default)]
+struct PathIds {
+    /// `dir` 相対か絶対のパス → 実体の番号。canonicalize できなければ None。
+    ids: std::cell::RefCell<HashMap<String, Option<usize>>>,
+    canonical: std::cell::RefCell<HashMap<std::path::PathBuf, usize>>,
+}
+
+impl PathIds {
+    fn matches(&self, diff_path: &str, ref_path: &str, dir: &str) -> bool {
+        diff_path == ref_path
+            || self
+                .id(diff_path, dir)
+                .is_some_and(|id| self.id(ref_path, dir) == Some(id))
+    }
+
+    fn id(&self, path: &str, dir: &str) -> Option<usize> {
+        if let Some(id) = self.ids.borrow().get(path) {
+            return *id;
+        }
+        let id = std::fs::canonicalize(std::path::Path::new(dir).join(path))
+            .ok()
+            .map(|canonical| {
+                let mut known = self.canonical.borrow_mut();
+                let next = known.len();
+                *known.entry(canonical).or_insert(next)
+            });
+        self.ids.borrow_mut().insert(path.to_owned(), id);
+        id
     }
 }
 
@@ -963,15 +1002,13 @@ fn prepare_closure_target<'a>(
                     != Some(super::rust_ref_sites::MemberSite::AssociatedDefinition)
         })
         .collect();
-    let target_defs: Vec<_> = defs
-        .iter()
-        .filter(|r| diff_path_matches_ref(target_new_path, &r.path, dir))
-        .filter(|r| {
-            !python_method
-                || super::python_call_arity::definition_belongs_to_method(dir, name, r, caches)
-        })
-        .copied()
-        .collect();
+    let mut target_defs = defs.clone();
+    target_defs.retain(|r| caches.path_ids.matches(target_new_path, &r.path, dir));
+    if python_method {
+        target_defs.retain(|r| {
+            super::python_call_arity::definition_belongs_to_method(dir, name, r, caches)
+        });
+    }
     let target_def_count = target_defs.len();
     if target_def_count != 1 {
         return None;
@@ -1105,7 +1142,7 @@ fn classify_reference_owner(
                     | crate::language::LangId::Tsx
             )
         )
-        && !diff_path_matches_ref(target_new_path, &r.path, dir)
+        && !caches.path_ids.matches(target_new_path, &r.path, dir)
         && signature_insensitive_js_reference(dir, r, target.bare, caches)
     {
         return ReferenceOwner::Other;
@@ -1127,7 +1164,7 @@ fn classify_reference_owner(
                     | crate::language::LangId::Tsx
             )
         )
-        && !diff_path_matches_ref(target_new_path, &r.path, dir)
+        && !caches.path_ids.matches(target_new_path, &r.path, dir)
         && resolve_ref_shadow_binding(dir, r, target.bare, caches)
             == crate::commands::api_changes::js_ts_shadow::LocalResolution::SameFileFunction
     {
@@ -1264,7 +1301,7 @@ fn prove_reference_updated(
             .or_insert_with(|| std::rc::Rc::new(changed_new_lines_for_diff_file(dir, base, df))),
     );
     if let Some(moved_from) = input.moved_from
-        && diff_path_matches_ref(target_new_path, &r.path, dir)
+        && caches.path_ids.matches(target_new_path, &r.path, dir)
     {
         // 移動先は削除と追加として渡ると全行が追加行になる。移動元から持ち込んだだけの
         // 未更新の呼び出しを追随済みと数えないよう、移動元に無い行だけを残す
@@ -1387,9 +1424,25 @@ pub(super) struct ParsedRefFile {
     js_occurrences: std::cell::OnceCell<crate::engine::js_occurrence::JsOccurrenceIndex>,
     js_bindings: super::js_ts_shadow::ReferenceBindings,
     escaped_identifiers: std::cell::OnceCell<bool>,
+    js_names: super::js_names::JsNames,
+    python_names: super::python_names::PythonNames,
 }
 
 impl ParsedRefFile {
+    /// JS/TS の構文木と、その名前の索引。
+    pub(super) fn js_tree(&self) -> super::js_names::JsTree<'_> {
+        super::js_names::JsTree::new(self.tree.root_node(), &self.source, &self.js_names)
+    }
+
+    /// Python の構文木と、その名前の索引。
+    pub(super) fn python_tree(&self) -> super::python_names::PythonTree<'_> {
+        super::python_names::PythonTree::new(
+            self.tree.root_node(),
+            &self.source,
+            &self.python_names,
+        )
+    }
+
     /// escape で綴った識別子があるか。束縛の解決は名前を表記のまま比べるので、そうした束縛の
     /// 影を見落とす。文字列やコメントの escape は数えない。ファイルごとに 1 回だけ数える。
     pub(super) fn has_escaped_identifier(&self) -> bool {
@@ -1467,6 +1520,8 @@ fn parse_ref_file(dir: &str, ref_path: &str) -> Option<ParsedRefFile> {
         js_occurrences: std::cell::OnceCell::new(),
         js_bindings: Default::default(),
         escaped_identifiers: std::cell::OnceCell::new(),
+        js_names: Default::default(),
+        python_names: Default::default(),
     })
 }
 
@@ -1770,6 +1825,7 @@ fn closed_via_local_const_argument(
 /// unique file 単位の F 回に圧縮する。
 #[derive(Default)]
 pub(crate) struct ApiClosureCaches {
+    path_ids: std::rc::Rc<PathIds>,
     java_calls: HashMap<String, HashMap<(usize, usize), String>>,
     pub(super) type_member_unproven_sites:
         std::collections::HashMap<(String, String), crate::models::review::ApiUnprovenSite>,
@@ -2229,6 +2285,33 @@ mod tests {
     use crate::engine::parser;
     use crate::language::LangId;
 
+    /// パスごとに覚えた実体での照合は、組ごとに canonicalize する照合と同じ答えを返す。
+    #[test]
+    fn path_ids_match_the_pairwise_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        for file in ["a.ts", "b.ts", "sub/a.ts"] {
+            std::fs::write(dir.path().join(file), "").unwrap();
+        }
+        let root = dir.path().to_str().unwrap();
+        let absolute = dir.path().join("a.ts").to_str().unwrap().to_owned();
+        let same_file = ["a.ts", "./a.ts", "sub/../a.ts", absolute.as_str()];
+        let others = ["b.ts", "sub/a.ts", "missing.ts", "./missing.ts"];
+        let ids = PathIds::default();
+        for left in same_file.into_iter().chain(others) {
+            for right in same_file.into_iter().chain(others) {
+                let expected =
+                    left == right || (same_file.contains(&left) && same_file.contains(&right));
+                assert_eq!(
+                    diff_path_matches_ref(left, right, root),
+                    expected,
+                    "{left} {right}"
+                );
+                assert_eq!(ids.matches(left, right, root), expected, "{left} {right}");
+            }
+        }
+    }
+
     #[test]
     fn escapes_are_detected_only_in_identifier_nodes() {
         use crate::engine::tree_walk::{Children, any_node};
@@ -2335,6 +2418,8 @@ mod tests {
             js_occurrences: std::cell::OnceCell::new(),
             js_bindings: Default::default(),
             escaped_identifiers: std::cell::OnceCell::new(),
+            js_names: Default::default(),
+            python_names: Default::default(),
         };
         let node = ref_name_node(&parsed, bare, line, column)?;
         Some(import_role_at(node, &parsed.source, bare))
@@ -2453,6 +2538,8 @@ mod tests {
             js_occurrences: std::cell::OnceCell::new(),
             js_bindings: Default::default(),
             escaped_identifiers: std::cell::OnceCell::new(),
+            js_names: Default::default(),
+            python_names: Default::default(),
         };
         let node = ref_name_node(&parsed, "ScheduleItem", line, column).expect("node");
         js_reference_is_non_value(node, &parsed.source, "ScheduleItem")

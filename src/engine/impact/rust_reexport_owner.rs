@@ -13,8 +13,8 @@ use crate::engine::rust_use_tree::{RustPubUseEdge, UsePathOrigin, expand_rust_us
 use crate::language::LangId;
 
 use super::rust_path_owner::{
-    QualifiedCallOwner, RustPathOwnerProjectProof, has_attribute_prefix, has_uncertain_ancestor,
-    is_allowed_expression_macro, path_segments, private_module_file, scope_can_rebind_import_name,
+    ImportRebinds, QualifiedCallOwner, RustPathOwnerProjectProof, has_attribute_prefix,
+    has_uncertain_ancestor, is_allowed_expression_macro, path_segments, private_module_file,
     scope_can_rebind_name, source_module_path,
 };
 
@@ -251,27 +251,39 @@ fn may_bind_rust_name(candidate: &str, name: &str) -> bool {
     !candidate.is_ascii() || candidate.strip_prefix("r#").unwrap_or(candidate) == name
 }
 
-/// 参照を囲むスコープが、取り込んだ名前を束縛し直し得るかの、(スコープ, 名前空間, 名前) ごとの結果。
+/// 参照を囲むスコープが、取り込んだ名前を束縛し直し得るかの、スコープごとの結果。
 ///
 /// 参照ごとにスコープの中を辿ると、1 つの関数に呼び出しが並ぶファイルで参照の数の 2 乗の時間が
 /// かかる (Issue #838)。Node::id は生きている木の中でだけ区別できるので、参照ファイル 1 つの構文木
 /// (とそのマクロの写し) を調べる間だけ使う。
 #[derive(Default)]
-pub(super) struct ScopeRebinds(RefCell<HashMap<(usize, Namespace, String), bool>>);
+pub(super) struct ScopeRebinds {
+    attributed: RefCell<HashMap<usize, bool>>,
+    types: RefCell<HashMap<(usize, String), bool>>,
+    values: RefCell<HashMap<usize, ImportRebinds>>,
+}
 
 impl ScopeRebinds {
     fn can_rebind(&self, scope: Node<'_>, source: &[u8], namespace: Namespace, name: &str) -> bool {
-        let key = (scope.id(), namespace, name.to_owned());
-        if let Some(&found) = self.0.borrow().get(&key) {
-            return found;
-        }
-        let found = has_attribute_prefix(scope)
+        let attributed = *self
+            .attributed
+            .borrow_mut()
+            .entry(scope.id())
+            .or_insert_with(|| has_attribute_prefix(scope));
+        attributed
             || match namespace {
-                Namespace::Type => scope_can_rebind_name(scope, source, name),
-                Namespace::Function => scope_can_rebind_import_name(scope, source, name),
-            };
-        self.0.borrow_mut().insert(key, found);
-        found
+                Namespace::Type => *self
+                    .types
+                    .borrow_mut()
+                    .entry((scope.id(), name.to_owned()))
+                    .or_insert_with(|| scope_can_rebind_name(scope, source, name)),
+                Namespace::Function => self
+                    .values
+                    .borrow_mut()
+                    .entry(scope.id())
+                    .or_insert_with(|| ImportRebinds::collect(scope, source))
+                    .contains(name, None),
+            }
     }
 }
 

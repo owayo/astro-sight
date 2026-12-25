@@ -9,12 +9,12 @@ use super::super::removed_params::{
 use super::super::repository_audit::{PackageBoundary, is_declaration_file};
 use super::*;
 use crate::commands::api_changes::ref_index::escaped_identifier;
-use crate::commands::api_changes::ts_const_arg::collect_bindings_named;
 use crate::commands::api_changes::ts_required_members::{
     TypeAtom, body_rebinds_or_queries, complete_return_values, only_named_child, simple_type,
 };
 use crate::commands::dead_code_default_liveness::static_specifier;
 use crate::engine::js_scope::{Namespace, resolve_binding_scope};
+use crate::engine::node_index::NodeRef;
 use crate::git_support::normalize_workspace_separators;
 
 struct Delta {
@@ -57,14 +57,8 @@ pub(crate) fn detect_trailing_default_type_params_compatible_mod(
     if src.original_old() != src.old.as_slice() || src.original_new() != src.new.as_ref() {
         return None;
     }
-    let (old, new) = src.parse_pair(lang)?;
-    let delta = classify(
-        old.root_node(),
-        &src.old,
-        new.root_node(),
-        &src.new,
-        site.name,
-    )?;
+    let pair = src.js_pair(lang)?;
+    let delta = classify(pair.old_tree(), pair.new_tree(), site.name)?;
     let expected = src.original_new().to_vec();
     if !super::super::compatible_dependencies_unchanged(
         site,
@@ -258,18 +252,13 @@ fn text<'source>(node: Node<'_>, source: &'source [u8]) -> Option<&'source str> 
     (!text.contains('\\')).then_some(text)
 }
 
-fn classify(
-    old_root: Node<'_>,
-    old_source: &[u8],
-    new_root: Node<'_>,
-    new_source: &[u8],
-    name: &str,
-) -> Option<Delta> {
-    if old_root.has_error() || new_root.has_error() {
+fn classify(old_tree: JsTree<'_>, new_tree: JsTree<'_>, name: &str) -> Option<Delta> {
+    let (old_source, new_source) = (old_tree.source, new_tree.source);
+    if old_tree.root.has_error() || new_tree.root.has_error() {
         return None;
     }
-    let (old, old_outer) = unique_type_declaration(old_root, name, old_source)?;
-    let (new, new_outer) = unique_type_declaration(new_root, name, new_source)?;
+    let (old, old_outer) = unique_type_declaration(old_tree, name)?;
+    let (new, new_outer) = unique_type_declaration(new_tree, name)?;
     if old.kind() != new.kind() || new_outer.kind() != "export_statement" {
         return None;
     }
@@ -411,8 +400,9 @@ fn classify(
     })
 }
 
-/// Tree-sitter は型の import も call_expression として返す。配列要素の型としてだけ使い、
-/// 参照先が別のファイルに一意に解決できる場合は、そのモジュールの実行時の利用を増やさない。
+/// Tree-sitter は型の import も call_expression として返す。`import(…)` の呼び出し `call` を配列要素の
+/// 型としてだけ使い、参照先が別のファイルに一意に解決できる場合は、そのモジュールの実行時の利用を
+/// 増やさない。
 fn check_module_call(
     call: Node<'_>,
     source: &[u8],
@@ -421,10 +411,6 @@ fn check_module_call(
     target: &str,
     allow_type_import: bool,
 ) -> Option<()> {
-    let function = call.child_by_field_name("function")?;
-    if function.kind() != "import" {
-        return (text(function, source) != Some("require")).then_some(());
-    }
     if !allow_type_import {
         return None;
     }
@@ -446,14 +432,102 @@ fn check_module_call(
 }
 
 /// 通常の行コメントにある名前は参照ではない。指示やブロックコメントは従来どおり調べる。
-fn comment_may_reference(comment: &str, name: &str) -> bool {
-    if let Some(line) = comment.strip_prefix("//") {
+fn comment_holds_references(comment: &str) -> bool {
+    comment.strip_prefix("//").is_none_or(|line| {
         let tag = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-        if !line.starts_with('/') && !tag.starts_with(['@', '#']) && !line.contains("@internal") {
-            return false;
+        line.starts_with('/') || tag.starts_with(['@', '#']) || line.contains("@internal")
+    })
+}
+
+/// ファイルの構文のうち、型とその値の利用の証明が対象の名前に依らずに調べるもの。対象ごとに在庫の
+/// 全ファイルを調べ直さないよう、ファイルごとに 1 度だけ求める。
+pub(in crate::commands::api_changes) struct ModuleSyntax {
+    /// 依存を閉じられない構文と、エスケープで名前を隠し得る綴りが無い。
+    closed: bool,
+    /// 綴りを読めない識別子がある。
+    unreadable: bool,
+    /// import 文か export 文がある。
+    module: bool,
+    /// 名前を参照し得るコメントの範囲。
+    comments: Vec<std::ops::Range<usize>>,
+    /// 静的な文字列の値。
+    strings: HashSet<String>,
+    /// `import(…)` と、指定子を持つ import 文・export 文。
+    modules: Vec<NodeRef>,
+}
+
+impl ModuleSyntax {
+    /// 上限の内で読み切れなければ None。
+    pub(in crate::commands::api_changes) fn collect(root: Node<'_>, source: &[u8]) -> Option<Self> {
+        let mut syntax = Self {
+            closed: true,
+            unreadable: false,
+            module: false,
+            comments: Vec::new(),
+            strings: HashSet::new(),
+            modules: Vec::new(),
+        };
+        for node in checked_nodes(root)? {
+            syntax.closed &=
+                !escaped_identifier(node, source) && !dynamic_execution_entry(node, source);
+            match node.kind() {
+                "ambient_declaration"
+                | "internal_module"
+                | "module"
+                | "import_alias"
+                | "import_require_clause"
+                | "meta_property" => syntax.closed = false,
+                "comment" => {
+                    if let Ok(comment) = node.utf8_text(source)
+                        && comment_holds_references(comment)
+                    {
+                        syntax.closed &= !comment.contains("\\u");
+                        syntax.comments.push(node.byte_range());
+                    }
+                }
+                "string" | "template_string" => {
+                    if let Some(value) = static_specifier(node, source) {
+                        syntax.closed &= !value.contains('\\');
+                        syntax.strings.insert(value.to_owned());
+                    }
+                }
+                "call_expression" => match node.child_by_field_name("function") {
+                    Some(function) if function.kind() == "import" => {
+                        syntax.modules.push(NodeRef::new(node));
+                    }
+                    Some(function) => syntax.closed &= text(function, source) != Some("require"),
+                    None => syntax.closed = false,
+                },
+                "import_statement" | "export_statement" => {
+                    syntax.module = true;
+                    if node.child_by_field_name("source").is_some() {
+                        syntax.modules.push(NodeRef::new(node));
+                    }
+                }
+                _ => {}
+            }
+            syntax.unreadable |= is_name(node) && text(node, source).is_none();
         }
+        Some(syntax)
     }
-    comment.contains(name) || comment.contains("\\u")
+
+    /// 依存を閉じられ、コメントと文字列が `name` を参照しないか。
+    fn allows(&self, source: &[u8], name: &str) -> bool {
+        self.closed
+            && !self.strings.contains(name)
+            && !self.comments.iter().any(|range| {
+                std::str::from_utf8(&source[range.clone()])
+                    .is_ok_and(|comment| comment.contains(name))
+            })
+    }
+}
+
+/// 対象の名前と照合する識別子の種類。
+fn is_name(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "identifier" | "type_identifier" | "property_identifier" | "shorthand_property_identifier"
+    )
 }
 
 /// 全ての参照を証明できたら、値を受ける箇所と、配列の型注釈の要素として使ったかを返す。
@@ -468,11 +542,10 @@ fn prove_uses(
     let mut uses = 0;
     let mut consumers = Vec::new();
     let mut array_annotations = false;
-    for (path, source, root, lang) in inventory.parsed() {
+    for (path, tree, lang) in inventory.trees() {
         uses += prove_file(
             path,
-            source,
-            root,
+            tree,
             lang,
             inventory,
             packages,
@@ -502,8 +575,7 @@ fn prove_uses(
 #[allow(clippy::too_many_arguments)]
 fn prove_file(
     path: &str,
-    source: &[u8],
-    root: Node<'_>,
+    tree: JsTree<'_>,
     lang: crate::language::LangId,
     inventory: &InventoryView<'_>,
     packages: Option<&PackageBoundary>,
@@ -513,56 +585,28 @@ fn prove_file(
     consumers: &mut Vec<Consumer>,
     array_annotations: &mut bool,
 ) -> Option<usize> {
-    let nodes = checked_nodes(root)?;
+    let JsTree { root, source, .. } = tree;
+    let syntax = tree.module_syntax()?;
+    if syntax.unreadable || !syntax.allows(source, site.name) {
+        return None;
+    }
     let declaration = if path == site.new_path {
-        Some(unique_type_declaration(root, site.name, source)?.0)
+        Some(unique_type_declaration(tree, site.name)?.0)
     } else {
         None
     };
     if delta.added_members.is_some()
-        && declaration.is_some_and(|decl| {
-            nodes.iter().any(|node| {
-                node.kind() == "this_type"
-                    && node.start_byte() >= decl.start_byte()
-                    && node.end_byte() <= decl.end_byte()
-            })
-        })
+        && declaration
+            .is_some_and(|decl| any_node(decl, Children::Named, |node| node.kind() == "this_type"))
     {
         return None;
     }
-    let mut local_type = false;
     let mut imported = HashSet::new();
     let mut local_names = HashSet::new();
     let mut import_statements = HashSet::new();
-    for &node in &nodes {
-        if escaped_identifier(node, source) || dynamic_execution_entry(node, source) {
-            return None;
-        }
+    for module in &syntax.modules {
+        let node = module.resolve(root)?;
         match node.kind() {
-            "interface_declaration" | "type_alias_declaration"
-                if node_field_name_eq(node, site.name, source) =>
-            {
-                local_type = true;
-            }
-            "ambient_declaration"
-            | "internal_module"
-            | "module"
-            | "import_alias"
-            | "import_require_clause"
-            | "meta_property" => return None,
-            "comment"
-                if node
-                    .utf8_text(source)
-                    .is_ok_and(|comment| comment_may_reference(comment, site.name)) =>
-            {
-                return None;
-            }
-            "string" | "template_string"
-                if static_specifier(node, source)
-                    .is_some_and(|value| value == site.name || value.contains('\\')) =>
-            {
-                return None;
-            }
             "call_expression" => check_module_call(
                 node,
                 source,
@@ -637,17 +681,14 @@ fn prove_file(
     let independent = delta.added_members.is_some()
         && declaration.is_none()
         && !local_names.contains(site.name)
-        && local_type
-        && nodes
-            .iter()
-            .any(|node| matches!(node.kind(), "export_statement" | "import_statement"))
-        && unique_type_declaration(root, site.name, source).is_some();
+        && syntax.module
+        && unique_type_declaration(tree, site.name).is_some();
     if !independent {
         local_names.insert(site.name);
     }
     let bindings: Vec<_> = local_names
         .iter()
-        .flat_map(|name| collect_bindings_named(root, source, name))
+        .flat_map(|name| tree.bindings_named(name))
         .filter(|binding| binding.kind() != "generic_type")
         .collect();
     if let Some(declaration) = declaration {
@@ -663,26 +704,18 @@ fn prove_file(
     {
         return None;
     }
-    let mut uses = 0;
-    let mut array_rebound = [None, None];
-    for &node in &nodes {
-        if !matches!(
-            node.kind(),
-            "identifier"
-                | "type_identifier"
-                | "property_identifier"
-                | "shorthand_property_identifier"
-        ) {
-            continue;
-        }
-        let name = text(node, source)?;
-        if name == site.name {
+    for node in tree.identifiers_named(site.name) {
+        if is_name(node) {
             let point = node.start_position();
             positions.insert((path.to_owned(), point.row, point.column));
         }
-        if !local_names.contains(name) {
-            continue;
-        }
+    }
+    let mut uses = 0;
+    for node in local_names
+        .iter()
+        .flat_map(|name| tree.identifiers_named(name))
+        .filter(|node| is_name(*node))
+    {
         if declaration.is_some_and(|declaration| {
             if delta.added_members.is_some() {
                 declaration
@@ -728,7 +761,7 @@ fn prove_file(
         let array = delta
             .added_members
             .is_some()
-            .then(|| array_type_around(ty, root, source, &mut array_rebound))
+            .then(|| array_type_around(ty, tree))
             .flatten();
         if let Some(array) = array {
             ty = array;
@@ -768,7 +801,7 @@ fn prove_file(
                 let added = delta.added_members.as_ref()?;
                 let binding = owner.child_by_field_name("name")?;
                 let name = text(binding, source)?;
-                if unique_function_declaration(root, source, name)?.0 != owner {
+                if unique_function_declaration(tree, name)?.0 != owner {
                     return None;
                 }
                 if nullable {
@@ -801,7 +834,7 @@ fn prove_file(
                 if delta.added_members.is_some() && children(owner.parent()?).len() == 1 {
                     role = ValueRole::Reader;
                 }
-                prove_consumer(owner, root, source, delta)?
+                prove_consumer(owner, tree, delta)?
             }
             "variable_declarator" if owner.child_by_field_name("type")? == annotation => {
                 let added = delta.added_members.as_ref()?;
@@ -851,10 +884,10 @@ fn prove_file(
 
 fn prove_consumer(
     parameter: Node<'_>,
-    root: Node<'_>,
-    source: &[u8],
+    tree: JsTree<'_>,
     delta: &Delta,
 ) -> Option<(String, tree_sitter::Point)> {
+    let JsTree { root, source, .. } = tree;
     let pattern = parameter.child_by_field_name("pattern")?;
     if pattern.kind() != "identifier" {
         return None;
@@ -895,7 +928,7 @@ fn prove_consumer(
         return None;
     }
     let function_name = text(function_name_node, source)?;
-    if collect_bindings_named(root, source, function_name).len() != 1 {
+    if tree.bindings_named(function_name).len() != 1 {
         return None;
     }
     if let Some(return_type) = function.child_by_field_name("return_type") {
@@ -966,13 +999,7 @@ fn prove_consumer(
 
 /// `element` が配列の型注釈 (`T[]`・`readonly T[]`・`Array<T>`・`ReadonlyArray<T>`) の要素の型なら、
 /// 配列の型の全体を返す。`Array` / `ReadonlyArray` をファイルの中で束縛し直していれば None。
-/// `rebound` は、ファイルごとに `Array`・`ReadonlyArray` の順に束縛し直しの有無を覚える。
-fn array_type_around<'tree>(
-    element: Node<'tree>,
-    root: Node<'tree>,
-    source: &[u8],
-    rebound: &mut [Option<bool>; 2],
-) -> Option<Node<'tree>> {
+fn array_type_around<'tree>(element: Node<'tree>, tree: JsTree<'tree>) -> Option<Node<'tree>> {
     let parent = element.parent()?;
     match parent.kind() {
         "array_type" => {
@@ -989,19 +1016,13 @@ fn array_type_around<'tree>(
             if generic.kind() != "generic_type" || name.kind() != "type_identifier" {
                 return None;
             }
-            let name = text(name, source)?;
-            let slot = match name {
-                "Array" => 0,
-                "ReadonlyArray" => 1,
-                _ => return None,
-            };
+            let name = text(name, tree.source)?;
+            if !matches!(name, "Array" | "ReadonlyArray") {
+                return None;
+            }
             // `name` field を持つ型の参照 (`Array<T>`・`globalThis.Array`) は束縛ではない。
-            let bound = *rebound[slot].get_or_insert_with(|| {
-                collect_bindings_named(root, source, name)
-                    .iter()
-                    .any(|binding| {
-                        !matches!(binding.kind(), "generic_type" | "nested_type_identifier")
-                    })
+            let bound = tree.bindings_named(name).iter().any(|binding| {
+                !matches!(binding.kind(), "generic_type" | "nested_type_identifier")
             });
             (!bound).then_some(generic)
         }
@@ -1153,31 +1174,15 @@ fn prove_consumer_uses(
     optional_members: bool,
 ) -> Option<bool> {
     let mut resolve_calls = false;
-    for (path, source, root, _) in inventory.parsed() {
-        for node in checked_nodes(root)? {
-            if escaped_identifier(node, source) || dynamic_execution_entry(node, source) {
-                return None;
-            }
+    for (path, tree, _) in inventory.trees() {
+        let JsTree { root, source, .. } = tree;
+        let syntax = tree.module_syntax()?;
+        if !syntax.allows(source, &consumer.name) {
+            return None;
+        }
+        for module in &syntax.modules {
+            let node = module.resolve(root)?;
             match node.kind() {
-                "ambient_declaration"
-                | "internal_module"
-                | "module"
-                | "import_alias"
-                | "import_require_clause"
-                | "meta_property" => return None,
-                "comment"
-                    if node
-                        .utf8_text(source)
-                        .is_ok_and(|comment| comment_may_reference(comment, &consumer.name)) =>
-                {
-                    return None;
-                }
-                "string" | "template_string"
-                    if static_specifier(node, source)
-                        .is_some_and(|value| value == consumer.name || value.contains('\\')) =>
-                {
-                    return None;
-                }
                 "call_expression" => check_module_call(
                     node,
                     source,
@@ -1214,30 +1219,25 @@ fn prove_consumer_uses(
                 }
                 _ => {}
             }
-            if matches!(
-                node.kind(),
-                "identifier"
-                    | "type_identifier"
-                    | "property_identifier"
-                    | "shorthand_property_identifier"
-            ) && text(node, source) == Some(consumer.name.as_str())
+        }
+        for node in tree.identifiers_named(&consumer.name) {
+            let point = node.start_position();
+            if !is_name(node)
+                || (path == consumer.path
+                    && point.row == consumer.line
+                    && point.column == consumer.column)
             {
-                let point = node.start_position();
-                if path != consumer.path
-                    || point.row != consumer.line
-                    || point.column != consumer.column
-                {
-                    let partners = partners?;
-                    if !node.parent().is_some_and(|parent| {
-                        parent.kind() == "import_specifier"
-                            && parent.child_by_field_name("name") == Some(node)
-                            && parent.child_by_field_name("alias").is_none()
-                    }) {
-                        paired_call(node, consumer.role, partners, source)?;
-                    }
-                    resolve_calls = true;
-                }
+                continue;
             }
+            let partners = partners?;
+            if !node.parent().is_some_and(|parent| {
+                parent.kind() == "import_specifier"
+                    && parent.child_by_field_name("name") == Some(node)
+                    && parent.child_by_field_name("alias").is_none()
+            }) {
+                paired_call(node, consumer.role, partners, source)?;
+            }
+            resolve_calls = true;
         }
     }
     Some(resolve_calls)
@@ -1247,13 +1247,15 @@ fn prove_consumer_uses(
 mod tests {
     #[test]
     fn line_comment_names_only_matter_in_directives() {
+        let references =
+            |text: &str, name| super::comment_holds_references(text) && text.contains(name);
         for text in [
             "// one",
             "// tone",
             r"// \u006fne",
             "// mail someone@example.com",
         ] {
-            assert!(!super::comment_may_reference(text, "one"), "{text}");
+            assert!(!super::comment_holds_references(text), "{text}");
         }
         for text in [
             "/** @type {typeof one} */",
@@ -1263,12 +1265,9 @@ mod tests {
             "//# sourceMappingURL=one.js.map",
             "// one @internal",
         ] {
-            assert!(super::comment_may_reference(text, "one"), "{text}");
+            assert!(references(text, "one"), "{text}");
         }
-        assert!(!super::comment_may_reference(
-            "/** @type {number} */",
-            "one"
-        ));
+        assert!(!references("/** @type {number} */", "one"));
     }
 
     #[test]

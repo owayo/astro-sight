@@ -27,14 +27,9 @@ pub(crate) fn detect_nullable_input_compatible_mod(
 ) -> Option<Result<CompatibleApiModification, ()>> {
     let lang = nullable_site(site)?;
     let src = sources.get(site)?;
-    let (old, new) = src.parse_pair(lang)?;
-    let analysis = analyze(
-        old.root_node(),
-        &src.old,
-        new.root_node(),
-        &src.new,
-        site.name,
-    )?;
+    let pair = src.js_pair(lang)?;
+    let (old, new) = (pair.old_tree(), pair.new_tree());
+    let analysis = analyze(old, new, site.name)?;
     if !analysis.same_contract
         || analysis.changes.iter().any(|change| {
             change.position != TypeChangePosition::Input
@@ -77,10 +72,10 @@ pub(crate) fn detect_nullable_input_compatible_mod(
             registry_dependency: &|specifier| packages.is_registry_dependency(specifier),
             declared_globally: &|name| evidence.declares_global(name),
         },
-        old.root_node(),
-        &src.old,
-        new.root_node(),
-        &src.new,
+        old.root,
+        old.source,
+        new.root,
+        new.source,
         &analysis.type_roots,
     ) {
         return None;
@@ -183,14 +178,13 @@ fn shell(
 }
 
 fn analyze<'new>(
-    old_root: Node<'_>,
-    a: &[u8],
-    new_root: Node<'new>,
-    b: &[u8],
+    old_tree: JsTree<'_>,
+    new_tree: JsTree<'new>,
     name: &str,
 ) -> Option<Analysis<'new>> {
-    let (old, old_statement) = unique_function_declaration(old_root, a, name)?;
-    let (new, new_statement) = unique_function_declaration(new_root, b, name)?;
+    let (a, b) = (old_tree.source, new_tree.source);
+    let (old, old_statement) = unique_function_declaration(old_tree, name)?;
+    let (new, new_statement) = unique_function_declaration(new_tree, name)?;
     let old_params = old.child_by_field_name("parameters")?;
     let new_params = new.child_by_field_name("parameters")?;
     let old_return = old.child_by_field_name("return_type");
@@ -282,7 +276,7 @@ fn analyze<'new>(
     if extended_proof {
         same_contract &= old_body.utf8_text(a).ok()? == new_body.utf8_text(b).ok()?
             && parameter_union::body_preserves_contract(
-                new_root,
+                new_tree.root,
                 new_params,
                 &new_parameters,
                 new_body,
@@ -481,6 +475,7 @@ pub(crate) fn collect_nullable_type_evidence(
             matches!(change.reason.as_str(), NULLABLE | PARAMETER_UNION),
         )
     });
+    let shared = SharedSourcePair::default();
     let mut result = Vec::new();
     for (file, name, kind, old, new, proven) in modified.chain(compatible) {
         let (Some(old), Some(new)) = (old, new) else {
@@ -500,15 +495,14 @@ pub(crate) fn collect_nullable_type_evidence(
         let Some(lang) = nullable_site(&site) else {
             continue;
         };
-        let mut sources = SignatureSourceCache::with_base_blobs(blobs, strip);
+        let mut sources = SignatureSourceCache::with_base_blobs(blobs, strip, &shared);
         let Some(src) = sources.get(&site) else {
             continue;
         };
-        let Some((old, new)) = src.parse_pair(lang) else {
+        let Some(pair) = src.js_pair(lang) else {
             continue;
         };
-        let Some(analysis) = analyze(old.root_node(), &src.old, new.root_node(), &src.new, name)
-        else {
+        let Some(analysis) = analyze(pair.old_tree(), pair.new_tree(), name) else {
             continue;
         };
         result.push(TypeChangeEvidence {

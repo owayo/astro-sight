@@ -147,9 +147,9 @@ filter = 'binary_id(astro-sight::integration) & (test(=integration::deep_nesting
 priority = 100
 threads-required = 2
 
-# 1 つのファイルに数千の呼び出しが並ぶ入力を、期限付きで解析する。
+# 1 つのファイルに数千の呼び出しや数百の変更した関数が並ぶ入力を、期限付きで解析する。
 [[profile.default.overrides]]
-filter = 'binary_id(astro-sight::integration) & test(/^integration::deep_nesting::(context_lists|review_checks)_thousands_/)'
+filter = 'binary_id(astro-sight::integration) & test(/^integration::deep_nesting::(context_lists|review_checks)_(thousands|hundreds)_/)'
 priority = 50
 threads-required = 2
 

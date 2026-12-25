@@ -113,6 +113,7 @@ fn root_declarations(
         return HashMap::new();
     };
     let lines: Vec<_> = text.lines().collect();
+    let file = super::signature::SignatureFile::new(&lines);
     symbols
         .iter()
         .filter_map(|symbol| {
@@ -155,7 +156,7 @@ fn root_declarations(
                 symbol.name.clone(),
                 (
                     format!("{:?}", symbol.kind).to_lowercase(),
-                    extract_api_signature(symbol, root, source, &lines, lang),
+                    extract_api_signature(symbol, root, source, &file, lang),
                 ),
             ))
         })

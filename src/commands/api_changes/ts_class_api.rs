@@ -7,9 +7,13 @@
 //! の変更にする。通常のメソッドは従来どおり別のシンボル。`private`・`#private` のメンバーと実装
 //! (本体・型注釈の無い初期値以外の式) は入れない。
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tree_sitter::Node;
 
+use crate::engine::node_index::NameNodes;
+
+use super::js_names::JsTree;
 use super::signature_tokens::{SigTokens, node_signature_tokens, signature_tokens_in_range};
 
 /// トークンの並びを、コメントと閉じ括弧の前の `,` を除いて空白でつなぐ (整形に依らない)。
@@ -699,34 +703,57 @@ pub(crate) fn class_signature(
     Some(class_shape(declaration, source)?.signature())
 }
 
-/// ファイルの中の、名前が `qualname` の末尾の名前のクラスの宣言 (ただ 1 つのときだけ)。
-fn unique_class<'tree>(root: Node<'tree>, source: &[u8], qualname: &str) -> Option<Node<'tree>> {
-    let name = bare(qualname);
-    let mut found = None;
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if CLASS_KINDS.contains(&node.kind()) && name_of(node, source) == Some(name) {
-            if found.is_some() {
-                return None;
+/// ファイルの中 (入れ子を含む) の、名前で引く関数とクラスの宣言。
+#[derive(Default)]
+pub(super) struct NamedDeclarations {
+    functions: NameNodes,
+    classes: NameNodes,
+    /// 実装の無い関数・メソッドの宣言 (オーバーロードを含む) の名前。
+    signatures: HashSet<String>,
+}
+
+impl NamedDeclarations {
+    pub(super) fn collect(root: Node<'_>, source: &[u8]) -> Self {
+        let mut found = Self::default();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "function_declaration" => {
+                    if let Some(name) = name_of(node, source) {
+                        found.functions.insert(name, node);
+                    }
+                }
+                "function_signature" | "method_signature" => {
+                    found.signatures.extend(member_name(node, source));
+                }
+                kind if CLASS_KINDS.contains(&kind) => {
+                    if let Some(name) = name_of(node, source) {
+                        found.classes.insert(name, node);
+                    }
+                }
+                _ => {}
             }
-            found = Some(node);
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
+        found
     }
-    found
+}
+
+/// ファイルの中の、名前が `qualname` の末尾の名前のクラスの宣言 (ただ 1 つのときだけ)。
+fn unique_class<'tree>(tree: JsTree<'tree>, qualname: &str) -> Option<Node<'tree>> {
+    match tree.declarations().classes.refs(bare(qualname)) {
+        [class] => class.resolve(tree.root),
+        _ => None,
+    }
 }
 
 /// ファイルの中の、名前が `qualname` のクラスの公開の形 (ただ 1 つのクラスのときだけ)。
-pub(crate) fn unique_class_shape(
-    root: Node<'_>,
-    source: &[u8],
-    qualname: &str,
-) -> Option<ClassShape> {
-    if root.has_error() {
+pub(super) fn unique_class_shape(tree: JsTree<'_>, qualname: &str) -> Option<ClassShape> {
+    if tree.root.has_error() {
         return None;
     }
-    class_shape(unique_class(root, source, qualname)?, source)
+    class_shape(unique_class(tree, qualname)?, tree.source)
 }
 
 /// クラスの公開の形の変化。
@@ -973,31 +1000,60 @@ pub(crate) fn overload_declarations<'tree>(
     implementation: Node<'tree>,
     source: &[u8],
 ) -> Vec<Node<'tree>> {
-    let (signature_kind, anchor) = match implementation.kind() {
-        "function_declaration" => (
-            "function_signature",
-            implementation
-                .parent()
-                .filter(|parent| parent.kind() == "export_statement")
-                .unwrap_or(implementation),
-        ),
-        "method_definition" => ("method_signature", implementation),
-        _ => return Vec::new(),
-    };
-    let (Some(body), Some(name)) = (anchor.parent(), member_name(implementation, source)) else {
-        return Vec::new();
-    };
-    let is_static = Modifiers::of(implementation, source).is_static;
-    let mut cursor = body.walk();
-    body.named_children(&mut cursor)
-        .map(declaration_of)
-        .filter(|declaration| {
-            declaration.kind() == signature_kind
-                && member_name(*declaration, source).as_deref() == Some(name.as_str())
-                && (signature_kind == "function_signature"
-                    || Modifiers::of(*declaration, source).is_static == is_static)
-        })
-        .collect()
+    OverloadIndex::default().declarations(implementation, source)
+}
+
+/// 関数・メソッドの本体 (ファイル・名前空間・クラス) ごとの、実装の無い宣言を名前で引く索引。
+///
+/// 同じ本体の実装ごとに兄弟を全部調べると、実装の数の 2 乗の時間がかかる。1 つの構文木の中だけで使う。
+#[derive(Default)]
+pub(crate) struct OverloadIndex(RefCell<HashMap<(usize, &'static str), NameNodes>>);
+
+impl OverloadIndex {
+    /// [`overload_declarations`] と同じ列。
+    pub(crate) fn declarations<'tree>(
+        &self,
+        implementation: Node<'tree>,
+        source: &[u8],
+    ) -> Vec<Node<'tree>> {
+        let (signature_kind, anchor) = match implementation.kind() {
+            "function_declaration" => (
+                "function_signature",
+                implementation
+                    .parent()
+                    .filter(|parent| parent.kind() == "export_statement")
+                    .unwrap_or(implementation),
+            ),
+            "method_definition" => ("method_signature", implementation),
+            _ => return Vec::new(),
+        };
+        let (Some(body), Some(name)) = (anchor.parent(), member_name(implementation, source))
+        else {
+            return Vec::new();
+        };
+        let mut overloads = self
+            .0
+            .borrow_mut()
+            .entry((body.id(), signature_kind))
+            .or_insert_with(|| {
+                let mut names = NameNodes::default();
+                let mut cursor = body.walk();
+                for declaration in body.named_children(&mut cursor).map(declaration_of) {
+                    if declaration.kind() == signature_kind
+                        && let Some(name) = member_name(declaration, source)
+                    {
+                        names.insert(&name, declaration);
+                    }
+                }
+                names
+            })
+            .nodes(body, &name);
+        if signature_kind == "method_signature" && !overloads.is_empty() {
+            let is_static = Modifiers::of(implementation, source).is_static;
+            overloads.retain(|overload| Modifiers::of(*overload, source).is_static == is_static);
+        }
+        overloads
+    }
 }
 
 /// オーバーロードの宣言の並びを API の signature にする (宣言順に ` ; ` でつなぐ)。
@@ -1016,41 +1072,40 @@ pub(crate) fn overloads_signature(overloads: &[Node<'_>], source: &[u8]) -> Opti
 
 /// ファイルで、名前が `qualname` (`f`・`Client.send`) の関数・メソッドの実装にオーバーロードの宣言が
 /// あるか。実装を引けなければ None。
-pub(crate) fn has_overloads(root: Node<'_>, source: &[u8], qualname: &str) -> Option<bool> {
-    let implementations: Vec<Node<'_>> = match qualname.rsplit_once('.') {
+pub(super) fn has_overloads(tree: JsTree<'_>, qualname: &str) -> Option<bool> {
+    let source = tree.source;
+    let declarations = tree.declarations();
+    let (name, implementations) = match qualname.rsplit_once('.') {
         Some((owner, method)) => {
-            let class = unique_class(root, source, owner)?;
-            let body = class.child_by_field_name("body")?;
+            let body = unique_class(tree, owner)?.child_by_field_name("body")?;
             let mut cursor = body.walk();
-            body.named_children(&mut cursor)
+            let methods = body
+                .named_children(&mut cursor)
                 .filter(|element| {
                     element.kind() == "method_definition"
                         && member_name(*element, source).as_deref() == Some(method)
                 })
-                .collect()
+                .collect();
+            (method, methods)
         }
-        None => {
-            let mut found = Vec::new();
-            let mut stack = vec![root];
-            while let Some(node) = stack.pop() {
-                if node.kind() == "function_declaration" && name_of(node, source) == Some(qualname)
-                {
-                    found.push(node);
-                }
-                let mut cursor = node.walk();
-                stack.extend(node.named_children(&mut cursor));
-            }
-            found
-        }
+        None => (qualname, declarations.functions.nodes(tree.root, qualname)),
     };
     if implementations.is_empty() {
         return None;
     }
+    // 同じ名前の実装の無い宣言がファイルのどこにも無ければ、本体の兄弟を調べるまでもない。
     Some(
-        implementations
-            .iter()
-            .any(|implementation| !overload_declarations(*implementation, source).is_empty()),
+        declarations.signatures.contains(name)
+            && implementations
+                .iter()
+                .any(|implementation| !overload_declarations(*implementation, source).is_empty()),
     )
+}
+
+/// [`has_overloads`] が Some(true) か。同じ名前の実装の無い宣言がファイルに無ければ、実装を探さない。
+pub(super) fn is_overloaded(tree: JsTree<'_>, qualname: &str) -> bool {
+    tree.declarations().signatures.contains(bare(qualname))
+        && has_overloads(tree, qualname) == Some(true)
 }
 
 /// メソッドの宣言 `method` がアクセサ (`get`・`set`) か。
@@ -1089,13 +1144,19 @@ pub(crate) fn is_accessor_symbol(symbol: &crate::models::symbol::Symbol, root: N
 
 #[cfg(test)]
 mod tests {
+    use super::super::js_names::JsNames;
     use super::*;
     use crate::engine::parser;
     use crate::language::LangId;
 
     fn shape(source: &str) -> ClassShape {
         let tree = parser::parse_source(source.as_bytes(), LangId::Typescript).unwrap();
-        unique_class_shape(tree.root_node(), source.as_bytes(), "Client").expect("class")
+        let names = JsNames::default();
+        unique_class_shape(
+            JsTree::new(tree.root_node(), source.as_bytes(), &names),
+            "Client",
+        )
+        .expect("class")
     }
 
     fn class_change(old: &str, new: &str) -> ClassChange {
@@ -1245,21 +1306,47 @@ mod tests {
         ));
     }
 
+    /// 同じ本体の実装で共有した索引は、実装ごとに作り直した索引と同じ宣言を返す。ほかの本体・static の
+    /// 違う同名のメソッドの宣言は混ざらない。
+    #[test]
+    fn overloads_are_grouped_by_body_name_and_static() {
+        use crate::engine::tree_walk::{Children, Walk, walk_preorder};
+
+        let source = "export function f(a: string): void;\nexport function f(a: number): void;\n\
+            export function f(a: any) {}\nfunction g() {}\nnamespace Inner {\n\
+            export function f(a: string): void;\n  export function f(a: any) {}\n  function g(): void;\n}\n\
+            export class C {\n  static f(a: string): void;\n  static f(a: any) {}\n  f(a: string): void;\n\
+            f(a: number): void;\n  f(a: any) {}\n  g() {}\n}\nclass D {\n  f(a: any) {}\n}\n";
+        for lang in [LangId::Typescript, LangId::Tsx] {
+            let tree = parser::parse_source(source.as_bytes(), lang).unwrap();
+            assert!(!tree.root_node().has_error());
+            let shared = OverloadIndex::default();
+            let mut counts = Vec::new();
+            let _: std::ops::ControlFlow<()> =
+                walk_preorder(tree.root_node(), Children::Named, |node, _| {
+                    if matches!(node.kind(), "function_declaration" | "method_definition") {
+                        let overloads = shared.declarations(node, source.as_bytes());
+                        assert_eq!(overloads, overload_declarations(node, source.as_bytes()));
+                        counts.push(overloads.len());
+                    }
+                    std::ops::ControlFlow::Continue(Walk::Descend)
+                });
+            // f, g, Inner.f, static C.f, C.f, C.g, D.f
+            assert_eq!(counts, [2, 0, 1, 1, 2, 0, 0], "{lang:?}");
+        }
+    }
+
     #[test]
     fn overloads_replace_the_implementation_signature() {
         let source = "export function f(x: string): string;\nexport function f(x: number): number;\nexport function f(x: any): any {\n  return x;\n}\nexport class Client {\n  send(a: string): void;\n  send(a: any): void {}\n  static send(): void {}\n  plain(): void {}\n}\n";
         let tree = parser::parse_source(source.as_bytes(), LangId::Typescript).unwrap();
         let root = tree.root_node();
-        assert_eq!(has_overloads(root, source.as_bytes(), "f"), Some(true));
-        assert_eq!(
-            has_overloads(root, source.as_bytes(), "Client.send"),
-            Some(true)
-        );
-        assert_eq!(
-            has_overloads(root, source.as_bytes(), "Client.plain"),
-            Some(false)
-        );
-        assert_eq!(has_overloads(root, source.as_bytes(), "missing"), None);
+        let names = JsNames::default();
+        let indexed = JsTree::new(root, source.as_bytes(), &names);
+        assert_eq!(has_overloads(indexed, "f"), Some(true));
+        assert_eq!(has_overloads(indexed, "Client.send"), Some(true));
+        assert_eq!(has_overloads(indexed, "Client.plain"), Some(false));
+        assert_eq!(has_overloads(indexed, "missing"), None);
         let implementation = {
             let mut stack = vec![root];
             let mut found = None;

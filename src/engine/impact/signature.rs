@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cell::LazyCell;
+use std::collections::{HashMap, HashSet};
 
 use crate::engine::diff::{FileDiffLine, FileDiffLines, HunkBodyLine};
 use crate::language::{LangId, normalize_identifier};
@@ -13,16 +14,20 @@ pub(crate) fn detect_signature_changes(
 ) -> Vec<SignatureChange> {
     let mut changes = Vec::new();
     let (removed_lines, added_lines) = collect_changed_line_texts(diff_input, file_path);
+    let removed = LazyCell::new(|| SignatureLines::new(&removed_lines, lang_id));
+    let added = LazyCell::new(|| SignatureLines::new(&added_lines, lang_id));
 
     for sym in affected {
         if sym.kind != "function" && sym.kind != "method" {
             continue;
         }
 
-        let old_sig = find_signature_in_lines(&removed_lines, &sym.name, lang_id)
-            .map(|signature| normalize_signature_for_comparison(signature, lang_id));
-        let new_sig = find_signature_in_lines(&added_lines, &sym.name, lang_id)
-            .map(|signature| normalize_signature_for_comparison(signature, lang_id));
+        let old_sig = removed
+            .find(&sym.name)
+            .map(|signature| normalize_signature_for_comparison(signature.to_owned(), lang_id));
+        let new_sig = added
+            .find(&sym.name)
+            .map(|signature| normalize_signature_for_comparison(signature.to_owned(), lang_id));
 
         if let (Some(old), Some(new)) = (old_sig, new_sig)
             && old != new
@@ -112,25 +117,61 @@ fn normalize_signature_for_comparison(signature: String, lang_id: LangId) -> Str
     }
 }
 
-/// 指定された関数名のシグネチャ行を検索する。Rust は宣言の名前を AST で照合する。
-pub(crate) fn find_signature_in_lines(
-    lines: &[String],
-    func_name: &str,
+/// 変更行のうちシグネチャらしい行 (前後の空白を除いたもの) を、含む識別子で引く索引。
+///
+/// 関数ごとに全部の変更行を調べ直すと、1 つのファイルで変えた関数の数の 2 乗の時間がかかる。
+pub(crate) struct SignatureLines {
     lang_id: LangId,
-) -> Option<String> {
-    let rust_declared_name = func_name.rsplit("::").next().unwrap_or(func_name);
-    let func_name = bare_symbol_name(func_name, lang_id);
-    for line in lines {
-        let trimmed = line.trim();
-        if line_has_identifier(trimmed, func_name, lang_id)
-            && is_signature_line(trimmed)
-            && (lang_id != LangId::Rust
-                || rust_signature_line_declares(trimmed, rust_declared_name).unwrap_or(true))
-        {
-            return Some(trimmed.to_string());
+    lines: Vec<String>,
+    by_identifier: HashMap<String, Vec<usize>>,
+}
+
+impl SignatureLines {
+    pub(crate) fn new(lines: &[String], lang_id: LangId) -> Self {
+        let lines: Vec<String> = lines
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| is_signature_line(line))
+            .map(str::to_owned)
+            .collect();
+        let mut by_identifier: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, line) in lines.iter().enumerate() {
+            for identifier in identifiers(line, lang_id) {
+                let found = by_identifier
+                    .entry(normalize_identifier(lang_id, identifier).into_owned())
+                    .or_default();
+                if found.last() != Some(&index) {
+                    found.push(index);
+                }
+            }
+        }
+        Self {
+            lang_id,
+            lines,
+            by_identifier,
         }
     }
-    None
+
+    /// 関数 `func_name` のシグネチャ行のうち最初のもの。Rust は宣言の名前を AST で照合する。
+    pub(crate) fn find(&self, func_name: &str) -> Option<&str> {
+        let rust_declared_name = func_name.rsplit("::").next().unwrap_or(func_name);
+        let func_name = bare_symbol_name(func_name, self.lang_id);
+        self.by_identifier
+            .get(normalize_identifier(self.lang_id, func_name).as_ref())?
+            .iter()
+            .map(|&index| self.lines[index].as_str())
+            .find(|line| {
+                self.lang_id != LangId::Rust
+                    || rust_signature_line_declares(line, rust_declared_name).unwrap_or(true)
+            })
+    }
+}
+
+#[cfg(test)]
+fn find_signature_in_lines(lines: &[String], func_name: &str, lang_id: LangId) -> Option<String> {
+    SignatureLines::new(lines, lang_id)
+        .find(func_name)
+        .map(str::to_owned)
 }
 
 /// 不完結なヘッダに空の本体を補い、引数・型・コメント内の名前との取り違えを防ぐ。
@@ -258,9 +299,13 @@ pub(crate) fn is_symbol_in_changed_lines(
 /// 識別子境界で分割してから比較することで false-positive を排除する。
 fn line_has_identifier(line: &str, symbol: &str, lang: LangId) -> bool {
     let target = normalize_identifier(lang, symbol);
-    line.split(|c: char| !is_identifier_char(c, lang))
+    identifiers(line, lang).any(|tok| normalize_identifier(lang, tok).as_ref() == target.as_ref())
+}
+
+/// 行を識別子境界で分けたトークン。
+fn identifiers(line: &str, lang: LangId) -> impl Iterator<Item = &str> {
+    line.split(move |c: char| !is_identifier_char(c, lang))
         .filter(|s| !s.is_empty())
-        .any(|tok| normalize_identifier(lang, tok).as_ref() == target.as_ref())
 }
 
 /// old/new signature のトップレベル引数の個数が同じかを返す。
@@ -341,6 +386,63 @@ mod tests {
                 find_signature_in_lines(std::slice::from_ref(&line), name, LangId::Rust),
                 Some(line)
             );
+        }
+    }
+
+    /// 識別子で引く索引は、名前ごとに変更行を順に調べたときの最初の行を返す (数字は行の番号)。
+    #[test]
+    fn signature_lines_return_the_first_match_for_each_name() {
+        for (lang, source, expected) in [
+            (
+                LangId::Rust,
+                "    let apply = 1;\nfn other(apply: u8) {\n  pub fn apply(text: u8) {\n\
+                 fn apply(text: u8, more: u8) {\nfn r#match() {\nfn broken(\n",
+                vec![
+                    ("apply", Some(2)),
+                    ("S::apply", Some(2)),
+                    ("other", Some(1)),
+                    ("text", None),
+                    ("match", Some(4)),
+                    ("r#match", Some(4)),
+                    ("broken", Some(5)),
+                    ("missing", None),
+                ],
+            ),
+            (
+                LangId::Javascript,
+                "  fmt(value);\nfunction $fmt(value) {\nfunction fmt(value, $fmt) {\n",
+                vec![("$fmt", Some(1)), ("fmt", Some(2)), ("value", Some(1))],
+            ),
+            (
+                LangId::Python,
+                "convert(1)\ndef convert_all(convert):\n    def convert(self, a):\n",
+                vec![
+                    ("convert", Some(1)),
+                    ("Rates.convert", Some(1)),
+                    ("convert_all", Some(1)),
+                    ("self", Some(2)),
+                    ("missing", None),
+                ],
+            ),
+            (
+                LangId::Xojo,
+                "Sub DoThing(value As Integer)\nFunction dothing() As Integer\n",
+                vec![
+                    ("DOTHING", Some(0)),
+                    ("integer", Some(0)),
+                    ("missing", None),
+                ],
+            ),
+        ] {
+            let lines: Vec<String> = source.lines().map(str::to_owned).collect();
+            let index = SignatureLines::new(&lines, lang);
+            for (name, line) in expected {
+                assert_eq!(
+                    index.find(name),
+                    line.map(|line: usize| lines[line].trim()),
+                    "{lang:?}: {name}"
+                );
+            }
         }
     }
 

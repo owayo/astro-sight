@@ -955,9 +955,12 @@ pub(crate) fn enum_signature(
 }
 
 /// ソースの中で名前が `name` の enum が 1 つだけなら、その公開の形。
-pub(crate) fn unique_enum_shape(source: &[u8], name: &str) -> Option<RustEnumShape> {
-    let tree = crate::engine::parser::parse_source(source, crate::language::LangId::Rust).ok()?;
-    let items = rust_items_named(tree.root_node(), source, "enum_item", name);
+pub(crate) fn unique_enum_shape(
+    root: Node<'_>,
+    source: &[u8],
+    name: &str,
+) -> Option<RustEnumShape> {
+    let items = rust_items_named(root, source, "enum_item", name);
     let [item] = items.as_slice() else {
         return None;
     };
@@ -970,7 +973,9 @@ mod tests {
     use super::*;
 
     fn shape(source: &str) -> RustEnumShape {
-        unique_enum_shape(source.as_bytes(), "Kind").expect("shape")
+        let lang = crate::language::LangId::Rust;
+        let tree = crate::engine::parser::parse_source(source.as_bytes(), lang).expect("parse");
+        unique_enum_shape(tree.root_node(), source.as_bytes(), "Kind").expect("shape")
     }
 
     /// 設定ごとに `as` で変換できるか (どの設定でも、ある設定で)。

@@ -1,5 +1,6 @@
 //! Python 固有のシグネチャ解析と互換 API 変更判定ヘルパー (末尾 optional/default 引数追加)。
 
+use crate::engine::node_index::NameNodes;
 use crate::engine::python_signature::normalize_signature_range;
 use crate::language::LangId;
 use crate::models::review::CompatibleApiModification;
@@ -29,13 +30,13 @@ pub(crate) fn detect_python_trailing_optional_params_compatible_mod(
     if site.kind != "function" && site.kind != "method" {
         return None;
     }
-    let src = sources.get(site)?;
-    let (old_tree, new_tree) = src.parse_pair(lang)?;
+    let pair = sources.get(site)?.python_pair(lang)?;
+    let (old, new) = (pair.old_tree(), pair.new_tree());
 
-    let old_fn = find_python_function_by_name(old_tree.root_node(), &src.old, site.name)?;
-    let new_fn = find_python_function_by_name(new_tree.root_node(), &src.new, site.name)?;
-    let old_parts = python_function_signature_parts(old_fn, &src.old)?;
-    let new_parts = python_function_signature_parts(new_fn, &src.new)?;
+    let old_fn = old.function_named(site.name)?;
+    let new_fn = new.function_named(site.name)?;
+    let old_parts = python_function_signature_parts(old_fn, old.source)?;
+    let new_parts = python_function_signature_parts(new_fn, new.source)?;
 
     if old_parts.head != new_parts.head || old_parts.tail != new_parts.tail {
         return None;
@@ -67,16 +68,16 @@ pub(crate) fn detect_python_implicit_string_concat_compatible_mod(
     if site.kind != "function" && site.kind != "method" {
         return None;
     }
-    let src = sources.get(site)?;
-    let (old_tree, new_tree) = src.parse_pair(lang)?;
-    if old_tree.root_node().has_error() || new_tree.root_node().has_error() {
+    let pair = sources.get(site)?.python_pair(lang)?;
+    let (old, new) = (pair.old_tree(), pair.new_tree());
+    if old.root.has_error() || new.root.has_error() {
         return None;
     }
 
-    let old_fn = find_python_function_by_name(old_tree.root_node(), &src.old, site.name)?;
-    let new_fn = find_python_function_by_name(new_tree.root_node(), &src.new, site.name)?;
-    let old_sig = canonical_python_function_signature(old_fn, &src.old)?;
-    let new_sig = canonical_python_function_signature(new_fn, &src.new)?;
+    let old_fn = old.function_named(site.name)?;
+    let new_fn = new.function_named(site.name)?;
+    let old_sig = canonical_python_function_signature(old_fn, old.source)?;
+    let new_sig = canonical_python_function_signature(new_fn, new.source)?;
 
     if old_sig.decorators != new_sig.decorators
         || old_sig.tokens != new_sig.tokens
@@ -492,7 +493,7 @@ pub(crate) fn python_member_is_property(
         return false;
     };
     let mut has_getter = false;
-    for fn_node in collect_python_function_candidates(root, source, qualname) {
+    for fn_node in index_python_functions(root, source).nodes(root, qualname) {
         let decorators = python_decorator_nodes(fn_node);
         let Some(&outermost) = decorators.first() else {
             return false;
@@ -617,98 +618,68 @@ pub(crate) fn python_params_compatible_addition(
     has_real_param
 }
 
-/// `root` のトップレベル (module 直下、または直下クラス定義配下) にある
-/// `function_definition` のうち、name が一致するものを返す。
-/// `decorated_definition` 配下の `function_definition` も対象。
-/// ネストしたローカル関数 (関数内 def) は対象外。
-/// 同名候補が複数見つかった場合は `None` を返す (どの定義が `old_sig` / `new_sig` の対象か
-/// 一意に決められず、誤った互換降格を起こすため、blocking を維持する)。
+/// `root` のトップレベル (module 直下) と、直下のクラス定義の本体にある `function_definition` を、
+/// `name` と `Class.name` で引く索引 (宣言順)。
+///
+/// `decorated_definition` 配下の `function_definition` も対象。ネストしたローカル関数 (関数内 def) は
+/// 対象外。同じ名前の候補が複数ある名前は、どの定義が `old_sig` / `new_sig` の対象か一意に決められず、
+/// 誤った互換降格を起こすため、呼び出し側は 1 つに決まるときだけ使って blocking を維持する。
+pub(super) fn index_python_functions(root: tree_sitter::Node<'_>, source: &[u8]) -> NameNodes {
+    let text = |node: tree_sitter::Node<'_>| {
+        std::str::from_utf8(source.get(node.start_byte()..node.end_byte())?).ok()
+    };
+    let mut functions = NameNodes::default();
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if let Some((name, function)) = definition_of(child, "function_definition")
+            .and_then(|function| Some((text(function.child_by_field_name("name")?)?, function)))
+        {
+            functions.insert(name, function);
+        }
+        let Some(class) = definition_of(child, "class_definition") else {
+            continue;
+        };
+        let (Some(class_name), Some(body)) = (
+            class
+                .child_by_field_name("name")
+                .and_then(text)
+                .filter(|name| !name.is_empty()),
+            class.child_by_field_name("body"),
+        ) else {
+            continue;
+        };
+        let mut sub_cursor = body.walk();
+        for member in body.children(&mut sub_cursor) {
+            if let Some((name, function)) = definition_of(member, "function_definition")
+                .and_then(|function| Some((text(function.child_by_field_name("name")?)?, function)))
+                .filter(|(name, _)| !name.is_empty())
+            {
+                functions.insert(&format!("{class_name}.{name}"), function);
+            }
+        }
+    }
+    functions
+}
+
+/// `node` が種類 `kind` の定義ならその定義。`decorated_definition` は 1 段だけはがす。
+fn definition_of<'a>(node: tree_sitter::Node<'a>, kind: &str) -> Option<tree_sitter::Node<'a>> {
+    if node.kind() == "decorated_definition" {
+        node.child_by_field_name("definition")
+    } else {
+        Some(node)
+    }
+    .filter(|definition| definition.kind() == kind)
+}
+
+#[cfg(test)]
 pub(crate) fn find_python_function_by_name<'a>(
     root: tree_sitter::Node<'a>,
     source: &[u8],
     name: &str,
 ) -> Option<tree_sitter::Node<'a>> {
-    let matches = collect_python_function_candidates(root, source, name);
-    if matches.len() == 1 {
-        Some(matches[0])
-    } else {
-        None
-    }
-}
-
-/// `find_python_function_by_name` の内部実装。マッチした全候補を返し、呼び出し側で
-/// 件数を判定する。
-fn collect_python_function_candidates<'a>(
-    root: tree_sitter::Node<'a>,
-    source: &[u8],
-    name: &str,
-) -> Vec<tree_sitter::Node<'a>> {
-    let (class_name, fn_name) = match name.split_once('.') {
-        Some((cls, fnm)) if !cls.is_empty() && !fnm.is_empty() => (Some(cls), fnm),
-        _ => (None, name),
-    };
-
-    let mut matches = Vec::new();
-    let mut cursor = root.walk();
-    for child in root.children(&mut cursor) {
-        if let Some(cls) = class_name {
-            let class_node = if child.kind() == "decorated_definition" {
-                child
-                    .child_by_field_name("definition")
-                    .filter(|d| d.kind() == "class_definition")
-            } else if child.kind() == "class_definition" {
-                Some(child)
-            } else {
-                None
-            };
-            if let Some(cls_node) = class_node
-                && let Some(cls_name_node) = cls_node.child_by_field_name("name")
-                && let Some(bytes) =
-                    source.get(cls_name_node.start_byte()..cls_name_node.end_byte())
-                && let Ok(cls_text) = std::str::from_utf8(bytes)
-                && cls_text == cls
-                && let Some(body) = cls_node.child_by_field_name("body")
-            {
-                let mut sub_cursor = body.walk();
-                for body_child in body.children(&mut sub_cursor) {
-                    if let Some(fn_node) =
-                        python_function_definition_with_name(body_child, source, fn_name)
-                    {
-                        matches.push(fn_node);
-                    }
-                }
-            }
-            continue;
-        }
-        if let Some(fn_node) = python_function_definition_with_name(child, source, fn_name) {
-            matches.push(fn_node);
-        }
-    }
-    matches
-}
-
-/// `node` 自身またはその直下の `function_definition` で name が一致するなら返す。
-/// `decorated_definition` も 1 段だけはがす。
-fn python_function_definition_with_name<'a>(
-    node: tree_sitter::Node<'a>,
-    source: &[u8],
-    name: &str,
-) -> Option<tree_sitter::Node<'a>> {
-    let fn_node = if node.kind() == "decorated_definition" {
-        node.child_by_field_name("definition")
-            .filter(|d| d.kind() == "function_definition")?
-    } else if node.kind() == "function_definition" {
-        node
-    } else {
-        return None;
-    };
-    let name_node = fn_node.child_by_field_name("name")?;
-    let bytes = source.get(name_node.start_byte()..name_node.end_byte())?;
-    let decl_name = std::str::from_utf8(bytes).ok()?;
-    if decl_name == name {
-        Some(fn_node)
-    } else {
-        None
+    match index_python_functions(root, source).refs(name) {
+        [function] => function.resolve(root),
+        _ => None,
     }
 }
 

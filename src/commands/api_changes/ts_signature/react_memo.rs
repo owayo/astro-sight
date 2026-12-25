@@ -26,11 +26,11 @@ use super::super::signature_tokens::{SigTokens, signature_tokens_in_range};
 use super::TS_ONLY_LANGS;
 use super::callable::{ts_site_languages, unwrap_parentheses};
 use super::repository_audit::ReactEnvironment;
-use crate::commands::api_changes::js_const::{is_module_binding, unique_top_level_const};
-use crate::commands::api_changes::js_ts_shadow::{pattern_binds_name, visit_import_bindings};
+use crate::commands::api_changes::js_const::{indexed_top_level_const, is_module_binding};
+use crate::commands::api_changes::js_names::JsTree;
+use crate::commands::api_changes::js_ts_shadow::visit_import_bindings;
 use crate::commands::api_changes::source_pair::{CompatibleModSite, SignatureSourceCache};
 use crate::commands::api_changes::ts_alias_resolution::{AliasResolution, TsAliasResolver};
-use crate::commands::api_changes::ts_const_arg::collect_bindings_named;
 use crate::commands::dead_code_default_liveness::static_specifier;
 use crate::engine::tree_walk::{Children, any_node};
 use crate::git_support::normalize_workspace_separators;
@@ -40,8 +40,7 @@ use crate::models::impact::DiffFile;
 /// 直接の関数 (function 式か arrow 関数) を 1 つだけ渡す呼び出しなら、その関数。型引数・比較関数・
 /// optional call・spread を含む呼び出しは None。
 pub(super) fn react_memo_function<'tree>(
-    root: Node<'tree>,
-    source: &[u8],
+    tree: JsTree<'tree>,
     value: Node<'tree>,
 ) -> Option<Node<'tree>> {
     if value.kind() != "call_expression" {
@@ -70,13 +69,13 @@ pub(super) fn react_memo_function<'tree>(
     if !matches!(function.kind(), "arrow_function" | "function_expression") {
         return None;
     }
-    binds_react_memo(root, source, callee.utf8_text(source).ok()?).then_some(function)
+    binds_react_memo(tree, callee.utf8_text(tree.source).ok()?).then_some(function)
 }
 
 /// `local` の module の束縛が `react` からの値の named import の `memo` だけで、どこでも書き換えて
 /// いないか。関数の中の同名の束縛は、module の直下の呼び出しに届かないので数えない。
-fn binds_react_memo(root: Node<'_>, source: &[u8], local: &str) -> bool {
-    let bindings = collect_bindings_named(root, source, local);
+fn binds_react_memo(tree: JsTree<'_>, local: &str) -> bool {
+    let bindings = tree.bindings_named(local);
     // TypeScript は import への書き込みと同じ名前の `var` を拒むが、構文としては書けるので拒む。
     // 代入 (`for` の左辺を含む) は、関数の中の同名の束縛へのものか決めずに、どのスコープでも
     // 拒む。`var` は、巻き上げで関数と class の static block の外 (module) に届くときに拒む。
@@ -91,12 +90,7 @@ fn binds_react_memo(root: Node<'_>, source: &[u8], local: &str) -> bool {
                 && var_reaches_module(*node)
         }
         _ => false,
-    }) || any_node(root, Children::Named, |node| {
-        node.kind() == "update_expression"
-            && node
-                .child_by_field_name("argument")
-                .is_some_and(|argument| pattern_binds_name(argument, source, local))
-    });
+    }) || tree.updates(local);
     if writes {
         return false;
     }
@@ -107,7 +101,7 @@ fn binds_react_memo(root: Node<'_>, source: &[u8], local: &str) -> bool {
     let [import] = module.as_slice() else {
         return false;
     };
-    import.kind() == "import_statement" && imports_react_memo(*import, source, local)
+    import.kind() == "import_statement" && imports_react_memo(*import, tree.source, local)
 }
 
 /// `var` の宣言 `node` の巻き上げ先が module か (関数と class の static block の中でない)。
@@ -188,17 +182,14 @@ struct MemoCallable<'tree> {
 
 /// 型注釈の無い一意なトップレベルの const `name` が、`react` の `memo` で直接の関数を包んだもの
 /// なら、その形。型注釈は `memo` の結果の型との適合を要るので証明しない。
-fn memo_callable<'tree>(
-    root: Node<'tree>,
-    source: &[u8],
-    name: &str,
-) -> Option<MemoCallable<'tree>> {
-    let (declarator, statement) = unique_top_level_const(root, source, name)?;
+fn memo_callable<'tree>(tree: JsTree<'tree>, name: &str) -> Option<MemoCallable<'tree>> {
+    let source = tree.source;
+    let (declarator, statement) = indexed_top_level_const(tree, name)?;
     if declarator.child_by_field_name("type").is_some() {
         return None;
     }
     let value = unwrap_parentheses(declarator.child_by_field_name("value")?)?;
-    let function = react_memo_function(root, source, value)?;
+    let function = react_memo_function(tree, value)?;
     Some(MemoCallable {
         function,
         prefix: signature_tokens_in_range(
@@ -238,10 +229,9 @@ pub(super) fn with_resolved_react_memo_pair<T>(
     let (old_lang, new_lang) = ts_site_languages(site)?;
     let result = {
         let src = sources.get(site)?;
-        let old_tree = crate::engine::parser::parse_source(&src.old, old_lang).ok()?;
-        let new_tree = crate::engine::parser::parse_source(&src.new, new_lang).ok()?;
-        let old = memo_callable(old_tree.root_node(), &src.old, site.name)?;
-        let new = memo_callable(new_tree.root_node(), &src.new, site.name)?;
+        let pair = src.js_pair_of(old_lang, new_lang)?;
+        let old = memo_callable(pair.old_tree(), site.name)?;
+        let new = memo_callable(pair.new_tree(), site.name)?;
         if old.function.kind() != new.function.kind()
             || old.prefix != new.prefix
             || old.suffix != new.suffix
@@ -347,19 +337,14 @@ fn keeps_environment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{engine::parser, language::LangId};
+    use crate::commands::api_changes::js_names::with_js_tree;
+    use crate::language::LangId;
 
     fn memo_function(source: &str) -> Option<String> {
-        let tree = parser::parse_source(source.as_bytes(), LangId::Tsx).unwrap();
-        let root = tree.root_node();
-        let callable = memo_callable(root, source.as_bytes(), "Tag")?;
-        Some(
-            callable
-                .function
-                .utf8_text(source.as_bytes())
-                .unwrap()
-                .to_owned(),
-        )
+        with_js_tree(source, LangId::Tsx, |tree| {
+            let function = memo_callable(tree, "Tag")?.function;
+            Some(function.utf8_text(tree.source).unwrap().to_owned())
+        })
     }
 
     #[test]
@@ -461,8 +446,9 @@ mod tests {
     }
 
     fn memo_callable_tokens(source: &str) -> (SigTokens, SigTokens) {
-        let tree = parser::parse_source(source.as_bytes(), LangId::Tsx).unwrap();
-        let callable = memo_callable(tree.root_node(), source.as_bytes(), "Tag").unwrap();
-        (callable.prefix, callable.suffix)
+        with_js_tree(source, LangId::Tsx, |tree| {
+            let callable = memo_callable(tree, "Tag").unwrap();
+            (callable.prefix, callable.suffix)
+        })
     }
 }

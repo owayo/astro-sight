@@ -16,9 +16,9 @@ pub(crate) fn detect_react_wrapper_compatible_mod(
     if new_sig_has_react_wrapper(site.old_sig) {
         return None;
     }
-    let src = sources.get(site)?;
-    let old_props = extract_component_props_type(&src.old, lang, site.name)?;
-    let new_props = extract_component_props_type(&src.new, lang, site.name)?;
+    let pair = sources.get(site)?.js_pair(lang)?;
+    let old_props = component_props_type(pair.old_tree(), site.name)?;
+    let new_props = component_props_type(pair.new_tree(), site.name)?;
     if old_props != new_props {
         return None;
     }

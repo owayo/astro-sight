@@ -120,7 +120,7 @@ fn prove_receiver(
                     .named_children(&mut cursor)
                     .any(|node| node.kind() != "comment")
             })
-        || !factory_is_imported(factory, file, dir, caches)
+        || !factory_is_imported(factory, file, dir)
     {
         return false;
     }
@@ -154,12 +154,7 @@ fn prove_receiver(
     true
 }
 
-fn factory_is_imported(
-    factory: Node<'_>,
-    file: PyFile<'_>,
-    dir: &str,
-    caches: &mut ApiClosureCaches,
-) -> bool {
+fn factory_is_imported(factory: Node<'_>, file: PyFile<'_>, dir: &str) -> bool {
     let Some(name) = node_text(factory, file.source) else {
         return false;
     };
@@ -189,7 +184,7 @@ fn factory_is_imported(
                 .child_by_field_name("module_name")
                 .and_then(|module| node_text(module, file.source))
                 != Some("unittest.mock")
-            || has_other_root_binding(file, statement, name, caches)
+            || file.rebindings().has_other(statement, name)
         {
             return false;
         }

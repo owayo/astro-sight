@@ -199,8 +199,7 @@ impl<'a> ChangedSignatureFiles<'a> {
         {
             let site = self.compatible_site(inputs, &candidate);
             let changes = self.swift_changes.get_or_init(|| {
-                let mut sources =
-                    SignatureSourceCache::with_base_blobs(inputs.base_blobs, inputs.strip_internal);
+                let mut sources = SignatureSourceCache::for_inputs(inputs);
                 let pair = sources.get(&site)?;
                 let (old, new) = pair.parse_pair(crate::language::LangId::Swift)?;
                 swift_signature::compatible_changes(
@@ -237,8 +236,7 @@ impl<'a> ChangedSignatureFiles<'a> {
             == Some(&super::ts_signature::DependencyStatus::Changed)
         {
             let site = self.compatible_site(inputs, &candidate);
-            let mut sources =
-                SignatureSourceCache::with_base_blobs(inputs.base_blobs, inputs.strip_internal);
+            let mut sources = SignatureSourceCache::for_inputs(inputs);
             let decision =
                 local_props_alias_decision(inputs, state.closure_caches, &site, &mut sources)
                     .unwrap_or(SignatureDecision::Blocking(None));
@@ -431,17 +429,12 @@ impl<'a> ChangedSignatureFiles<'a> {
         let shapes = match candidate.rust_site.and_then(|site| site.shape_override) {
             // `#[cfg]` の分岐の代表の組は、分岐の組ごとに比べた結果 (Issue #293)。
             Some(change) => Some(change),
-            None => super::source_pair::load_new_source(inputs.dir, self.new_path)
-                .and_then(|new| {
-                    super::source_pair::load_old_source_with_new(
-                        inputs.base_blobs,
-                        self.old_path,
-                        self.new_path,
-                        new,
-                    )
-                })
+            None => SignatureSourceCache::for_inputs(inputs)
+                .get(&self.compatible_site(inputs, candidate))
                 .and_then(|sources| {
-                    let (old, new) = (&sources.old[..], &sources.new[..]);
+                    let (old_tree, new_tree) = sources.parse_pair(crate::language::LangId::Rust)?;
+                    let old = (old_tree.root_node(), &sources.old[..]);
+                    let new = (new_tree.root_node(), &sources.new[..]);
                     let (site, name) = (candidate.rust_site, candidate.name);
                     match candidate.kind {
                         "struct" => compare_rust_nominal_shapes(
@@ -515,14 +508,12 @@ impl<'a> ChangedSignatureFiles<'a> {
         }
         let site = self.compatible_site(inputs, candidate);
         let name = candidate.name;
-        let mut sources =
-            SignatureSourceCache::with_base_blobs(inputs.base_blobs, inputs.strip_internal);
+        let mut sources = SignatureSourceCache::for_inputs(inputs);
         let shape_change = site.lang_id.and_then(|lang| {
-            let pair = sources.get(&site)?;
-            let (old, new) = pair.parse_pair(lang)?;
+            let pair = sources.get(&site)?.js_pair(lang)?;
             Some(super::ts_class_api::classify_class(
-                &super::ts_class_api::unique_class_shape(old.root_node(), &pair.old, name)?,
-                &super::ts_class_api::unique_class_shape(new.root_node(), &pair.new, name)?,
+                &super::ts_class_api::unique_class_shape(pair.old_tree(), name)?,
+                &super::ts_class_api::unique_class_shape(pair.new_tree(), name)?,
             ))
         });
         match shape_change {
@@ -685,39 +676,40 @@ impl<'a> ChangedSignatureFiles<'a> {
         }
         let site = self.compatible_site(inputs, candidate);
         let name = candidate.name;
-        let mut sources =
-            SignatureSourceCache::with_base_blobs(inputs.base_blobs, inputs.strip_internal);
-        let overloaded = site.lang_id.and_then(|lang| {
-            let pair = sources.get(&site)?;
-            let (old, new) = pair.parse_pair(lang)?;
-            Some(
-                super::ts_class_api::has_overloads(old.root_node(), &pair.old, name) == Some(true)
-                    || super::ts_class_api::has_overloads(new.root_node(), &pair.new, name)
-                        == Some(true),
-            )
-        });
-        overloaded == Some(true)
+        let mut sources = SignatureSourceCache::for_inputs(inputs);
+        site.lang_id
+            .and_then(|lang| sources.get(&site)?.js_pair(lang))
+            .is_some_and(|pair| {
+                super::ts_class_api::is_overloaded(pair.old_tree(), name)
+                    || super::ts_class_api::is_overloaded(pair.new_tree(), name)
+            })
     }
 }
 
+/// 構文木の根とソースから、`At` (開始位置か名前) の宣言の形を読む関数。
+type ShapeOf<S, At> = fn(tree_sitter::Node<'_>, &[u8], At) -> Option<S>;
+
 /// Rust の構造体・enum・union の旧新の形を比べる。宣言の場所で組にした変更はその場所の宣言、
 /// それ以外は名前で一意に引いた宣言の形を読む (旧い版から読み、読めなければ新しい版は読まない)。
-/// 形を読めなければ None (呼び出し側は blocking に残す)。
-pub(super) fn compare_rust_nominal_shapes<S>(
-    old: &[u8],
-    new: &[u8],
+/// 形を読めなければ None (呼び出し側は blocking に残す)。`old` / `new` は構文木の根とソース。
+pub(super) fn compare_rust_nominal_shapes<'n, S>(
+    old: (tree_sitter::Node<'_>, &[u8]),
+    new: (tree_sitter::Node<'_>, &[u8]),
     site: Option<RustDeclarationSite>,
-    name: &str,
-    shape_at: fn(&[u8], (usize, usize)) -> Option<S>,
-    unique_shape: fn(&[u8], &str) -> Option<S>,
+    name: &'n str,
+    shape_at: ShapeOf<S, (usize, usize)>,
+    unique_shape: ShapeOf<S, &'n str>,
     classify: fn(&S, &S, bool) -> super::rust_type_api::ShapeChange,
 ) -> Option<super::rust_type_api::ShapeChange> {
     let (old_shape, new_shape) = match site {
         Some(site) => (
-            shape_at(old, site.old_start)?,
-            shape_at(new, site.new_start)?,
+            shape_at(old.0, old.1, site.old_start)?,
+            shape_at(new.0, new.1, site.new_start)?,
         ),
-        None => (unique_shape(old, name)?, unique_shape(new, name)?),
+        None => (
+            unique_shape(old.0, old.1, name)?,
+            unique_shape(new.0, new.1, name)?,
+        ),
     };
     Some(classify(
         &old_shape,

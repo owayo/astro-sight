@@ -6,9 +6,11 @@ use std::path::Path;
 use tree_sitter::{Node, Tree};
 
 use super::python_call_arity::CallContract;
+use super::python_names::{PythonNames, PythonTree};
 use super::ref_index::ApiRefIndex;
 use super::signature_tokens::{SigTokens, node_signature_tokens, signature_tokens_in_range};
 use super::source_pair::{CompatibleModSite, SignatureSourceCache};
+use crate::engine::node_index::NodeRef;
 use crate::engine::{parser, refs};
 use crate::git_support::normalize_workspace_separators;
 use crate::language::LangId;
@@ -22,6 +24,63 @@ const MAX_DEPTH: usize = 128;
 struct File {
     source: parser::SourceBuf,
     tree: Tree,
+    names: PythonNames,
+}
+
+impl File {
+    fn tree(&self) -> PythonTree<'_> {
+        PythonTree::new(self.tree.root_node(), &self.source, &self.names)
+    }
+}
+
+/// 上限の内で読み切れた構文木の、対象の名前に依らない事実。
+#[derive(Default)]
+pub(super) struct ProofFacts {
+    /// 名前の照合をすり抜ける読み書きがあり得る識別子 ([`evades_name_matching`]) がある。
+    evasive: bool,
+    imports: Vec<NodeRef>,
+}
+
+impl ProofFacts {
+    /// 上限を超えるか、読めない識別子があれば None。
+    pub(super) fn collect(root: Node<'_>, source: &[u8]) -> Option<Self> {
+        let mut found = Self::default();
+        for node in checked_nodes(root)? {
+            match node.kind() {
+                "identifier" => found.evasive |= evades_name_matching(text(node, source)?),
+                "import_statement" | "import_from_statement" => {
+                    found.imports.push(NodeRef::new(node));
+                }
+                _ => {}
+            }
+        }
+        Some(found)
+    }
+}
+
+/// ASCII 以外の識別子と、名前空間や属性を文字列で読み書きする入口。
+fn evades_name_matching(name: &str) -> bool {
+    !name.is_ascii()
+        || matches!(
+            name,
+            "eval"
+                | "exec"
+                | "compile"
+                | "globals"
+                | "locals"
+                | "vars"
+                | "getattr"
+                | "setattr"
+                | "delattr"
+                | "__import__"
+                | "importlib"
+                | "sys"
+                | "__builtins__"
+                | "__dict__"
+                | "__getattribute__"
+                | "__getattr__"
+                | "__all__"
+        )
 }
 
 struct Inventory(BTreeMap<String, File>);
@@ -47,9 +106,9 @@ pub(super) fn prove_removal(
         return None;
     }
     let pair = sources.get(site)?;
-    let (old, new) = pair.parse_pair(LangId::Python)?;
-    let old_fn = unique_function(old.root_node(), &pair.old, site.name)?;
-    let new_fn = unique_function(new.root_node(), &pair.new, site.name)?;
+    let trees = pair.python_pair(LangId::Python)?;
+    let old_fn = unique_function(trees.old_tree(), site.name)?;
+    let new_fn = unique_function(trees.new_tree(), site.name)?;
     removal_contract(old_fn, &pair.old, new_fn, &pair.new)?;
     let inventory = cache
         .inventory
@@ -85,12 +144,10 @@ fn checked_nodes(root: Node<'_>) -> Option<Vec<Node<'_>>> {
     Some(nodes)
 }
 
-fn unique_function<'a>(root: Node<'a>, source: &[u8], name: &str) -> Option<Node<'a>> {
+fn unique_function<'a>(tree: PythonTree<'a>, name: &str) -> Option<Node<'a>> {
+    tree.proof_facts()?;
     let mut found = None;
-    for node in checked_nodes(root)? {
-        if node.kind() != "identifier" || text(node, source)? != name {
-            continue;
-        }
+    for node in tree.identifiers_named(name) {
         let parent = node.parent()?;
         if parent.kind() == "function_definition"
             && parent.child_by_field_name("name")?.id() == node.id()
@@ -265,7 +322,15 @@ impl Inventory {
             if nodes > MAX_NODES {
                 return None;
             }
-            files.insert(relative, File { source, tree });
+            let names = PythonNames::default();
+            files.insert(
+                relative,
+                File {
+                    source,
+                    tree,
+                    names,
+                },
+            );
         }
         Some(Self(files))
     }
@@ -280,7 +345,7 @@ impl Inventory {
         if target.source.as_ref() != source {
             return None;
         }
-        let function = unique_function(target.tree.root_node(), source, site.name)?;
+        let function = unique_function(target.tree(), site.name)?;
         let contract = CallContract::from_function(function, source)?;
         let module = site
             .new_path
@@ -327,37 +392,14 @@ fn prove_file(
     positions: &mut HashSet<(String, usize, usize)>,
 ) -> Option<usize> {
     let source = &file.source;
-    let nodes = checked_nodes(file.tree.root_node())?;
+    let tree = file.tree();
+    let facts = tree.proof_facts()?;
+    if facts.evasive {
+        return None;
+    }
     let mut imports = HashSet::new();
-    for &node in &nodes {
-        if node.kind() == "identifier"
-            && (!text(node, source)?.is_ascii()
-                || matches!(
-                    text(node, source)?,
-                    "eval"
-                        | "exec"
-                        | "compile"
-                        | "globals"
-                        | "locals"
-                        | "vars"
-                        | "getattr"
-                        | "setattr"
-                        | "delattr"
-                        | "__import__"
-                        | "importlib"
-                        | "sys"
-                        | "__builtins__"
-                        | "__dict__"
-                        | "__getattribute__"
-                        | "__getattr__"
-                        | "__all__"
-                ))
-        {
-            return None;
-        }
-        if !matches!(node.kind(), "import_statement" | "import_from_statement") {
-            continue;
-        }
+    for import in &facts.imports {
+        let node = import.resolve(tree.root)?;
         if node.parent()?.kind() != "module" {
             return None;
         }
@@ -408,7 +450,7 @@ fn prove_file(
     }
     let declaration = if path == site.new_path {
         Some(
-            unique_function(file.tree.root_node(), source, site.name)?
+            unique_function(tree, site.name)?
                 .child_by_field_name("name")?
                 .id(),
         )
@@ -419,10 +461,7 @@ fn prove_file(
         return None;
     }
     let mut calls = 0;
-    for node in nodes {
-        if node.kind() != "identifier" || text(node, source)? != site.name {
-            continue;
-        }
+    for node in tree.identifiers_named(site.name) {
         let point = node.start_position();
         positions.insert((path.to_owned(), point.row, point.column));
         if declaration == Some(node.id()) || imports.contains(&node.id()) {
@@ -470,7 +509,9 @@ mod tests {
         }
         let source = b"from pkg.conv import convert\nimport other as module\ndef convert(data: bytes, *, limit: int = 10, hook=None) -> str:\n    return convert(data)\n";
         let tree = parser::parse_source(source, LangId::Python).unwrap();
-        let function = unique_function(tree.root_node(), source, "missing");
+        let names = PythonNames::default();
+        let function =
+            unique_function(PythonTree::new(tree.root_node(), source, &names), "missing");
         assert!(function.is_none());
         let mut cursor = tree.root_node().walk();
         let function = tree

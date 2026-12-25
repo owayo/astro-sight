@@ -20,6 +20,7 @@ pub(crate) use addition::classify_required_member_addition;
 pub(crate) use narrowing::classify_member_type_narrowing;
 use properties::{is_scalar_atom, simple_annotation_type};
 pub(crate) use removal::classify_member_property_removal;
+pub(in crate::commands::api_changes) use trailing_parameters::ModuleSyntax;
 pub(crate) use trailing_parameters::detect_trailing_default_type_params_compatible_mod;
 
 pub(crate) fn declaration_signature(
@@ -82,27 +83,14 @@ pub(crate) fn detect_type_members_compatible_mod(
         return None;
     }
     let src = sources.get(site)?;
-    let (old_tree, new_tree) = src.parse_pair(lang)?;
-    let change = match optional_member_change(
-        old_tree.root_node(),
-        &src.old,
-        new_tree.root_node(),
-        &src.new,
-        site.name,
-    ) {
+    let pair = src.js_pair(lang)?;
+    let (old_tree, new_tree) = (pair.old_tree(), pair.new_tree());
+    let change = match optional_member_change(old_tree, new_tree, site.name) {
         Some(Ok(change)) => change,
         Some(Err(())) => return Some(Err(())),
-        None => discriminated::classify(site, src, old_tree.root_node(), new_tree.root_node())
-            .or_else(|| {
-                pick_intersection::classify(
-                    site,
-                    src,
-                    old_tree.root_node(),
-                    new_tree.root_node(),
-                    cache,
-                    diff_files,
-                )
-            })?,
+        None => discriminated::classify(site, src, old_tree.root, new_tree.root).or_else(|| {
+            pick_intersection::classify(site, src, old_tree.root, new_tree.root, cache, diff_files)
+        })?,
     };
     // 宣言ファイル用に隠す前の型も、同じ optional キーだけを追加した場合に限る。
     let same_source_change = || -> Option<bool> {
@@ -111,11 +99,10 @@ pub(crate) fn detect_type_members_compatible_mod(
         }
         let old = parser::parse_source(src.original_old(), lang).ok()?;
         let new = parser::parse_source(src.original_new(), lang).ok()?;
+        let (old_names, new_names) = (JsNames::default(), JsNames::default());
         let raw = optional_member_change(
-            old.root_node(),
-            src.original_old(),
-            new.root_node(),
-            src.original_new(),
+            JsTree::new(old.root_node(), src.original_old(), &old_names),
+            JsTree::new(new.root_node(), src.original_new(), &new_names),
             site.name,
         )?
         .ok()?;
@@ -150,17 +137,16 @@ struct OptionalMemberChange {
 }
 
 fn optional_member_change(
-    old_root: Node<'_>,
-    old_source: &[u8],
-    new_root: Node<'_>,
-    new_source: &[u8],
+    old_tree: JsTree<'_>,
+    new_tree: JsTree<'_>,
     name: &str,
 ) -> Option<Result<OptionalMemberChange, ()>> {
-    if old_root.has_error() || new_root.has_error() {
+    let (old_source, new_source) = (old_tree.source, new_tree.source);
+    if old_tree.root.has_error() || new_tree.root.has_error() {
         return None;
     }
-    let (old_decl, old_outer) = unique_type_declaration(old_root, name, old_source)?;
-    let (new_decl, new_outer) = unique_type_declaration(new_root, name, new_source)?;
+    let (old_decl, old_outer) = unique_type_declaration(old_tree, name)?;
+    let (new_decl, new_outer) = unique_type_declaration(new_tree, name)?;
     if old_decl.kind() != new_decl.kind() {
         return None;
     }
@@ -299,28 +285,12 @@ fn valid_type_accessor(member: Node<'_>, accessor: &str) -> bool {
         && args.next().is_none()
 }
 
-fn unique_type_declaration<'a>(
-    root: Node<'a>,
-    name: &str,
-    source: &[u8],
-) -> Option<(Node<'a>, Node<'a>)> {
-    let mut matches = Vec::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if matches!(
-            node.kind(),
-            "type_alias_declaration" | "interface_declaration"
-        ) && node_field_name_eq(node, name, source)
-        {
-            matches.push(node);
-        }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    if matches.len() != 1 {
+/// 同名の宣言が (入れ子の中にも) ほかに無い、トップレベルの型の宣言と、その文。
+fn unique_type_declaration<'a>(tree: JsTree<'a>, name: &str) -> Option<(Node<'a>, Node<'a>)> {
+    let root = tree.root;
+    let [decl] = *tree.type_declarations(name).as_slice() else {
         return None;
-    }
-    let decl = matches[0];
+    };
     let parent = decl.parent()?;
     let outer = if parent.id() == root.id() {
         decl
@@ -543,11 +513,21 @@ fn optional_superset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::api_changes::js_names::with_js_tree;
 
     #[test]
     fn nested_same_name_declaration_is_ambiguous_for_compatibility() {
-        let source = b"export interface Shape { theme: string }\nnamespace Extra { export interface Shape { size?: number } }\n";
-        let tree = parser::parse_source(source, crate::language::LangId::Typescript).unwrap();
-        assert!(unique_type_declaration(tree.root_node(), "Shape", source).is_none());
+        let top_level = "export interface Shape { theme: string }\n";
+        let nested = "namespace Extra { export interface Shape { size?: number } }\n";
+        for (source, unique) in [
+            (top_level.to_owned(), true),
+            (nested.to_owned(), false),
+            (format!("{top_level}{nested}"), false),
+        ] {
+            let found = with_js_tree(&source, crate::language::LangId::Typescript, |tree| {
+                unique_type_declaration(tree, "Shape").is_some()
+            });
+            assert_eq!(found, unique, "{source}");
+        }
     }
 }

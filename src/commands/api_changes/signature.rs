@@ -38,15 +38,30 @@ pub(crate) fn function_body_start_byte(node: tree_sitter::Node<'_>) -> Option<us
         .map(|child| child.start_byte())
 }
 
+/// 1 つのファイルの宣言の signature を続けて作るときに共有する材料。ほかの構文木には使わない。
+pub(crate) struct SignatureFile<'a> {
+    lines: &'a [&'a str],
+    overloads: super::ts_class_api::OverloadIndex,
+}
+
+impl<'a> SignatureFile<'a> {
+    pub(crate) fn new(lines: &'a [&'a str]) -> Self {
+        Self {
+            lines,
+            overloads: Default::default(),
+        }
+    }
+}
+
 /// body が無い (interface method / abstract 等) や node 取得失敗時は先頭行を fallback。
 pub(crate) fn extract_api_signature(
     sym: &crate::models::symbol::Symbol,
     root: tree_sitter::Node<'_>,
     source: &[u8],
-    lines: &[&str],
+    file: &SignatureFile<'_>,
     lang_id: crate::language::LangId,
 ) -> String {
-    extract_api_signature_with_original(sym, root, source, lines, lang_id, None)
+    extract_api_signature_with_original(sym, root, source, file, lang_id, None)
 }
 
 /// [`extract_api_signature`] で、`root`・`source` が TS の `stripInternal` を当てたファイルなら、
@@ -55,7 +70,7 @@ pub(crate) fn extract_api_signature_with_original(
     sym: &crate::models::symbol::Symbol,
     root: tree_sitter::Node<'_>,
     source: &[u8],
-    lines: &[&str],
+    file: &SignatureFile<'_>,
     lang_id: crate::language::LangId,
     original: Option<(tree_sitter::Node<'_>, &[u8])>,
 ) -> String {
@@ -158,8 +173,7 @@ pub(crate) fn extract_api_signature_with_original(
                         if typescript
                             && matches!(cur.kind(), "function_declaration" | "method_definition")
                         {
-                            let overloads =
-                                super::ts_class_api::overload_declarations(cur, source);
+                            let overloads = file.overloads.declarations(cur, source);
                             if !overloads.is_empty()
                                 && let Some(signature) =
                                     super::ts_class_api::overloads_signature(&overloads, source)
@@ -303,7 +317,7 @@ pub(crate) fn extract_api_signature_with_original(
     }
 
     // フォールバック: 先頭行のみ
-    lines
+    file.lines
         .get(sym.range.start.line)
         .unwrap_or(&"")
         .trim()

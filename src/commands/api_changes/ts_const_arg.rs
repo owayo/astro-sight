@@ -29,6 +29,7 @@ use std::collections::HashSet;
 use crate::commands::api_changes::ts_signature::{
     AddedRequiredObjectProps, collect_flat_object_keys, object_key_text, unwrap_to_object_literal,
 };
+use crate::engine::node_index::NameNodes;
 use crate::language::LangId;
 
 /// `call_node` の第 `param_index` 実引数が裸の identifier なら、その名前を返す。
@@ -66,7 +67,7 @@ fn bare_identifier_argument<'a>(
 /// **shadow を見逃して blocking を解除する fail-open** になる。
 ///
 /// パターン内部の再帰 (destructuring / rest / default) と import binding の判定は
-/// `js_ts_shadow` の `pattern_binds_name` / `import_binds_name` をそのまま共有する
+/// `visit_pattern_bindings` / `visit_import_bindings` をそのまま共有する
 /// (同じロジックを 2 箇所に持つと片方だけ直る形でドリフトするため)。
 ///
 /// 同じ binding が複数のコンテナ経由で二重に数えられることはある (`formal_parameters` と
@@ -78,86 +79,120 @@ pub(super) fn collect_bindings_named<'tree>(
     source: &[u8],
     name: &str,
 ) -> Vec<tree_sitter::Node<'tree>> {
-    use crate::commands::api_changes::js_ts_shadow::{import_binds_name, pattern_binds_name};
-
     let mut found = Vec::new();
+    visit_binding_containers(root, |node| {
+        if visit_bound_names(node, source, &mut |bound| bound == name) {
+            found.push(node);
+        }
+    });
+    found
+}
+
+/// [`collect_bindings_named`] を全部の名前について 1 度の走査で求めた索引。
+pub(super) fn index_bindings(root: tree_sitter::Node<'_>, source: &[u8]) -> NameNodes {
+    let mut names = NameNodes::default();
+    visit_binding_containers(root, |node| {
+        visit_bound_names(node, source, &mut |bound| {
+            names.insert(bound, node);
+            false
+        });
+    });
+    names
+}
+
+fn visit_binding_containers<'tree>(
+    root: tree_sitter::Node<'tree>,
+    mut visit: impl FnMut(tree_sitter::Node<'tree>),
+) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            stack.push(child);
-        }
-        let binds = match node.kind() {
-            "variable_declarator" => node
-                .child_by_field_name("name")
-                .is_some_and(|n| pattern_binds_name(n, source, name)),
-            // TS の型注釈付きパラメータ。
-            "required_parameter" | "optional_parameter" => node
-                .child_by_field_name("pattern")
-                .is_some_and(|n| pattern_binds_name(n, source, name)),
-            // `catch (X)` / bare arrow `X => ...` はどちらも `parameter` field。
-            "catch_clause" | "arrow_function" => node
-                .child_by_field_name("parameter")
-                .is_some_and(|n| pattern_binds_name(n, source, name)),
-            // JS 形式の formal_parameters 直下の bare pattern
-            // (`function f(X)` / `function f({ deps: X })` / `function f(...X)`)。
-            // TS の wrapper (`required_parameter` / `optional_parameter`) は上の arm が
-            // pattern field だけを見るので、ここで重ねて全体を走査しない — 走査すると
-            // default 値 (`function f(other = X)` の `value` field) まで binding と誤認して
-            // 降格できるはずのケースを blocking に残す false positive になる。
-            "formal_parameters" => {
-                let mut c = node.walk();
-                node.named_children(&mut c)
-                    .filter(|child| {
-                        !matches!(child.kind(), "required_parameter" | "optional_parameter")
-                    })
-                    .any(|child| pattern_binds_name(child, source, name))
-            }
-            // `for (const X of xs)` / `for (X of xs)` の loop 変数 (bare pattern)。
-            "for_in_statement" => node
-                .child_by_field_name("left")
-                .is_some_and(|n| pattern_binds_name(n, source, name)),
-            // `using X = acquire()` / `await using X = ...` は tree-sitter-typescript では
-            // 匿名 `using` トークン付きの assignment_expression になり、専用ノードを持たない。
-            // 素の再代入 (`X = v`) も左辺の値が静的に決まらなくなる点は同じなので、
-            // どちらも binding 扱いにして不成立へ倒す (const への再代入は TS では起こらないため
-            // 本判定を成立させたいケースには当たらない)。
-            "assignment_expression" | "augmented_assignment_expression" => node
-                .child_by_field_name("left")
-                .is_some_and(|n| pattern_binds_name(n, source, name)),
-            "import_statement" => import_binds_name(node, source, name),
-            // `name` field を持たず**先頭 named child がローカル名**になる import 系:
-            // `import X = Legacy.Value;` (import_alias) と
-            // `import X = require("./m");` (import_require_clause)。
-            // 右辺 (nested_identifier / string) まで名前照合すると別物を binding と誤認するため
-            // 先頭 child だけを見る。
-            "import_alias" | "import_require_clause" => {
-                node.named_child(0)
-                    .and_then(|n| leftmost_identifier_text(n, source))
-                    == Some(name)
-            }
-            // 名前を導入するその他の構文は **`name` field を持つノード**として構造的に拾う。
-            // kind の列挙 (`*_declaration` / `class` / `internal_module` / ...) を維持すると
-            // 文法の増分に追随できず、`abstract_class_declaration` /
-            // `function_signature` (`declare function X()`) のような取りこぼし
-            // = shadow 見逃し = fail-open を繰り返す (実際に 3 度踏んだ)。
-            // 型空間だけの宣言 (interface / type alias) や class member まで数える過剰検出に
-            // なるが、過剰側は一意性チェックで不成立 = blocking 維持に倒れるだけで安全。
-            //
-            // 照合は `name` field 全体のテキストではなく**左端 identifier** で行う。
-            // `namespace X.Legacy {}` の name は `nested_identifier` で、完全一致だと
-            // ローカルに導入される `X` を取りこぼす。
-            _ => {
-                node.child_by_field_name("name")
-                    .and_then(|n| leftmost_identifier_text(n, source))
-                    == Some(name)
-            }
-        };
-        if binds {
-            found.push(node);
-        }
+        stack.extend(node.named_children(&mut cursor));
+        visit(node);
     }
-    found
+}
+
+/// binding コンテナ `node` が束縛する名前を `visit` へ渡す (同じ名前を 2 度渡すことがある)。
+/// `visit` が true を返すと打ち切り、true を返す。
+fn visit_bound_names(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    visit: &mut dyn FnMut(&str) -> bool,
+) -> bool {
+    use crate::commands::api_changes::js_ts_shadow::visit_import_bindings;
+    use crate::engine::js_binding_pattern::visit_pattern_bindings;
+    use std::ops::ControlFlow;
+
+    let pattern = |field: tree_sitter::Node<'_>| {
+        visit_pattern_bindings(field, &mut |binding| {
+            if binding.utf8_text(source).is_ok_and(&mut *visit) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    };
+    match node.kind() {
+        "variable_declarator" => node.child_by_field_name("name").is_some_and(pattern),
+        // TS の型注釈付きパラメータ。
+        "required_parameter" | "optional_parameter" => {
+            node.child_by_field_name("pattern").is_some_and(pattern)
+        }
+        // `catch (X)` / bare arrow `X => ...` はどちらも `parameter` field。
+        "catch_clause" | "arrow_function" => {
+            node.child_by_field_name("parameter").is_some_and(pattern)
+        }
+        // JS 形式の formal_parameters 直下の bare pattern
+        // (`function f(X)` / `function f({ deps: X })` / `function f(...X)`)。
+        // TS の wrapper (`required_parameter` / `optional_parameter`) は上の arm が
+        // pattern field だけを見るので、ここで重ねて全体を走査しない — 走査すると
+        // default 値 (`function f(other = X)` の `value` field) まで binding と誤認して
+        // 降格できるはずのケースを blocking に残す false positive になる。
+        "formal_parameters" => {
+            let mut c = node.walk();
+            node.named_children(&mut c)
+                .filter(|child| {
+                    !matches!(child.kind(), "required_parameter" | "optional_parameter")
+                })
+                .any(pattern)
+        }
+        // `for (const X of xs)` / `for (X of xs)` の loop 変数 (bare pattern)。
+        //
+        // `using X = acquire()` / `await using X = ...` は tree-sitter-typescript では
+        // 匿名 `using` トークン付きの assignment_expression になり、専用ノードを持たない。
+        // 素の再代入 (`X = v`) も左辺の値が静的に決まらなくなる点は同じなので、
+        // どちらも binding 扱いにして不成立へ倒す (const への再代入は TS では起こらないため
+        // 本判定を成立させたいケースには当たらない)。
+        "for_in_statement" | "assignment_expression" | "augmented_assignment_expression" => {
+            node.child_by_field_name("left").is_some_and(pattern)
+        }
+        "import_statement" => visit_import_bindings(node, source, visit),
+        // `name` field を持たず**先頭 named child がローカル名**になる import 系:
+        // `import X = Legacy.Value;` (import_alias) と
+        // `import X = require("./m");` (import_require_clause)。
+        // 右辺 (nested_identifier / string) まで名前照合すると別物を binding と誤認するため
+        // 先頭 child だけを見る。
+        "import_alias" | "import_require_clause" => node
+            .named_child(0)
+            .and_then(|n| leftmost_identifier_text(n, source))
+            .is_some_and(visit),
+        // 名前を導入するその他の構文は **`name` field を持つノード**として構造的に拾う。
+        // kind の列挙 (`*_declaration` / `class` / `internal_module` / ...) を維持すると
+        // 文法の増分に追随できず、`abstract_class_declaration` /
+        // `function_signature` (`declare function X()`) のような取りこぼし
+        // = shadow 見逃し = fail-open を繰り返す (実際に 3 度踏んだ)。
+        // 型空間だけの宣言 (interface / type alias) や class member まで数える過剰検出に
+        // なるが、過剰側は一意性チェックで不成立 = blocking 維持に倒れるだけで安全。
+        //
+        // 照合は `name` field 全体のテキストではなく**左端 identifier** で行う。
+        // `namespace X.Legacy {}` の name は `nested_identifier` で、完全一致だと
+        // ローカルに導入される `X` を取りこぼす。
+        _ => node
+            .child_by_field_name("name")
+            .and_then(|n| leftmost_identifier_text(n, source))
+            .is_some_and(visit),
+    }
 }
 
 /// 名前ノードの**左端 identifier** のテキストを返す。

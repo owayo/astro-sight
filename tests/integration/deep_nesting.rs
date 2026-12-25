@@ -1551,3 +1551,90 @@ fn review_checks_thousands_of_updated_calls_in_one_function_in_time() {
         assert_eq!(json["api"][bucket][0]["n"], "convert", "{updated}: {head}");
     }
 }
+
+/// `convert_0` から `count` 個の関数の引数を増やし、番号が偶数の関数の呼び出しだけを直した差分で
+/// `review --hook` を実行して、期限内に、直した関数だけを追随済みと判定することを確かめる。
+///
+/// `module` は引数の列から 1 つの関数の宣言を、`call` は渡す値の列から 1 つの呼び出しを作る。
+fn assert_only_updated_functions_are_closed(
+    label: &str,
+    count: usize,
+    (module_path, module): (&str, &dyn Fn(usize, bool) -> String),
+    (caller_path, import, call): (&str, &str, &dyn Fn(usize, bool) -> String),
+) {
+    let updated = |i: usize| i.is_multiple_of(2);
+    let functions = |changed| (0..count).map(|i| module(i, changed)).collect::<String>();
+    let caller = |changed: bool| {
+        let calls: String = (0..count).map(|i| call(i, changed && updated(i))).collect();
+        format!("{import}{calls}")
+    };
+    let repo = changed_convert_repo(&[
+        (module_path, &functions(false), Some(&functions(true))),
+        (caller_path, &caller(false), Some(&caller(true))),
+    ]);
+    let mut command = cargo_bin();
+    command
+        .args(["review", "--git", "--hook", "--dir"])
+        .arg(repo.root());
+    let output = run_within(command, None, MANY_CALLS_LIMIT);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let head: String = stderr.chars().take(400).collect();
+    assert_eq!(output.status.code(), Some(1), "{label}: {head}");
+    let json: serde_json::Value = serde_json::from_str(&stderr).expect("hook JSON");
+    for (bucket, closed) in [("mod_closed", true), ("mod", false)] {
+        let names: Vec<&str> = json["api"][bucket]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|change| change["n"].as_str())
+            .collect();
+        let expected: Vec<String> = (0..count)
+            .filter(|&i| updated(i) == closed)
+            .map(|i| format!("convert_{i}"))
+            .collect();
+        assert_eq!(names, expected, "{label}: {bucket}");
+    }
+}
+
+/// review --hook: 1 つの Python のファイルで数百の関数の引数を変えても、関数ごとに旧新のファイルを
+/// 読み直したり構文木全体を調べ直したりせず、期限内に終わる (Issue #853)。
+#[test]
+fn review_checks_hundreds_of_changed_python_functions_in_time() {
+    assert_only_updated_functions_are_closed(
+        "python",
+        700,
+        ("rates.py", &|i, changed| {
+            let parameters = if changed { "a, b" } else { "a" };
+            format!("def convert_{i}({parameters}):\n    return a\n\n\n")
+        }),
+        ("daily.py", "import rates\n\n", &|i, updated| {
+            let values = if updated { "1, 1" } else { "1" };
+            format!("rates.convert_{i}({values})\n")
+        }),
+    );
+}
+
+/// review --hook: TypeScript でも同じ (Issue #853)。
+#[test]
+fn review_checks_hundreds_of_changed_typescript_functions_in_time() {
+    assert_only_updated_functions_are_closed(
+        "typescript",
+        350,
+        ("rates.ts", &|i, changed| {
+            let parameters = if changed {
+                "a: number, b: number"
+            } else {
+                "a: number"
+            };
+            format!("export function convert_{i}({parameters}) {{\n  return a;\n}}\n")
+        }),
+        (
+            "daily.ts",
+            "import * as rates from './rates';\n",
+            &|i, updated| {
+                let values = if updated { "1, 1" } else { "1" };
+                format!("rates.convert_{i}({values});\n")
+            },
+        ),
+    );
+}

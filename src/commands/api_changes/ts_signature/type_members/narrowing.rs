@@ -18,15 +18,16 @@ pub(crate) fn classify_member_type_narrowing(
     let Some(src) = sources.get(site) else {
         return RequiredMemberChange::Unsupported;
     };
-    let Some((old_tree, new_tree)) = src.parse_pair(lang) else {
+    let Some(pair) = src.js_pair(lang) else {
         return RequiredMemberChange::Unsupported;
     };
+    let (old_tree, new_tree) = (pair.old_tree(), pair.new_tree());
     let (Some((old_decl, old_outer)), Some((new_decl, new_outer))) = (
-        unique_type_declaration(old_tree.root_node(), site.name, &src.old),
-        unique_type_declaration(new_tree.root_node(), site.name, &src.new),
+        unique_type_declaration(old_tree, site.name),
+        unique_type_declaration(new_tree, site.name),
     ) else {
-        return if root_has_object_type(old_tree.root_node(), site.name, &src.old)
-            || root_has_object_type(new_tree.root_node(), site.name, &src.new)
+        return if root_has_object_type(old_tree.root, site.name, &src.old)
+            || root_has_object_type(new_tree.root, site.name, &src.new)
         {
             RequiredMemberChange::Unsupported
         } else {
@@ -39,7 +40,7 @@ pub(crate) fn classify_member_type_narrowing(
         (None, None) => return RequiredMemberChange::NotApplicable,
         _ => return RequiredMemberChange::Unsupported,
     };
-    if old_tree.root_node().has_error() || new_tree.root_node().has_error() {
+    if old_tree.root.has_error() || new_tree.root.has_error() {
         return RequiredMemberChange::Unsupported;
     }
     let (Some(old), Some(new)) = (
@@ -68,8 +69,8 @@ pub(crate) fn classify_member_type_narrowing(
     if !changed_existing && !unknown_member_changed {
         return RequiredMemberChange::NotApplicable;
     }
-    if old_tree.root_node().has_error()
-        || new_tree.root_node().has_error()
+    if old_tree.root.has_error()
+        || new_tree.root.has_error()
         || old_decl.kind() != new_decl.kind()
         || old.len() != new.len()
         || old_decl.child_by_field_name("type_parameters").is_some()

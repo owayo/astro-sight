@@ -4,7 +4,8 @@ use tree_sitter::Node;
 
 use super::super::signature_tokens::{SigTokens, signature_tokens_in_range};
 use super::{TS_ONLY_LANGS, with_resolved_ts_fn_pair};
-use crate::commands::api_changes::js_const::unique_top_level_const;
+use crate::commands::api_changes::js_const::indexed_top_level_const;
+use crate::commands::api_changes::js_names::JsTree;
 use crate::commands::api_changes::source_pair::{CompatibleModSite, SignatureSourceCache};
 
 pub(super) fn unwrap_parentheses(mut value: Node<'_>) -> Option<Node<'_>> {
@@ -37,12 +38,9 @@ struct ConstCallable<'tree> {
 }
 
 /// 括弧以外の assertion/wrapper を剥がさず、公開型の変更を推測しない。
-fn const_callable<'tree>(
-    root: Node<'tree>,
-    source: &[u8],
-    name: &str,
-) -> Option<ConstCallable<'tree>> {
-    let (declarator, statement) = unique_top_level_const(root, source, name)?;
+fn const_callable<'tree>(tree: JsTree<'tree>, name: &str) -> Option<ConstCallable<'tree>> {
+    let source = tree.source;
+    let (declarator, statement) = indexed_top_level_const(tree, name)?;
     let function = unwrap_parentheses(declarator.child_by_field_name("value")?)?;
     if !matches!(function.kind(), "arrow_function" | "function_expression") {
         return None;
@@ -84,15 +82,14 @@ pub(super) fn with_resolved_ts_callable_pair<T>(
     if site.name.is_empty() || site.name.contains('.') {
         return None;
     }
-    let src = sources.get(site)?;
-    let old_tree = crate::engine::parser::parse_source(&src.old, old_lang).ok()?;
-    let new_tree = crate::engine::parser::parse_source(&src.new, new_lang).ok()?;
-    let old = const_callable(old_tree.root_node(), &src.old, site.name)?;
-    let new = const_callable(new_tree.root_node(), &src.new, site.name)?;
+    let pair = sources.get(site)?.js_pair_of(old_lang, new_lang)?;
+    let (old_tree, new_tree) = (pair.old_tree(), pair.new_tree());
+    let old = const_callable(old_tree, site.name)?;
+    let new = const_callable(new_tree, site.name)?;
     if !same_const_declaration(&old, &new) {
         return None;
     }
-    check(old.function, &src.old, new.function, &src.new)
+    check(old.function, old_tree.source, new.function, new_tree.source)
 }
 
 fn is_direct_callable(value: Node<'_>) -> bool {
@@ -173,12 +170,9 @@ pub(in crate::commands::api_changes) fn ts_const_value_header_guard(
     };
     let mut check = || -> Option<bool> {
         let src = sources.get(site)?;
-        let old_tree = crate::engine::parser::parse_source(&src.old, old_lang).ok()?;
-        let new_tree = crate::engine::parser::parse_source(&src.new, new_lang).ok()?;
-        let (old, old_statement) =
-            unique_top_level_const(old_tree.root_node(), &src.old, site.name)?;
-        let (new, new_statement) =
-            unique_top_level_const(new_tree.root_node(), &src.new, site.name)?;
+        let pair = src.js_pair_of(old_lang, new_lang)?;
+        let (old, old_statement) = indexed_top_level_const(pair.old_tree(), site.name)?;
+        let (new, new_statement) = indexed_top_level_const(pair.new_tree(), site.name)?;
         let old_value = old.child_by_field_name("value")?;
         let new_value = new.child_by_field_name("value")?;
         let direct = |value| unwrap_parentheses(value).is_some_and(is_direct_callable);
@@ -210,7 +204,12 @@ pub(in crate::commands::api_changes) fn ts_const_value_header_guard(
 mod tests {
     use super::super::super::signature_tokens::node_signature_tokens;
     use super::*;
+    use crate::commands::api_changes::js_names::with_js_tree;
     use crate::{engine::parser, language::LangId};
+
+    fn resolves_callable(source: &str, lang: LangId) -> bool {
+        with_js_tree(source, lang, |tree| const_callable(tree, "f").is_some())
+    }
 
     #[test]
     fn const_callable_rejects_ambiguous_bindings_and_indirect_values() {
@@ -221,11 +220,7 @@ mod tests {
                 "export const f: Fn = ((/* same */ x => x));",
                 "const f = () => 1; export { f };",
             ] {
-                let tree = parser::parse_source(source.as_bytes(), lang).unwrap();
-                assert!(
-                    const_callable(tree.root_node(), source.as_bytes(), "f").is_some(),
-                    "{source}"
-                );
+                assert!(resolves_callable(source, lang), "{source}");
             }
             for source in [
                 "export let f = x => x;",
@@ -239,11 +234,7 @@ mod tests {
                 "export const f = (() => x => x)();",
                 "export const f = function* () {};",
             ] {
-                let tree = parser::parse_source(source.as_bytes(), lang).unwrap();
-                assert!(
-                    const_callable(tree.root_node(), source.as_bytes(), "f").is_none(),
-                    "{source}"
-                );
+                assert!(!resolves_callable(source, lang), "{source}");
             }
             for other in [
                 "const f = 1;",
@@ -256,11 +247,7 @@ mod tests {
                 "const broken = ;",
             ] {
                 let source = format!("export const f = x => x;\n{other}");
-                let tree = parser::parse_source(source.as_bytes(), lang).unwrap();
-                assert!(
-                    const_callable(tree.root_node(), source.as_bytes(), "f").is_none(),
-                    "{source}"
-                );
+                assert!(!resolves_callable(&source, lang), "{source}");
             }
         }
     }
@@ -268,8 +255,6 @@ mod tests {
     #[test]
     fn const_callable_keeps_outer_annotation_parentheses_and_function_kind() {
         let old = "export const f: Fn<'a b'> = (x => x);";
-        let old_tree = parser::parse_source(old.as_bytes(), LangId::Typescript).unwrap();
-        let old_callable = const_callable(old_tree.root_node(), old.as_bytes(), "f").unwrap();
         for (new, same) in [
             (
                 "export const f: Fn<'a b'> = ((x, extra = 1) => x + extra);",
@@ -287,13 +272,15 @@ mod tests {
                 false,
             ),
         ] {
-            let tree = parser::parse_source(new.as_bytes(), LangId::Typescript).unwrap();
-            let new_callable = const_callable(tree.root_node(), new.as_bytes(), "f").unwrap();
-            assert_eq!(
-                same_const_declaration(&old_callable, &new_callable),
-                same,
-                "{new}"
-            );
+            let same_declaration = with_js_tree(old, LangId::Typescript, |old| {
+                with_js_tree(new, LangId::Typescript, |new| {
+                    same_const_declaration(
+                        &const_callable(old, "f").unwrap(),
+                        &const_callable(new, "f").unwrap(),
+                    )
+                })
+            });
+            assert_eq!(same_declaration, same, "{new}");
         }
     }
 
@@ -404,12 +391,13 @@ mod tests {
 
     fn parts(value: &str) -> Option<super::super::TsFunctionSignatureParts> {
         let source = format!("export const f = {value};");
-        let tree = parser::parse_source(source.as_bytes(), LangId::Typescript).unwrap();
-        if tree.root_node().has_error() {
-            return None;
-        }
-        let callable = const_callable(tree.root_node(), source.as_bytes(), "f").unwrap();
-        super::super::ts_function_signature_parts(callable.function, source.as_bytes())
+        with_js_tree(&source, LangId::Typescript, |tree| {
+            if tree.root.has_error() {
+                return None;
+            }
+            let callable = const_callable(tree, "f").unwrap();
+            super::super::ts_function_signature_parts(callable.function, tree.source)
+        })
     }
 
     #[test]

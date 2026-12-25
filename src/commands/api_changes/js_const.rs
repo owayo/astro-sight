@@ -2,6 +2,7 @@
 
 use tree_sitter::Node;
 
+use super::js_names::JsTree;
 use super::source_pair::{CompatibleModSite, SignatureSourceCache};
 use super::ts_const_arg::{collect_bindings_named, declarator_is_const};
 
@@ -63,7 +64,23 @@ pub(super) fn unique_top_level_const<'a>(
     if root.has_error() {
         return None;
     }
-    let bindings: Vec<_> = collect_bindings_named(root, source, name)
+    top_level_const(collect_bindings_named(root, source, name))
+}
+
+/// [`unique_top_level_const`] を、名前の索引から引く。
+pub(super) fn indexed_top_level_const<'a>(
+    tree: JsTree<'a>,
+    name: &str,
+) -> Option<(Node<'a>, Node<'a>)> {
+    if tree.root.has_error() {
+        return None;
+    }
+    top_level_const(tree.bindings_named(name))
+}
+
+/// 同じ名前の束縛の列 `bindings` のうち、module の束縛がただ 1 つの const ならそれを返す。
+fn top_level_const(bindings: Vec<Node<'_>>) -> Option<(Node<'_>, Node<'_>)> {
+    let bindings: Vec<_> = bindings
         .into_iter()
         .filter(|node| is_module_binding(*node))
         .collect();
@@ -296,8 +313,9 @@ struct CallbackScaffold {
     gaps: Vec<blake3::Hash>,
 }
 
-fn callback_scaffold(root: Node<'_>, source: &[u8], name: &str) -> Option<CallbackScaffold> {
-    let (declarator, statement) = unique_top_level_const(root, source, name)?;
+fn callback_scaffold(tree: JsTree<'_>, name: &str) -> Option<CallbackScaffold> {
+    let source = tree.source;
+    let (declarator, statement) = indexed_top_level_const(tree, name)?;
     let mut evidence = CallbackEvidence::default();
     if !callback_body_spans(declarator.child_by_field_name("value")?, &mut evidence)
         || (evidence.bodies.is_empty() && evidence.templates.is_empty())
@@ -390,15 +408,12 @@ pub(super) fn detect_callback_body_only_change(
     if !matches!(site.kind, "constant" | "variable") || site.name.contains('.') {
         return false;
     }
-    let Some(src) = sources.get(site) else {
-        return false;
-    };
-    let Some((old_tree, new_tree)) = src.parse_pair(lang) else {
+    let Some(pair) = sources.get(site).and_then(|src| src.js_pair(lang)) else {
         return false;
     };
     match (
-        callback_scaffold(old_tree.root_node(), &src.old, site.name),
-        callback_scaffold(new_tree.root_node(), &src.new, site.name),
+        callback_scaffold(pair.old_tree(), site.name),
+        callback_scaffold(pair.new_tree(), site.name),
     ) {
         // 本文が無変更なら、骨格の整形だけを callback 本文変更とは報告しない。
         (Some(old), Some(new)) => {
@@ -410,13 +425,14 @@ pub(super) fn detect_callback_body_only_change(
 
 #[cfg(test)]
 mod tests {
+    use super::super::js_names::with_js_tree;
     use super::*;
     use crate::{engine::parser, language::LangId};
 
     fn scaffold(source: &str, lang: LangId) -> Option<Vec<String>> {
-        let tree = parser::parse_source(source.as_bytes(), lang).unwrap();
-        callback_scaffold(tree.root_node(), source.as_bytes(), "handle")
-            .map(|scaffold| scaffold.tokens)
+        with_js_tree(source, lang, |tree| {
+            callback_scaffold(tree, "handle").map(|scaffold| scaffold.tokens)
+        })
     }
 
     #[test]

@@ -135,8 +135,17 @@ pub(super) fn collect_python_typed_dict_field_changes(
     candidates: &[&str],
     parsed: &ParsedPythonSources<'_, '_>,
 ) {
+    let Some(modules) = TypedDictPair::collect(
+        parsed.old_root,
+        parsed.old_source,
+        parsed.new_root,
+        parsed.new_source,
+    ) else {
+        return;
+    };
     for &class_name in candidates {
         for change in detect_typed_dict_field_requiredness_changes(
+            &modules,
             parsed.old_root,
             parsed.old_source,
             parsed.new_root,

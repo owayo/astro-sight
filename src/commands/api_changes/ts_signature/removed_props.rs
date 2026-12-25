@@ -31,13 +31,10 @@ pub(crate) fn removed_parameter_props(
         return Ok(Vec::new());
     }
     let src = sources.get(site).ok_or(())?;
-    let (old_tree, new_tree) = src.parse_pair(site.lang_id.ok_or(())?).ok_or(())?;
-    let old_fn =
-        super::super::js_ts_call_arity::unique_function(old_tree.root_node(), &src.old, site.name)
-            .ok_or(())?;
-    let new_fn =
-        super::super::js_ts_call_arity::unique_function(new_tree.root_node(), &src.new, site.name)
-            .ok_or(())?;
+    let pair = src.js_pair(site.lang_id.ok_or(())?).ok_or(())?;
+    let (old_tree, new_tree) = (pair.old_tree(), pair.new_tree());
+    let old_fn = old_tree.call_target(site.name).ok_or(())?;
+    let new_fn = new_tree.call_target(site.name).ok_or(())?;
     fn parameters(function: Node<'_>) -> Option<Vec<Node<'_>>> {
         let parameters = function.child_by_field_name("parameters")?;
         let mut cursor = parameters.walk();
@@ -52,15 +49,16 @@ pub(crate) fn removed_parameter_props(
     let new_parameters = parameters(new_fn).ok_or(())?;
     let mut result = Vec::new();
     for (parameter, old) in old_parameters.iter().enumerate() {
-        let Some(old_type) = old.child_by_field_name("type").and_then(|annotation| {
-            parameter_props_type(old_tree.root_node(), &src.old, annotation)
-        }) else {
+        let Some(old_type) = old
+            .child_by_field_name("type")
+            .and_then(|annotation| parameter_props_type(old_tree, annotation))
+        else {
             continue;
         };
         let new_type = new_parameters
             .get(parameter)
             .and_then(|n| n.child_by_field_name("type"))
-            .and_then(|annotation| parameter_props_type(new_tree.root_node(), &src.new, annotation))
+            .and_then(|annotation| parameter_props_type(new_tree, annotation))
             .ok_or(())?;
         if node_signature_tokens(old_type.object, &src.old)
             == node_signature_tokens(new_type.object, &src.new)
@@ -85,8 +83,8 @@ pub(crate) fn removed_parameter_props(
     // rest / this / generic 等の制約は、削除キーがある場合だけ課す。無関係な引数追加には
     // 従来の arity と変更行の証明をそのまま使う。
     if !result.is_empty() {
-        unique_function_declaration(old_tree.root_node(), &src.old, site.name).ok_or(())?;
-        unique_function_declaration(new_tree.root_node(), &src.new, site.name).ok_or(())?;
+        unique_function_declaration(old_tree, site.name).ok_or(())?;
+        unique_function_declaration(new_tree, site.name).ok_or(())?;
     }
     Ok(result)
 }
@@ -175,18 +173,17 @@ fn detect_props_removed(
     }
     let lang = site.lang_in(TS_ONLY_LANGS)?;
     let src = sources.get(site)?;
-    let (old_tree, new_tree) = src.parse_pair(lang)?;
-    let (old_root, new_root) = (old_tree.root_node(), new_tree.root_node());
-    let removal =
-        props_removal(old_root, &src.old, new_root, &src.new, site.name).or_else(|| {
-            if !local_alias_only
-                || src.original_old() != src.old
-                || src.original_new() != src.new.as_ref()
-            {
-                return None;
-            }
-            return_alias::removal(old_root, &src.old, new_root, &src.new, site.name)
-        })?;
+    let pair = src.js_pair(lang)?;
+    let (old, new) = (pair.old_tree(), pair.new_tree());
+    let removal = props_removal(old, new, site.name).or_else(|| {
+        if !local_alias_only
+            || src.original_old() != src.old
+            || src.original_new() != src.new.as_ref()
+        {
+            return None;
+        }
+        return_alias::removal(old, new, site.name)
+    })?;
     if local_alias_only && !removal.local_alias {
         return None;
     }
@@ -214,8 +211,8 @@ fn detect_props_removed(
         if !property_dependencies_unchanged(
             site,
             src,
-            old_root,
-            new_root,
+            old.root,
+            new.root,
             evidence,
             diff_files,
             &removal.type_roots,
@@ -276,14 +273,13 @@ enum PropertyUses {
 /// 宣言の旧新の差が、唯一の引数の inline object 型から省略可能プロパティを消し、その分割代入の
 /// 束縛を消しただけかを確かめる。
 fn props_removal<'tree>(
-    old_root: Node<'_>,
-    old_source: &[u8],
-    new_root: Node<'tree>,
-    new_source: &[u8],
+    old_tree: JsTree<'_>,
+    new_tree: JsTree<'tree>,
     name: &str,
 ) -> Option<PropsRemoval<'tree>> {
-    let (old_fn, old_statement) = unique_function_declaration(old_root, old_source, name)?;
-    let (new_fn, new_statement) = unique_function_declaration(new_root, new_source, name)?;
+    let (old_source, new_source) = (old_tree.source, new_tree.source);
+    let (old_fn, old_statement) = unique_function_declaration(old_tree, name)?;
+    let (new_fn, new_statement) = unique_function_declaration(new_tree, name)?;
     if old_statement.kind() != "export_statement" || new_statement.kind() != "export_statement" {
         return None;
     }
@@ -321,8 +317,8 @@ fn props_removal<'tree>(
     let new_pattern = new_param.child_by_field_name("pattern")?;
     let old_annotation = old_param.child_by_field_name("type")?;
     let new_annotation = new_param.child_by_field_name("type")?;
-    let old_type = parameter_props_type(old_root, old_source, old_annotation)?;
-    let new_type = parameter_props_type(new_root, new_source, new_annotation)?;
+    let old_type = parameter_props_type(old_tree, old_annotation)?;
+    let new_type = parameter_props_type(new_tree, new_annotation)?;
     if old_type.annotation.kind() != new_type.annotation.kind()
         || (old_type.annotation.kind() == "type_identifier"
             && node_signature_tokens(old_type.annotation, old_source)?
@@ -372,9 +368,7 @@ fn props_removal<'tree>(
     if !explicit_return {
         // 注釈の無い戻り値は本文から推論される。旧新とも JSX 要素や単純な値を直接返し、その
         // 分類が一致するときだけ同じ型とみなす (`return value` や呼び出しは証明しない)。
-        if crate::engine::jsx::has_jsx_pragma(old_root, old_source)
-            || crate::engine::jsx::has_jsx_pragma(new_root, new_source)
-        {
+        if old_tree.has_jsx_pragma() || new_tree.has_jsx_pragma() {
             return None;
         }
         let old_body = old_fn.child_by_field_name("body")?;
@@ -433,8 +427,7 @@ struct ParameterPropsType<'tree> {
 
 /// private な root の単純な別名は、宣言名とこの props 注釈以外に同名の出現が無いときだけ解く。
 fn parameter_props_type<'tree>(
-    root: Node<'tree>,
-    source: &[u8],
+    tree: JsTree<'tree>,
     annotation: Node<'tree>,
 ) -> Option<ParameterPropsType<'tree>> {
     if let Some(object) = inline_object_type(annotation) {
@@ -465,41 +458,30 @@ fn parameter_props_type<'tree>(
     }
     Some(ParameterPropsType {
         annotation: *ty,
-        object: exclusive_local_object(root, source, *ty, false)?,
+        object: exclusive_local_object(tree, *ty, false)?,
     })
 }
 
 pub(super) fn exclusive_local_object<'tree>(
-    root: Node<'tree>,
-    source: &[u8],
+    tree: JsTree<'tree>,
     ty: Node<'tree>,
     include_interfaces: bool,
 ) -> Option<Node<'tree>> {
-    let name = ty.utf8_text(source).ok()?;
-    let object =
-        *type_dependencies::local_type_values(root, source, include_interfaces)?.get(name)?;
+    let name = ty.utf8_text(tree.source).ok()?;
+    let object = tree.local_type_value(name, include_interfaces)?;
     let declaration = object.parent()?;
     if !matches!(
         (declaration.kind(), object.kind()),
         ("type_alias_declaration", "object_type") | ("interface_declaration", "interface_body")
-    ) || declaration.parent()?.id() != root.id()
+    ) || declaration.parent()?.id() != tree.root.id()
     {
         return None;
     }
     let declared_name = declaration.child_by_field_name("name")?;
-    use crate::engine::tree_walk::{Children, Walk, walk_preorder};
-    let exclusive = walk_preorder(root, Children::Named, |node, _| {
-        if node.kind().contains("identifier")
-            && node.utf8_text(source).ok() == Some(name)
-            && node.id() != ty.id()
-            && node.id() != declared_name.id()
-        {
-            return std::ops::ControlFlow::Break(());
-        }
-        std::ops::ControlFlow::Continue(Walk::Descend)
-    })
-    .is_continue();
-    exclusive.then_some(object)
+    tree.identifiers_named(name)
+        .iter()
+        .all(|node| node.id() == ty.id() || node.id() == declared_name.id())
+        .then_some(object)
 }
 
 struct Member<'tree> {
@@ -617,11 +599,10 @@ mod tests {
     fn removal(old: &str, new: &str, lang: LangId) -> Option<(BTreeSet<String>, bool)> {
         let old_tree = parser::parse_source(old.as_bytes(), lang).unwrap();
         let new_tree = parser::parse_source(new.as_bytes(), lang).unwrap();
+        let names = [JsNames::default(), JsNames::default()];
         props_removal(
-            old_tree.root_node(),
-            old.as_bytes(),
-            new_tree.root_node(),
-            new.as_bytes(),
+            JsTree::new(old_tree.root_node(), old.as_bytes(), &names[0]),
+            JsTree::new(new_tree.root_node(), new.as_bytes(), &names[1]),
             "Panel",
         )
         .and_then(|removal| {

@@ -343,6 +343,7 @@ pub(crate) struct ExportSurfaceContext<'tree, 'source> {
     /// Rust の外へ名前で出す属性を付けた関数と static の開始位置 (Issue #394)。dead-code の経路だけで
     /// 作り、ほかの経路と Rust 以外では空。
     rust_extern_items: HashSet<(usize, usize)>,
+    named_exports: crate::engine::symbols::NamedExports,
 }
 
 impl<'tree, 'source> ExportSurfaceContext<'tree, 'source> {
@@ -435,6 +436,7 @@ impl<'tree, 'source> ExportSurfaceContext<'tree, 'source> {
             python_decorator_imports: std::cell::OnceCell::new(),
             strip_internal: false,
             rust_extern_items,
+            named_exports: Default::default(),
         }
     }
 
@@ -519,11 +521,12 @@ impl<'tree, 'source> ExportSurfaceContext<'tree, 'source> {
             )
         } else {
             // 宣言を共有するシンボル (分割代入の束縛) は名前ノードで判定する。
-            crate::engine::symbols::is_symbol_exported(
+            crate::engine::symbols::is_symbol_exported_among(
                 self.root,
                 self.source,
                 self.lang_id,
                 sym.identity_range(),
+                &self.named_exports,
             )
         };
         if !is_exported {
@@ -1081,6 +1084,7 @@ fn filter_exported_with_metadata(
         }
         None => (root, source, context.lines.as_slice()),
     };
+    let signature_file = super::signature::SignatureFile::new(signature_lines);
     let mut result = ExportedFileFacts::default();
     if collect_metadata
         && matches!(
@@ -1156,7 +1160,7 @@ fn filter_exported_with_metadata(
             sym,
             signature_root,
             signature_source,
-            signature_lines,
+            &signature_file,
             lang_id,
             published.is_some().then_some((root, source)),
         );
@@ -1207,12 +1211,13 @@ pub(crate) fn unfiltered_declaration_signatures(
     lang_id: crate::language::LangId,
 ) -> ExportedSymbols {
     let context = ExportSurfaceContext::new(syms, root, source, lang_id, false, false, None);
+    let file = super::signature::SignatureFile::new(&context.lines);
     syms.iter()
         .map(|sym| {
             (
                 context.qualname(sym),
                 format!("{:?}", sym.kind).to_lowercase(),
-                extract_api_signature(sym, root, source, &context.lines, lang_id),
+                extract_api_signature(sym, root, source, &file, lang_id),
             )
         })
         .collect()
