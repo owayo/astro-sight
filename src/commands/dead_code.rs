@@ -670,6 +670,13 @@ fn attach_declaration_lines(dir: &str, dead: &mut [DeadSymbol], test_only: &mut 
     }
 }
 
+/// 宣言の見出しの行 (0 始まり)。`start` は注釈・属性を含む宣言の先頭、`line` は名前の行。
+#[derive(Clone, Copy)]
+struct DeclarationHeader {
+    start: usize,
+    line: usize,
+}
+
 /// ファイル内のシンボルの宣言行 (0 始まり) の表。
 ///
 /// dead / test-only の名前は class member だと qualname (`Container.member`) になる。
@@ -679,9 +686,9 @@ fn attach_declaration_lines(dir: &str, dead: &mut [DeadSymbol], test_only: &mut 
 #[derive(Default)]
 struct DeclarationLines {
     /// container を持つシンボルは `Container.name`、持たないものは `name` → 宣言行 (先勝ち)。
-    by_qualname: std::collections::HashMap<String, usize>,
+    by_qualname: std::collections::HashMap<String, DeclarationHeader>,
     /// 末尾の名前 → (最初の宣言行, 同名の件数)。
-    by_bare: std::collections::HashMap<String, (usize, usize)>,
+    by_bare: std::collections::HashMap<String, (DeclarationHeader, usize)>,
 }
 
 impl DeclarationLines {
@@ -690,12 +697,20 @@ impl DeclarationLines {
         for symbol in extract_file_symbols(dir, file_path).unwrap_or_default() {
             // 宣言を共有する分割代入の束縛は、宣言の先頭ではなく名前の行を使う。
             let line = symbol.name_line();
+            // 注釈・属性を含む宣言は、範囲の先頭から名前の行までを見出しとみなす。宣言を共有する
+            // 束縛 (分割代入) は、範囲が束縛ごとの見出しにならないので名前の行だけにする。
+            let start = if symbol.name_range.is_some() {
+                line
+            } else {
+                symbol.range.start.line.min(line)
+            };
+            let header = DeclarationHeader { start, line };
             let qualname = match &symbol.container {
                 Some(container) => format!("{container}.{}", symbol.name),
                 None => symbol.name.clone(),
             };
-            lines.by_qualname.entry(qualname).or_insert(line);
-            lines.by_bare.entry(symbol.name).or_insert((line, 0)).1 += 1;
+            lines.by_qualname.entry(qualname).or_insert(header);
+            lines.by_bare.entry(symbol.name).or_insert((header, 0)).1 += 1;
         }
         lines
     }
@@ -703,11 +718,16 @@ impl DeclarationLines {
     /// `name` (qualname または bare name) の宣言行。qualname で引けないときは、同名が
     /// ファイルに 1 つだけの場合に限り末尾の名前で引く (複数あると別のシンボルの行になる)。
     fn line_of(&self, name: &str) -> Option<usize> {
+        self.header_of(name).map(|header| header.line)
+    }
+
+    /// `name` の宣言の見出し (注釈・属性の先頭の行から名前の行まで)。引き方は `line_of` と同じ。
+    fn header_of(&self, name: &str) -> Option<DeclarationHeader> {
         self.by_qualname
             .get(name)
             .copied()
             .or_else(|| match self.by_bare.get(bare_name(name)) {
-                Some(&(line, 1)) => Some(line),
+                Some(&(header, 1)) => Some(header),
                 _ => None,
             })
     }
@@ -1465,11 +1485,12 @@ pub(crate) fn filter_dead_by_touched_symbols(
             // qualname で引き、同名が 1 つだけのときに限り末尾の名前でも引く
             // (`DeclarationLines::line_of`)。同名の別メソッドの行で判定すると、
             // 触った dead を落とし、触っていない dead を残す逆向きになる。
-            let Some(line) = lines.line_of(&ds.name) else {
+            let Some(header) = lines.header_of(&ds.name) else {
                 // 宣言行が引けない (lexer-only で取り漏れ等) は保守的に touched 扱いで残す。
                 return true;
             };
-            changed_lines.contains(&line)
+            // 注釈・属性の行だけを変えた差分も、宣言に触れたとみなす。
+            (header.start..=header.line).any(|line| changed_lines.contains(&line))
         })
         .collect()
 }

@@ -12,6 +12,7 @@ mod integration {
     mod support;
 
     mod aliased_import_closure;
+    mod annotated_declaration_lines;
     mod ast_symbols;
     mod bash_grammar;
     mod c_headers;

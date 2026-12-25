@@ -4375,3 +4375,172 @@ fn cpp_pure_virtual_functions_are_methods() {
         ]
     );
 }
+
+/// 名前の行と宣言の範囲の先頭行を取り出す (Issue #896)。
+fn name_and_range_start_lines(source: &str, lang_id: LangId, symbol_name: &str) -> (usize, usize) {
+    let language = lang_id.ts_language();
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&language).unwrap();
+    let tree = parser.parse(source, None).unwrap();
+    let syms = extract_symbols(tree.root_node(), source.as_bytes(), lang_id).unwrap();
+    let sym = syms
+        .iter()
+        .find(|s| s.name == symbol_name)
+        .unwrap_or_else(|| panic!("symbol '{symbol_name}' not found for {lang_id:?}"));
+    (sym.name_line(), sym.range.start.line)
+}
+
+/// 注釈・属性を 2 行付けた宣言でも、`name_line` は名前のある行を返す。
+/// 宣言の範囲 (`--full` の `range`) は注釈を含んだまま変えない。
+#[test]
+fn annotated_declarations_report_the_line_of_the_name() {
+    // (言語, ソース, 名前, 名前の行, 範囲の先頭行)
+    let cases: &[(LangId, &str, &str, usize, usize)] = &[
+        (
+            LangId::Java,
+            r#"class Page {
+    @Deprecated
+    @SuppressWarnings("unused")
+    public String render() { return ""; }
+}
+"#,
+            "render",
+            3,
+            1,
+        ),
+        (
+            LangId::Java,
+            r#"@Deprecated
+@SuppressWarnings("unused")
+class Page {}
+"#,
+            "Page",
+            2,
+            0,
+        ),
+        (
+            LangId::Kotlin,
+            r#"class Page {
+    @Deprecated("x")
+    @Suppress("unused")
+    fun render(): String = ""
+}
+"#,
+            "render",
+            3,
+            1,
+        ),
+        (
+            LangId::CSharp,
+            r#"class Page
+{
+    [Obsolete]
+    [Pure]
+    public string Render() { return ""; }
+}
+"#,
+            "Render",
+            4,
+            2,
+        ),
+        (
+            LangId::Swift,
+            r#"class Page {
+    @objc
+    @discardableResult
+    func render() -> String { return "" }
+}
+"#,
+            "render",
+            3,
+            1,
+        ),
+        (
+            LangId::Php,
+            r#"<?php
+class Page {
+    #[A]
+    #[B]
+    public function render() { return ""; }
+}
+"#,
+            "render",
+            4,
+            2,
+        ),
+        (
+            LangId::Typescript,
+            r#"@sealed
+@frozen
+class Page {}
+"#,
+            "Page",
+            2,
+            0,
+        ),
+    ];
+    for (lang_id, source, name, name_line, range_start) in cases {
+        let (got_name_line, got_range_start) = name_and_range_start_lines(source, *lang_id, name);
+        assert_eq!(
+            got_name_line, *name_line,
+            "name line of {name} in {lang_id:?}"
+        );
+        assert_eq!(
+            got_range_start, *range_start,
+            "range start of {name} in {lang_id:?}"
+        );
+    }
+}
+
+/// 対照: 注釈が宣言のノードの外にある言語と、注釈の無い宣言では、名前の行は今までと同じ。
+#[test]
+fn declarations_without_inner_annotations_keep_their_line() {
+    let cases: &[(LangId, &str, &str, usize)] = &[
+        (
+            LangId::Python,
+            r#"@first
+@second
+def render():
+    return ""
+"#,
+            "render",
+            2,
+        ),
+        (
+            LangId::Rust,
+            r#"#[inline]
+#[must_use]
+fn render() -> String { String::new() }
+"#,
+            "render",
+            2,
+        ),
+        (
+            LangId::Java,
+            r#"class Page {
+    /** 文書コメントは宣言の外。 */
+    public String render() { return ""; }
+}
+"#,
+            "render",
+            2,
+        ),
+        (
+            LangId::Java,
+            r#"class Page {
+    @Deprecated public String render() { return ""; }
+}
+"#,
+            "render",
+            1,
+        ),
+    ];
+    for (lang_id, source, name, line) in cases {
+        let (got_name_line, got_range_start) = name_and_range_start_lines(source, *lang_id, name);
+        assert_eq!(got_name_line, *line, "name line of {name} in {lang_id:?}");
+        assert_eq!(
+            got_range_start, *line,
+            "range start of {name} in {lang_id:?}"
+        );
+    }
+}

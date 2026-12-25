@@ -1397,6 +1397,7 @@ mod tests {
             container: None,
             children: vec![],
             name_range: None,
+            name_span: None,
         }
     }
 

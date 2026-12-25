@@ -128,7 +128,7 @@ compact 出力例:
 |---|---|
 | `name` | シンボル名 |
 | `kind` | 種別の短縮形（`fn` / `method` / `class` / `struct` / `enum` / `union` / `iface` / `trait` / `var` / `const` / `mod` / `import` / `type` / `field` / `param`） |
-| `ln` | 定義行（0-indexed） |
+| `ln` | 名前を書いた行（0-indexed）。注釈・属性や戻り値の型が前の行にあっても、`refs` の定義と同じ行になる |
 | `cx` | 循環的複雑度。関数/メソッドのみ付与（ベース 1 + 分岐ノード数）。計上規約は表の下を参照 |
 | `cn` | そのシンボルを囲む container の名前。`impl Default for AppService` の中のメソッドなら `AppService`。同名メソッドの見分けに使う |
 | `doc` | docstring（`--doc` 指定時のみ） |
