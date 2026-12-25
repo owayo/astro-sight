@@ -18,6 +18,7 @@ use tree_sitter::{Node, Point};
 
 use super::constructors::{Arguments, Contract};
 use super::declaration::DeclarationChangeInput;
+use super::narrowed::{self, Narrowed};
 use super::removed::{Side, Versions};
 use super::test_context::TestRegions;
 use crate::engine::calls::EnclosingCallers;
@@ -44,6 +45,8 @@ pub(super) struct Change {
     is_static: bool,
     /// 囲む型が、書いていないメンバーを持ちうるか。
     is_open: bool,
+    /// 変えた後は、別のファイルから見えないか。
+    is_hidden: bool,
     previous: Vec<Contract>,
     current: Vec<Contract>,
 }
@@ -57,12 +60,18 @@ impl Change {
         };
         call.is_known() && takes(&self.previous) && !takes(&self.current)
     }
+
+    /// `path` のファイルからは、書き方に関わらず使えなくなったか。
+    fn hides_from(&self, path: &str) -> bool {
+        self.is_hidden && self.path != path
+    }
 }
 
 /// 変更したファイルの、引数の並びを変えた関数。`old` は変更前の構文木とソースを返す。
 pub(super) fn changes<'t>(
     input: &DeclarationChangeInput<'_>,
     affected: &[AffectedSymbol],
+    hidden: &HashSet<(usize, usize)>,
     old: impl FnOnce() -> Option<(Node<'t>, &'t [u8])>,
 ) -> Vec<Change> {
     let lang = input.lang_id;
@@ -109,9 +118,12 @@ pub(super) fn changes<'t>(
                 .map(|function| function.contract.clone())
                 .collect()
         };
+        let is_hidden = hidden.contains(&(one.start.row, one.start.column));
         // 1 つでも読み取れなければ、合わないとは言えない。
-        let (Some(previous), Some(current)) = (contracts(&old), contracts(&new)) else {
-            continue;
+        let (previous, current) = match (contracts(&old), contracts(&new)) {
+            (Some(previous), Some(current)) => (previous, current),
+            _ if is_hidden => (Vec::new(), Vec::new()),
+            _ => continue,
         };
         let change = Change {
             context: 0,
@@ -121,6 +133,7 @@ pub(super) fn changes<'t>(
             owner: one.owner.clone(),
             is_static: one.is_static,
             is_open: new.types.get(&one.owner).is_some_and(|ty| ty.is_open),
+            is_hidden,
             previous,
             current,
         };
@@ -128,7 +141,7 @@ pub(super) fn changes<'t>(
             .previous
             .iter()
             .any(|old| !change.current.iter().any(|new| new.has_shape_of(old)));
-        if is_changed {
+        if is_changed || is_hidden {
             found.push(change);
         }
     }
@@ -148,21 +161,55 @@ pub(super) struct RejectedCall {
 }
 
 /// 直し忘れの呼び出し 1 つ。
-struct Site {
-    path: String,
-    line: usize,
-    caller: Option<String>,
-    name: String,
+pub(super) struct Site {
+    pub(super) path: String,
+    pub(super) line: usize,
+    pub(super) caller: Option<String>,
+    pub(super) name: String,
+}
+
+impl Site {
+    /// `impact` に、直し忘れの印を付ける。載っていない呼び出しは足す。
+    fn add_to(self, impact: &mut FileImpact) {
+        let callers = &mut impact.impacted_callers;
+        let is_same =
+            |caller: &ImpactedCaller| caller.path == self.path && caller.line == self.line;
+        let index = callers.iter().position(is_same).unwrap_or_else(|| {
+            callers.push(ImpactedCaller {
+                path: self.path.clone(),
+                name: self.caller.clone().unwrap_or_else(|| self.name.clone()),
+                line: self.line,
+                symbols: Vec::new(),
+                confidence: None,
+                removed_symbols: Vec::new(),
+                stale_symbols: Vec::new(),
+            });
+            callers.len() - 1
+        });
+        let caller = &mut callers[index];
+        for names in [&mut caller.symbols, &mut caller.stale_symbols] {
+            if !names.contains(&self.name) {
+                names.push(self.name.clone());
+                names.sort_unstable();
+            }
+        }
+    }
 }
 
 /// 変更したファイルの番号ごとの、直し忘れの呼び出し。
 #[derive(Default)]
-pub(super) struct StaleCalls(HashMap<usize, Vec<Site>>);
+pub(super) struct StaleCalls(
+    HashMap<usize, Vec<Site>>,
+    BTreeMap<usize, Vec<(Narrowed, Site)>>,
+);
 
 pub(super) struct Input<'a> {
     pub(super) dir: &'a Path,
     pub(super) changes: &'a [Change],
     pub(super) rejected_calls: &'a [RejectedCall],
+    /// 公開範囲を狭めたメンバーと、その利用。
+    pub(super) narrowed: &'a [narrowed::Member],
+    pub(super) uses: &'a [narrowed::FileUses],
     pub(super) diff_files: &'a [DiffFile],
     pub(super) versions: &'a Versions<'a>,
     pub(super) sections: &'a FileSections<'a>,
@@ -216,7 +263,7 @@ impl StaleCalls {
         input: &Input<'_>,
         mut is_caller: impl FnMut(usize, &str, usize, &str) -> bool,
     ) -> Self {
-        let mut found = Self::default();
+        let mut found = Self(HashMap::new(), narrowed::settle(input.narrowed, input.uses));
         if input.changes.is_empty() && input.rejected_calls.is_empty() {
             return found;
         }
@@ -230,10 +277,12 @@ impl StaleCalls {
             for call in &file.scan.calls {
                 let changes = input.changes.iter();
                 for change in changes.filter(|change| change.name == call.name) {
-                    if !is_same_family(change.lang, file.lang)
-                        || !change.breaks(&call.arguments)
+                    let is_stale = change.hides_from(file.path)
+                        || change.breaks(&call.arguments)
+                            && !file.is_touched(&call.bytes, &call.rows);
+                    if !is_stale
+                        || !is_same_family(change.lang, file.lang)
                         || file.tests.contains(call.at)
-                        || file.is_touched(&call.bytes, &call.rows)
                     {
                         continue;
                     }
@@ -278,34 +327,19 @@ impl StaleCalls {
         });
     }
 
-    /// 番号 `context` のファイルの影響に、直し忘れの印を付ける。載っていない呼び出しは足す。
+    /// 番号 `context` のファイルの影響に、直し忘れの呼び出しを加える。
     pub(super) fn add_to(&mut self, context: usize, impact: &mut FileImpact) {
-        let Some(sites) = self.0.remove(&context) else {
+        let sites = self.0.remove(&context).unwrap_or_default();
+        let narrowed = self.1.remove(&context).unwrap_or_default();
+        if sites.is_empty() && narrowed.is_empty() {
             return;
-        };
+        }
+        for (member, site) in narrowed {
+            member.add_to(impact);
+            site.add_to(impact);
+        }
         for site in sites {
-            let callers = &mut impact.impacted_callers;
-            let is_same =
-                |caller: &ImpactedCaller| caller.path == site.path && caller.line == site.line;
-            let index = callers.iter().position(is_same).unwrap_or_else(|| {
-                callers.push(ImpactedCaller {
-                    path: site.path.clone(),
-                    name: site.caller.clone().unwrap_or_else(|| site.name.clone()),
-                    line: site.line,
-                    symbols: Vec::new(),
-                    confidence: None,
-                    removed_symbols: Vec::new(),
-                    stale_symbols: Vec::new(),
-                });
-                callers.len() - 1
-            });
-            let caller = &mut callers[index];
-            for names in [&mut caller.symbols, &mut caller.stale_symbols] {
-                if !names.contains(&site.name) {
-                    names.push(site.name.clone());
-                    names.sort_unstable();
-                }
-            }
+            site.add_to(impact);
         }
         let callers = &mut impact.impacted_callers;
         callers.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));

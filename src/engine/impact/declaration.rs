@@ -473,8 +473,9 @@ impl LazyOldSide {
         &self,
         input: &DeclarationChangeInput<'_>,
         affected: &[AffectedSymbol],
+        hidden: &HashSet<(usize, usize)>,
     ) -> Vec<super::stale_calls::Change> {
-        super::stale_calls::changes(input, affected, || {
+        super::stale_calls::changes(input, affected, hidden, || {
             let old = self.get(input)?;
             Some((old.tree.root_node(), old.source.as_slice()))
         })

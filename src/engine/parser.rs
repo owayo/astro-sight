@@ -47,25 +47,26 @@ fn header_should_use_cpp(source: &[u8]) -> bool {
         return false;
     };
     let c_score = parse_error_score(c_tree.root_node());
-    let has_namespace = has_namespace_block(c_tree.root_node(), source);
-    if c_score == 0 && !has_namespace {
+    let has_block = has_cpp_block(c_tree.root_node(), source);
+    if c_score == 0 && !has_block {
         return false;
     }
     let Ok(cpp_tree) = parse_source(source, LangId::Cpp) else {
         return false;
     };
     let cpp_score = parse_error_score(cpp_tree.root_node());
-    cpp_score < c_score || has_namespace && cpp_score == c_score
+    cpp_score < c_score || has_block && cpp_score == c_score
 }
 
-/// C の文法は、`namespace lib { … }` を、戻り値の型が `namespace` の関数として誤りなく読む。
-fn has_namespace_block(root: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+/// `namespace lib { … }` か `class Rates { … }` があるか。C の文法は、戻り値の型が `namespace` か `class` の関数と
+/// して、誤りなく読む。
+fn has_cpp_block(root: tree_sitter::Node<'_>, source: &[u8]) -> bool {
     use crate::engine::tree_walk::{Children, any_node};
     any_node(root, Children::Named, |node| {
         node.kind() == "function_definition"
             && node
                 .child_by_field_name("type")
-                .is_some_and(|ty| ty.utf8_text(source) == Ok("namespace"))
+                .is_some_and(|ty| matches!(ty.utf8_text(source), Ok("class" | "namespace")))
     })
 }
 
@@ -360,14 +361,16 @@ mod tests {
         assert_eq!(lang, LangId::Cpp);
     }
 
-    /// C の文法は、名前空間を関数の定義として誤りなく読む。
+    /// C の文法は、名前空間とクラスを、関数の定義として誤りなく読む。
     #[test]
-    fn detect_lang_reads_a_namespace_only_header_as_cpp() {
+    fn detect_lang_reads_a_header_of_only_cpp_blocks_as_cpp() {
         let detect =
             |source: &str| detect_lang(camino::Utf8Path::new("calc.h"), source.as_bytes()).unwrap();
         let guarded =
             "#ifndef CALC_H\n#define CALC_H\nnamespace lib {\nint total(int value);\n}\n#endif\n";
         assert_eq!(detect(guarded), LangId::Cpp);
+        let class = "#pragma once\n\nclass Rates {\npublic:\n    int convert(int value);\n};\n";
+        assert_eq!(detect(class), LangId::Cpp);
         assert_eq!(detect("struct Pod { int namespace ; };\n"), LangId::C);
     }
 

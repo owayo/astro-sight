@@ -82,6 +82,7 @@ pub(super) struct StreamCallerMaps {
     /// 消した宣言の名前が残ったファイル。
     pub(super) removed_uses: Vec<super::removed::FileUses>,
     pub(super) rejected_calls: Vec<super::stale_calls::RejectedCall>,
+    pub(super) narrowed_uses: Vec<super::narrowed::FileUses>,
 }
 
 /// Pass 2 の走査で使う sym_ix ベースの索引 2 本。どちらも入力から純粋に導出される。
@@ -109,6 +110,7 @@ pub(super) struct Pass2Evidence<'a> {
     pub(super) cargo_graph_enabled: bool,
     pub(super) java_constructors: &'a super::java_constructors::Changes,
     pub(super) constructors: Vec<super::constructors::Change>,
+    pub(super) narrowed: &'a [super::narrowed::Member],
     pub(super) removals: &'a super::removed::Removals,
     pub(super) swift_targets: super::swift_targets::Targets<'a>,
     pub(super) rust_project: super::rust_path_owner::RustPathOwnerProjectProof,
@@ -326,6 +328,7 @@ fn new_worker_state(n_fc: usize, n_sym: usize) -> WorkerState {
         def_events: Vec::new(),
         removed_uses: Vec::new(),
         rejected_calls: Vec::new(),
+        narrowed_uses: Vec::new(),
     }
 }
 
@@ -369,6 +372,7 @@ pub(super) fn stream_caller_maps(
         cargo_graph_enabled,
         java_constructors,
         constructors,
+        narrowed,
         removals,
         swift_targets,
         rust_project: mut rust_path_owner_project,
@@ -387,6 +391,7 @@ pub(super) fn stream_caller_maps(
         string_pool: StringPool::new(),
         removed_uses: Vec::new(),
         rejected_calls: Vec::new(),
+        narrowed_uses: Vec::new(),
     };
 
     // case-insensitive 言語 (Xojo 等) のみで構成された diff では cross-file 解析を
@@ -612,6 +617,7 @@ pub(super) fn stream_caller_maps(
     let mut rivals = std::collections::HashSet::new();
     let mut removed_uses = Vec::new();
     let mut rejected_calls = Vec::new();
+    let mut narrowed_uses = Vec::new();
 
     for chunk in files.chunks(CHUNK_SIZE) {
         let chunk_state = rayon_pool.install(|| {
@@ -651,6 +657,7 @@ pub(super) fn stream_caller_maps(
                             def_events,
                             removed_uses,
                             rejected_calls,
+                            narrowed_uses,
                         } = &mut state;
                         let ref_lang = crate::language::LangId::from_path(utf8_path).ok();
                         let dir_str = dir.to_str().unwrap_or("");
@@ -664,6 +671,8 @@ pub(super) fn stream_caller_maps(
                             sees_internals: false,
                             removed_uses,
                             rejected_calls,
+                            narrowed,
+                            narrowed_uses,
                             removed_names: Default::default(),
                             removed_seen: Default::default(),
                             java_types: &java_types,
@@ -777,6 +786,7 @@ pub(super) fn stream_caller_maps(
                     acc.rivals.extend(local.rivals);
                     acc.removed_uses.extend(local.removed_uses);
                     acc.rejected_calls.extend(local.rejected_calls);
+                    acc.narrowed_uses.extend(local.narrowed_uses);
                     acc
                 })
         });
@@ -792,6 +802,7 @@ pub(super) fn stream_caller_maps(
         rivals.extend(chunk_state.rivals);
         removed_uses.extend(chunk_state.removed_uses);
         rejected_calls.extend(chunk_state.rejected_calls);
+        narrowed_uses.extend(chunk_state.narrowed_uses);
     }
     settle_unaffected(
         unaffected_maps,
@@ -814,6 +825,7 @@ pub(super) fn stream_caller_maps(
         string_pool: pool,
         removed_uses,
         rejected_calls,
+        narrowed_uses,
     })
 }
 

@@ -22,6 +22,8 @@ pub(super) struct Function {
     pub(super) is_static: bool,
     /// 宣言の始まりから、引数の並びの終わりまで。
     pub(super) rows: RangeInclusive<usize>,
+    /// 宣言の始まり。
+    pub(super) start: Point,
 }
 
 /// 呼び出しの、関数の指し方。
@@ -316,6 +318,7 @@ impl<'s> Reader<'s, '_> {
             contract,
             is_static: function.is_static,
             rows: node.start_position().row..=syntax::end_of_header(function.signature),
+            start: node.start_position(),
         });
     }
 

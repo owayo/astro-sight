@@ -49,8 +49,8 @@ pub struct ImpactedCaller {
     /// 行やファイルにあっても解決済みにしない。
     #[serde(skip)]
     pub removed_symbols: Vec<String>,
-    /// `symbols` のうち、引数の並びを変えた関数の名前。書いた引数が新しい宣言に合わず、行も変えていないので、
-    /// 差分で触れたファイルにあっても解決済みにしない。
+    /// `symbols` のうち、残っている宣言の、直していない利用の名前。引数が新しい宣言に合わないか、公開範囲を
+    /// 狭めて使えなくなったので、差分で触れたファイルにあっても解決済みにしない。
     #[serde(skip)]
     pub stale_symbols: Vec<String>,
 }

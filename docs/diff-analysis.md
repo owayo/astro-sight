@@ -200,7 +200,7 @@ References inside the test module and explicit imports, paths, re-exports, and o
 | C / C++ | Functions without `static`, `static` functions in a header | `static` functions in a source file (files that may join its translation unit are searched) |
 | JavaScript / TypeScript | Functions exported in a separate statement, and methods of an exported class ([JavaScript functions exported in a separate statement](#javascript-functions-exported-in-a-separate-statement)) | Functions that are not exported, values that are not functions |
 
-For the other languages, the scope is the same as for public API. It includes Java methods that are not `private`, and `internal` in Kotlin and C#. Private Rust declarations are searched by checking the module layout, as described under [impact](#impact-detect-unresolved-impacts-for-stop-hooks). This scope applies only to impact analysis. It does not change what the API diff (`api.mod`, `api.rm`) and dead-code cover, or the output of `refs` and `symbols`.
+For the other languages, the scope is the same as for public API. It includes Java methods that are not `private`, and `internal` in Kotlin and C#. Private Rust declarations are searched by checking the module layout, as described under [impact](#impact-detect-unresolved-impacts-for-stop-hooks). A declaration that a change hides is searched in [its previous scope](#leftover-uses-of-declarations-with-narrowed-visibility). This scope applies only to impact analysis. It does not change what the API diff (`api.mod`, `api.rm`) and dead-code cover, or the output of `refs` and `symbols`.
 
 Lowercase Go names often match variables and fields, so a line is dropped when it is known not to refer to the changed function or method. Uppercase names follow the same rules.
 
@@ -300,6 +300,27 @@ The following uses cannot be tied to the removed declaration for certain, so the
 - The CommonJS module may have other export names, as with `module.exports[name] = …` or `module.exports = createApp()`.
 
 Fields, enum cases, macros, uppercase constants and variables in Go, and PHP constants are not covered.
+
+### Leftover uses of declarations with narrowed visibility
+
+When a change keeps a declaration but makes it unusable from other files, such as adding `private` or dropping `pub` or `export`, the lines that still use it are reported as unresolved impacts in `impact` and under `impacts` in `review`. Uses that the narrowed scope still allows are not reported.
+
+| Language | Changes that narrow the visibility | Uses still allowed, so not reported |
+| --- | --- | --- |
+| Java, Kotlin, Swift, Zig | Adding `private` or `fileprivate`, dropping `pub` | The same file |
+| PHP | Adding `private` | The same class. Uses in subclasses are reported |
+| TypeScript, JavaScript | Making a member `private`, dropping `export` | The same file |
+| C++ | Changing the `public:` above a member function to `private:` or `protected:`, turning a `struct` into a `class` | Member functions of the class and its nested classes, and friends. For `protected`, also member functions of any other class |
+| Ruby | A `private` or `protected` line, `private :round`, `private_class_method :make`, including ones written in a class reopened in another file | Calls with no receiver or with `self`, and `send`. For `protected`, also calls inside a method |
+
+C++ and Ruby write the visibility on a line apart from the declaration. Built-in types and other classes often have a method of the same name, so only uses whose receiver type is known are reported:
+
+- C++: variables and parameters declared with the type (`Rates& rates`, `std::unique_ptr<Rates>`), `auto rates = Rates()`, `Rates().convert(1)`, and `Rates::make(1)`
+- Ruby: `Rates.new.round(1)`, variables and instance variables that only ever hold `Rates.new`, and `Rates.make`
+
+If at least one declaration of the same name in the same type stays visible (an overload), the leftover uses may refer to it and are not reported. Changes that leave the declaration usable from some other files, such as narrowing a Java method to its package or making a TypeScript member `protected`, keep reporting references as changed declarations.
+
+In `review`, a declaration that is no longer public API also appears in `api.rm`. Ruby visibility is not part of the API diff, so Ruby uses appear only under `impacts`.
 
 ### Aliased Imports
 
@@ -878,7 +899,7 @@ If a type stub (`.pyi`) has a definition with the same name, or another language
 
 ## impact: Detect Unresolved Impacts (for Stop Hooks)
 
-From the result of `context`, `impact` flags impacts that have not been handled yet as "unresolved": callers in files outside the diff, and [stale calls](#stale-calls-left-in-the-changed-files) whose arguments no longer fit in files inside the diff. It is meant for the Stop hook of an AI agent: when affected code is left untouched, it blocks and prompts the agent to continue. `impact` does not detect removed public API (exit 0 even if calls remain). To stop on that too, use `review --dir . --git --hook`, which reports it as `api.rm`. When a declaration outside the public API is removed or renamed, `impact` reports its [leftover uses](#leftover-uses-of-removed-declarations).
+From the result of `context`, `impact` flags impacts that have not been handled yet as "unresolved": callers in files outside the diff, and [stale calls](#stale-calls-left-in-the-changed-files) whose arguments no longer fit in files inside the diff. It is meant for the Stop hook of an AI agent: when affected code is left untouched, it blocks and prompts the agent to continue. `impact` does not detect removed public API (exit 0 even if calls remain). When a change keeps a declaration but [narrows its visibility](#leftover-uses-of-declarations-with-narrowed-visibility), the leftover uses are reported. To stop on that too, use `review --dir . --git --hook`, which reports it as `api.rm`. When a declaration outside the public API is removed or renamed, `impact` reports its [leftover uses](#leftover-uses-of-removed-declarations).
 
 Signature changes are matched on identifier boundaries as in `context`, so a change to a test helper or a derived name does not spread as if the base function had changed. Local symbols declared inside a function are not used as starting points of cross-file impacts. [Declarations outside the public API](#declarations-outside-the-public-api) describes how far other declarations are searched. TypeScript/JavaScript, Rust, Python, Go, Java, and Kotlin are supported, and nested Kotlin functions are told apart from top-level functions with the same name.
 
