@@ -300,6 +300,7 @@ fn run_symbol_query(
             container,
             children: Vec::new(),
             name_range: None,
+            name_span: Some(Range::from(node.range())),
         });
     }
 
@@ -520,6 +521,7 @@ fn push_destructured_binding_symbols(
                 container: None,
                 children: Vec::new(),
                 name_range: Some(Range::from(binding.range())),
+                name_span: None,
             });
         }
         ControlFlow::Continue(())
@@ -599,6 +601,7 @@ fn fallback_symbols(root: Node<'_>, source: &[u8]) -> Vec<Symbol> {
             container: None,
             children: Vec::new(),
             name_range: None,
+            name_span: None,
         });
     }
 

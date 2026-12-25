@@ -1556,7 +1556,7 @@ Output:
 }
 ```
 
-`line` is the line of the declaration (0-based). `test_only_symbols` lists symbols defined in production files whose observed references all come from tests. A helper defined in a test file and used by tests is omitted, including when another test file uses it. An unreferenced helper in a scanned test file remains a `dead_symbols` candidate. `--include-tests` includes test directories in that scan.
+`line` is the line of the name (0-based), the same as the definition in `refs`. `test_only_symbols` lists symbols defined in production files whose observed references all come from tests. A helper defined in a test file and used by tests is omitted, including when another test file uses it. An unreferenced helper in a scanned test file remains a `dead_symbols` candidate. `--include-tests` includes test directories in that scan.
 
 In JavaScript and TypeScript, `api["f"]()` after `import * as api from "./lib.js"` counts as a reference to the exported function `f` in the resolved module. The same function is referenced by `api["\u0066"]()` and by the quoted import `import { "f" as call } from "./lib.js"`.
 

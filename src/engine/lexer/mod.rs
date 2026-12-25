@@ -440,6 +440,7 @@ pub fn extract_symbols(source: &[u8], lang: LexerLang) -> Vec<Symbol> {
                         container: None,
                         children: Vec::new(),
                         name_range: None,
+                        name_span: None,
                     });
                 }
             }
@@ -475,6 +476,7 @@ pub fn extract_symbols(source: &[u8], lang: LexerLang) -> Vec<Symbol> {
                 container: None,
                 children: Vec::new(),
                 name_range: None,
+                name_span: None,
             });
         }
     }

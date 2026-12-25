@@ -471,11 +471,8 @@ fn known_attribute(attribute: Node<'_>, source: &[u8]) -> bool {
 }
 
 fn method_facts(node: Node<'_>, owner: &str, source: &[u8]) -> Option<Method> {
-    let name = node
-        .child_by_field_name("name")?
-        .utf8_text(source)
-        .ok()?
-        .to_owned();
+    let name_node = node.child_by_field_name("name")?;
+    let name = name_node.utf8_text(source).ok()?.to_owned();
     let body = node.child_by_field_name("body")?;
     let header_nodes: Vec<_> = nodes(node)
         .into_iter()
@@ -544,7 +541,7 @@ fn method_facts(node: Node<'_>, owner: &str, source: &[u8]) -> Option<Method> {
     Some(Method {
         owner: owner.to_owned(),
         exported_name,
-        line: node.start_position().row,
+        line: name_node.start_position().row,
         name,
         signature,
         labels,

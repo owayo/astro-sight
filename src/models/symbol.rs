@@ -64,6 +64,11 @@ pub struct Symbol {
     /// 内部情報なので出力には含めない。
     #[serde(skip)]
     pub name_range: Option<Range>,
+    /// 名前ノードの位置。クエリで名前を捕捉した宣言すべてに入る。注釈・属性を宣言の
+    /// ノードに含む文法では `range` の先頭が注釈の行になるので、行はここから取る。
+    /// `name_range` と違い、どの宣言かを見分ける用途 (`identity_range`) には使わない。
+    #[serde(skip)]
+    pub name_span: Option<Range>,
 }
 
 /// トークン最適化出力用の compact シンボル。
@@ -116,8 +121,12 @@ impl Symbol {
     }
 
     /// 名前が現れる行 (0-indexed)。複数行の分割代入でも各名前の行を返す。
+    /// 注釈・属性の付いた宣言でも、注釈の行ではなく名前の行を返す (`refs` の定義の行と同じ)。
     pub fn name_line(&self) -> usize {
-        self.identity_range().start.line
+        self.name_range
+            .as_ref()
+            .or(self.name_span.as_ref())
+            .map_or(self.range.start.line, |range| range.start.line)
     }
 
     pub fn to_compact(&self, include_doc: bool) -> CompactSymbol {

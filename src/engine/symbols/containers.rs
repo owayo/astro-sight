@@ -148,6 +148,7 @@ mod tests {
             container: None,
             children: Vec::new(),
             name_range: None,
+            name_span: None,
         }
     }
 
