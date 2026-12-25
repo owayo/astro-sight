@@ -11,6 +11,7 @@ mod java_types;
 mod js_import_uses;
 pub(crate) mod js_module_uses;
 mod jsx_props;
+mod narrowed;
 mod object_members;
 mod pass1;
 mod pass2;
@@ -471,6 +472,7 @@ where
         java_constructors,
         constructors,
         callables,
+        narrowed,
         removals,
         included_count,
     } = pass1::collect(
@@ -503,6 +505,8 @@ where
             dir,
             changes: &callables,
             rejected_calls: &[],
+            narrowed: &[],
+            uses: &[],
             diff_files: &diff_files,
             versions: &versions,
             sections: &sections,
@@ -548,6 +552,7 @@ where
             options,
             java_constructors: &java_constructors,
             constructors,
+            narrowed: &narrowed,
             removals: &removals,
             swift_targets: swift_targets::Targets::new(dir, &new_side_source),
             reexport_moves: &reexport_moves,
@@ -566,6 +571,7 @@ where
         ts_alias_references,
         removed_uses,
         rejected_calls,
+        narrowed_uses,
     } = pass2_maps;
     let sections = diff::FileSections::split(diff_input);
     let versions = removed::Versions::new(dir, &new_side_source, &diff_files, &sections);
@@ -579,6 +585,8 @@ where
         dir,
         changes: &callables,
         rejected_calls: &rejected_calls,
+        narrowed: &narrowed,
+        uses: &narrowed_uses,
         diff_files: &diff_files,
         versions: &versions,
         sections: &sections,

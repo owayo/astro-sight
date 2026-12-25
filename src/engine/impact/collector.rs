@@ -63,6 +63,8 @@ pub(super) struct WorkerState {
     pub(super) removed_uses: Vec<super::removed::FileUses>,
     /// 引数の並びを変えたコンストラクターの受け付けない、生成の呼び出し。
     pub(super) rejected_calls: Vec<super::stale_calls::RejectedCall>,
+    /// 公開範囲を狭めたメンバーの利用。
+    pub(super) narrowed_uses: Vec<super::narrowed::FileUses>,
 }
 
 /// 1 件の reference event を最小サイズで表現する。
@@ -475,6 +477,8 @@ pub(super) struct ImpactCollector<'a> {
     pub(super) sees_internals: bool,
     pub(super) removed_uses: &'a mut Vec<super::removed::FileUses>,
     pub(super) rejected_calls: &'a mut Vec<super::stale_calls::RejectedCall>,
+    pub(super) narrowed: &'a [super::narrowed::Member],
+    pub(super) narrowed_uses: &'a mut Vec<super::narrowed::FileUses>,
     /// このファイルで探す、消した宣言の名前。
     pub(super) removed_names: super::removed::Wanted,
     pub(super) removed_seen: super::removed::SeenNames,
@@ -687,6 +691,13 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
     fn finish_tree(&mut self, root: tree_sitter::Node<'_>, source: &[u8], lang: LangId) {
         self.sees_internals = memchr::memmem::find(source, b"@testable").is_some();
         self.collect_removed_uses(root, source, lang);
+        self.narrowed_uses.extend(super::narrowed::read(
+            self.narrowed,
+            lang,
+            self.path_str,
+            root,
+            source,
+        ));
         if lang == LangId::Java && !self.java_constructors.is_empty() {
             let changes = self.java_constructors;
             super::java_constructors::visit_calls(root, source, |call| {

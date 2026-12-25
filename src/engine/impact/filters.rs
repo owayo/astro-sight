@@ -35,6 +35,8 @@ pub(super) struct CrossFileFilterContext<'a> {
     pub(super) unchanged_callables: &'a HashSet<String>,
     pub(super) rust_private_method_owners: &'a HashMap<String, declaration::PrivateMethodOwner>,
     pub(super) rust_visible_inherent_methods: &'a HashSet<(usize, usize)>,
+    /// 変更前は別のファイルから見えていた宣言 (`narrowed::hidden`)。
+    pub(super) hidden: &'a HashSet<(usize, usize)>,
     /// 対象ファイルの diff 区間 (`diff::FileSections`。シンボル名が変更行に出現するかの
     /// 照合に使う)。diff 全体を渡しても結果は同じだが、シンボルごとに走査するため遅い。
     pub(super) diff_input: &'a str,
@@ -159,9 +161,9 @@ impl CrossFileFilterContext<'_> {
                     && self.rust_private_method_owners.contains_key(&s.name)
                     && declaration::rust_private_inherent_method(self.root, self.source, s)
                         .is_some())
-                || self
-                    .rust_visible_inherent_methods
-                    .contains(&(s.range.start.line, s.range.start.column))
+                || [self.rust_visible_inherent_methods, self.hidden]
+                    .iter()
+                    .any(|seen| seen.contains(&(s.range.start.line, s.range.start.column)))
                 || symbol_reach::visibility(self.root, self.source, self.lang_id, s, self.published)
                     != Visibility::File
         }) {
@@ -836,6 +838,7 @@ mod tests {
             unchanged_callables: &HashSet::new(),
             rust_private_method_owners: &HashMap::new(),
             rust_visible_inherent_methods: &HashSet::new(),
+            hidden: &HashSet::new(),
             sig_changes,
             diff_input: &diff_input,
             file_path: "src/lib.rs",
@@ -967,6 +970,7 @@ mod tests {
             unchanged_callables: &HashSet::new(),
             rust_private_method_owners: &HashMap::new(),
             rust_visible_inherent_methods: &HashSet::new(),
+            hidden: &HashSet::new(),
             sig_changes: &[],
             diff_input,
             file_path: "mod.ts",
@@ -1149,6 +1153,7 @@ mod tests {
                 unchanged_callables: &HashSet::new(),
                 rust_private_method_owners: &HashMap::new(),
                 rust_visible_inherent_methods: &HashSet::new(),
+                hidden: &HashSet::new(),
                 sig_changes,
                 diff_input: diff,
                 file_path: "mod.ts",
@@ -1199,6 +1204,7 @@ mod tests {
                 unchanged_callables: &HashSet::new(),
                 rust_private_method_owners: &HashMap::new(),
                 rust_visible_inherent_methods: &HashSet::new(),
+                hidden: &HashSet::new(),
                 sig_changes: &[],
                 diff_input: diff,
                 file_path: "src/lib.rs",

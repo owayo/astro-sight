@@ -319,7 +319,7 @@ fn hook(repo: &TestRepo, staged: bool) -> Vec<String> {
 }
 
 /// `impact` と `review --hook` が、作業ツリーでも index でも、`expected` の行だけを止める。
-fn assert_rows(repo: &TestRepo, expected: &[&str]) {
+pub(super) fn assert_rows(repo: &TestRepo, expected: &[&str]) {
     let mut expected = expected.to_vec();
     expected.sort_unstable();
     assert_eq!(unresolved(repo), expected);
@@ -344,7 +344,7 @@ fn updated_calls_and_calls_the_new_parameters_accept_stay_resolved() {
     assert_rows(&repository(2, 0), &[]);
 }
 
-fn changed(files: &[(&str, &str, &str)]) -> TestRepo {
+pub(super) fn changed(files: &[(&str, &str, &str)]) -> TestRepo {
     let repo = TestRepo::new();
     repo.init_git();
     for (path, before, _) in files {

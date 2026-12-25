@@ -34,6 +34,8 @@ pub(super) struct AffectedSymbolCollection {
     pub(super) constructors: Vec<super::constructors::Change>,
     /// 引数の並びを変えた関数。
     pub(super) callables: Vec<super::stale_calls::Change>,
+    /// 公開範囲を狭めたメンバー (C++ と Ruby)。
+    pub(super) narrowed: Vec<super::narrowed::Member>,
     /// 消した宣言。残った利用を、参照の走査と一緒に探す。
     pub(super) removals: Removals,
     pub(super) file_contexts: Vec<FileContext>,
@@ -92,6 +94,8 @@ struct AnalyzedChangedFile {
     /// Java のほかの言語の、引数の並びを変えたコンストラクター。
     constructor_changes: Vec<super::constructors::Change>,
     callable_changes: Vec<super::stale_calls::Change>,
+    /// 公開範囲を狭めたメンバー (C++ と Ruby)。
+    narrowed: Vec<super::narrowed::Member>,
     /// 別のファイルから見える宣言の増減。
     delta: Option<removed::Delta>,
     context: FileContext,
@@ -160,6 +164,7 @@ pub(super) fn collect<'a>(
     let mut java_constructors = super::java_constructors::Changes::new();
     let mut constructors = Vec::new();
     let mut callables = Vec::new();
+    let mut narrowed = Vec::new();
     let mut registry = CrossFileSymbolRegistry::default();
     let mut const_exports = crate::commands::ts_const_rebinding::AddedExports::default();
     let mut deltas = Vec::new();
@@ -192,6 +197,11 @@ pub(super) fn collect<'a>(
         for mut change in analyzed.callable_changes {
             change.context = file_contexts.len();
             callables.push(change);
+        }
+        for mut member in analyzed.narrowed {
+            registry.push_name(member.name.clone());
+            member.context = file_contexts.len();
+            narrowed.push(member);
         }
         registry.register(analyzed.registrations);
         file_contexts.push(analyzed.context);
@@ -236,6 +246,7 @@ pub(super) fn collect<'a>(
         java_constructors,
         constructors,
         callables,
+        narrowed,
         removals,
         search_names: registry.names,
         included_count,
@@ -1021,6 +1032,7 @@ fn analyze_changed_file(
     // 判定材料のうち sym 以外は本ファイルに固定なので、コンテキストは
     // ループの外で 1 度だけ組み立てる。
     let published = symbol_reach::Published::default();
+    let hidden = super::narrowed::hidden(&declaration_input, &old_side, &originals, &published);
     let cross_file_filter = filters::CrossFileFilterContext {
         published: &published,
         sig_changes: &sig_changes,
@@ -1030,6 +1042,7 @@ fn analyze_changed_file(
         unchanged_callables: &declaration_proof.unchanged_callables,
         rust_private_method_owners: &rust_private_method_owners,
         rust_visible_inherent_methods: &declaration_proof.rust_visible_inherent_methods,
+        hidden: &hidden,
         diff_input: file_diff,
         file_path: &df.new_path,
         root,
@@ -1216,7 +1229,8 @@ fn analyze_changed_file(
         has_error: root.has_error(),
         constructors: old_side.changed_constructors(&declaration_input),
         constructor_changes,
-        callable_changes: old_side.callable_changes(&declaration_input, &affected),
+        callable_changes: old_side.callable_changes(&declaration_input, &affected, &hidden),
+        narrowed: super::narrowed::members(&declaration_input, &old_side),
         delta: removed::Delta::compare(&declaration_input, &old_side),
         context: FileContext {
             rebound_const_callers: HashMap::new(),

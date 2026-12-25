@@ -92,6 +92,7 @@ mod integration {
     mod moved_compatible_change;
     mod moved_member_signature;
     mod multiline_declaration_signature;
+    mod narrowed_visibility;
     mod nullable_input;
     mod optional_param_removal;
     mod optional_params;

@@ -23,6 +23,7 @@ mod operator;
 mod overrides;
 mod python_decorator;
 mod python_tests;
+pub(crate) mod ruby_visibility;
 mod rust_allow_dead;
 mod scope;
 
