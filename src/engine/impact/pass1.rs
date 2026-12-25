@@ -948,6 +948,7 @@ fn analyze_changed_file(
         rust_kind_changes: &declaration_proof.rust_kind_changes,
         rust_alias_changes: &declaration_proof.rust_alias_changes,
         rust_value_only_constants: &declaration_proof.rust_value_only_constants,
+        unchanged_callables: &declaration_proof.unchanged_callables,
         rust_private_method_owners: &rust_private_method_owners,
         rust_visible_inherent_methods: &declaration_proof.rust_visible_inherent_methods,
         diff_input: file_diff,

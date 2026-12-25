@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use tree_sitter::Node;
 
 use crate::engine::node_index::NameNodes;
+use crate::engine::tree_walk::{Children, any_node};
 
 use super::js_names::JsTree;
 use super::signature_tokens::{SigTokens, node_signature_tokens, signature_tokens_in_range};
@@ -294,10 +295,42 @@ fn defaulted(shape: String, value: Option<Node<'_>>, source: &[u8]) -> Option<St
     }
 }
 
+/// 引数の名前の扱い。呼び出す側は名前を書けないので、契約の比較では隠す。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParameterNames {
+    Shown,
+    Hidden,
+}
+
+impl ParameterNames {
+    /// 契約の比較での扱い。デコレータは引数の名前を使うことがあり、型の `typeof a` は引数を指しうる
+    /// ので、クラスかその `export` 文のどこかにあれば隠さない。
+    fn for_comparison(class: Node<'_>) -> Self {
+        let statement = class
+            .parent()
+            .filter(|parent| parent.kind() == "export_statement")
+            .unwrap_or(class);
+        let uses_names = any_node(statement, Children::Named, |node| {
+            matches!(node.kind(), "decorator" | "type_query")
+        });
+        if uses_names {
+            Self::Shown
+        } else {
+            Self::Hidden
+        }
+    }
+}
+
+/// パラメータプロパティか。その名前はフィールドの名前になる。
+fn is_property(parameter: Node<'_>, source: &[u8]) -> bool {
+    let modifiers = Modifiers::of(parameter, source);
+    modifiers.property_marker || modifiers.readonly
+}
+
 /// 引数を、宣言ファイルの形 (アクセス修飾子・`readonly`・デコレータ・初期値を除き、初期値のある
 /// 引数は optional) にする。分割代入は、型注釈があれば型だけが契約なので `{}`・`[]` にし、無ければ
 /// 形 ([`pattern_shape`]) から型が決まるので形にする。
-fn parameter_text(parameter: Node<'_>, source: &[u8]) -> Option<String> {
+fn parameter_text(parameter: Node<'_>, source: &[u8], names: ParameterNames) -> Option<String> {
     if !matches!(
         parameter.kind(),
         "required_parameter" | "optional_parameter"
@@ -312,6 +345,9 @@ fn parameter_text(parameter: Node<'_>, source: &[u8]) -> Option<String> {
         ("object_pattern", Some(_)) => "{}".to_owned(),
         ("array_pattern", Some(_)) => "[]".to_owned(),
         ("object_pattern" | "array_pattern", None) => pattern_shape(pattern, source)?,
+        ("identifier", _) if names == ParameterNames::Hidden && !is_property(parameter, source) => {
+            "_".to_owned()
+        }
         _ => node_text(pattern, source)?,
     };
     let value = parameter.child_by_field_name("value");
@@ -324,7 +360,7 @@ fn parameter_text(parameter: Node<'_>, source: &[u8]) -> Option<String> {
 }
 
 /// 宣言の引数 (`parameters`) の並び。
-fn parameters_text(declaration: Node<'_>, source: &[u8]) -> Option<String> {
+fn parameters_text(declaration: Node<'_>, source: &[u8], names: ParameterNames) -> Option<String> {
     let Some(parameters) = declaration.child_by_field_name("parameters") else {
         return Some(String::new());
     };
@@ -332,7 +368,7 @@ fn parameters_text(declaration: Node<'_>, source: &[u8]) -> Option<String> {
     let texts: Option<Vec<String>> = parameters
         .named_children(&mut cursor)
         .filter(|parameter| parameter.kind() != "comment")
-        .map(|parameter| parameter_text(parameter, source))
+        .map(|parameter| parameter_text(parameter, source, names))
         .collect();
     Some(texts?.join(", "))
 }
@@ -340,7 +376,13 @@ fn parameters_text(declaration: Node<'_>, source: &[u8]) -> Option<String> {
 /// 実装のあるメソッドの宣言 `method` の、宣言ファイルの形の見出し (`prefix` の修飾子・名前・型の
 /// 引数・引数 ([`parameter_text`])・戻り値の型。本体は入れない)。`async` とジェネレータは型注釈の
 /// 無い戻り値の型を変えるので入れる。
-fn method_header(method: Node<'_>, source: &[u8], prefix: &str, name: &str) -> Option<String> {
+fn method_header(
+    method: Node<'_>,
+    source: &[u8],
+    prefix: &str,
+    name: &str,
+    names: ParameterNames,
+) -> Option<String> {
     let mut text = prefix.to_owned();
     let mut optional = false;
     let mut cursor = method.walk();
@@ -360,7 +402,7 @@ fn method_header(method: Node<'_>, source: &[u8], prefix: &str, name: &str) -> O
         text.push_str(&node_text(type_parameters, source)?);
     }
     text.push('(');
-    text.push_str(&parameters_text(method, source)?);
+    text.push_str(&parameters_text(method, source, names)?);
     text.push(')');
     if let Some(ty) = annotation(method, source, "return_type") {
         text.push_str(": ");
@@ -427,7 +469,7 @@ fn header(declaration: Node<'_>, body: Node<'_>, source: &[u8]) -> Option<String
 }
 
 /// クラスの宣言 `declaration` (`class_declaration`・`abstract_class_declaration`) の公開の形。
-fn class_shape(declaration: Node<'_>, source: &[u8]) -> Option<ClassShape> {
+fn class_shape(declaration: Node<'_>, source: &[u8], names: ParameterNames) -> Option<ClassShape> {
     let body = declaration.child_by_field_name("body")?;
     let header = header(declaration, body, source)?;
     let has_extends = declaration
@@ -526,7 +568,7 @@ fn class_shape(declaration: Node<'_>, source: &[u8]) -> Option<ClassShape> {
                     if method_kinds.get(&name).is_some_and(|kinds| kinds.len() > 1) {
                         let overloads = overload_declarations(element, source);
                         let text = if overloads.is_empty() {
-                            method_header(element, source, &prefix, &name)?
+                            method_header(element, source, &prefix, &name, names)?
                         } else {
                             overloads_signature(&overloads, source)?
                         };
@@ -541,7 +583,10 @@ fn class_shape(declaration: Node<'_>, source: &[u8]) -> Option<ClassShape> {
                         None => format!("{prefix}get {name}()"),
                     }
                 } else {
-                    format!("{prefix}set {name}({})", parameters_text(element, source)?)
+                    format!(
+                        "{prefix}set {name}({})",
+                        parameters_text(element, source, names)?
+                    )
                 };
                 let slot = usize::from(accessor == "set");
                 members.insert((modifiers.is_static, name, slot), (text, false));
@@ -614,6 +659,7 @@ fn class_shape(declaration: Node<'_>, source: &[u8]) -> Option<ClassShape> {
         &constructor_overloads,
         has_extends,
         source,
+        names,
     )?;
     Some(ClassShape {
         header,
@@ -630,6 +676,7 @@ fn constructor_entries(
     overloads: &[Node<'_>],
     has_extends: bool,
     source: &[u8],
+    names: ParameterNames,
 ) -> Option<Vec<String>> {
     let declarations: Vec<Node<'_>> = if overloads.is_empty() {
         implementation.into_iter().collect()
@@ -651,7 +698,7 @@ fn constructor_entries(
         .map(|declaration| {
             Some(format!(
                 "{prefix}constructor({})",
-                parameters_text(*declaration, source)?
+                parameters_text(*declaration, source, names)?
             ))
         })
         .collect();
@@ -700,7 +747,7 @@ pub(crate) fn class_signature(
     }
     let declaration =
         declaration_for(root, &symbol.range, bare(&symbol.name), CLASS_KINDS, source)?;
-    Some(class_shape(declaration, source)?.signature())
+    Some(class_shape(declaration, source, ParameterNames::Shown)?.signature())
 }
 
 /// ファイルの中 (入れ子を含む) の、名前で引く関数とクラスの宣言。
@@ -748,12 +795,14 @@ fn unique_class<'tree>(tree: JsTree<'tree>, qualname: &str) -> Option<Node<'tree
     }
 }
 
-/// ファイルの中の、名前が `qualname` のクラスの公開の形 (ただ 1 つのクラスのときだけ)。
+/// ファイルの中の、名前が `qualname` のクラスの公開の形 (ただ 1 つのクラスのときだけ)。契約の比較に
+/// 使うので、引数の名前は隠す。
 pub(super) fn unique_class_shape(tree: JsTree<'_>, qualname: &str) -> Option<ClassShape> {
     if tree.root.has_error() {
         return None;
     }
-    class_shape(unique_class(tree, qualname)?, tree.source)
+    let class = unique_class(tree, qualname)?;
+    class_shape(class, tree.source, ParameterNames::for_comparison(class))
 }
 
 /// クラスの公開の形の変化。

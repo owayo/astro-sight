@@ -1,14 +1,16 @@
 //! 宣言ヘッダ (関数 / メソッドの呼び出し契約) を AST から取り出し、変更前後で比べる。
 //!
 //! `signature.rs` の行ベースの検出は「関数名を含む `-` 行と `+` 行」同士しか比べない。
-//! そのため次の 2 つを取りこぼし、呼び出し側を壊す変更が cross-file 検索から外れていた。
+//! そのため次の 3 つを取りこぼし、呼び出し側を壊す変更が cross-file 検索から外れていた。
 //!
 //! 1. 複数行にまたがる引数リストの継続行だけの変更 (`+    b: u32,`)。関数名の行が
 //!    変わらないので「本体だけの変更」と判定され、フィルタ 3 で落ちる。
-//! 2. 同じファイル内での移動 + シグネチャ変更。移動先の hunk は純追加なので
+//! 2. 名前より前の行だけの変更。C や C# で戻り値の型を前の行に置いた `int\ntotal(int a)` の
+//!    型を変えても、1 と同じ理由で落ちる。
+//! 3. 同じファイル内での移動 + シグネチャ変更。移動先の hunk は純追加なので
 //!    `change_type` が `"added"` になり、フィルタ 6 で落ちる。
 //!
-//! どちらも「変更前の同じ宣言」と比べれば判定できる。変更前のソースは diff を new 側へ
+//! どれも「変更前の同じ宣言」と比べれば判定できる。変更前のソースは diff を new 側へ
 //! 逆適用して復元し (`diff::reconstruct_old_source`)、同じ識別 (名前 / 種別 / container)
 //! の宣言のヘッダをトークン列で比較する。Rust の 1 行関数では本体が行比較に混ざるため、
 //! 宣言が一意でヘッダが同じと証明できた場合だけ行比較の誤検出を取り消す。
@@ -19,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
+use crate::engine::callable_contract::{Side, UnchangedContracts, declaration_body, is_annotation};
 use crate::engine::rust_signature::RustFileItems;
 use crate::engine::{diff, parser, symbols};
 use crate::language::LangId;
@@ -35,114 +38,10 @@ pub(super) use foreign::{ForeignChanges, unchanged_foreign_pointers};
 mod ts_function_exports;
 pub(super) use ts_function_exports::equivalent_function_exports;
 
-/// 宣言ノードから本体ノードを探す方法。
-#[derive(Clone, Copy)]
-enum BodyLocator {
-    /// `body` フィールド。無ければ本体を持たない宣言 (trait の必須メソッドや抽象メソッド) で、
-    /// 宣言全体がヘッダになる。
-    BodyField,
-    /// 直下の子のうち指定した種別のノード (Kotlin の `function_body` はフィールドを持たない)。
-    ChildKind(&'static str),
-}
-
-/// 関数 / メソッドのシンボルが指す宣言ノードの種別と、その本体の探し方。
-///
-/// シンボル抽出 (`symbols::symbol_query`) が関数 / メソッドとして捕捉する宣言ノードを
-/// 列挙する。ここに無い形のノードは判定せず、行ベースの検出結果をそのまま使う
-/// (本体の位置を誤るとボディの変更をヘッダの変更と取り違えるため、推測で広げない)。
-fn function_declaration_shapes(lang_id: LangId) -> &'static [(&'static str, BodyLocator)] {
-    use BodyLocator::{BodyField, ChildKind};
-    match lang_id {
-        LangId::Rust => &[
-            ("function_item", BodyField),
-            ("function_signature_item", BodyField),
-        ],
-        LangId::C | LangId::Cpp => &[("function_definition", BodyField)],
-        LangId::Python => &[("function_definition", BodyField)],
-        LangId::Javascript | LangId::Typescript | LangId::Tsx => &[
-            ("function_declaration", BodyField),
-            ("generator_function_declaration", BodyField),
-            ("method_definition", BodyField),
-        ],
-        LangId::Go => &[
-            ("function_declaration", BodyField),
-            ("method_declaration", BodyField),
-        ],
-        LangId::Php => &[
-            ("function_definition", BodyField),
-            ("method_declaration", BodyField),
-        ],
-        LangId::Java => &[("method_declaration", BodyField)],
-        LangId::Kotlin => &[("function_declaration", ChildKind("function_body"))],
-        LangId::Swift => &[
-            ("function_declaration", BodyField),
-            ("protocol_function_declaration", BodyField),
-        ],
-        LangId::CSharp => &[("method_declaration", BodyField)],
-        LangId::Bash => &[("function_definition", BodyField)],
-        LangId::Ruby => &[("method", BodyField), ("singleton_method", BodyField)],
-        // `test_declaration` も関数として捕捉されるが、本体が `body` フィールドを持たず
-        // 呼び出し契約も無いので対象外。
-        LangId::Zig => &[("function_declaration", BodyField)],
-        // lexer-only 言語は AST を持たない。
-        LangId::Xojo => &[],
-    }
-}
-
-/// 変数に関数を束縛する宣言 (`const f = (a) => a`) で、値として現れる関数ノードの種別。
-/// 値ノードの `body` フィールドが本体になる。
-fn function_value_kinds(lang_id: LangId) -> &'static [&'static str] {
-    match lang_id {
-        LangId::Javascript | LangId::Typescript | LangId::Tsx => &[
-            "arrow_function",
-            "function_expression",
-            "generator_function",
-        ],
-        LangId::Rust
-        | LangId::C
-        | LangId::Cpp
-        | LangId::Python
-        | LangId::Go
-        | LangId::Php
-        | LangId::Java
-        | LangId::Kotlin
-        | LangId::Swift
-        | LangId::CSharp
-        | LangId::Bash
-        | LangId::Ruby
-        | LangId::Zig
-        | LangId::Xojo => &[],
-    }
-}
-
-/// 宣言ノードの本体を返す。外側の `None` は判定対象外の形、`Some(None)` は本体を持たない
-/// 宣言 (宣言全体がヘッダ)。
-fn declaration_body<'a>(decl: Node<'a>, lang_id: LangId) -> Option<Option<Node<'a>>> {
-    if decl.kind() == "variable_declarator" {
-        let value = decl.child_by_field_name("value")?;
-        if !function_value_kinds(lang_id).contains(&value.kind()) {
-            return None;
-        }
-        return Some(value.child_by_field_name("body"));
-    }
-    let &(_, locator) = function_declaration_shapes(lang_id)
-        .iter()
-        .find(|(kind, _)| *kind == decl.kind())?;
-    Some(match locator {
-        BodyLocator::BodyField => decl.child_by_field_name("body"),
-        BodyLocator::ChildKind(kind) => {
-            let mut cursor = decl.walk();
-            decl.children(&mut cursor)
-                .find(|child| child.kind() == kind)
-        }
-    })
-}
-
 /// 関数 / メソッド宣言の「呼び出し側から見える宣言ヘッダ」。
 ///
-/// 範囲は名前ノードのある行の行頭から、本体の直前にある要素の終端まで。名前より前の行
-/// だけに置かれた注釈 (`@Override` / `#[inline]` 等) は含めない — 行ベースの検出と同じく
-/// 名前を含む行を起点にし、注釈の付け外しをシグネチャ変更として扱わないため。
+/// 範囲は名前ノードのある行の行頭から、本体の直前にある要素の終端まで。名前より前の行に
+/// 書いた型や修飾子は `lead` に分ける (行ベースの検出は、名前を含む行を起点にするため)。
 pub(super) struct DeclarationHeader {
     /// 名前ノードのある行 (0-indexed)。
     first_line: usize,
@@ -153,6 +52,7 @@ pub(super) struct DeclarationHeader {
     tokens: Vec<String>,
     /// 出力用のヘッダ文字列 (コメントを除き空白を畳んだもの)。
     display: String,
+    lead: Option<Lead>,
     /// 本体の byte 範囲。Rust の行比較を取り消す際、ほかの変更が無い証拠に使う。
     body_bytes: Option<(usize, usize)>,
     /// 本体を含まないヘッダの範囲。整形だけの変更の外側が不変かを確かめる。
@@ -166,9 +66,30 @@ pub(super) struct DeclarationHeader {
     rust_const_qualifier: Option<crate::engine::rust_signature::RustConstQualifier>,
 }
 
+/// 名前より前の行に書いた、戻り値の型・型引数・受け手・修飾子。注釈 (`@Override` /
+/// `[[nodiscard]]` 等) は、付け外しをシグネチャ変更として扱わないので含めない。
+struct Lead {
+    /// 始まりの行 (0-indexed)。
+    line: usize,
+    tokens: Vec<String>,
+    /// 本体の直前まで続けた、出力用のヘッダ文字列。
+    display: String,
+}
+
 impl DeclarationHeader {
     fn is_multi_line(&self) -> bool {
         self.first_line != self.last_line
+    }
+
+    /// 名前より前の行に書いた部分に、追加行か削除位置があるか。
+    fn lead_has_changes(&self, facts: &diff::ChangedLineFacts) -> bool {
+        self.lead.as_ref().is_some_and(|lead| {
+            (lead.line..self.first_line).any(|line| facts.added_lines.contains(&line))
+                || facts
+                    .deletion_gaps
+                    .iter()
+                    .any(|&gap| gap > lead.line && gap <= self.first_line)
+        })
     }
 
     /// ヘッダの行範囲に追加行か削除位置があるか。
@@ -184,7 +105,21 @@ impl DeclarationHeader {
     }
 
     fn same_contract(&self, other: &Self) -> bool {
-        self.tokens == other.tokens
+        fn all(header: &DeclarationHeader) -> impl Iterator<Item = &String> {
+            let lead = header.lead.iter().flat_map(|lead| &lead.tokens);
+            lead.chain(&header.tokens)
+        }
+        all(self).eq(all(other))
+    }
+
+    /// 変更前後の表示。違いが名前より前の行にしか無いときだけ、その行から示す。
+    fn displays(&self, new: &Self) -> (String, String) {
+        let from_lead = self.tokens == new.tokens;
+        let display = |header: &Self| match &header.lead {
+            Some(lead) if from_lead => lead.display.clone(),
+            _ => header.display.clone(),
+        };
+        (display(self), display(new))
     }
 }
 
@@ -222,6 +157,7 @@ pub(super) fn declaration_header(
             last_line,
             tokens: vec![display.clone()],
             display,
+            lead: None,
             body_bytes,
             header_bytes: (decl.start_byte(), header_end),
             binding_mut_bytes: Vec::new(),
@@ -233,6 +169,8 @@ pub(super) fn declaration_header(
     // 名前ノード: 本体の外にある、シンボル名と同じテキストを持つ最初の名前付き葉。
     let mut name_node = None;
     let mut leaves: Vec<Node<'_>> = Vec::new();
+    // 注釈・属性の (開始, 終了)。重ならず、昇順。
+    let mut annotations: Vec<(usize, usize)> = Vec::new();
     // (開始, 終了) のうち表示・比較から外す範囲 (コメント、Rust の束縛側 `mut`)。
     let mut omitted: Vec<(usize, usize)> = Vec::new();
     let mut binding_mut_bytes: Vec<(usize, usize)> = Vec::new();
@@ -256,6 +194,14 @@ pub(super) fn declaration_header(
                 name_node = Some(node);
             }
             leaves.push(node);
+        }
+        if descend
+            && is_annotation(lang_id, node.kind())
+            && annotations
+                .last()
+                .is_none_or(|&(_, end)| end <= node.start_byte())
+        {
+            annotations.push((node.start_byte(), node.end_byte()));
         }
         if descend && !skip_subtree && cursor.goto_first_child() {
             continue;
@@ -287,12 +233,41 @@ pub(super) fn declaration_header(
     if lang_id != LangId::Rust {
         drop_trailing_commas(&mut tokens);
     }
+    let display = header_display(source, line_start, header_end, &omitted);
+    leaves.truncate(leaves.partition_point(|leaf| leaf.start_byte() < line_start));
+    annotations.retain(|&(start, _)| start < line_start);
+    leaves.retain(|leaf| {
+        let next = annotations.partition_point(|&(start, _)| start <= leaf.start_byte());
+        next == 0 || annotations[next - 1].1 < leaf.end_byte()
+    });
+    omitted.append(&mut annotations);
+    let lead = leaves.first().map(|first| {
+        let mut lead_tokens: Vec<String> = leaves
+            .iter()
+            .filter_map(|leaf| leaf.utf8_text(source).ok().map(str::to_string))
+            .collect();
+        if lang_id != LangId::Rust {
+            drop_trailing_commas(&mut lead_tokens);
+            // 閉じ括弧が名前の行にある (Go の `func (\n\tr Rect,\n) Area()`)。
+            if tokens.first().is_some_and(|token| token == ")")
+                && lead_tokens.last().is_some_and(|token| token == ",")
+            {
+                lead_tokens.pop();
+            }
+        }
+        Lead {
+            line: first.start_position().row,
+            tokens: lead_tokens,
+            display: header_display(source, first.start_byte(), header_end, &omitted),
+        }
+    });
 
     Some(DeclarationHeader {
         first_line,
         last_line,
         tokens,
-        display: header_display(source, line_start, header_end, &omitted),
+        display,
+        lead,
         body_bytes,
         header_bytes: (decl.start_byte(), header_end),
         binding_mut_bytes,
@@ -309,7 +284,8 @@ pub(super) fn declaration_header(
 /// (`mut x: T`・`mut self`・`(mut a, b)` などの `mut` は本体側の束縛指定で呼び出し契約では
 /// ない。行ベースの検出と API 差分も `rust_signature::is_rust_binding_mut` で同じものを除く)。
 fn is_omitted_token(node: Node<'_>, lang_id: LangId) -> bool {
-    node.is_extra()
+    // 読み取れない語 (マクロの後の型など) も extra になるが、見出しに書いた字句なので残す。
+    (node.is_extra() && !node.is_error())
         || (lang_id == LangId::Rust
             && (crate::engine::rust_signature::is_rust_binding_mut(node)
                 || crate::engine::rust_signature::is_rust_list_trailing_comma(node)))
@@ -420,14 +396,47 @@ impl LazyOldSide {
         if input.lang_id == LangId::Java
             && let Some(old) = self.get(input)
         {
-            return super::java_constructors::changes(
+            let mut changes = super::java_constructors::changes(
                 old.tree.root_node(),
                 &old.source,
                 input.root,
                 input.source,
             );
+            let names = changes.iter().map(|(name, _)| name.clone()).collect();
+            let unchanged = self.unchanged_contracts(input, &names);
+            changes.retain(|(name, _)| !unchanged.contains_name(name));
+            return changes;
         }
         Vec::new()
+    }
+
+    /// `names` の宣言のうち、見出しを書き換えても、呼び出し方と戻り値の契約が同じもの。
+    fn unchanged_contracts(
+        &self,
+        input: &DeclarationChangeInput<'_>,
+        names: &HashSet<String>,
+    ) -> UnchangedContracts {
+        // パスが変わると、同じ字面の型や import が別のものを指しうる。
+        if names.is_empty() || input.old_file_path != input.file_path {
+            return UnchangedContracts::default();
+        }
+        let Some(old) = self.get(input) else {
+            return UnchangedContracts::default();
+        };
+        UnchangedContracts::compare(
+            input.lang_id,
+            Side {
+                root: old.tree.root_node(),
+                source: &old.source,
+                symbols: &old.symbols,
+            },
+            Side {
+                root: input.root,
+                source: input.source,
+                symbols: input.syms,
+            },
+            &names.iter().map(String::as_str).collect(),
+        )
     }
 
     /// 引数の並びを変えたコンストラクター (Java は [`Self::changed_constructors`])。
@@ -1183,6 +1192,8 @@ pub(super) struct DeclarationProof {
     /// 無修飾 `pub` でない Rust の const / 非 mut static で、初期値だけを変えた名前と、その型の
     /// 名前を束縛しうる名前 (`rust_signature::RustConstValueContract::type_names`)。
     pub(super) rust_value_only_constants: HashMap<String, RustValueOnlyConstant>,
+    /// 宣言の行を書き換えても、呼び出し方と戻り値の契約が同じだと確かめた関数と、関数を束縛する変数。
+    pub(super) unchanged_callables: HashSet<String>,
 }
 
 /// 初期値だけを変えた Rust の非公開の const / static (`DeclarationProof::rust_value_only_constants`)。
@@ -1550,6 +1561,13 @@ pub(super) fn reconcile_declaration_changes(
     // `const` を足しただけの候補があるときだけ、旧新のファイルの宣言を 1 度ずつ索引にする。
     let mut rust_file_items: Option<Option<(RustFileItems, RustFileItems)>> = None;
     let swift_changes = std::cell::OnceCell::new();
+    let contracts = std::cell::OnceCell::new();
+    let mut unchanged_callables = HashSet::new();
+    let callables: HashSet<String> = affected
+        .iter()
+        .filter(|change| matches!(change.kind.as_str(), "function" | "method" | "variable"))
+        .map(|change| change.name.clone())
+        .collect();
 
     for symbol_change in affected.iter_mut() {
         // variable は JS/TS の `const f = (a) => ...` のように関数を束縛するものだけが
@@ -1582,6 +1600,17 @@ pub(super) fn reconcile_declaration_changes(
             sig_changes.retain(|sc| sc.name != symbol_change.name);
             continue;
         }
+        // 見出しの書き方だけの変更は、行の違いがあっても呼び出し側へ伝えない。
+        if !is_added
+            && (has_text_sig_change || rewrites_bound_function(input, symbol_change))
+            && contracts
+                .get_or_init(|| old_side.unchanged_contracts(input, &callables))
+                .contains_name(&symbol_change.name)
+        {
+            sig_changes.retain(|sc| sc.name != symbol_change.name);
+            unchanged_callables.insert(symbol_change.name.clone());
+            continue;
+        }
         // 新旧の宣言を 1 つずつ確認できる場合の宣言比較。Python は同じ組を正本の判定にも
         // 使う。他の言語では表示の補正だけに使うため、行ベースの検出が何も出していない
         // ときは従来どおり組を作らない (旧側の走査を増やさない)。
@@ -1596,15 +1625,18 @@ pub(super) fn reconcile_declaration_changes(
         // 片側だけ差し替えると比べられなくなるので両方そろえる。判定は変えない。
         if has_text_sig_change
             && let Some((old_header, new_header)) = header_pair.as_ref()
-            && (old_header.is_multi_line() || new_header.is_multi_line())
+            && (old_header.is_multi_line()
+                || new_header.is_multi_line()
+                || old_header.tokens == new_header.tokens)
             && !old_header.same_contract(new_header)
         {
+            let (old_display, new_display) = old_header.displays(new_header);
             for change in sig_changes
                 .iter_mut()
                 .filter(|change| change.name == symbol_change.name)
             {
-                change.old_signature = old_header.display.clone();
-                change.new_signature = new_header.display.clone();
+                change.old_signature = old_display.clone();
+                change.new_signature = new_display.clone();
             }
         }
         if input.lang_id == LangId::Rust
@@ -1713,12 +1745,14 @@ pub(super) fn reconcile_declaration_changes(
                 continue;
             };
             if !is_added {
-                if !new_header.has_changes(input.facts) {
+                let lead_changed = new_header.lead_has_changes(input.facts);
+                if !lead_changed && !new_header.has_changes(input.facts) {
                     continue;
                 }
                 // 1 行のヘッダで行ベースの検出が変更前後の行を揃えられたなら、その結論
                 // (変更なし) を採る。複数行のヘッダは関数名の行しか比べていないので補う。
-                if !new_header.is_multi_line()
+                if !lead_changed
+                    && !new_header.is_multi_line()
                     && matches!(symbol_change.kind.as_str(), "function" | "method")
                     && text_path_compared(
                         &mut changed_line_texts,
@@ -1747,13 +1781,19 @@ pub(super) fn reconcile_declaration_changes(
             } else {
                 old.counterpart_headers(symbol, input.lang_id)
             };
-            if old_headers.is_empty() || old_headers.iter().any(|h| h.same_contract(&new_header)) {
+            if old_headers.is_empty()
+                || old_headers.iter().any(|h| h.same_contract(&new_header))
+                || contracts
+                    .get_or_init(|| old_side.unchanged_contracts(input, &callables))
+                    .contains_name(&symbol_change.name)
+            {
                 continue;
             }
+            let (old_signature, new_signature) = old_headers[0].displays(&new_header);
             found = Some(SignatureChange {
                 name: symbol_change.name.clone(),
-                old_signature: old_headers[0].display.clone(),
-                new_signature: new_header.display,
+                old_signature,
+                new_signature,
             });
             break;
         }
@@ -1779,6 +1819,7 @@ pub(super) fn reconcile_declaration_changes(
             old_side,
         ),
         rust_const_additions,
+        unchanged_callables,
         ..Default::default()
     };
     if input.lang_id == LangId::Rust {
@@ -1961,6 +2002,24 @@ pub(super) fn reconcile_declaration_changes(
         }
     }
     proof
+}
+
+/// 関数を束縛する変数 (`const f = (a) => a`) の、名前のある行を書き換えたか。変数には行ごとの署名の
+/// 比較が無く、名前のある行の変更だけで呼び出し側を探す (`filters::CrossFileFilterContext`)。
+fn rewrites_bound_function(input: &DeclarationChangeInput<'_>, change: &AffectedSymbol) -> bool {
+    change.kind == "variable"
+        && input.syms.iter().any(|symbol| {
+            symbol.kind == SymbolKind::Variable
+                && symbol.name == change.name
+                && super::descendant_for_range(input.root, &symbol.range)
+                    .is_some_and(|node| declaration_body(node, input.lang_id).is_some())
+        })
+        && super::signature::is_symbol_in_changed_lines(
+            input.file_diff,
+            input.file_path,
+            &change.name,
+            input.lang_id,
+        )
 }
 
 /// 無修飾 `pub` でない Rust の const / 非 mut static のうち、初期値だけを変えた宣言 (Issue #257)。
@@ -2443,10 +2502,14 @@ mod tests {
             for old in [
                 "export function execute(): number { return 0; }\n",
                 "export function execute(): { value: number } { return { value: 0 }; }\n",
+                // ほかの宣言の変更・オーバーロード・同名のメソッドがあっても、見出しが同じなら同じ扱いにする。
+                "export function execute(): number { return 0; }\nconst extra = 0;\n",
+                "export function execute(): number;\nexport function execute(): number { return 0; }\n",
+                "export class First { public execute(): number { return 0; } }\nexport class Second { public execute(): number { return 0; } }\n",
             ] {
                 let new = old.replace('0', "1");
                 let (_, raw) = run_pass1(lang, "api.ts", old, &new, false);
-                assert_eq!(raw.len(), 1, "前提: {lang}: {old}: {raw:?}");
+                assert!(!raw.is_empty(), "前提: {lang}: {old}");
                 let (affected, changes) = run_pass1(lang, "api.ts", old, &new, true);
                 assert_eq!(change_type_of(&affected, "execute"), Some("modified"));
                 assert!(changes.is_empty(), "{lang}: {old}: {changes:?}");
@@ -2460,21 +2523,30 @@ mod tests {
         for new in [
             "export function execute(value: number): number { return 1; }\n",
             "export function execute(): string { return 'one'; }\n",
-            "export function execute(): number { return 1; }\nconst extra = 1;\n",
             "function execute(): number { return 1; }\n",
             "export function execute(): number { return 1; }\nconst broken = ;\n",
         ] {
             let (_, changes) = run_pass1(LangId::Typescript, "api.ts", old, new, true);
             assert_eq!(changes.len(), 1, "{new}: {changes:?}");
         }
-        for old in [
-            "export function execute(): number;\nexport function execute(): number { return 0; }\n",
-            "export class First { public execute(): number { return 0; } }\nexport class Second { public execute(): number { return 0; } }\n",
-            "export function execute() { return 0; }\n",
+        for (old, new) in [
+            // 戻り値の型を書かない関数は、本体が型を決める。
+            (
+                "export function execute() { return 0; }\n",
+                "export function execute() { return 1; }\n",
+            ),
+            // オーバーロードの宣言か、同名のメソッドの片方だけ、戻り値が変わった。
+            (
+                "export function execute(): number;\nexport function execute(): any { return 0; }\n",
+                "export function execute(): string;\nexport function execute(): any { return 1; }\n",
+            ),
+            (
+                "export class First { public execute(): number { return 0; } }\nexport class Second { public execute(): number { return 0; } }\n",
+                "export class First { public execute(): number { return 1; } }\nexport class Second { public execute(): string { return '1'; } }\n",
+            ),
         ] {
-            let new = old.replace("return 0", "return 1");
-            let (_, changes) = run_pass1(LangId::Typescript, "api.ts", old, &new, true);
-            assert!(!changes.is_empty(), "{old}: {changes:?}");
+            let (_, changes) = run_pass1(LangId::Typescript, "api.ts", old, new, true);
+            assert!(!changes.is_empty(), "{new}: {changes:?}");
         }
     }
 
@@ -3316,41 +3388,6 @@ mod tests {
             .map(|a| a.change_type.as_str())
     }
 
-    /// 本体の探し方の表に書いたノード名・フィールド名が、その文法に実在すること。
-    ///
-    /// 名前を誤っても 1 つもマッチしなくなるだけでエラーにならず、「宣言ヘッダの比較が
-    /// 黙って行われない = 複数行の引数変更を見逃す」という無害に見える壊れ方をする
-    /// (`complexity.rs` の `branch_node_kinds_exist_in_every_grammar` と同じ理由)。
-    #[test]
-    fn declaration_tables_exist_in_every_grammar() {
-        for &lang_id in LangId::ALL_TREE_SITTER {
-            let language = lang_id.ts_language();
-            let shapes = function_declaration_shapes(lang_id);
-            assert!(!shapes.is_empty(), "{lang_id}: 関数宣言の形が 1 つも無い");
-            let mut kinds: Vec<&str> = function_value_kinds(lang_id).to_vec();
-            for &(kind, locator) in shapes {
-                kinds.push(kind);
-                match locator {
-                    BodyLocator::BodyField => assert!(
-                        language.field_id_for_name("body").is_some(),
-                        "{lang_id}: `body` フィールドが文法に無い ({kind})"
-                    ),
-                    BodyLocator::ChildKind(child) => kinds.push(child),
-                }
-            }
-            if !function_value_kinds(lang_id).is_empty() {
-                kinds.push("variable_declarator");
-                assert!(language.field_id_for_name("value").is_some());
-            }
-            for kind in kinds {
-                assert!(
-                    tree_sitter::Query::new(&language, &format!("({kind}) @probe")).is_ok(),
-                    "{lang_id}: 実在しないノード名 \"{kind}\""
-                );
-            }
-        }
-    }
-
     /// 全言語で「継続行への引数追加はヘッダの変更」「本体だけの変更はヘッダの変更ではない」を
     /// 区別できること。`(言語, シンボル名, 変更前, 引数を追加, 本体だけ変更)`。
     #[test]
@@ -3574,6 +3611,180 @@ mod tests {
         );
     }
 
+    /// 名前より前の行に書いた戻り値の型・型引数・受け手・修飾子の変更も、シグネチャの変更として拾う。
+    #[test]
+    fn changes_before_the_name_line_are_signature_changes() {
+        for (lang_id, old, from, to, old_signature, new_signature) in [
+            (
+                LangId::C,
+                "int\ntotal(int a)\n{\n    return a;\n}\n",
+                "int\ntotal",
+                "long\ntotal",
+                "int total(int a)",
+                "long total(int a)",
+            ),
+            (
+                LangId::C,
+                "static inline\nchar *\ntotal(\n    int a\n)\n{\n    return 0;\n}\n",
+                "char *",
+                "const char *",
+                "static inline char * total(int a)",
+                "static inline const char * total(int a)",
+            ),
+            // マクロのために読み取れない宣言でも、変わった字句は拾う。
+            (
+                LangId::C,
+                "EXPORTED int\ntotal(int a)\n{\n    return a;\n}\n",
+                "int\n",
+                "long\n",
+                "EXPORTED int total(int a)",
+                "EXPORTED long total(int a)",
+            ),
+            (
+                LangId::Cpp,
+                "int\nRates::total(int a) const\n{\n    return a;\n}\n",
+                "int\nRates",
+                "[[nodiscard]] long\nRates",
+                "int Rates::total(int a) const",
+                "long Rates::total(int a) const",
+            ),
+            (
+                LangId::CSharp,
+                "class Rates\n{\n    public static async Task<int>\n        total(int a)\n    {\n        return a;\n    }\n}\n",
+                "Task<int>",
+                "Task<long>",
+                "public static async Task<int> total(int a)",
+                "public static async Task<long> total(int a)",
+            ),
+            (
+                LangId::Java,
+                "class Rates {\n    public static <T>\n    int total(T a) {\n        return 1;\n    }\n}\n",
+                "<T>",
+                "<T extends Number>",
+                "public static <T> int total(T a)",
+                "public static <T extends Number> int total(T a)",
+            ),
+            (
+                LangId::Kotlin,
+                "fun String\n    .total(a: Int): Int {\n    return a\n}\n",
+                "String",
+                "Int",
+                "fun String .total(a: Int): Int",
+                "fun Int .total(a: Int): Int",
+            ),
+            (
+                LangId::Go,
+                "package rates\n\nfunc (\n\tr *Rates,\n) total(a int) int {\n\treturn a\n}\n",
+                "*Rates",
+                "Rates",
+                "func (r *Rates) total(a int) int",
+                "func (r Rates) total(a int) int",
+            ),
+            (
+                LangId::Php,
+                "<?php\nclass Rates\n{\n    public static\n    function total(int $a): int\n    {\n        return $a;\n    }\n}\n",
+                "public static",
+                "public",
+                "public static function total(int $a): int",
+                "public function total(int $a): int",
+            ),
+            (
+                LangId::Swift,
+                "class Rates {\n    public static\n    func total(_ a: Int) -> Int {\n        return a\n    }\n}\n",
+                "public static",
+                "public",
+                "public static func total(_ a: Int) -> Int",
+                "public func total(_ a: Int) -> Int",
+            ),
+            (
+                LangId::Typescript,
+                "export async function\ntotal(a: number): Promise<number> {\n  return a;\n}\n",
+                "async function",
+                "function",
+                "async function total(a: number): Promise<number>",
+                "function total(a: number): Promise<number>",
+            ),
+            (
+                LangId::Rust,
+                "pub unsafe\nfn total(a: u32) -> u32 {\n    a\n}\n",
+                "pub unsafe",
+                "pub",
+                "pub unsafe fn total(a: u32) -> u32",
+                "pub fn total(a: u32) -> u32",
+            ),
+            (
+                LangId::Zig,
+                "pub inline\nfn total(a: u32) u32 {\n    return a;\n}\n",
+                "pub inline",
+                "pub",
+                "pub inline fn total(a: u32) u32",
+                "pub fn total(a: u32) u32",
+            ),
+        ] {
+            assert!(old.contains(from), "{lang_id}: {from}");
+            let new = old.replacen(from, to, 1);
+            let (affected, changes) = run_pass1(lang_id, "rates", old, &new, true);
+            assert_eq!(change_type_of(&affected, "total"), Some("modified"));
+            let changes: Vec<(&str, &str, &str)> = changes
+                .iter()
+                .map(|change| {
+                    let signatures = (&change.old_signature, &change.new_signature);
+                    (
+                        change.name.as_str(),
+                        signatures.0.as_str(),
+                        signatures.1.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                changes,
+                [("total", old_signature, new_signature)],
+                "{lang_id}"
+            );
+        }
+    }
+
+    /// 名前より前の行を触っても、注釈・コメント・改行の位置・修飾子の順だけなら、シグネチャの変更にしない。
+    #[test]
+    fn rewrites_before_the_name_line_are_not_signature_changes() {
+        let c = "extern inline char *\ntotal(int a)\n{\n    return 0;\n}\n";
+        let java = "class Rates {\n    public static int\n    total(int a) {\n        return a;\n    }\n}\n";
+        let csharp = "class Rates\n{\n    public static int\n    total(int a)\n    {\n        return a;\n    }\n}\n";
+        let go = "package rates\n\nfunc (\n\tr *Rates,\n) total(a int) int {\n\treturn a\n}\n";
+        for (lang_id, old, from, to) in [
+            (LangId::C, c, "char *\n", "char * /* 名前 */\n"),
+            (LangId::C, c, "extern", "/* 名前 */\nextern"),
+            (LangId::C, c, "return 0", "return \"\""),
+            (LangId::C, c, "char *\n", "char *"),
+            (LangId::C, c, "extern inline", "extern\ninline"),
+            (LangId::C, c, "extern inline", "inline extern"),
+            (LangId::C, c, "extern", "__attribute__((cold)) extern"),
+            (LangId::Cpp, c, "extern", "[[nodiscard]]\nextern"),
+            (LangId::Java, java, "public static", "static public"),
+            (
+                LangId::Java,
+                java,
+                "public static",
+                "@Cached({1, 2})\n    public static",
+            ),
+            (LangId::Java, java, "public static", "public @Cached static"),
+            (
+                LangId::CSharp,
+                csharp,
+                "public static",
+                "[Cached]\n    public static",
+            ),
+            (LangId::CSharp, csharp, "public static", "static public"),
+            (LangId::Go, go, "\tr *", "\trates *"),
+            (LangId::Go, go, "(\n\tr *Rates,\n)", "(r *Rates)"),
+        ] {
+            assert!(old.contains(from), "{lang_id}: {from}");
+            let new = old.replacen(from, to, 1);
+            let (_, changes) = run_pass1(lang_id, "rates", old, &new, true);
+            assert!(changes.is_empty(), "{lang_id}: {new}\n{changes:?}");
+        }
+    }
+
     #[test]
     fn rust_one_line_body_change_cancels_only_proven_signature_noise() {
         let old = "pub fn helper() -> u8 { 1 }\n";
@@ -3626,19 +3837,26 @@ mod tests {
             );
         }
 
-        let duplicate_old = "pub struct A;\nimpl A { pub fn helper(&self) -> u8 { 1 } }\npub fn helper() -> u8 { 1 }\n";
-        let duplicate_new = "pub struct A;\nimpl A { pub fn helper(&self) -> u8 { 1 } }\npub fn helper() -> u8 { 2 }\n";
-        let (_, signatures) = run_pass1(
-            LangId::Rust,
-            "src/lib.rs",
-            duplicate_old,
-            duplicate_new,
-            true,
-        );
-        assert!(
-            signatures.iter().any(|change| change.name == "helper"),
-            "{signatures:?}"
-        );
+        // 同名の宣言がほかにもあるときは、どの宣言の見出しも同じときだけ取り消す。
+        let duplicate = "pub struct A;\nimpl A { pub fn helper(&self) -> u8 { 1 } }\npub fn helper() -> u8 { 1 }\n";
+        for (from, to, is_reported) in [
+            ("helper() -> u8 { 1 }", "helper() -> u8 { 2 }", false),
+            ("helper() -> u8 { 1 }", "helper() -> u16 { 2 }", true),
+            (
+                "helper(&self) -> u8 { 1 }",
+                "helper(&self, n: u8) -> u8 { n }",
+                true,
+            ),
+        ] {
+            assert!(duplicate.contains(from));
+            let changed = duplicate.replacen(from, to, 1);
+            let (_, signatures) = run_pass1(LangId::Rust, "src/lib.rs", duplicate, &changed, true);
+            assert_eq!(
+                signatures.iter().any(|change| change.name == "helper"),
+                is_reported,
+                "{changed}: {signatures:?}"
+            );
+        }
 
         let malformed = "pub fn helper() -> u8 { 2 }\nfn broken(\n";
         let (_, signatures) = run_pass1(LangId::Rust, "src/lib.rs", old, malformed, true);

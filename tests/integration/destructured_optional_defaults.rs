@@ -38,6 +38,10 @@ fn run_review(repo: &TestRepo, staged: bool) -> (std::process::Output, serde_jso
         command.arg("--staged");
     }
     let output = command.arg("--dir").arg(repo.root()).output().unwrap();
+    // 伝えることが無ければ、何も書かずに 0 で終わる。
+    if output.status.success() && output.stderr.is_empty() {
+        return (output, serde_json::Value::Null);
+    }
     let result = serde_json::from_slice(&output.stderr).unwrap_or_else(|error| {
         panic!(
             "hook JSON: {error}: {}",

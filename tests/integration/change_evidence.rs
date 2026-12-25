@@ -390,12 +390,8 @@ fn change_evidence_body_and_initializer_survive_without_api_mod() {
         json!(["initializer"])
     );
     let (output, code) = hook(&repo, false);
-    assert_eq!(code, 1, "{output}");
-    assert_eq!(
-        output["blocking_categories"],
-        json!(["impacts"]),
-        "{output}"
-    );
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(output["blocking_categories"], json!([]), "{output}");
     assert!(
         output["change_evidence"]
             .as_array()

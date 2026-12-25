@@ -31,6 +31,8 @@ pub(super) struct CrossFileFilterContext<'a> {
     pub(super) rust_alias_changes: &'a HashSet<String>,
     /// 初期値だけを変えた非公開の Rust の const / static (`declaration::rust_value_only_constants`)。
     pub(super) rust_value_only_constants: &'a HashMap<String, declaration::RustValueOnlyConstant>,
+    /// 宣言の行を書き換えても契約が同じ関数 (`declaration::DeclarationProof::unchanged_callables`)。
+    pub(super) unchanged_callables: &'a HashSet<String>,
     pub(super) rust_private_method_owners: &'a HashMap<String, declaration::PrivateMethodOwner>,
     pub(super) rust_visible_inherent_methods: &'a HashSet<(usize, usize)>,
     /// 対象ファイルの diff 区間 (`diff::FileSections`。シンボル名が変更行に出現するかの
@@ -98,6 +100,10 @@ impl CrossFileFilterContext<'_> {
             && !self.sig_changes.iter().any(|sc| sc.name == sym.name)
             && !(self.lang_id == LangId::Rust && self.rust_kind_changes.contains(&sym.name))
         {
+            return false;
+        }
+        // 3'. 関数を束縛する変数も、呼び出し方と戻り値が同じなら同じ扱いにする。
+        if sym.kind == "variable" && self.unchanged_callables.contains(&sym.name) {
             return false;
         }
         // 3a. Kotlin/Java/Swift/TS/C# の `override` メソッドは親 interface/class から
@@ -825,6 +831,7 @@ mod tests {
             rust_kind_changes: &HashSet::new(),
             rust_alias_changes: &rust_alias_changes,
             rust_value_only_constants: &HashMap::new(),
+            unchanged_callables: &HashSet::new(),
             rust_private_method_owners: &HashMap::new(),
             rust_visible_inherent_methods: &HashSet::new(),
             sig_changes,
@@ -954,6 +961,7 @@ mod tests {
             rust_kind_changes: &HashSet::new(),
             rust_alias_changes: &HashSet::new(),
             rust_value_only_constants: &HashMap::new(),
+            unchanged_callables: &HashSet::new(),
             rust_private_method_owners: &HashMap::new(),
             rust_visible_inherent_methods: &HashSet::new(),
             sig_changes: &[],
@@ -1134,6 +1142,7 @@ mod tests {
                 rust_kind_changes: &HashSet::new(),
                 rust_alias_changes: &HashSet::new(),
                 rust_value_only_constants: &HashMap::new(),
+                unchanged_callables: &HashSet::new(),
                 rust_private_method_owners: &HashMap::new(),
                 rust_visible_inherent_methods: &HashSet::new(),
                 sig_changes,
@@ -1182,6 +1191,7 @@ mod tests {
                 rust_kind_changes: &HashSet::new(),
                 rust_alias_changes: &HashSet::new(),
                 rust_value_only_constants: value_only,
+                unchanged_callables: &HashSet::new(),
                 rust_private_method_owners: &HashMap::new(),
                 rust_visible_inherent_methods: &HashSet::new(),
                 sig_changes: &[],

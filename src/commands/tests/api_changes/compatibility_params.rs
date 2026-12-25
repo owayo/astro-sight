@@ -2029,7 +2029,7 @@ const PRICE_CART: &str = "import { Price } from \"./price\";\n\nexport function 
 
 /// 関数部品の props の型リテラルに足した省略可能なプロパティの前のコメント (JSDoc・行コメント・
 /// メンバーの中のコメント) は型を変えないので、コメントが無いときと同じく
-/// `optional_object_props` の互換 (Issue #265)。既存のメンバーのコメントだけの変更も互換。
+/// `optional_object_props` の互換 (Issue #265)。既存のメンバーのコメントだけの変更は、変更に数えない。
 /// 宣言の出力を変える `@internal` と、診断を変える `@ts-` の指示が付けば従来どおり blocking
 /// (対照)。
 #[test]
@@ -2053,9 +2053,14 @@ fn ts_optional_object_prop_comments_keep_compatibility() {
             added("", "currency /* ISO 4217 */ ?: string"),
             "mod_compat",
         ),
+        // 足したのがコメントだけなら、見出しは変わっていない。
         (
             "export function Price({ amount }: {\n\t/** price in yen */\n\tamount: number;\n}) {\n\treturn <span>{amount}</span>;\n}\n".to_string(),
-            "mod_compat",
+            "none",
+        ),
+        (
+            "export function Price({ amount }: {\n\t/** @internal */\n\tamount: number;\n}) {\n\treturn <span>{amount}</span>;\n}\n".to_string(),
+            "mod",
         ),
         (
             added("\t/** @internal */\n", "currency?: string"),

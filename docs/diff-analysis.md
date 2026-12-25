@@ -564,6 +564,42 @@ A union of object type literals also supports pure member removal when exactly o
 
 Slots are limited to required parameters of the same functions described above. Values must be object literals matching a retained variant, with every property and its type checked, or verified consumer parameters. Direct discriminant reads in comparisons and switches, and forwarding to known consumers, are supported. Arrays, Records, payload uses, computed access, aliases, escapes, writes, and assertions remain unproven. The shared residue scan retains blocking when a removed discriminant appears in a comparison, case, construction, or other audited location. Normal, hook, and staged reviews use the same proof.
 
+### Rewriting a function header
+
+Rewriting the header of a function or method produces neither an unresolved impact in `impact` nor `api.mod` in `review`, as long as callers and the return value are unaffected. This covers wrapping, whitespace, comments, trailing commas, the position of `{`, and the order of modifiers. It also covers changes to a body written on the declaration line, including expression bodies in Kotlin and C# and endless methods in Ruby. The rewritten declaration still appears in `affected_symbols`.
+
+These rewrites also leave callers unaffected:
+
+| Rewrite | Languages |
+| --- | --- |
+| Parameter names that callers cannot write | TypeScript, JavaScript, Go, Java, C, C++, Zig, Rust, positional parameters in Ruby, internal names in Swift |
+| Grouping parameters of the same type (`a, b int`), and names of receivers and results | Go |
+| Visibility that matches the default | `public` in TypeScript, Kotlin and PHP, `private` in C#, `internal` in Swift, `public` in Java and C# interfaces |
+| Modifiers with no effect on calls | `synchronized` and `strictfp` in Java, `final` on Java parameters, `override` in TypeScript and C++, `const` on built-in types passed by value in C and C++ |
+| Annotations and attributes with no effect on calls | Listed below |
+
+Adding or removing the following annotations and attributes is not reported:
+
+- Java: `@SuppressWarnings`, `@Override`
+- Kotlin: `@Suppress`
+- C#: `[MethodImpl]` with optimization options, `[SuppressMessage]`, `[ExcludeFromCodeCoverage]`, `[DebuggerStepThrough]`, `[DebuggerHidden]`, `[DebuggerNonUserCode]`
+- PHP: `#[\Override]`, `#[\ReturnTypeWillChange]`, `#[\SensitiveParameter]`
+- Swift: `@inlinable`, `@inline(…)`
+- C and C++: `[[maybe_unused]]`
+
+`@discardableResult` in Swift and `@SafeVarargs` in Java silence warnings in callers, so only adding them is ignored. Removing them brings the warnings back and is reported. Annotations that raise warnings in callers, such as `@Deprecated`, `[Obsolete]`, `#[\Deprecated]`, `[[nodiscard]]`, `[[deprecated]]` and `@available(*, deprecated)`, are reported as well, because the call no longer builds when warnings are treated as errors.
+
+Every other difference counts as a contract change. That includes the number, order and types of parameters, default values, variadics, passing by reference, return types, type parameters, `throws`, modifiers such as `static`, `async`, `abstract` and `final`, and any annotation or decorator not listed above. Names that callers write are compared too: parameter names in Python, Kotlin, C# and PHP, keyword arguments in Ruby, argument labels in Swift, and the keys of destructured parameters in JavaScript. C++ `noexcept` changes the function type and the rules for overriding, and a trailing return type changes where type names are looked up, so both are compared.
+
+A function without a written return type, such as a TypeScript function or `= a * 2` in Kotlin, takes its type from the body. If the body changes together with the header, the change is reported unless the only difference is the renamed parameters.
+
+A change is also reported when the contracts cannot be shown to match:
+
+- Either version of the file has a syntax error, or the file path changed as well.
+- A declaration with the same name was added or removed. Methods that share a name are paired by their enclosing type and order.
+- The import, alias or declaration of a type named in the header changed at the same time. An import that lists no names, such as `#include` or `import a.*`, can change what a name refers to even when it is only added, so the change is reported if the header names a type.
+- A parameter was renamed in a function that has an annotation not listed above, because annotations such as `@RequestParam` can use the name.
+
 ### Rust Parameter Patterns
 
 Renaming or destructuring a typed ordinary parameter does not change how Rust callers pass arguments. For example, changing `fn double(_n: i32)` to `fn double(n: i32)`, or renaming a tuple pattern with the same tuple type, does not produce `api.mod` or a function signature impact when both declarations and their import environments can be verified. The body may change at the same time. Displayed signatures keep their parameter names.
