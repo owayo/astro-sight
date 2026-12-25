@@ -137,6 +137,7 @@ mod integration {
     mod session;
     mod signature_type_dependencies;
     mod stale_imports;
+    mod stale_names;
     mod static_const_values;
     mod swift_grammar;
     mod trailing_type_parameters;

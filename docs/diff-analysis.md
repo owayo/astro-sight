@@ -337,7 +337,7 @@ Uses in the following forms are not reported, because these imports are not foll
 
 - In Kotlin, `typealias Rates = demo.internal.Rates` imported under an alias.
 - In Zig, `pub const conv = @import("rates.zig").convert;` used from another file under the new name. The same applies to a Python module that imports `from rates import convert as conv` and is imported by another module.
-- The same diff also renames the `package` or `namespace`, and the using file still imports the old name.
+- The same diff also renames the `package` or `namespace`, and the using file still imports the old name. `review` reports that line in [`api.rm`](#names-that-can-no-longer-be-imported-from-their-old-location).
 
 #### Updating Aliased Calls in the Same Diff
 
@@ -1193,6 +1193,34 @@ The following are not counted.
 - Relative imports in a file that was itself moved without updating them
 
 Review does not block on an alias such as `@/rates` that no configuration defines, or on a package of the same repository imported by its `package.json` name, because it cannot determine the target. If the import appears to use a name that is gone, its line is listed in `truncations` as `unresolved_imports`.
+
+#### Languages that refer to packages, namespaces, or modules by name
+
+In Java, Kotlin, C#, PHP, Go, Ruby, and C++, review also puts lines that keep the old name in `api.rm` when a declaration moves to another package, or when only the name of a `package`, `namespace`, or `module` changes. Moving a class leaves its name and parameters unchanged, so comparing declarations alone reports nothing.
+
+| Language | Ways to write the old name |
+| --- | --- |
+| Java, Kotlin | `import shop.Rates`, `import shop.*`, `import static shop.Rates.one`, `shop.Rates.one()`, and `Rates` used without an import in the same package |
+| C# | `using Lib;`, `global using Lib;`, `using C = Lib.Calc;`, `using static Lib.Calc;`, `Lib.Calc.One()`, and `Calc` from an enclosing namespace |
+| PHP | `use Lib\Calc;`, `use Lib\{Calc};`, `use function Lib\total;`, `\Lib\Calc::one()`, and `Calc` in the same namespace |
+| Go | `import "example.com/m/calc"` with `calc.One()`, `import . "…"`, and `One()` in the same package |
+| Ruby | `Shop::Rates.new`, `include Shop`, and `Rates` inside a reopened `module Shop` |
+| C++ | `lib::total(1)`, `using lib::total;`, `using namespace lib;`, `int lib::total(int value) { … }`, and `total(1)` from an enclosing namespace |
+
+The entry carries the qualified name as its users write it (`shop.Rates`, `Lib\Calc`, `Shop::Rates`). For `import shop.*;` and `using Lib;`, review reports one entry named after the namespace when that namespace no longer exists. When an import line is broken, uses that go through it are not repeated. Java and Kotlin are checked together because they can use each other's declarations.
+
+Nothing is reported while any declaration can still be reached by the old name. This covers splitting files within the same package, a Kotlin `typealias`, `namespace lib = core;` and `using` in C++, `Shop = Money` in Ruby, and `class_alias` in PHP. When only a Go package clause changes, imports with an explicit alias keep working and are not reported.
+
+The following are not counted.
+
+- In PHP, an unused `use`, and an unqualified function or constant of the current namespace, which falls back to a built-in
+- An unqualified name in a file that also declares that name
+- Names in strings and comments, `const_get` and `autoload` in Ruby, and C# attributes such as `[Calc]`
+- In C++, `total(1)` in a file that receives `using namespace lib;` from a header
+- Uses other than import lines in files with syntax errors
+- Lines that load files by path, such as `require_relative` in Ruby, `require` in PHP, and `#include` in C and C++
+
+Swift has no package name in its sources, so it is not covered. Renames and moves of Rust modules are followed by `impact` under [leftover uses of removed declarations](#leftover-uses-of-removed-declarations).
 
 ### JavaScript and TypeScript removals and non-relative imports
 
