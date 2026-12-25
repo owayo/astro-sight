@@ -1163,6 +1163,41 @@ TS / TSX では、型注釈のない `const` にタグなしのテンプレー�
 
 TS と TSX のテンプレートリテラル型では、固定文字列に含まれる空白の数も公開型の一部になる。たとえば `` `a b${string}` `` の空白を2個にして `` `a  b${string}` `` にし、公開 `const` の初期化子も変えた場合、hook は `api.mod` を出し、影響を受ける参照を `impacts` に載せる。型注釈だけを変えた場合は `api.type_annotation` に入り、`--strict-public-type-annotations` を指定すると blocking になる。
 
+### 元の場所から取り込めなくなった名前
+
+TypeScript・JavaScript・Python で、再公開を消す・宣言を別のファイルへ移す・ファイルを改名する変更をして、古い import を直し忘れると、`review` は `api.rm` に出して hook を止める。宣言そのものは残っているので、宣言を比べるだけでは気付けない変更になる。
+
+差分の前と後の両方で import の先をたどり、前だけ取り込めるものを直し忘れとみなす。
+
+| 変更 | 残った import | 結果 |
+| --- | --- | --- |
+| `export { convert, round } from './rates'` から `round` を消す、名前を変える | `import { round } from './index'` | `api.rm` の `round` |
+| `export * from './rates'` を消す、`export { convert } from` に絞る | `import { round } from './index'` | `api.rm` の `round` |
+| `shop/__init__.py` の `from .rates import convert, to_int` から `to_int` を消す | `from shop import to_int` | `api.rm` の `to_int` |
+| 関数やクラスを別のファイルへ移す | `import { round } from './rates'`、`from shop.rates import to_int` | `api.moved` でなく `api.rm` |
+| ファイルを改名する、`index.ts` を消す | `import './rates'`、`from shop import rates` | `api.rm` に、モジュールの名前（`rates`・`shop.rates`）で 1 件 |
+
+`api.rm` の項目には、残った行を `stale_imports` で添える。`api_changes.removed[]` と hook の `api.rm[]` で同じ形になる。`line` は 0 始まりで、`sites` は先頭の 5 件まで、`omitted` は省いた数。
+
+```json
+{"name":"round","kind":"function","file":"rates.ts","stale_imports":{"observed":1,"omitted":0,"sites":[{"file":"report.ts","line":0}]}}
+```
+
+import を全部直してあれば、移動は `api.moved` のままで、改名は何も出さない。元のファイルに `export { round } from './money'` や `from .money import to_int` を置いたときも同じになる。移動に合わせて `export { round } from './rates'` を `'./money'` に変えただけの再公開は、同じ宣言を公開し続けるので `api.mod` に出さない。使う側の残っていない再公開を消したときは `api.rm_dead` に分ける。Python では、`__init__.py` に書いた相対の import だけを再公開とみなす。
+
+- 名前空間で受けた `rates.round`、`require` と `await import()` で受けた名前、Python のモジュールの属性も数える。`export * from` と `from … import *` は何段でもたどる。
+- TypeScript の import の先は、相対のパスと、`tsconfig*.json`・`jsconfig*.json` に書いた `paths`・`baseUrl` で決める。入っていないパッケージの設定を `extends` していても、自身に書いてあるとおりに読む。`Button.ts` を `Button.ios.ts` と `Button.android.ts` に分けたときは、別の仕組みで取り込めるので数えない。
+- Python の絶対 import は、取り込む側のフォルダとその上のフォルダ、`src` から探す。どこにも無ければ、経路の合うファイルが 1 つだけのときにそれとみなす。
+- テストだけが古い import を残しているときも、宣言を直に消したときと同じく `api.rm` に出す。テストのファイルに置いた宣言の移動は、公開 API でないので出さない。
+
+次のものは直し忘れに数えない。
+
+- `catch` のある `try` の中の `require`、`.catch()` を付けた `import()`、`ImportError` に備えた `try` の中と `if TYPE_CHECKING:` の中の import
+- `import('./rates').then((m) => m.round(1))` の `m.round`、`from shop.rates import *` で受けた名前、`mock.patch("shop.rates.to_int")` のような文字列
+- 取り込む側のファイルだけを移して、その中の相対のパスを直していない import
+
+`@/rates` のような別名が設定に無いときと、リポジトリの中のパッケージを `package.json` の名前で取り込むときは、先を決められないので止めない。消えた名前を取り込んでいるように見えれば、`truncations` に `unresolved_imports` として行を載せる。
+
 ### JavaScript / TypeScript の削除と相対でない import
 
 消した export の名前の残った出現が、どれも別のものを指すと証明できれば (同じ名前を宣言する別のモジュールに解かれる import など)、`removed_dead`（hook では `api.rm_dead`）にする。相対でない指定子 (`@/net/transport` やパッケージの名前) は、リポジトリの `tsconfig*.json` / `jsconfig*.json` と、その `references` の先、解析するディレクトリに無ければ祖先のいちばん近い `tsconfig.json` / `jsconfig.json` で解く。設定は TypeScript と同じく読む。`extends` (相対パスと、package.json に `exports` の無い node_modules のパッケージ) を辿って `paths` と `baseUrl` を継承し、`${configDir}` も展開する。指定子には `paths` の完全一致のキーか、当たるパターンのうち接頭辞の最も長いものを使い、どのキーにも当たらないときだけ `baseUrl` を使う。既定の解決の方式は TypeScript 5 と 6 で違うので、候補は node10・bundler・classic (参照ファイルの祖先のディレクトリにある同名のファイルも探す) のどれで解いても入るように集める。宣言ファイル・拡張子の読み替え・ディレクトリの index・もう無いファイルも候補に入れる。どの設定でも候補に削除したファイルが無く、存在する候補がどれもその名前を export しているときだけ、import が別のものを指すと証明する。

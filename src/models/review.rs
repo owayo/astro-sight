@@ -313,6 +313,27 @@ pub struct ApiSymbol {
     /// その位置 (Issue #826)。識別子の参照が残って `removed` に入った関数には付かない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_lookups: Option<NameLookups>,
+    /// 消した・移した名前を、差分の後も元の場所から取り込んでいる行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_imports: Option<StaleImports>,
+}
+
+/// 差分の前だけ取り込めた import。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StaleImports {
+    /// 見つけた行の数。
+    pub observed: usize,
+    /// 見つけた行のうち、`sites` に載せなかった数。
+    pub omitted: usize,
+    /// パスと行の順に並べた、先頭の数件。
+    pub sites: Vec<StaleImportSite>,
+}
+
+/// 直し忘れた import の位置。line は refs と同じ 0 始まり。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StaleImportSite {
+    pub file: String,
+    pub line: usize,
 }
 
 /// 文字列で名前を引く式 (`getattr(x, name)`・`globals()["total"]`・`mock.patch("api.total")` など) の

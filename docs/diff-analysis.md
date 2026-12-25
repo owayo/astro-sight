@@ -1159,6 +1159,41 @@ When an object gains a property, impact analysis also checks the values of prope
 
 In TS and TSX, spaces in the fixed text of a template literal type are part of the exported type. For example, changing `` `a b${string}` `` to `` `a  b${string}` `` adds a second space. When an exported `const` changes both that type and its initializer, the hook reports `api.mod` and includes affected references in `impacts`. When only the annotation changes, the hook reports `api.type_annotation`. Use `--strict-public-type-annotations` to make that category blocking.
 
+### Names that can no longer be imported from their old location
+
+In TypeScript, JavaScript, and Python, dropping a re-export, moving a declaration to another file, or renaming a file leaves the declaration itself in place, so comparing declarations does not reveal an import that was left behind. `review` reports it in `api.rm` and blocks the hook.
+
+Review follows each import on both sides of the diff and treats one that resolved only before the diff as left behind.
+
+| Change | Remaining import | Result |
+| --- | --- | --- |
+| Drop or rename `round` in `export { convert, round } from './rates'` | `import { round } from './index'` | `round` in `api.rm` |
+| Drop `export * from './rates'`, or narrow it to `export { convert } from` | `import { round } from './index'` | `round` in `api.rm` |
+| Drop `to_int` from `from .rates import convert, to_int` in `shop/__init__.py` | `from shop import to_int` | `to_int` in `api.rm` |
+| Move a function or class to another file | `import { round } from './rates'`, `from shop.rates import to_int` | `api.rm` instead of `api.moved` |
+| Rename a file, or delete `index.ts` | `import './rates'`, `from shop import rates` | One `api.rm` entry named after the module (`rates`, `shop.rates`) |
+
+The entry lists the remaining lines in `stale_imports`. The shape is the same in `api_changes.removed[]` and in the hook's `api.rm[]`. `line` is 0-based, `sites` holds at most the first five lines, and `omitted` counts the rest.
+
+```json
+{"name":"round","kind":"function","file":"rates.ts","stale_imports":{"observed":1,"omitted":0,"sites":[{"file":"report.ts","line":0}]}}
+```
+
+When every import has been updated, a move stays in `api.moved` and a rename reports nothing. The same holds when the old file keeps `export { round } from './money'` or `from .money import to_int`. A re-export whose source was updated to follow the move, from `export { round } from './rates'` to `'./money'`, still publishes the same declaration and is not reported in `api.mod`. Dropping a re-export that nothing imports goes to `api.rm_dead`. In Python, only a relative import written in `__init__.py` counts as a re-export.
+
+- Members read through a namespace (`rates.round`), names received from `require` or `await import()`, and attributes of Python modules count as imports. `export * from` and `from … import *` are followed through any number of modules.
+- TypeScript targets come from relative paths and from `paths` and `baseUrl` in `tsconfig*.json` and `jsconfig*.json`. A configuration that `extends` a package that is not installed is read as written. Splitting `Button.ts` into `Button.ios.ts` and `Button.android.ts` is not counted, because other mechanisms can still resolve the import.
+- Absolute Python imports are looked up from the importing file's folder, its parent folders, and `src`. If none of them has the module, a single file whose path ends with the module path is used.
+- An import that remains only in tests is reported in `api.rm` as well, as it is when the declaration itself is deleted. Moving a declaration that lives in a test file is not reported, because it is not part of the public API.
+
+The following are not counted.
+
+- `require` inside a `try` that has a `catch`, `import()` followed by `.catch()`, and Python imports inside a `try` that handles `ImportError` or inside `if TYPE_CHECKING:`
+- `m.round` in `import('./rates').then((m) => m.round(1))`, names received from `from shop.rates import *`, and strings such as `mock.patch("shop.rates.to_int")`
+- Relative imports in a file that was itself moved without updating them
+
+Review does not block on an alias such as `@/rates` that no configuration defines, or on a package of the same repository imported by its `package.json` name, because it cannot determine the target. If the import appears to use a name that is gone, its line is listed in `truncations` as `unresolved_imports`.
+
 ### JavaScript and TypeScript removals and non-relative imports
 
 A removed export becomes `removed_dead` (`api.rm_dead`) when every remaining occurrence of its name provably refers to something else, for example an import that resolves to another module that declares the same name. Non-relative specifiers (`@/net/transport`, a package name) are resolved with the repository's `tsconfig*.json` / `jsconfig*.json`, the configs listed in their `references`, and the nearest ancestor `tsconfig.json` / `jsconfig.json` when the directory has none. Each config is read the way TypeScript reads it: `extends` (relative paths, and packages in `node_modules` whose `package.json` has no `exports`) with the inherited `paths` and `baseUrl`, and `${configDir}`. A specifier uses the exact `paths` key or the matching pattern with the longest prefix, and `baseUrl` only when no key matches. Because the default resolution mode differs between TypeScript 5 and 6, the candidates cover node10, bundler, and classic (which also looks for a file of that name in the importing file's ancestor directories), including declaration files, extension substitutions, directory indexes, and files that no longer exist. The import proves another target only when, under every config, these candidates leave out the removed file and every existing candidate exports the name.

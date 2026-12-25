@@ -1118,6 +1118,7 @@ fn filter_dead_by_wip_added_drops_symbols_listed_in_added() {
         refs_internal: 0,
         cfg_availability: None,
         name_lookups: None,
+        stale_imports: None,
     }];
     let filtered = filter_dead_by_wip_added(dead, &added);
     let names: Vec<&str> = filtered.iter().map(|d| d.name.as_str()).collect();
@@ -1151,6 +1152,7 @@ fn filter_dead_by_wip_added_keeps_widened_existing_items() {
             new: vec![vec![]],
         }),
         name_lookups: None,
+        stale_imports: None,
     }];
     let filtered = filter_dead_by_wip_added(dead, &added);
     assert_eq!(filtered.len(), 1, "既存の項目の dead は残す");
@@ -1177,6 +1179,7 @@ fn filter_dead_by_wip_added_matches_on_file_and_name_pair() {
         refs_internal: 0,
         cfg_availability: None,
         name_lookups: None,
+        stale_imports: None,
     }];
     let filtered = filter_dead_by_wip_added(dead, &added);
     assert_eq!(filtered.len(), 1);

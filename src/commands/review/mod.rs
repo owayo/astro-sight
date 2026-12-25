@@ -708,6 +708,7 @@ fn keep_reference_based_downgrades_blocking(api: &mut ApiChanges) {
     }
     for symbol in &mut api.removed {
         symbol.name_lookups = None;
+        symbol.stale_imports = None;
     }
     super::api_changes::fill_modification_diagnostics(&mut api.modified);
 }
@@ -1544,6 +1545,7 @@ mod snapshot_tests {
             refs_internal: 0,
             cfg_availability: None,
             name_lookups: None,
+            stale_imports: None,
         };
         let change = |name: &str| ApiSymbolChange {
             change_evidence: None,

@@ -28,6 +28,7 @@ use crate::models::impact::{AffectedSymbol, DiffFile, FileImpact, ImpactedCaller
 use crate::models::location::Range;
 
 use super::declaration::{self, DeclarationChangeInput, LazyOldSide};
+use super::python_module_names::bound_names;
 use super::swift_targets::{Targets, share_a_target};
 use super::test_context::{TestRegions, is_test_file_path};
 use super::{NewSideSource, ci_key, collector, constructors, is_safe_diff_path};
@@ -319,8 +320,8 @@ impl Delta {
             let old = tracked.declarations(root, source);
             removed = missing_declarations(old, if is_elsewhere { &[] } else { &added });
             if tracked == Tracked::Python && !is_moved {
-                let bound = python::bound_names(input.root, input.source).names;
-                removed.retain(|old| old.owner.is_some() || !bound.contains(&old.name));
+                let bound = bound_names(input.root, input.source).names;
+                removed.retain(|old| old.owner.is_some() || !bound.contains_key(&old.name));
             }
             discard_tests(&mut removed, input.old_file_path, root, source, lang);
             mark_public(&mut removed, root, source, tracked);
@@ -1137,7 +1138,7 @@ pub(super) fn directory(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(directory, _)| directory)
 }
 
-fn children(node: Node<'_>) -> Vec<Node<'_>> {
+pub(super) fn children(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .filter(|child| !child.is_extra())

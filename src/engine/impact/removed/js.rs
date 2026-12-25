@@ -4,18 +4,15 @@
 //! ES Modules の宣言の削除は `api.rm` に出る。
 
 use std::collections::{HashMap, HashSet};
-use std::ops::ControlFlow;
 
 use tree_sitter::Node;
 
 use super::{
     Declaration, Found, Read, Removals, Side, Site, SourceFile, Tracked, Versions, directory,
 };
-use crate::engine::impact::ts_const_aliases::{Binding, module_imports, visit_scoped_bindings};
-use crate::engine::js_require::{self, Required, property_name, required};
+use crate::engine::impact::js_module_uses::module_uses;
 use crate::engine::parser;
 use crate::engine::symbols::js_module_exports::{Exported, ModuleExports};
-use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 use crate::language::LangId;
 
 /// CommonJS の公開名。
@@ -48,178 +45,18 @@ impl File {
 }
 
 pub(super) fn read(file: &SourceFile<'_, '_>, is_wanted: &dyn Fn(&str) -> bool) -> File {
-    let mut reader = Reader {
-        file,
-        is_wanted,
-        uses: Vec::new(),
-    };
-    let modules = reader.root_modules();
-    let mut reads = Vec::new();
-    visit_scoped_bindings(
-        file.root,
-        file.source,
-        &modules,
-        |declarator| {
-            let names = reader.required_names(declarator);
-            let names = names.into_iter();
-            names
-                .map(|(name, target)| {
-                    let type_only = false;
-                    (name, Binding { target, type_only })
-                })
-                .collect()
-        },
-        |node, ancestors, _, specifier: &String| {
-            reads.push((node, ancestors.last().copied(), specifier.clone()));
-        },
-    );
-    for (node, parent, specifier) in reads {
-        reader.read_member(node, parent, &specifier);
-    }
-    reader.read_immediate_requires();
+    let uses = module_uses(file.root, file.source).into_iter();
     File {
         is_broken: file.root.has_error(),
-        uses: reader.uses,
-    }
-}
-
-struct Reader<'a, 'tree> {
-    file: &'a SourceFile<'a, 'tree>,
-    is_wanted: &'a dyn Fn(&str) -> bool,
-    uses: Vec<Use>,
-}
-
-impl<'a, 'tree> Reader<'a, 'tree> {
-    fn add(&mut self, name: &str, at: Node<'_>, specifier: &str) {
-        if (self.is_wanted)(name) {
-            self.uses.push(Use {
-                name: name.to_owned(),
-                site: Site::of(at),
-                specifier: specifier.to_owned(),
-            });
-        }
-    }
-
-    /// ファイル直下で受けたモジュール全体の名前。名前を書いて受けたものは、その場で利用に数える。
-    fn root_modules(&mut self) -> HashMap<std::borrow::Cow<'a, str>, Binding<String>> {
-        let SourceFile { root, source, .. } = *self.file;
-        let mut modules = HashMap::new();
-        module_imports(root, source, |module, local, exported, _, _| {
-            // CommonJS のモジュールを既定の公開で受けると、モジュール全体になる。
-            if exported.is_none_or(|name| name == "default") {
-                let target = module.to_owned();
-                let type_only = false;
-                modules.insert(local, Binding { target, type_only });
-            }
-        });
-        let mut cursor = root.walk();
-        for statement in root.named_children(&mut cursor) {
-            match statement.kind() {
-                "import_statement" => self.read_import(statement),
-                "lexical_declaration" | "variable_declaration" => {
-                    let mut cursor = statement.walk();
-                    for declarator in statement.named_children(&mut cursor) {
-                        for (name, target) in self.required_names(declarator) {
-                            let type_only = false;
-                            modules.insert(name.into(), Binding { target, type_only });
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        modules
-    }
-
-    /// `import { round } from "./rates.cjs"`。
-    fn read_import(&mut self, statement: Node<'tree>) {
-        let Some(module) = statement
-            .child_by_field_name("source")
-            .and_then(|module| js_require::property_name(module, self.file.source))
-        else {
-            return;
-        };
-        let _: ControlFlow<()> = walk_preorder(statement, Children::Named, |node, _| {
-            if node.kind() == "import_specifier"
-                && let Some(name) = node.child_by_field_name("name")
-            {
-                let text = self.file.text(name).to_owned();
-                self.add(&text, name, &module);
-            }
-            ControlFlow::Continue(Walk::Descend)
-        });
-    }
-
-    /// 宣言子が `require` で受けた、モジュール全体の名前。
-    fn required_names(&mut self, declarator: Node<'tree>) -> Vec<(String, String)> {
-        let source = self.file.source;
-        let field = |name| declarator.child_by_field_name(name);
-        let value = field("value").and_then(|value| required(value, source));
-        let (Some(target), Some(value)) = (field("name"), value) else {
-            return Vec::new();
-        };
-        let mut modules = Vec::new();
-        for (local, from) in js_require::bindings(target, &value, source) {
-            match from.name {
-                Some(name) if value.name.is_none() => self.add(&name, local, &from.specifier),
-                // `require("./rates").round` は、属性として読む。
-                Some(_) => {}
-                None => modules.push((self.file.text(local).to_owned(), from.specifier)),
-            }
-        }
-        modules
-    }
-
-    /// `rates.round` と `const { round } = rates`。
-    fn read_member(&mut self, object: Node<'tree>, parent: Option<Node<'tree>>, specifier: &str) {
-        let Some(parent) = parent else {
-            return;
-        };
-        let source = self.file.source;
-        let field = |name| parent.child_by_field_name(name);
-        let is_object = |name| field(name).is_some_and(|part| part.id() == object.id());
-        let member = match parent.kind() {
-            "member_expression" if is_object("object") => field("property"),
-            "subscript_expression" if is_object("object") => field("index"),
-            "variable_declarator" if is_object("value") => {
-                let whole = Required {
-                    specifier: specifier.to_owned(),
-                    name: None,
-                };
-                let target = field("name").filter(|target| target.kind() == "object_pattern");
-                let names = target.map(|target| js_require::bindings(target, &whole, source));
-                for (local, from) in names.into_iter().flatten() {
-                    if let Some(name) = from.name {
-                        self.add(&name, local, specifier);
-                    }
-                }
-                return;
-            }
-            _ => return,
-        };
-        if let Some(member) = member
-            && let Some(name) = property_name(member, source)
-        {
-            self.add(&name, member, specifier);
-        }
-    }
-
-    /// `require("./rates").round(1)`。
-    fn read_immediate_requires(&mut self) {
-        let SourceFile { root, source, .. } = *self.file;
-        let mut ancestors: Vec<Node<'tree>> = Vec::new();
-        let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, depth| {
-            ancestors.truncate(depth);
-            let parent = ancestors.last().copied();
-            if node.kind() == "call_expression"
-                && let Some(module) = required(node, source)
-                && parent.is_some_and(|parent| parent.kind() != "variable_declarator")
-            {
-                self.read_member(node, parent, &module.specifier);
-            }
-            ancestors.push(node);
-            ControlFlow::Continue(Walk::Descend)
-        });
+        uses: uses
+            .filter_map(|one| {
+                Some(Use {
+                    name: one.name.filter(|name| is_wanted(name))?,
+                    site: Site::of(one.at),
+                    specifier: one.specifier,
+                })
+            })
+            .collect(),
     }
 }
 

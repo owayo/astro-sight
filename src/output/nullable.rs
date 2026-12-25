@@ -454,6 +454,7 @@ mod tests {
             refs_internal,
             cfg_availability: None,
             name_lookups: None,
+            stale_imports: None,
         };
         let change = |name: &str, no_callers: bool| ApiSymbolChange {
             change_evidence: None,

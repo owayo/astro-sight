@@ -97,6 +97,7 @@ fn change_evidence_hook_requires_proven_change_or_existing_detection() {
         refs_internal: 0,
         cfg_availability: None,
         name_lookups: None,
+        stale_imports: None,
     });
     let build = build_review_hook_json(&blocking, ".", false);
     assert!(build.is_blocking);
@@ -951,6 +952,7 @@ fn build_review_hook_json_api_add_only_is_informational() {
                 refs_internal: 0,
                 cfg_availability: None,
                 name_lookups: None,
+                stale_imports: None,
             }],
             removed: Vec::new(),
             modified: Vec::new(),
@@ -1042,6 +1044,7 @@ fn build_review_hook_json_api_add_carries_extraction_scope() {
             refs_internal: 0,
             cfg_availability: None,
             name_lookups: None,
+            stale_imports: None,
         }],
         ..empty_api()
     });
@@ -1069,6 +1072,7 @@ fn build_review_hook_json_api_add_carries_extraction_scope() {
             refs_internal: 0,
             cfg_availability: None,
             name_lookups: None,
+            stale_imports: None,
         }],
         ..empty_api()
     });
@@ -1130,6 +1134,7 @@ fn build_review_hook_json_api_add_carries_internal_ref_count() {
         refs_internal: 2,
         cfg_availability: None,
         name_lookups: None,
+        stale_imports: None,
     }]);
     let build = build_review_hook_json(
         &with_internal_refs,
@@ -1151,6 +1156,7 @@ fn build_review_hook_json_api_add_carries_internal_ref_count() {
         refs_internal: 0,
         cfg_availability: None,
         name_lookups: None,
+        stale_imports: None,
     }]);
     let build = build_review_hook_json(
         &without_internal_refs,
@@ -1242,6 +1248,7 @@ fn build_review_hook_json_api_removed_is_blocking() {
                 refs_internal: 0,
                 cfg_availability: None,
                 name_lookups: None,
+                stale_imports: None,
             }],
             modified: Vec::new(),
             moved: Vec::new(),
@@ -1524,6 +1531,7 @@ fn build_review_hook_json_removed_dead_only_is_not_blocking() {
                     refs_internal: 0,
                     cfg_availability: None,
                     name_lookups: None,
+                    stale_imports: None,
                 },
                 ApiSymbol {
                     inline_module: None,
@@ -1533,6 +1541,7 @@ fn build_review_hook_json_removed_dead_only_is_not_blocking() {
                     refs_internal: 0,
                     cfg_availability: None,
                     name_lookups: None,
+                    stale_imports: None,
                 },
             ],
             modified_closed_in_diff: Vec::new(),
@@ -2322,6 +2331,7 @@ fn build_review_hook_json_blocking_categories_match_filtered_output_and_exit() {
         refs_internal: 0,
         cfg_availability: None,
         name_lookups: None,
+        stale_imports: None,
     };
     let change = || ApiSymbolChange {
         change_evidence: None,
@@ -2488,6 +2498,7 @@ fn build_review_hook_json_preserves_unanalyzable_source_detail() {
                 refs_internal: 0,
                 cfg_availability: None,
                 name_lookups: None,
+                stale_imports: None,
             });
         }
         let build = build_review_hook_json(&result, dir.path().to_str().unwrap(), false);
@@ -2634,6 +2645,7 @@ fn build_review_hook_json_reports_cfg_availability() {
         refs_internal: 0,
         cfg_availability: Some(availability.clone()),
         name_lookups: None,
+        stale_imports: None,
     };
     let mut result = ReviewResult::default();
     result.api_changes.removed.push(symbol("live"));
@@ -2665,6 +2677,7 @@ fn build_review_hook_json_reports_name_lookups() {
         refs_internal: 0,
         cfg_availability: None,
         name_lookups,
+        stale_imports: None,
     };
     let lookups = NameLookups {
         observed: 7,

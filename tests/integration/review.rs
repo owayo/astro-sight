@@ -4096,6 +4096,12 @@ fn review_git_hook_reports_rename_to_unsupported_extension_as_removal() {
         );
         repo.commit_all("init");
         repo.git(["mv", "src/api.ts", target]);
+        if target.ends_with(".ts") {
+            repo.write(
+                "src/app.ts",
+                "import { fetchUser } from \"./client\";\n\nexport function main(): string {\n  return fetchUser(\"1\");\n}\n",
+            );
+        }
         cargo_bin()
             .args(["review", "--dir"])
             .arg(repo.root())
@@ -4108,11 +4114,11 @@ fn review_git_hook_reports_rename_to_unsupported_extension_as_removal() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "blocking にすべき: {stderr}");
     assert!(
-        stderr.contains(r#""rm":[{"f":"src/api.ts","n":"fetchUser"}]"#),
+        stderr.contains(r#""rm":[{"f":"src/api.ts","n":"fetchUser","stale_imports":"#),
         "旧ファイルの API 削除を報告すべき: {stderr}"
     );
 
-    // 対照: 対応言語への rename は内容が同じなら API を変えない。
+    // 対照: 対応言語への rename は、import も直してあれば、内容が同じなら API を変えない。
     let output = run("src/client.ts");
     assert!(
         output.status.success() && output.stderr.is_empty(),

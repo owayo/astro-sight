@@ -310,6 +310,7 @@ fn rename_candidates_do_not_change_existing_hook_categories_or_collections() {
                 refs_internal: 0,
                 cfg_availability: None,
                 name_lookups: None,
+                stale_imports: None,
             });
         }
         let baseline = crate::commands::review::hook::build_review_hook_json(&result, ".", false);

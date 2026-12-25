@@ -331,8 +331,13 @@ fn assert_total_removal_from(
     } else {
         ("rm_dead", "rm")
     };
+    let mut found = hook["api"][kept].clone();
+    for one in found.as_array_mut().into_iter().flatten() {
+        // 残った import の行は、`stale_imports` のテストで確かめる。
+        one.as_object_mut().unwrap().remove("stale_imports");
+    }
     let removed = serde_json::json!([{"f": "tools/util.py", "n": "total"}]);
-    assert_eq!(hook["api"][kept], removed, "{context}");
+    assert_eq!(found, removed, "{context}");
     assert!(hook["api"].get(dropped).is_none(), "{context}");
 }
 

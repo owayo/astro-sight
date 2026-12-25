@@ -13,60 +13,10 @@ use super::{
     Declaration, Found, Inheritance, Kinship, LocalTypes, Read, Removals, SeenNames, Side, Site,
     SourceFile, Tracked, Versions, children, directory,
 };
+use crate::engine::impact::python_module_names::{assigned_names, bound_names, visit_statements};
 use crate::engine::parser;
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 use crate::language::LangId;
-
-/// 直下の文の中で、宣言の並ぶ節。関数とクラスの中には入らない。
-const BLOCKS: &[&str] = &[
-    "block",
-    "elif_clause",
-    "else_clause",
-    "except_clause",
-    "except_group_clause",
-    "finally_clause",
-    "for_statement",
-    "if_statement",
-    "try_statement",
-    "while_statement",
-    "with_statement",
-];
-
-/// `scope` の直下の文を、`if` や `try` の中も含めて順に渡す。
-fn visit_statements<'tree>(scope: Node<'tree>, mut visit: impl FnMut(Node<'tree>)) {
-    let mut open = vec![scope];
-    while let Some(node) = open.pop() {
-        for child in children(node) {
-            if BLOCKS.contains(&child.kind()) {
-                open.push(child);
-            } else if child.kind() == "decorated_definition" {
-                if let Some(definition) = child.child_by_field_name("definition") {
-                    visit(definition);
-                }
-            } else {
-                visit(child);
-            }
-        }
-    }
-}
-
-/// 代入文 `statement` の左辺の名前。
-fn assigned_names(statement: Node<'_>) -> Vec<Node<'_>> {
-    let mut names = Vec::new();
-    let mut assignment = children(statement).into_iter().next();
-    while let Some(node) = assignment.filter(|node| node.kind() == "assignment") {
-        let mut open: Vec<_> = node.child_by_field_name("left").into_iter().collect();
-        while let Some(target) = open.pop() {
-            match target.kind() {
-                "identifier" => names.push(target),
-                "pattern_list" | "tuple_pattern" | "list_pattern" => open.extend(children(target)),
-                _ => {}
-            }
-        }
-        assignment = node.child_by_field_name("right");
-    }
-    names
-}
 
 /// モジュールの直下で宣言する名前と、クラスのメソッド。
 pub(super) fn declarations(root: Node<'_>, source: &[u8]) -> Vec<Declaration> {
@@ -106,49 +56,6 @@ pub(super) fn declarations(root: Node<'_>, source: &[u8]) -> Vec<Declaration> {
         }
     });
     found
-}
-
-/// モジュールの直下で束縛する名前。
-#[derive(Default)]
-pub(super) struct Bound {
-    pub(super) names: HashSet<String>,
-    /// 見える文のほかに、名前を足しうる (`__getattr__`・`from x import *`・`globals()`)。
-    is_open: bool,
-}
-
-pub(super) fn bound_names(root: Node<'_>, source: &[u8]) -> Bound {
-    let mut bound = Bound::default();
-    let text = |node: Node<'_>| node.utf8_text(source).unwrap_or_default().to_owned();
-    visit_statements(root, |statement| match statement.kind() {
-        "function_definition" | "class_definition" => {
-            bound
-                .names
-                .extend(statement.child_by_field_name("name").map(text));
-        }
-        "expression_statement" => {
-            bound
-                .names
-                .extend(assigned_names(statement).into_iter().map(text));
-        }
-        "import_from_statement" | "import_statement" => {
-            let mut cursor = statement.walk();
-            for name in statement.children_by_field_name("name", &mut cursor) {
-                let local = name.child_by_field_name("alias").map(text);
-                let name = text(name);
-                let first = name.split('.').next().unwrap_or_default().to_owned();
-                bound.names.insert(local.unwrap_or(first));
-            }
-            bound.is_open |= children(statement)
-                .iter()
-                .any(|child| child.kind() == "wildcard_import");
-        }
-        _ => {}
-    });
-    bound.is_open |= bound.names.contains("__getattr__")
-        || [&b"globals("[..], b"exec(", b"setattr(", b"__dict__"]
-            .iter()
-            .any(|word| memchr::memmem::find(source, word).is_some());
-    bound
 }
 
 /// 参照のあるファイル。
@@ -205,7 +112,7 @@ pub(super) fn read(
         is_broken: root.has_error(),
         bound: bound_names(root, source)
             .names
-            .into_iter()
+            .into_keys()
             .filter(|name| is_wanted(name))
             .collect(),
         members: Vec::new(),
@@ -622,8 +529,8 @@ fn provided(old_path: &str, name: &str, versions: &Versions<'_>) -> Provided {
             continue;
         };
         let bound = bound_names(tree.root_node(), &source);
-        result.is_kept |= bound.names.contains(name);
-        result.may_be_kept |= bound.is_open;
+        result.is_kept |= bound.names.contains_key(name);
+        result.may_be_kept |= bound.is_open || !bound.wildcards.is_empty();
     }
     result
 }
