@@ -8,6 +8,8 @@ pub enum ImportKind {
     Use,
     Include,
     Require,
+    /// JS・TS の `export … from` による再公開。
+    Reexport,
 }
 
 /// ソースから抽出した単一の import エッジ。

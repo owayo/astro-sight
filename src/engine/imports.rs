@@ -35,6 +35,10 @@ pub fn extract_imports(root: Node<'_>, source: &[u8], lang_id: LangId) -> Result
                 // `${expr}` を含む template literal は静的な依存先を確定できない。
                 continue;
             }
+            if has_interpolation(node) {
+                // `#{expr}` (Ruby) や `"$var"` (PHP) も、実行するまで依存先が決まらない。
+                continue;
+            }
 
             // ソーステキストをクリーンアップ（文字列リテラルの引用符を除去）
             let mut clean_source = source_text
@@ -44,7 +48,9 @@ pub fn extract_imports(root: Node<'_>, source: &[u8], lang_id: LangId) -> Result
             // PHP grouped use: `use App\Services\{Mailer, Logger};` の clause は宣言側の
             // namespace prefix を含まないため、単独 use (`App\Services\Mailer`) と同じ
             // 完全修飾形式に合成する。
+            // require・include の文字列は、祖先を辿らない。
             if lang_id == LangId::Php
+                && matches!(node.kind(), "qualified_name" | "name")
                 && let Some(prefix) = php_group_use_prefix(node, source)
             {
                 clean_source = format!("{prefix}\\{clean_source}");
@@ -75,6 +81,20 @@ fn template_has_substitution(node: Node<'_>) -> bool {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .any(|child| child.kind() == "template_substitution")
+}
+
+/// Ruby と PHP の文字列が、式展開を含むか。
+pub(super) fn has_interpolation(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    match node.kind() {
+        "string" => node
+            .named_children(&mut cursor)
+            .any(|child| child.kind() == "interpolation"),
+        "encapsed_string" => node
+            .named_children(&mut cursor)
+            .any(|child| !matches!(child.kind(), "string_content" | "escape_sequence")),
+        _ => false,
+    }
 }
 
 /// ファイル内の import/use 文が占める行 (0-indexed) の集合を返す。
@@ -157,8 +177,14 @@ fn find_import_statement(node: Node<'_>) -> Node<'_> {
         "namespace_use_declaration",
         "using_directive",
         "import_header",
-        "call_expression", // require() 呼び出し用
-        "call",            // Ruby の require/require_relative 用
+        "call_expression",    // require() 呼び出し用
+        "call",               // Ruby の require/require_relative 用
+        "export_statement",   // JS・TS の `export … from`
+        "require_expression", // PHP の require / include
+        "require_once_expression",
+        "include_expression",
+        "include_once_expression",
+        "extern_crate_declaration",
     ];
     let mut current = Some(node);
     while let Some(n) = current {
@@ -174,13 +200,18 @@ fn find_import_statement(node: Node<'_>) -> Node<'_> {
 fn determine_kind(lang_id: LangId, pattern_index: usize, default: ImportKind) -> ImportKind {
     match lang_id {
         // JS/TS: パターン 0 = import 文、1 = require()、2 = 動的 import()。
-        LangId::Javascript | LangId::Typescript | LangId::Tsx => {
-            if pattern_index == 1 {
-                ImportKind::Require
-            } else {
-                ImportKind::Import
-            }
-        }
+        // 3 = `export … from`、4 = TS の `import x = require()` (JS のクエリには無い)。
+        LangId::Javascript | LangId::Typescript | LangId::Tsx => match pattern_index {
+            1 | 4 => ImportKind::Require,
+            3 => ImportKind::Reexport,
+            _ => ImportKind::Import,
+        },
+        // PHP: 0・1 = use、2・3 = require / require_once、4・5 = include / include_once。
+        LangId::Php => match pattern_index {
+            2 | 3 => ImportKind::Require,
+            4 | 5 => ImportKind::Include,
+            _ => default,
+        },
         _ => default,
     }
 }
@@ -190,7 +221,10 @@ fn determine_kind(lang_id: LangId, pattern_index: usize, default: ImportKind) ->
 fn import_query(lang_id: LangId) -> (&'static str, ImportKind) {
     match lang_id {
         LangId::Rust => (
-            r#"(use_declaration argument: (_) @import.source)"#,
+            r#"
+            (use_declaration argument: (_) @import.source)
+            (extern_crate_declaration name: (identifier) @import.source)
+            "#,
             ImportKind::Use,
         ),
         LangId::Python => (
@@ -214,6 +248,7 @@ fn import_query(lang_id: LangId) -> (&'static str, ImportKind) {
               arguments: [
                 (arguments . [(string) (template_string)] @import.source)
                 (arguments . (comment)+ . [(string) (template_string)] @import.source)])
+            (export_statement source: (string) @import.source)
             "#,
             ImportKind::Import,
         ),
@@ -229,6 +264,8 @@ fn import_query(lang_id: LangId) -> (&'static str, ImportKind) {
               arguments: [
                 (arguments . [(string) (template_string)] @import.source)
                 (arguments . (comment)+ . [(string) (template_string)] @import.source)])
+            (export_statement source: (string) @import.source)
+            (import_require_clause source: (string) @import.source)
             "#,
             ImportKind::Import,
         ),
@@ -263,6 +300,14 @@ fn import_query(lang_id: LangId) -> (&'static str, ImportKind) {
               (namespace_use_group
                 (namespace_use_clause
                   . [(qualified_name) (name)] @import.source)))
+            [(require_expression [(string) (encapsed_string)] @import.source)
+             (require_once_expression [(string) (encapsed_string)] @import.source)]
+            [(require_expression (parenthesized_expression [(string) (encapsed_string)] @import.source))
+             (require_once_expression (parenthesized_expression [(string) (encapsed_string)] @import.source))]
+            [(include_expression [(string) (encapsed_string)] @import.source)
+             (include_once_expression [(string) (encapsed_string)] @import.source)]
+            [(include_expression (parenthesized_expression [(string) (encapsed_string)] @import.source))
+             (include_once_expression (parenthesized_expression [(string) (encapsed_string)] @import.source))]
             "#,
             ImportKind::Use,
         ),
@@ -315,6 +360,125 @@ mod tests {
     use super::*;
     use crate::engine::parser;
     use tree_sitter::Query;
+
+    fn sources_kinds_lines(source: &[u8], lang: LangId) -> Vec<(String, ImportKind, usize)> {
+        let tree = parser::parse_source(source, lang).unwrap();
+        extract_imports(tree.root_node(), source, lang)
+            .unwrap()
+            .into_iter()
+            .map(|edge| (edge.source, edge.kind, edge.line))
+            .collect()
+    }
+
+    /// `export … from` は reexport、TS の `import x = require()` は require として出る。
+    #[test]
+    fn extract_imports_ts_reexport_and_import_require() {
+        let source = b"import legacy = require('./legacy');\n\
+export { convert } from './rates';\n\
+export * from './b';\n\
+export type { E } from './e';\n\
+import type t = require('./t');\n\
+export type * from './u';\n\
+export * as ns from './n';\n\
+import { a } from './a';\n\
+export const local = 1;\n";
+        for lang in [LangId::Typescript, LangId::Tsx] {
+            assert_eq!(
+                sources_kinds_lines(source, lang),
+                vec![
+                    ("./legacy".to_string(), ImportKind::Require, 0),
+                    ("./rates".to_string(), ImportKind::Reexport, 1),
+                    ("./b".to_string(), ImportKind::Reexport, 2),
+                    ("./e".to_string(), ImportKind::Reexport, 3),
+                    ("./t".to_string(), ImportKind::Require, 4),
+                    ("./u".to_string(), ImportKind::Reexport, 5),
+                    ("./n".to_string(), ImportKind::Reexport, 6),
+                    ("./a".to_string(), ImportKind::Import, 7),
+                ],
+                "{lang:?}"
+            );
+        }
+    }
+
+    /// JavaScript の `export … from` も reexport として出る。`export const c = require()` は require のまま。
+    #[test]
+    fn extract_imports_javascript_reexport() {
+        let source = b"export { a } from './a';\n\
+export * from './b';\n\
+export const c = require('./c');\n\
+export default function f() {}\n";
+        assert_eq!(
+            sources_kinds_lines(source, LangId::Javascript),
+            vec![
+                ("./a".to_string(), ImportKind::Reexport, 0),
+                ("./b".to_string(), ImportKind::Reexport, 1),
+                ("./c".to_string(), ImportKind::Require, 2),
+            ]
+        );
+    }
+
+    /// PHP の require・include は、文字列だけの引数を出す。連結・変数・式展開は出さない。
+    #[test]
+    fn extract_imports_php_require_and_include_static_strings_only() {
+        let source = b"<?php\n\
+require 'bootstrap.php';\n\
+include 'config/app.php';\n\
+include_once('helpers.php');\n\
+require_once \"lib.php\";\n\
+require_once __DIR__ . '/vendor/autoload.php';\n\
+require \"b/$x.php\";\n\
+require $path;\n\
+use App\\Kernel;\n";
+        assert_eq!(
+            sources_kinds_lines(source, LangId::Php),
+            vec![
+                ("bootstrap.php".to_string(), ImportKind::Require, 1),
+                ("config/app.php".to_string(), ImportKind::Include, 2),
+                ("helpers.php".to_string(), ImportKind::Include, 3),
+                ("lib.php".to_string(), ImportKind::Require, 4),
+                ("App\\Kernel".to_string(), ImportKind::Use, 8),
+            ]
+        );
+    }
+
+    /// Ruby の式展開を含む require は、依存先が決まらないので出さない。
+    #[test]
+    fn extract_imports_ruby_skips_interpolated_require() {
+        let source = b"require \"json\"\n\
+require \"plugins/#{name}_plugin\"\n\
+require_relative \"x\"\n\
+require_relative \"gen/#{kind}\"\n";
+        assert_eq!(
+            sources_kinds_lines(source, LangId::Ruby),
+            vec![
+                ("json".to_string(), ImportKind::Require, 0),
+                ("x".to_string(), ImportKind::Require, 2),
+            ]
+        );
+    }
+
+    /// Rust の `extern crate` は出す。Python の `from __future__ import` は、コンパイラーへの指示で依存ではない。
+    #[test]
+    fn extract_imports_rust_extern_crate_but_not_python_future() {
+        assert_eq!(
+            sources_kinds_lines(
+                b"extern crate alloc;\nextern crate foo as bar;\nuse std::fmt;\n",
+                LangId::Rust
+            ),
+            vec![
+                ("alloc".to_string(), ImportKind::Use, 0),
+                ("foo".to_string(), ImportKind::Use, 1),
+                ("std::fmt".to_string(), ImportKind::Use, 2),
+            ]
+        );
+        assert_eq!(
+            sources_kinds_lines(
+                b"from __future__ import annotations\nimport os\n",
+                LangId::Python
+            ),
+            vec![("os".to_string(), ImportKind::Import, 1)]
+        );
+    }
 
     /// Rust の use 宣言が正しく抽出される
     #[test]

@@ -220,7 +220,11 @@ astro-sight imports --path src/main.ts
 astro-sight imports --paths src/main.ts,src/worker.ts
 ```
 
-16 言語の import / use / include / require を tree-sitter AST から抽出し、`src`、`ln`、`kind`、`ctx` を返す。JavaScript / TypeScript / TSX は通常の import 文と `require()` に加えて、`import("./module")` および置換を含まない `` import(`./module`) `` も認識する。`${expr}` を含む template literal は依存先を静的に確定できないため除外し、呼び出し形式では第 1 引数だけを依存先として扱う。
+16 言語の import / use / include / require を tree-sitter AST から抽出し、`src`、`ln`、`kind`、`ctx` を返す。`kind` は `import`・`use`・`include`・`require`・`reexport` のどれかになる。`reexport` は、JavaScript / TypeScript / TSX の `export … from` に付く。
+
+JavaScript / TypeScript / TSX は通常の import 文と `require()` に加えて、`import("./module")`、置換を含まない `` import(`./module`) ``、TypeScript の `import x = require("./module")` も認識する。呼び出し形式では、第 1 引数だけを依存先として扱う。
+
+実行するまで決まらない依存先は出さない。`${expr}` を含むテンプレートリテラル、`#{expr}` を含む Ruby の文字列、PHP の `require __DIR__ . '/x.php'` や `require "$dir/x.php"` が当たる。Python の `from __future__ import annotations` は、依存ではなくコンパイラーへの指示なので出さない。
 
 ## refs - クロスファイル参照検索
 

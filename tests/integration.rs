@@ -71,6 +71,7 @@ mod integration {
     mod impact_swift_targets;
     mod impact_test_files;
     mod impact_ts_barrels;
+    mod import_forms;
     mod java_review;
     mod js_signature_sites;
     mod kotlin_constructor_compatibility;
