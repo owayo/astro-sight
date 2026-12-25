@@ -1036,7 +1036,9 @@ fn normal_extension(path: &str) -> bool {
     Path::new(path).extension().is_none_or(|extension| {
         extension.to_str().is_some_and(|extension| {
             extension.is_ascii()
-                && !extension.eq_ignore_ascii_case("pyi")
+                && !["pyi", "pyw"]
+                    .iter()
+                    .any(|other| extension.eq_ignore_ascii_case(other))
                 && (!extension.eq_ignore_ascii_case("py") || extension == "py")
         })
     })

@@ -614,7 +614,7 @@ pub(super) fn collect_modified_symbols(
 /// 2026-06-14-python-script-move-api-rm)。
 ///
 /// 以下を全て満たすとき script-local = true:
-/// - `old_path` が `.py`、path 区切りを含まない (リポジトリルート直下)、`__init__.py` でない
+/// - `old_path` が `.py` か `.pyw`、path 区切りを含まない (リポジトリルート直下)、`__init__.py` でない
 /// - モジュール名 (stem) が新ツリーの Python ファイルから参照 (import) されていない
 /// - base の pyproject.toml の `[project.scripts]` / `[project.gui-scripts]` が当モジュールを
 ///   entrypoint に指定していない
@@ -625,7 +625,10 @@ pub(super) fn collect_modified_symbols(
 /// file 単位で 1 度行えば足りる (find_references の全走査は root-level .py 削除時のみ走る)。
 pub(crate) fn is_python_root_script_local_file(dir: &str, base: &str, old_path: &str) -> bool {
     let path = std::path::Path::new(old_path);
-    if path.extension().and_then(|e| e.to_str()) != Some("py") {
+    if !matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("py" | "pyw")
+    ) {
         return false;
     }
     // root-level のみ (package module は API 扱いで安全側に倒す)
@@ -651,7 +654,8 @@ pub(crate) fn is_python_root_script_local_file(dir: &str, base: &str, old_path: 
 /// `import build_font` / `build_font.foo()` 等を 1 件でも見つければ true。判定不能 (検索失敗) は
 /// true (= 参照あり扱いで api.rm を残す fail-closed)。
 pub(crate) fn python_module_referenced_in_tree(dir: &str, stem: &str) -> bool {
-    match crate::engine::refs::find_references(stem, std::path::Path::new(dir), Some("**/*.py")) {
+    let glob = Some("**/*.{py,pyw}");
+    match crate::engine::refs::find_references(stem, std::path::Path::new(dir), glob) {
         Ok(refs) => !refs.is_empty(),
         Err(_) => true,
     }
