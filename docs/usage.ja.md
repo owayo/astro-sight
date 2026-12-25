@@ -329,6 +329,28 @@ Angular テンプレートと Android XML の補助参照スキャンは、各�
 
 C/C++ の `struct` / `class` / `union` / `enum` tag 名は、本体付き定義だけを Definition とし、`struct X *p`、`sizeof(struct X)`、cast、引数型・メンバ宣言内の `struct X` は Reference として数える。単独の前方宣言（forward declaration）は ref / def のどちらにも含めないため、dead-code でも使用中の型 tag を誤って dead にしにくい。
 
+## lint - ルールの検査
+
+YAML に書いたルールを 1 つのファイルに当て、当たった場所を返す。`--rules` は 1 つのファイル、`--rules-dir` はフォルダーの中の YAML をすべて読む。
+
+```yaml
+- id: no-danger
+  language: typescript
+  severity: warning          # error / warning / info
+  message: danger は使わない
+  pattern: danger            # 識別子に含まれる文字列
+- id: no-eval
+  language: javascript
+  severity: error
+  message: eval は使わない
+  query: '(call_expression function: (identifier) @f (#eq? @f "eval"))'   # tree-sitter のクエリ
+```
+
+- `language` には、出力の `lang` に出る名前（`doctor` の一覧と同じ）を書く。`typescript` のルールは `.ts` と `.tsx` の両方に当て、`tsx` のルールは `.tsx` だけに当てる。別の言語のルールは黙って飛ばすので、複数の言語のルールを 1 か所に置ける
+- `ts` や `TypeScript` のように、どの言語の名前でもない `language` は、飛ばしたことを `warnings` に出す
+- `pattern` は識別子の部分一致で、文字列とコメントの中は見ない。JavaScript・TypeScript の省略形のプロパティ（`{ danger }`）と `#danger`、Ruby の定数、Bash の変数も識別子に含む
+- `query` と `pattern` はどちらか 1 つを書く。両方書くと `query` を使い、そのことを `warnings` に出す。どちらも無いルールとコンパイルできないクエリは、飛ばして `warnings` に出す
+
 ## doctor - 対応言語チェック
 
 ```bash

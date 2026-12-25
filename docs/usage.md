@@ -327,6 +327,28 @@ The auxiliary reference scans for Angular templates and Android XML are limited 
 
 For C/C++ `struct` / `class` / `union` / `enum` tag names, only definitions with a body count as Definitions, and `struct X` in `struct X *p`, `sizeof(struct X)`, casts, parameter types, and member declarations counts as a Reference. Standalone forward declarations count as neither a ref nor a def, so dead-code is unlikely to report a type tag in use as dead.
 
+## lint: Check Rules
+
+`lint` applies rules written in YAML to one file and returns the places they match. `--rules` reads one file, and `--rules-dir` reads every YAML file in a directory.
+
+```yaml
+- id: no-danger
+  language: typescript
+  severity: warning          # error / warning / info
+  message: do not use danger
+  pattern: danger            # text contained in an identifier
+- id: no-eval
+  language: javascript
+  severity: error
+  message: do not use eval
+  query: '(call_expression function: (identifier) @f (#eq? @f "eval"))'   # a tree-sitter query
+```
+
+- Write the name that appears as `lang` in the output (the same as the `doctor` list) in `language`. Rules for `typescript` apply to both `.ts` and `.tsx`, and rules for `tsx` only to `.tsx`. Rules for other languages are skipped silently, so you can keep the rules of several languages in one place
+- When `language` is not the name of any language, such as `ts` or `TypeScript`, the skipped rule is reported in `warnings`
+- `pattern` matches part of an identifier and does not look inside strings and comments. Shorthand properties (`{ danger }`) and `#danger` in JavaScript and TypeScript, Ruby constants, and Bash variables count as identifiers
+- Write either `query` or `pattern`. With both, `query` is used and `warnings` says so. Rules with neither and queries that do not compile are skipped and reported in `warnings`
+
 ## doctor: Check Language Support
 
 ```bash

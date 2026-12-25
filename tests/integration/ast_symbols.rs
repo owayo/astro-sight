@@ -1146,3 +1146,85 @@ fn symbols_cache_returns_fresh_result_after_content_change() {
         "内容変更後は新しい解析結果が返る: {out3}"
     );
 }
+
+/// `typescript` のルールは `.tsx` にも `.ts` と同じ箇所に当たり、知らない言語名の
+/// ルールは黙って飛ばさず `warnings` に出る (#898)。
+#[test]
+fn lint_typescript_rule_applies_to_tsx_and_unknown_language_warns() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let source = r#"import { danger } from './lib';
+const opts = { danger };
+class A { #danger = 1; f() { return this.#danger; } }
+danger();
+"#;
+    std::fs::write(dir.path().join("a.ts"), source).unwrap();
+    std::fs::write(dir.path().join("a.tsx"), source).unwrap();
+    std::fs::write(
+        dir.path().join("rules.yaml"),
+        r#"- id: no-danger
+  language: typescript
+  severity: warning
+  message: found
+  pattern: "danger"
+- id: typo
+  language: ts
+  severity: warning
+  message: found
+  pattern: "danger"
+"#,
+    )
+    .unwrap();
+
+    let run = |file: &str| -> serde_json::Value {
+        let output = cargo_bin()
+            .current_dir(dir.path())
+            .args(["lint", "--path", file, "--rules", "rules.yaml"])
+            .output()
+            .expect("failed to run");
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).expect("invalid JSON")
+    };
+    let positions = |json: &serde_json::Value| -> Vec<(u64, u64, String)> {
+        json["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                assert_eq!(m["rule_id"], "no-danger", "{json}");
+                (
+                    m["line"].as_u64().unwrap(),
+                    m["column"].as_u64().unwrap(),
+                    m["matched_text"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+
+    let ts = run("a.ts");
+    let tsx = run("a.tsx");
+    assert_eq!(ts["lang"], "typescript");
+    assert_eq!(tsx["lang"], "tsx");
+    // import・省略形のプロパティ・private 名 2 つ・呼び出し
+    assert_eq!(
+        positions(&ts),
+        vec![
+            (0, 9, "danger".to_string()),
+            (1, 15, "danger".to_string()),
+            (2, 10, "#danger".to_string()),
+            (2, 41, "#danger".to_string()),
+            (3, 0, "danger".to_string()),
+        ],
+        "{ts}"
+    );
+    assert_eq!(positions(&tsx), positions(&ts), "{tsx}");
+
+    for json in [&ts, &tsx] {
+        let warnings = json["warnings"].as_array().expect("warnings");
+        assert_eq!(warnings.len(), 1, "{json}");
+        let warning = warnings[0].as_str().unwrap();
+        assert!(
+            warning.contains("'typo'") && warning.contains("unknown language 'ts'"),
+            "{warning}"
+        );
+    }
+}
