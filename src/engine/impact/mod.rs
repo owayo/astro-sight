@@ -1,6 +1,7 @@
 mod c_includes;
 mod collector;
 mod constructors;
+mod contested_names;
 mod declaration;
 mod filters;
 pub(crate) mod import_aliases;

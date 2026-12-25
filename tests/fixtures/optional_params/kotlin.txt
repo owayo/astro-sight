@@ -1,0 +1,185 @@
+=== *
+--- before shop/Rates.kt
+package demo.shop
+
+fun convert(value: Int): Int {
+    return value
+}
+--- after shop/Rates.kt
+package demo.shop
+
+fun convert(value: Int, rate: Int = 1): Int {
+    return value * rate
+}
+=== direct calls
+--- same shop/Report.kt
+package demo.shop
+
+fun report(xs: List<Int>): Int {
+    println(convert(value = 1))
+    println(xs.map { convert(it) })
+    return convert(1)
+}
+--- same web/Report.kt
+package demo.web
+
+import demo.shop.convert
+
+fun report(): Int = convert(1)
+=== method
+--- before shop/Rates.kt
+package demo.shop
+
+class Rates {
+    fun convert(value: Int): Int = value
+}
+--- after shop/Rates.kt
+package demo.shop
+
+class Rates {
+    fun convert(value: Int, rate: Int = 1): Int = value * rate
+}
+--- same shop/Report.kt
+package demo.shop
+
+fun report(rates: Rates): Int = rates.convert(1)
+=== function reference
+--- same shop/Report.kt
+package demo.shop
+
+fun report(xs: List<Int>): List<Int> {
+    println(convert(1))
+    return xs.map(::convert) // hit
+}
+=== trailing lambda
+--- before shop/Rates.kt
+package demo.shop
+
+fun convert(value: Int, block: () -> Unit): Int {
+    return value
+}
+--- after shop/Rates.kt
+package demo.shop
+
+fun convert(value: Int, block: () -> Unit, rate: Int = 1): Int {
+    return value * rate
+}
+--- same shop/Report.kt
+package demo.shop
+
+fun report(): Int {
+    println(convert(1, {}))
+    return convert(1) { println() } // hit
+}
+=== call from Java
+--- same shop/Report.java
+package demo.shop;
+
+class Report {
+    int report() { return RatesKt.convert(1); } // hit
+}
+=== overload in another file
+--- same shop/Texts.kt
+package demo.shop
+
+fun convert(text: String): String = text
+--- same shop/Report.kt
+package demo.shop
+
+fun report(): Int = convert(1) // hit
+=== function that a subclass may override
+--- before shop/Rates.kt
+package demo.shop
+
+open class Rates {
+    open fun convert(value: Int): Int = value
+}
+--- after shop/Rates.kt
+package demo.shop
+
+open class Rates {
+    open fun convert(value: Int, rate: Int = 1): Int = value * rate
+}
+--- same shop/Report.kt
+package demo.shop
+
+fun report(rates: Rates): Int = rates.convert(1) // hit
+=== return type inferred from the body
+--- before shop/Rates.kt
+package demo.shop
+
+fun convert(value: Int) = value
+--- after shop/Rates.kt
+package demo.shop
+
+fun convert(value: Int, rate: Double = 1.0) = value * rate
+--- same shop/Report.kt
+package demo.shop
+
+fun report(): Int = convert(1) // hit
+=== method of the same name broken in another file
+--- before shop/Texts.kt
+package demo.shop
+
+object Texts {
+    fun convert(text: String): String = text
+}
+--- after shop/Texts.kt
+package demo.shop
+
+object Texts {
+    fun convert(text: String, width: Int): String = text.take(width)
+}
+--- same shop/Report.kt
+package demo.shop
+
+fun report() {
+    println(convert(1)) // hit
+    println(Texts.convert("a")) // hit
+}
+=== type of a parameter changed in the same file
+--- before shop/Rates.kt
+package demo.shop
+
+typealias Amount = String
+
+fun convert(value: Amount): String {
+    return value
+}
+--- after shop/Rates.kt
+package demo.shop
+
+typealias Amount = Int
+
+fun convert(value: Amount, unit: String = ""): String {
+    return value.toString() + unit
+}
+--- same shop/Report.kt
+package demo.shop
+
+fun report(): String = convert("1") // hit
+=== type of a parameter changed in another file
+--- before shop/Amount.kt
+package demo.shop
+
+typealias Amount = String
+--- after shop/Amount.kt
+package demo.shop
+
+typealias Amount = Int
+--- before shop/Rates.kt
+package demo.shop
+
+fun convert(value: Amount): String {
+    return value.toString()
+}
+--- after shop/Rates.kt
+package demo.shop
+
+fun convert(value: Amount, unit: String = ""): String {
+    return value.toString() + unit
+}
+--- same shop/Report.kt
+package demo.shop
+
+fun report(): String = convert("1") // hit

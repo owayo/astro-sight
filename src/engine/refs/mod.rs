@@ -26,6 +26,7 @@ use crate::models::reference::{RefKind, SymbolReference};
 use crate::models::skip::SkippedFiles;
 use crate::models::truncation::TruncationInfo;
 
+pub(crate) use definition::is_identifier_kind;
 pub(crate) use definition::rust::{
     is_rust_shadowable_value_identifier, is_rust_shadowable_value_identifier_under,
     is_rust_struct_field_non_callable,

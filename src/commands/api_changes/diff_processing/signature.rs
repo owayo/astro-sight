@@ -266,14 +266,24 @@ impl<'a> ChangedSignatureFiles<'a> {
             && self.is_internally_closed(inputs, state, &candidate);
         if self.lang_id == Some(crate::language::LangId::Cpp) {
             // C++ は受け手・契約・流出を証明した場合だけ省く。名前だけの後段判定へ戻さない。
-            return (
-                change,
-                if internally_closed {
-                    SignatureDecision::Omit
-                } else {
-                    SignatureDecision::Blocking(None)
-                },
-            );
+            let compatible = if internally_closed || self.moved_from.is_some() {
+                None
+            } else {
+                detect_trailing_optional_params_by_uses(
+                    inputs.ref_index,
+                    &self.compatible_site(inputs, &candidate),
+                    &mut SignatureSourceCache::for_inputs(inputs),
+                    state.closure_caches,
+                    inputs.diff_files,
+                    false,
+                )
+            };
+            let decision = match compatible {
+                Some(compatible) => SignatureDecision::Compatible(compatible),
+                None if internally_closed => SignatureDecision::Omit,
+                None => SignatureDecision::Blocking(None),
+            };
+            return (change, decision);
         }
         if internally_closed
             && !may_be_python_typed_dict_total_change(

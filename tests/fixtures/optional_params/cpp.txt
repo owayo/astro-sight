@@ -1,0 +1,71 @@
+=== *
+--- before rates.hpp
+inline int convert(int value) { return value; }
+--- after rates.hpp
+inline int convert(int value, int rate = 1) { return value * rate; }
+=== direct calls
+--- same report.cpp
+#include "rates.hpp"
+
+int report() { return convert(1) + ::convert(2); }
+=== function as a value
+--- same report.cpp
+#include "rates.hpp"
+
+int report()
+{
+    int (*f)(int) = &convert; // hit
+    return f(1) + convert(1);
+}
+=== overload in another file
+--- same texts.hpp
+inline int convert(const char *text) { return 0; }
+--- same report.cpp
+#include "rates.hpp"
+#include "texts.hpp"
+
+int report() { return convert(1); } // hit
+=== name in a macro
+--- same macros.hpp
+#define CONVERTER convert // hit
+--- same report.cpp
+#include "rates.hpp"
+
+int report() { return convert(1); }
+=== separate declaration
+--- before rates.hpp
+int convert(int value); // hit
+--- after rates.hpp
+int convert(int value); // hit
+int base();
+--- before rates.cpp
+#include "rates.hpp"
+
+int convert(int value) { return value; }
+--- after rates.cpp
+#include "rates.hpp"
+
+int convert(int value, int rate = 1) { return value * rate; }
+--- same report.cpp
+#include "rates.hpp"
+
+int report() { return convert(1); } // hit
+--- same other.hpp
+int convert(int value); // hit
+=== type of a parameter changed in the same file
+--- before rates.cpp
+using Amount = const char *;
+
+int convert(Amount value) {
+    return value != nullptr;
+}
+--- after rates.cpp
+using Amount = int;
+
+int convert(Amount value, int rate = 1) {
+    return value * rate;
+}
+--- same report.cpp
+int report() {
+    return convert("1"); // hit
+}

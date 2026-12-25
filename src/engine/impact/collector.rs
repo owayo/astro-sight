@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use crate::engine::go_scope::GoFile;
 use crate::engine::js_occurrence::JsSignatureSite;
 use crate::engine::lexical_binding::LexicalBinding;
+use crate::engine::optional_params;
 use crate::engine::own_bindings::{self, OwnBindings};
 use crate::engine::refs;
 use crate::language::{LangId, normalize_identifier};
@@ -42,6 +43,10 @@ pub(super) struct WorkerState {
     pub(super) local_low_maps: Vec<TypedCallerMap>,
     /// import-only など blocking にはしない情報提供 caller の振り分け先。
     pub(super) local_informational_maps: Vec<TypedCallerMap>,
+    /// 足した引数に届かない呼び出しの振り分け先。
+    pub(super) local_unaffected_maps: Vec<TypedCallerMap>,
+    /// 変更したファイルの番号と名前。同じ名前の別の宣言があり、呼び出しの指す先が変わりうる。
+    pub(super) rivals: Vec<(u32, u32)>,
     /// TS/TSX/JS の名前衝突 false positive 抑制用 (Issue
     /// 2026-06-05-multi-attachment-conversations-fp 対応)。ref file ごとの import specifier
     /// basename 集合をキャッシュする。fail-closed: 構築失敗時は `None` を格納し、その ref は
@@ -203,6 +208,8 @@ enum CallerRoute {
     Normal,
     Low,
     Informational,
+    /// 足した引数に届かない呼び出し。同じ名前の別の宣言が無ければ `Informational` になる。
+    Unaffected,
 }
 
 /// 参照1件を出力バケットへ振り分ける際に、ファイル全体で共有する情報。
@@ -457,6 +464,12 @@ pub(super) struct ImpactCollector<'a> {
     pub(super) go_file: Option<GoFile>,
     /// 参照ファイルの、変えた関数を指さないと構文だけで言い切れる位置。
     pub(super) own_bindings: OwnBindings,
+    /// 末尾に省略できる引数を足しただけの関数の名前。
+    pub(super) extended_names: &'a std::collections::HashSet<&'a str>,
+    /// 参照ファイルでの、`extended_names` の使い方。
+    pub(super) optional_sites: optional_params::Sites,
+    pub(super) local_unaffected_maps: &'a mut [TypedCallerMap],
+    pub(super) rivals: &'a mut Vec<(u32, u32)>,
     pub(super) c_includes: &'a super::c_includes::IncludeIndex<'a>,
     pub(super) jsx_shapes: Vec<super::jsx_props::JsxShape>,
     pub(super) jsx_parse_clean: std::cell::OnceCell<bool>,
@@ -653,6 +666,10 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
                 names.contains_key(&*normalize_identifier(lang, name))
             });
         }
+        let is_used = !self.ref_events.is_empty() || !self.def_events.is_empty();
+        if is_used && self.new_side_is_worktree && !self.extended_names.is_empty() {
+            self.read_optional_sites(root, source, lang);
+        }
         if lang == LangId::Python && !self.ref_events.is_empty() {
             let contexts = self.file_contexts;
             let names = self.changed_names;
@@ -768,6 +785,29 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
 }
 
 impl ImpactCollector<'_> {
+    /// 末尾に省略できる引数を足した関数の使い方と、同じ名前の別の宣言を読む。
+    fn read_optional_sites(&mut self, root: tree_sitter::Node<'_>, source: &[u8], lang: LangId) {
+        let names = self.extended_names;
+        let sites = optional_params::read(root, source, lang, &|name| names.contains(name));
+        let contexts = self.file_contexts;
+        for (fc, ctx) in contexts.iter().enumerate() {
+            if lang_compat_group(ctx.lang_id) != lang_compat_group(lang)
+                || filters::is_same_source_file(self.path_str, &ctx.new_path)
+            {
+                continue;
+            }
+            for name in ctx.reach.extended().names() {
+                let is_rival = sites
+                    .rivals(ctx.reach.extended(), name)
+                    .any(|at| !self.is_own_name(ctx, name, at) && !self.is_hidden(ctx, name));
+                if is_rival && let Some(&symbol) = self.changed_names.get(name) {
+                    self.rivals.push((fc as u32, symbol as u32));
+                }
+            }
+        }
+        self.optional_sites = sites;
+    }
+
     /// 変えたモジュール直下の関数と同じ名前の参照に、ファイル自身の変数か引数の名前かの印を付ける。
     fn mark_python_own_names(&mut self, root: tree_sitter::Node<'_>, source: &[u8]) {
         let names_function = |event: &RefEventMini| {
@@ -2765,7 +2805,17 @@ impl<'a> ImpactCollector<'a> {
         if self.excluded_by_reference_site(e, fc_ix, scope.private_method_candidate) {
             return CandidateDecision::Exclude;
         }
-        CandidateDecision::Keep(self.route(e, facts, fc_ix, &scope, evidence.filter_disabled))
+        let route = self.route(e, facts, fc_ix, &scope, evidence.filter_disabled);
+        let name = &self.all_symbol_names[e.sym_ix as usize];
+        let at = tree_sitter::Point::new(e.line as usize, e.column as usize);
+        let extended = self.file_contexts[fc_ix].reach.extended();
+        if route == CallerRoute::Normal
+            && !evidence.filter_disabled
+            && self.optional_sites.is_unaffected(extended, name, at)
+        {
+            return CandidateDecision::Keep(CallerRoute::Unaffected);
+        }
+        CandidateDecision::Keep(route)
     }
 
     /// 参照が別の所有元を指すと証明できたか (Python の import 先、Rust の値束縛・
@@ -3502,6 +3552,7 @@ impl<'a> ImpactCollector<'a> {
             CallerRoute::Normal => &mut self.local_maps[fc_ix],
             CallerRoute::Low => &mut self.local_low_maps[fc_ix],
             CallerRoute::Informational => &mut self.local_informational_maps[fc_ix],
+            CallerRoute::Unaffected => &mut self.local_unaffected_maps[fc_ix],
         };
         let entry = target_map
             .entry(key)

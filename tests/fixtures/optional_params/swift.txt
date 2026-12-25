@@ -1,0 +1,66 @@
+=== *
+--- before Rates.swift
+func convert(_ value: Int) -> Int { value }
+--- after Rates.swift
+func convert(_ value: Int, rate: Int = 1) -> Int { value * rate }
+=== direct calls
+--- same Report.swift
+func report(xs: [Int]) -> Int {
+    print(xs.map { convert($0) })
+    return convert(1)
+}
+=== public function
+--- before Rates.swift
+public func convert(_ value: Int) -> Int { value }
+--- after Rates.swift
+public func convert(_ value: Int, rate: Int = 1) -> Int { value * rate }
+--- same Report.swift
+func report() -> Int { convert(1) }
+=== method of a struct
+--- before Rates.swift
+struct Rates {
+    func convert(_ value: Int) -> Int { value }
+}
+--- after Rates.swift
+struct Rates {
+    func convert(_ value: Int, rate: Int = 1) -> Int { value * rate }
+}
+--- same Report.swift
+func report(rates: Rates) -> Int { rates.convert(1) }
+=== function as a value
+--- same Report.swift
+func report(xs: [Int]) -> [Int] {
+    print(convert(1))
+    print(convert(_:)) // hit
+    return xs.map(convert) // hit
+}
+=== trailing closure
+--- before Rates.swift
+func convert(_ value: Int, done: () -> Void) -> Int { value }
+--- after Rates.swift
+func convert(_ value: Int, done: () -> Void, rate: Int = 1) -> Int { value * rate }
+--- same Report.swift
+func report() -> Int {
+    print(convert(1, done: {}))
+    return convert(1) { print() } // hit
+}
+=== overload in another file
+--- same Texts.swift
+func convert(_ text: String) -> String { text }
+--- same Report.swift
+func report() -> Int { convert(1) } // hit
+=== protocol requirement
+--- before Rates.swift
+struct Rates: Converter {
+    func convert(_ value: Int) -> Int { value }
+}
+--- after Rates.swift
+struct Rates: Converter {
+    func convert(_ value: Int, rate: Int = 1) -> Int { value * rate }
+}
+--- same Converter.swift
+protocol Converter {
+    func convert(_ value: Int) -> Int
+}
+--- same Report.swift
+func report(rates: Rates) -> Int { rates.convert(1) } // hit
