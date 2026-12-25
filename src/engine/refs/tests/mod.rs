@@ -8,6 +8,7 @@ mod parse_budget;
 mod php;
 mod rust;
 mod rust_format;
+mod rust_weak_keywords;
 mod uncounted;
 mod walker;
 

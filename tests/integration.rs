@@ -67,6 +67,7 @@ mod integration {
     mod impact_rust_scope;
     mod impact_rust_type_namespace;
     mod impact_rust_visibility_widening;
+    mod impact_rust_weak_keywords;
     mod impact_same_name_changes;
     mod impact_swift_targets;
     mod impact_test_files;

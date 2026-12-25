@@ -4,6 +4,8 @@ How to use each subcommand, with output examples. The commands that take a diff 
 
 Rust references include implicit names in literal format strings passed to `format!`, `format_args!`, `print!`, `println!`, `eprint!`, `eprintln!`, `write!`, and `writeln!`, including named width/precision. Explicit named arguments override implicit captures. Names spelled with escapes (`\x`, `\u{...}`) or split by a string line continuation (`\` and a newline) are counted too, even in files where the name never appears verbatim. Original byte positions are preserved for raw/cooked strings, Unicode escapes, and CRLF. Ordinary text, escaped braces, generated format strings, macro definitions, and unknown enclosing macros add no captures. Macro aliases and general macro/name resolution are outside this syntactic scan. See the [Rust formatting rules](https://doc.rust-lang.org/std/fmt/#named-parameters).
 
+The Rust weak keywords `default`, `gen`, and `union` always count as names in the arguments of macros and attributes. Besides `assert_eq!(union(1, 2), 3)`, `refs` also lists the item name in an attribute such as `#[serde(default)]`.
+
 ## Global Options
 
 ```bash

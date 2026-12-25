@@ -843,6 +843,28 @@
           "value": "primitive_type"
         },
         {
+          "type": "ALIAS",
+          "content": {
+            "type": "CHOICE",
+            "members": [
+              {
+                "type": "STRING",
+                "value": "default"
+              },
+              {
+                "type": "STRING",
+                "value": "gen"
+              },
+              {
+                "type": "STRING",
+                "value": "union"
+              }
+            ]
+          },
+          "named": true,
+          "value": "identifier"
+        },
+        {
           "type": "PREC_RIGHT",
           "value": 0,
           "content": {
@@ -1060,10 +1082,6 @@
         },
         {
           "type": "STRING",
-          "value": "default"
-        },
-        {
-          "type": "STRING",
           "value": "enum"
         },
         {
@@ -1073,10 +1091,6 @@
         {
           "type": "STRING",
           "value": "for"
-        },
-        {
-          "type": "STRING",
-          "value": "gen"
         },
         {
           "type": "STRING",
@@ -1125,10 +1139,6 @@
         {
           "type": "STRING",
           "value": "type"
-        },
-        {
-          "type": "STRING",
-          "value": "union"
         },
         {
           "type": "STRING",

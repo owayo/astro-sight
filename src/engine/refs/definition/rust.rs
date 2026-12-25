@@ -480,9 +480,7 @@ fn is_rust_attribute_ref_string(node: Node<'_>, source: &[u8]) -> bool {
             let Some(key) = prev_prev else {
                 return false;
             };
-            // `default` は Rust の文脈依存キーワードで、token tree の中では `identifier` では
-            // なく無名のキーワードトークンになる。無名のトークンもテキストで照合する。
-            if key.kind() != "identifier" && key.is_named() {
+            if key.kind() != "identifier" {
                 return false;
             }
             let Ok(key_text) = key.utf8_text(source) else {

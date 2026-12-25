@@ -1,0 +1,127 @@
+=== *
+--- same Cargo.toml
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+--- before src/sets.rs
+pub fn union(left: usize, right: usize) -> usize {
+    left + right
+}
+
+pub fn merge(left: usize, right: usize) -> usize {
+    left + right
+}
+
+pub fn gen(seed: usize) -> usize {
+    seed
+}
+--- after src/sets.rs
+pub fn union(left: usize, right: usize, extra: usize) -> usize {
+    left + right + extra
+}
+
+pub fn merge(left: usize, right: usize, extra: usize) -> usize {
+    left + right + extra
+}
+
+pub fn gen(seed: usize, step: usize) -> usize {
+    seed + step
+}
+--- before src/bag.rs
+pub struct Bag;
+
+impl Bag {
+    pub fn default() -> usize {
+        0
+    }
+}
+--- after src/bag.rs
+pub struct Bag;
+
+impl Bag {
+    pub fn default(size: usize) -> usize {
+        size
+    }
+}
+=== マクロの中の呼び出しを直していない
+--- same src/lib.rs
+pub mod bag;
+pub mod report;
+pub mod sets;
+--- same src/report.rs
+pub fn check() {
+    let _plain = crate::sets::union(1, 2); // hit
+    assert_eq!(crate::sets::union(1, 2), 3); // hit
+    assert_eq!(crate::sets::merge(1, 2), 3); // hit
+    println!("{}", crate::bag::Bag::default()); // hit
+    let _ids = vec![crate::sets::gen(1)]; // hit
+}
+=== マクロの中の呼び出しも直した。標準のメソッドは、同じ名前でも関係が無い
+--- same src/lib.rs
+pub mod bag;
+pub mod report;
+pub mod sets;
+--- before src/report.rs
+use std::collections::HashSet;
+
+pub fn check() {
+    assert_eq!(crate::sets::union(1, 2), 3);
+    assert_eq!(crate::sets::merge(1, 2), 3);
+    println!("{}", crate::bag::Bag::default());
+    let _ids = vec![crate::sets::gen(1)];
+}
+
+pub fn others(left: &HashSet<usize>, right: &HashSet<usize>) {
+    assert!(left.union(right).count() > 0);
+}
+--- after src/report.rs
+use std::collections::HashSet;
+
+pub fn check() {
+    assert_eq!(crate::sets::union(1, 2, 0), 3);
+    assert_eq!(crate::sets::merge(1, 2, 0), 3);
+    println!("{}", crate::bag::Bag::default(1));
+    let _ids = vec![crate::sets::gen(1, 2)];
+}
+
+pub fn others(left: &HashSet<usize>, right: &HashSet<usize>) {
+    assert!(left.union(right).count() > 0);
+}
+=== 名前ではない所
+--- same src/lib.rs
+pub mod bag;
+pub mod conf;
+pub mod macros;
+pub mod sets;
+--- same src/conf.rs
+#[derive(Deserialize)]
+pub struct Conf {
+    #[serde(default)]
+    pub port: usize,
+    #[serde(rename = "name", default)]
+    pub name: usize,
+    #[cfg_attr(feature = "cli", clap(default = 1))]
+    pub count: usize,
+    #[builder(default = crate::bag::Bag::default())] // hit
+    pub bag: usize,
+}
+--- same src/macros.rs
+macro_rules! pick {
+    (default) => { 1 };
+    (union $left:expr) => { $left };
+    ($name:ident) => { union $name { a: u8 } };
+    (gen $left:expr) => { crate::sets::gen($left) }; // hit
+}
+
+parse! { union Raw { a: u8 } }
+parse! { default impl Shape for Raw {} }
+parse! { gen { yield 1 } }
+parse! { gen move { yield 1 } }
+
+pub fn wait() {
+    select! {
+        default => 1,
+        default(1) => 2,
+    }
+}

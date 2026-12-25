@@ -40,6 +40,17 @@ external declaration, a macro can also use that name directly (`safe!()`) or
 as the first segment of its path (`safe::items!()`).
 See [External blocks in the Rust Reference](https://doc.rust-lang.org/reference/items/external-blocks.html).
 
+Inside a token tree (macro arguments, `macro_rules!` rules and attribute
+arguments), `default`, `gen` and `union` are `identifier` nodes instead of
+anonymous keyword tokens. Rust lexes these weak keywords as plain identifiers
+in a token stream (`gen` is reserved only from the 2024 edition), so
+`assert_eq!(sets::union(1, 2), 3)` and `vec![T::default()]` name ordinary
+functions. Other weak keywords (`raw`, `auto`, `safe`) already were identifiers
+there. Keyword uses passed to a macro (`m! { union U { a: u8 } }`,
+`m! { default impl T for U {} }`) cannot be told apart without expansion and
+are identifiers too. Rules outside token trees are unchanged.
+Local regression: <https://github.com/owayo/astro-sight/issues/888>.
+
 Parser regressions exercise ordinary strings, character literals, C strings,
 repeated and trailing underscores, case and zero-padded six-digit scalar values,
 raw strings, escaped backslashes and malformed braced escapes. They also check
@@ -68,6 +79,9 @@ states. The ABI change updates `grammar.json`, the permitted children of
 `extern_modifier` in `node-types.json`, and the generated parse tables.
 The safety-qualifier change adds productions for declarations inside an
 `unsafe extern` block and regenerates the grammar metadata and parse tables.
+The weak-keyword change aliases three tokens to `identifier` in token trees and
+regenerates the grammar metadata and parse tables; `node-types.json` stays the
+same.
 
 Before removing this patch in favor of an upstream release, run the Rust parser
 and CLI regressions and the upstream corpus.

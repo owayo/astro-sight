@@ -238,11 +238,13 @@ module.exports = grammar({
     _non_special_token: $ => choice(
       $._literal, $.identifier, $.mutable_specifier, $.self, $.super, $.crate,
       alias(choice(...primitiveTypes), $.primitive_type),
+      // Weak keywords are plain identifier tokens inside a token tree.
+      alias(choice('default', 'gen', 'union'), $.identifier),
       prec.right(repeat1(choice(...TOKEN_TREE_NON_SPECIAL_PUNCTUATION))),
       '\'',
-      'as', 'async', 'await', 'break', 'const', 'continue', 'default', 'enum', 'fn', 'for', 'gen',
+      'as', 'async', 'await', 'break', 'const', 'continue', 'enum', 'fn', 'for',
       'if', 'impl', 'let', 'loop', 'match', 'mod', 'pub', 'return', 'static', 'struct', 'trait',
-      'type', 'union', 'unsafe', 'use', 'where', 'while',
+      'type', 'unsafe', 'use', 'where', 'while',
     ),
 
     // Section - Declarations
