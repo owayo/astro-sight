@@ -198,21 +198,21 @@ fn cpp_declarator_name(decl: Node<'_>, source: &[u8]) -> Option<String> {
     }
 }
 
-/// C/C++ の関数名ノードから、本体を持つ `function_definition` まで繰り上げる。
+/// C/C++ の関数名の祖先 `ancestors` (根から親まで) から、本体を持つ `function_definition` の位置を探す。
 /// pointer_declarator / reference_declarator / qualified_identifier を経由する。
 /// 宣言 (`declaration` / `field_declaration` / `parameter_declaration`) に先に
 /// 到達した場合は本体を持たない宣言なので `None` を返す (シンボル非採用)。
-pub(super) fn cpp_enclosing_function_definition(name_node: Node<'_>) -> Option<Node<'_>> {
-    let mut n = name_node;
-    while let Some(p) = n.parent() {
-        match p.kind() {
-            "function_definition" => return Some(p),
+pub(super) fn cpp_enclosing_function_definition(ancestors: &[Node<'_>]) -> Option<usize> {
+    for (index, outer) in ancestors.iter().enumerate().rev() {
+        match outer.kind() {
+            "function_definition" => return Some(index),
             // 純粋仮想関数 (`virtual int f() = 0;`) は、本体のある定義がどこにも無い。
-            "field_declaration" => return cpp_is_pure_virtual_declaration(p).then_some(p),
+            "field_declaration" => {
+                return cpp_is_pure_virtual_declaration(*outer).then_some(index);
+            }
             "declaration" | "parameter_declaration" => return None,
             _ => {}
         }
-        n = p;
     }
     None
 }
@@ -226,11 +226,12 @@ fn cpp_is_pure_virtual_declaration(field_declaration: Node<'_>) -> bool {
 
 /// 本体の無い `struct x`・`class x`・`enum x` が、変数・引数・戻り値などの型として書いたものか。
 /// 前方宣言 (`struct x;`・`typedef struct x x;`・`template <class T> class x;`) は宣言として残す。
-pub(super) fn cpp_is_type_use(specifier: Node<'_>) -> bool {
+/// `parent` は `specifier` の親。
+pub(super) fn cpp_is_type_use(specifier: Node<'_>, parent: Option<Node<'_>>) -> bool {
     if specifier.child_by_field_name("body").is_some() {
         return false;
     }
-    let Some(parent) = specifier.parent() else {
+    let Some(parent) = parent else {
         return false;
     };
     let is_type = parent.child_by_field_name("type") == Some(specifier);

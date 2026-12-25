@@ -664,10 +664,10 @@ fn visit_ref_node<M: RefMatcher, S: RawRefSink>(
         // closure パラメータが同名を束縛していれば、その配下の識別子は外側シンボルの
         // 参照ではない (シャドーイング)。参照として数えると dead-code が fail-open する。
         && !(lang_id == LangId::Rust
-            && is_rust_closure_bound_identifier(node, text, source, &env.rust_binding_cache))
+            && is_rust_closure_bound_identifier(node, ancestors, text, source, &env.rust_binding_cache))
         && !(lang_id == LangId::Rust
             && is_rust_cfg_condition_identifier(node, ancestors, source))
-        && !is_ignored_identifier_context(node, lang_id)
+        && !is_ignored_identifier_context(node, ancestors, lang_id)
     {
         let bash_role = (lang_id == LangId::Bash)
             .then(|| classify_bash_occurrence(node, source, &env.bash_declaration_cache))
@@ -676,7 +676,7 @@ fn visit_ref_node<M: RefMatcher, S: RawRefSink>(
             return;
         }
         let is_def = bash_role.map_or_else(
-            || is_definition_context(node, definition_kinds, lang_id),
+            || is_definition_context(node, ancestors, definition_kinds, lang_id),
             |role| role.is_definition(S::INCLUDES_SHELL_VARS),
         );
         let pos = node.start_position();

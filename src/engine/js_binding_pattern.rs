@@ -60,9 +60,10 @@ pub(crate) fn visit_pattern_bindings<'a>(
 /// `fallback` (default 値) と computed key 内の識別子は参照。宣言の `name` フィールドへ
 /// 束縛位置だけを辿って到達できたときに限り true を返す。関数パラメータ・`for (const x of ..)`
 /// の loop 変数・分割代入の代入式 (`({ a } = obj)`) は変数宣言ではないので false。
-pub(crate) fn is_declarator_pattern_binding(node: Node<'_>) -> bool {
+/// `ancestors` は `node` の祖先 (根 → 親の順)。
+pub(crate) fn is_declarator_pattern_binding(node: Node<'_>, ancestors: &[Node<'_>]) -> bool {
     let mut child = node;
-    while let Some(parent) = child.parent() {
+    for &parent in ancestors.iter().rev() {
         match parent.kind() {
             "object_pattern" | "array_pattern" | "rest_pattern" => {}
             "pair_pattern" => {
@@ -143,7 +144,9 @@ mod tests {
         let mut binding = Vec::new();
         let mut stack = vec![root];
         while let Some(n) = stack.pop() {
-            if n.kind() == "identifier" && is_declarator_pattern_binding(n) {
+            if n.kind() == "identifier"
+                && is_declarator_pattern_binding(n, &crate::engine::tree_walk::ancestors(n))
+            {
                 binding.push(n.utf8_text(src.as_bytes()).unwrap().to_string());
             }
             let mut cursor = n.walk();
