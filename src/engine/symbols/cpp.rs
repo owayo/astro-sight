@@ -207,7 +207,9 @@ pub(super) fn cpp_enclosing_function_definition(name_node: Node<'_>) -> Option<N
     while let Some(p) = n.parent() {
         match p.kind() {
             "function_definition" => return Some(p),
-            "declaration" | "field_declaration" | "parameter_declaration" => return None,
+            // 純粋仮想関数 (`virtual int f() = 0;`) は、本体のある定義がどこにも無い。
+            "field_declaration" => return cpp_is_pure_virtual_declaration(p).then_some(p),
+            "declaration" | "parameter_declaration" => return None,
             _ => {}
         }
         n = p;
@@ -215,14 +217,52 @@ pub(super) fn cpp_enclosing_function_definition(name_node: Node<'_>) -> Option<N
     None
 }
 
+/// 関数の宣言 `field_declaration` が、純粋仮想関数 (`= 0`) か。
+fn cpp_is_pure_virtual_declaration(field_declaration: Node<'_>) -> bool {
+    field_declaration
+        .child_by_field_name("default_value")
+        .is_some_and(|value| value.kind() == "number_literal")
+}
+
+/// 本体の無い `struct x`・`class x`・`enum x` が、変数・引数・戻り値などの型として書いたものか。
+/// 前方宣言 (`struct x;`・`typedef struct x x;`・`template <class T> class x;`) は宣言として残す。
+pub(super) fn cpp_is_type_use(specifier: Node<'_>) -> bool {
+    if specifier.child_by_field_name("body").is_some() {
+        return false;
+    }
+    let Some(parent) = specifier.parent() else {
+        return false;
+    };
+    let is_type = parent.child_by_field_name("type") == Some(specifier);
+    is_type
+        && match parent.kind() {
+            "type_definition" => false,
+            // 宣言子が無ければ、型だけの宣言になる。
+            "declaration" | "field_declaration" => {
+                parent.child_by_field_name("declarator").is_some()
+            }
+            _ => true,
+        }
+}
+
+/// C++ のクラス外定義の宣言子 (`a::b::C::name`) の、末尾の名前。デストラクター・演算子・テンプレート引数の
+/// 付いた名前は `None`。
+pub(super) fn cpp_qualified_declarator_name(qualified: Node<'_>) -> Option<Node<'_>> {
+    let mut node = qualified;
+    while node.kind() == "qualified_identifier" {
+        node = node.child_by_field_name("name")?;
+    }
+    (node.kind() == "identifier").then_some(node)
+}
+
 /// C++: メソッドの可視性を `access_specifier` から判定する。
 /// クラス/構造体の外 (namespace / global スコープの自由関数・クラス外定義) は公開扱い。
 /// `class` のデフォルトは private、`struct` のデフォルトは public。
 /// 直近の `public:` / `protected:` 配下は公開、`private:` 配下は非公開。
 pub(super) fn is_exported_cpp(node: Node<'_>, source: &[u8]) -> bool {
-    // メソッド定義 (function_definition) を起点にする
+    // メソッド定義 (function_definition) を起点にする。純粋仮想関数は本体が無く、`node` が宣言になる。
     let mut method = node;
-    while method.kind() != "function_definition" {
+    while method.kind() != "function_definition" && node.kind() != "field_declaration" {
         match method.parent() {
             Some(p) => method = p,
             None => return true, // 関数定義が見つからない → 保守的に公開

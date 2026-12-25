@@ -148,6 +148,14 @@ fn cpp_private_method_is_not_exported() {
 }
 
 #[test]
+fn cpp_pure_virtual_method_follows_access_specifier() {
+    let src = "class P {\n  virtual int hidden(int v) = 0;\npublic:\n  virtual int shown(int v) = 0;\n};\nstruct S {\n  virtual int open(int v) = 0;\n};";
+    assert!(!check_exported(src, LangId::Cpp, "hidden"));
+    assert!(check_exported(src, LangId::Cpp, "shown"));
+    assert!(check_exported(src, LangId::Cpp, "open"));
+}
+
+#[test]
 fn cpp_protected_method_is_exported() {
     assert!(
         check_exported(
@@ -4241,4 +4249,129 @@ fn underscore_binding_is_kept_outside_rust() {
             "{lang:?} の `_` をシンボルから外してはいけない"
         );
     }
+}
+
+fn sorted_symbol_names(source: &str, lang_id: LangId) -> Vec<String> {
+    let mut names: Vec<String> = syms_of(source, lang_id)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn cpp_multi_level_qualified_definitions_are_extracted() {
+    let src = "void app::core::Engine::start(int level) {}\n\
+               int app::util::parse(int x) { return x; }\n\
+               int Tree::Node::depth(int d) { return d; }\n\
+               const char* a::b::c::d::label() { return \"\"; }\n\
+               template <typename T> int Box<T>::Inner::get() { return 0; }\n";
+    let syms = syms_of(src, LangId::Cpp);
+    let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["start", "parse", "depth", "label", "get"]);
+    assert!(
+        syms.iter().all(|s| matches!(s.kind, SymbolKind::Method)),
+        "修飾した定義は 1 段のときと同じ種別 (method) で出る"
+    );
+    assert_eq!(syms[0].range.start.line, 0);
+    assert_eq!(syms[3].range.start.line, 3);
+}
+
+/// 対照: 1 段の修飾とテンプレートのメンバーは、今までどおり出る。
+#[test]
+fn cpp_single_level_qualified_definitions_are_unchanged() {
+    let src = "void Engine::start(int level) {}\n\
+               int app::parse(int x) { return x; }\n\
+               template <typename T> int Box<T>::count(int n) { return n; }\n\
+               template <> void Box<int>::put() {}\n";
+    let syms = syms_of(src, LangId::Cpp);
+    let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["start", "parse", "count", "put"]);
+    assert!(syms.iter().all(|s| matches!(s.kind, SymbolKind::Method)));
+}
+
+/// 対照: 式の中の修飾名・本体の無い宣言・デストラクター・演算子は、定義として足さない。
+#[test]
+fn cpp_qualified_names_outside_definitions_are_not_symbols() {
+    let src = "void run() { app::core::boot(1); int v = a::b::limit; (void) v; }\n\
+               void app::core::Engine::stop();\n\
+               app::core::Engine::~Engine() {}\n\
+               bool app::Engine::operator==(const Engine& o) const { return true; }\n";
+    assert_eq!(sorted_symbol_names(src, LangId::Cpp), ["run"]);
+}
+
+#[test]
+fn c_type_uses_are_not_definitions() {
+    let src = "struct config { int level; };\n\
+               enum mode { MODE_A, MODE_B };\n\
+               typedef struct node { int v; } node_t;\n\
+               struct pending;\n\
+               typedef struct handle handle;\n\
+               struct shape { struct corner *a; } box;\n\
+               int size_of(const char *path) {\n\
+                   struct stat sb;\n\
+                   enum flag m = MODE_A;\n\
+                   return (int) sizeof(struct entry) + (int) m;\n\
+               }\n\
+               static int twice(struct row *cfg, struct row) { return 2; }\n\
+               void apply(struct row *cfg, struct row copy);\n\
+               struct row *current(void);\n\
+               extern struct row table[2];\n";
+    assert_eq!(
+        sorted_symbol_names(src, LangId::C),
+        [
+            "config", "handle", "mode", "node", "pending", "shape", "size_of", "twice"
+        ]
+    );
+}
+
+#[test]
+fn cpp_type_uses_are_not_definitions() {
+    let src = "class Widget { int id; struct Part *part; };\n\
+               struct Options { int depth; };\n\
+               enum class Mode : int { Fast, Slow };\n\
+               struct Pending;\n\
+               namespace app { class Later; }\n\
+               enum class Opaque : int;\n\
+               template <class T> class Box;\n\
+               struct Row* opts;\n\
+               void attach(class Row* w, enum Flag m);\n\
+               int use() { struct Row local; class Row w; return sizeof(struct Row); }\n";
+    assert_eq!(
+        sorted_symbol_names(src, LangId::Cpp),
+        [
+            "Box", "Later", "Mode", "Opaque", "Options", "Pending", "Widget", "app", "use"
+        ]
+    );
+}
+
+/// 純粋仮想関数は、本体が無くてもメソッドとして出す。
+#[test]
+fn cpp_pure_virtual_functions_are_methods() {
+    let src = "class Converter {\n\
+                   virtual int hidden(int value) = 0;\n\
+               public:\n\
+                   virtual int convert(int value) = 0;\n\
+                   virtual Converter* clone(int seed(int)) const = 0;\n\
+                   int (*callback)(int) = 0;\n\
+                   virtual void reset();\n\
+                   void plain(int level);\n\
+                   int count = 0;\n\
+               };\n";
+    let syms = syms_of(src, LangId::Cpp);
+    let methods: Vec<_> = syms
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Method)
+        .map(|s| (s.name.as_str(), s.container.as_deref(), s.range.start.line))
+        .collect();
+    let owner = Some("Converter");
+    assert_eq!(
+        methods,
+        [
+            ("hidden", owner, 1),
+            ("convert", owner, 3),
+            ("clone", owner, 4)
+        ]
+    );
 }
