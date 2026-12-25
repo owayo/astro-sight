@@ -130,6 +130,11 @@ impl Arguments {
         }
     }
 
+    /// 展開が無く、どの引数を渡したか決まっているか。
+    pub(in crate::engine::impact) fn is_known(&self) -> bool {
+        !self.more_positional && !self.more_named
+    }
+
     pub(super) fn push(&mut self, name: Option<&str>) {
         self.items.push(name.map_or(Argument::Positional, |name| {
             Argument::Named(name.to_owned())
@@ -181,6 +186,23 @@ impl Contract {
         self.completions(call, current)
             .iter()
             .any(|call| self.takes(call) && !current.iter().any(|new| new.keeps(self, call)))
+    }
+
+    /// メソッドの、先頭の受け手の引数を除く (Python)。
+    pub(in crate::engine::impact) fn drop_receiver(&mut self) {
+        let takes_position =
+            |first: &Parameter| matches!(first.kind, Kind::Positional | Kind::Either);
+        if self.parameters.first().is_some_and(takes_position) {
+            self.parameters.remove(0);
+        }
+    }
+
+    /// `old` と同じ引数を、同じ渡し方で受けるか。型と名前は見ない。
+    pub(in crate::engine::impact) fn has_shape_of(&self, old: &Self) -> bool {
+        let shape =
+            |parameter: &Parameter| (parameter.kind, parameter.optional, parameter.label.clone());
+        let (new, old) = (self.parameters.iter(), old.parameters.iter());
+        new.map(shape).eq(old.map(shape))
     }
 
     /// `call` の引数を受けうるか。

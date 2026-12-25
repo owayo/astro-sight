@@ -37,6 +37,7 @@ mod rust_reexport_owner;
 pub(crate) mod rust_std_origin;
 mod rust_visibility_scope;
 mod signature;
+mod stale_calls;
 mod swift_targets;
 mod symbol_reach;
 pub(crate) mod test_context;
@@ -469,6 +470,7 @@ where
         search_names: all_symbol_names,
         java_constructors,
         constructors,
+        callables,
         removals,
         included_count,
     } = pass1::collect(
@@ -495,7 +497,22 @@ where
     if all_symbol_names.is_empty() {
         let t = std::time::Instant::now();
         log_phase("context.assemble_no_cross", "start", 0);
-        for change in assemble_without_cross_file(file_contexts) {
+        let sections = diff::FileSections::split(diff_input);
+        let versions = removed::Versions::new(dir, &new_side_source, &diff_files, &sections);
+        let stale = stale_calls::Input {
+            dir,
+            changes: &callables,
+            rejected_calls: &[],
+            diff_files: &diff_files,
+            versions: &versions,
+            sections: &sections,
+        };
+        let mut stale = stale_calls::StaleCalls::find(&stale, |_, _, _, _| false);
+        for (index, mut change) in assemble_without_cross_file(file_contexts)
+            .into_iter()
+            .enumerate()
+        {
+            stale.add_to(index, &mut change);
             // streaming 経路 (pass34) と同じ空 FileImpact スキップを適用する。
             // 片側にしか無いと「全ファイルが候補ゼロ」の diff でだけ空エントリが出力され、
             // 同一変更の出力有無が同居する他ファイルの内容に依存してしまう。
@@ -548,15 +565,38 @@ where
         string_pool,
         ts_alias_references,
         removed_uses,
+        rejected_calls,
     } = pass2_maps;
+    let sections = diff::FileSections::split(diff_input);
+    let versions = removed::Versions::new(dir, &new_side_source, &diff_files, &sections);
     let leftovers = if removed_uses.is_empty() {
         Vec::new()
     } else {
-        let sections = diff::FileSections::split(diff_input);
-        let versions = removed::Versions::new(dir, &new_side_source, &diff_files, &sections);
         removals.leftovers(removed_uses, &versions)
     };
     let mut removed_impacts = removed::Impacts::new(&removals, leftovers, &diff_files);
+    let stale = stale_calls::Input {
+        dir,
+        changes: &callables,
+        rejected_calls: &rejected_calls,
+        diff_files: &diff_files,
+        versions: &versions,
+        sections: &sections,
+    };
+    let mut stale_calls = stale_calls::StaleCalls::find(&stale, |context, path, line, name| {
+        let callers = string_pool
+            .find(path)
+            .and_then(|path| caller_maps[context].get(&(path, line)));
+        callers.is_some_and(|(_, symbols)| {
+            let mut symbols = symbols.iter();
+            symbols.any(|&(_, symbol)| {
+                *crate::language::normalize_identifier(
+                    file_contexts[context].lang_id,
+                    string_pool.get(symbol),
+                ) == *name
+            })
+        })
+    });
 
     // Pass 3/4 融合: 各 FileContext を 1 件ずつ取り出し、de-intern → FileImpact → callback → drop。
     // 旧実装は `Vec<CallerMap>` 全件を String 化してから `FileImpact` を作っていたため、
@@ -591,6 +631,7 @@ where
         let mut impact =
             build_file_impact(ctx, caller_map, low_caller_map, informational_caller_map);
         removed_impacts.add_to(&mut impact);
+        stale_calls.add_to(fc_ix, &mut impact);
         // affected_symbols / impacted_callers / signature_changes / low_confidence_callers /
         // informational_callers が
         // すべて空の FileImpact は解析対象外（AST が抽出できなかった minified / dist / 生成物

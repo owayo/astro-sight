@@ -110,7 +110,7 @@ astro-sight session                                # NDJSON multi-query batch (s
 
 ## Stopping on Unresolved Impacts with a Stop Hook
 
-`astro-sight impact --dir . --git` exits 1 while callers outside the diff are left unresolved. Registered as a Stop hook of an AI agent, it keeps the agent from finishing until the affected code is fixed. A claw-hooks configuration and what happens when the command is registered directly in the Claude Code hooks are described in the `impact` section of [Diff Analysis](diff-analysis.md).
+`astro-sight impact --dir . --git` exits 1 while callers are left unfixed: those outside the diff, and [stale calls](diff-analysis.md#stale-calls-left-in-the-changed-files) in the changed files. Registered as a Stop hook of an AI agent, it keeps the agent from finishing until the affected code is fixed. A claw-hooks configuration and what happens when the command is registered directly in the Claude Code hooks are described in the `impact` section of [Diff Analysis](diff-analysis.md).
 
 ## Registering the MCP Server
 

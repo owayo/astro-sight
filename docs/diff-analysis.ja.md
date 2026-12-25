@@ -169,7 +169,7 @@ Rust の自由関数 `imports` を変更したとき、`debug!(imports = result.
 
 呼び出し元は、確信度と破壊性によって 3 系統に分かれる。ここでの blocking 対象とは、`impact` や `review --hook` が exit 1 を返す原因になる検出を指す。
 
-- `impacted_callers`: 実際の呼び出し位置。diff 外に残れば `impact` の blocking 対象になる。引数個数が変わったシンボルへの参照や、判定不能な参照もここに残す
+- `impacted_callers`: 実際の呼び出し位置。diff 外に残るか、[引数の合わない古い呼び出し](#差分のファイルに残った古い呼び出し)なら、`impact` の blocking 対象になる。引数個数が変わったシンボルへの参照や、判定不能な参照もここに残す
 - `low_confidence_callers`: owner（メソッドが属するクラスや型）を確定できない汎用名や、直接 import の証拠がない TS/Rust の同名参照
 - `informational_callers`: 名前と引数個数が変わっていないシンボルへの関数値参照や、名前が変わっていない modified シンボルの import 行。blocking 対象にしない
 
@@ -884,7 +884,7 @@ Rust の型付き通常引数では、名前や分解パターンだけを変え
 
 ## impact - 未解決の影響検出（Stop hook 用）
 
-`context` の結果から、diff に含まれないファイルへの影響を「未解決」と判定する。AI エージェントの Stop hook で使用し、未対応の影響先があればブロックして続行を促す。公開 API の削除は検出しない（呼び出しが残っていても exit 0）。公開 API の削除まで止めたい場合は、`api.rm` として検出する `review --dir . --git --hook` を使う。公開 API でない宣言の削除と改名は、[残った利用](#消した宣言の残った利用)を出す。
+`context` の結果から、まだ直していない影響先を「未解決」と判定する。diff に含まれないファイルの呼び出し元と、diff に含まれるファイルに残った[引数の合わない古い呼び出し](#差分のファイルに残った古い呼び出し)が当たる。AI エージェントの Stop hook で使用し、未対応の影響先があればブロックして続行を促す。公開 API の削除は検出しない（呼び出しが残っていても exit 0）。公開 API の削除まで止めたい場合は、`api.rm` として検出する `review --dir . --git --hook` を使う。公開 API でない宣言の削除と改名は、[残った利用](#消した宣言の残った利用)を出す。
 
 シグネチャ変更の判定は `context` と同じく識別子境界での一致を使うため、テストヘルパーや派生名の変更が基底名の関数変更として波及しない。関数内で宣言されたローカルシンボルはファイル間影響の起点から除外する。公開 API でない宣言をどこまで探すかは、[公開 API でない宣言の影響](#公開-api-でない宣言の影響)に書いた。TypeScript/JavaScript、Rust、Python、Go、Java、Kotlin に対応し、Kotlin のネスト関数もトップレベルの同名関数と区別する。
 
@@ -998,6 +998,45 @@ condition = { command_exists = "astro-sight" }
 ```
 
 検出時の exit 1 は、Claude Code の hooks 設定に直接登録すると非ブロッキングなエラーとして扱われ、Claude は止まらない。上の例のように `condition` を付けた `stop_hooks` では、コマンドの失敗を claw-hooks が block として Claude に返すので止まる。
+
+### 差分のファイルに残った古い呼び出し
+
+変更したシンボルのあるファイルの呼び出し元は、同じ差分で見直したものとして未解決から外す。ただし、次の 3 つがそろう呼び出しは直し忘れなので、`impact` と `review --hook` の `impacts` に出して止める。宣言と同じファイルの呼び出し、再帰、関数の外に書いた呼び出しも調べる。
+
+1. 変えた関数・メソッド・コンストラクターを指すと、構文と import で決まる
+2. 書いた引数が、変える前の宣言には合い、変えた後の同じ名前の宣言のどれにも合わない
+3. 名前から引数の終わりまでの行を、差分で変えていない（引数に渡した関数の本体は数えない）
+
+```python
+# rates.py
+def convert(value, rate):    # rate を足した
+    return value * rate
+
+
+def show():
+    return convert(1)        # rates.py:7 [convert]
+```
+
+Python、JavaScript、TypeScript、Ruby、Go、Java、Kotlin、C#、PHP、C、Rust、Swift、Zig で働く。C++ は対象にしない（同じ変更は `review` の `api.mod` で止まる）。
+
+指す先が決まるのは、次の書き方である。
+
+| 書き方 | 例 |
+|---|---|
+| 修飾の無い名前 | `convert(1)`、`from rates import convert as conv` の後の `conv(1)` |
+| 自分自身のメンバー | `self.total(1)`、`this.total(1)`、`$this->total(1)`、Java・Kotlin・C#・Swift・Ruby の `total(1)` |
+| 型かモジュールの名前 | `Rates.convert(1)`、`Rates::make(1)`、`import rates` の後の `rates.convert(1)` |
+| 生成 | `Rates(1)`、`new Rates(1)`、`Rates.new(1)` |
+
+壊れると言い切れない次の形は、見直したものとして扱う。
+
+- 受け手の型が分からないメソッド（`rates.total(1)`）と、値として渡した関数（`map(convert, rows)`）
+- 引数の展開（`convert(*args)`、`convert(...rest)`）
+- デコレーター・属性マクロ・`override` のように、呼び方を変えうるものが付いた宣言。`staticmethod` や `functools.lru_cache` のように引数を変えないものは調べる
+- 引数の型だけの変更と、並べ替え
+- 引数の合う同じ名前の宣言がリポジトリのほかの所にあり、そちらを指すかもしれない呼び出し
+- テストの中の呼び出し、`#if` の中の呼び出し、構文エラーのあるファイル
+- JavaScript で、渡さなくてもよい引数。値のあることを前提に使い（`value * rate`、`options.mode`）、無いときの扱い（`rate || 1`、`if (!rate)`、`typeof rate`、`arguments`）を書いていない引数だけを必須とみなす
 
 ### git 管理外ディレクトリでのスキップ
 

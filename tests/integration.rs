@@ -136,6 +136,7 @@ mod integration {
     mod sandbox;
     mod session;
     mod signature_type_dependencies;
+    mod stale_calls;
     mod stale_imports;
     mod stale_names;
     mod static_const_values;

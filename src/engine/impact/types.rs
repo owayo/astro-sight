@@ -68,6 +68,11 @@ impl StringPool {
         id
     }
 
+    /// 登録した文字列の ID。
+    pub(super) fn find(&self, s: &str) -> Option<u32> {
+        self.index.get(s).copied()
+    }
+
     /// ID に対応する文字列を返す。
     pub(super) fn get(&self, id: u32) -> &str {
         &self.strings[id as usize]

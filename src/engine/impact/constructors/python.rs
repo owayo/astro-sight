@@ -170,10 +170,19 @@ fn constructor(function: Node<'_>, source: &[u8]) -> Option<Constructor> {
 }
 
 /// 先頭の `self` を除いた引数の並び。
-fn contract(parameters: Node<'_>, source: &[u8]) -> Option<Contract> {
+fn contract(list: Node<'_>, source: &[u8]) -> Option<Contract> {
+    let mut contract = Contract {
+        rules: Rules::STRICT,
+        parameters: parameters(list, source)?,
+    };
+    contract.drop_receiver();
+    Some(contract)
+}
+
+pub(super) fn parameters(list: Node<'_>, source: &[u8]) -> Option<Vec<Parameter>> {
     let mut found: Vec<Parameter> = Vec::new();
     let mut free = Kind::Either;
-    for parameter in children(parameters) {
+    for parameter in children(list) {
         let target = parameter_target(parameter)?;
         let kind = match target.kind() {
             "keyword_separator" => {
@@ -202,13 +211,7 @@ fn contract(parameters: Node<'_>, source: &[u8]) -> Option<Contract> {
         let name = (target.kind() == "identifier").then(|| text(target, source));
         found.push(Parameter::new(kind, name).optional(is_optional));
     }
-    let has_receiver = found
-        .first()
-        .is_some_and(|first| matches!(first.kind, Kind::Positional | Kind::Either));
-    Some(Contract {
-        rules: Rules::STRICT,
-        parameters: found.split_off(usize::from(has_receiver)),
-    })
+    Some(found)
 }
 
 /// `decorated_definition` に付いたデコレーターの、名前と引数。
@@ -862,7 +865,7 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
         found.extend(
             targets
                 .into_iter()
-                .map(|change| Call::new(change, arguments.clone(), scope, at)),
+                .map(|change| Call::new(change, arguments.clone(), scope, at).up_to(call)),
         );
     }
     found
@@ -910,7 +913,7 @@ fn constructed<'s>(callee: Node<'_>, source: &'s [u8]) -> Constructed<'s> {
     dotted(object, source).map_or(Constructed::Nothing, Constructed::Unbound)
 }
 
-fn arguments(call: Node<'_>, source: &[u8]) -> Arguments {
+pub(super) fn arguments(call: Node<'_>, source: &[u8]) -> Arguments {
     let mut found = Arguments::default();
     let Some(list) = call.child_by_field_name("arguments") else {
         return found;

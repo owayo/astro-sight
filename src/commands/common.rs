@@ -305,6 +305,7 @@ impl CallerFile {
 ///   定義を `pub use` に置き換えただけのファイルに残る**未変更の**呼び出し (型変更で壊れる)
 ///   まで黙って解決済みになる (`review_hook_reexport_move_with_type_change_stays_blocking`)。
 ///   呼び出し行の変更は、API 差分の `modified_closed_in_diff` と同じ強さの証拠。
+/// - どちらに当たっても、直し忘れと言い切れる利用 (`ImpactedCaller::is_unfixed`) は未解決に残す。
 pub(crate) struct DiffCallerResolution {
     affected_files: ChangedFileSet,
     /// diff 内ファイルの変更行 (`+` 行、0-indexed)。照合規約は `ChangedFileSet` と同じで、

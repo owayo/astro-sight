@@ -49,6 +49,17 @@ pub struct ImpactedCaller {
     /// 行やファイルにあっても解決済みにしない。
     #[serde(skip)]
     pub removed_symbols: Vec<String>,
+    /// `symbols` のうち、引数の並びを変えた関数の名前。書いた引数が新しい宣言に合わず、行も変えていないので、
+    /// 差分で触れたファイルにあっても解決済みにしない。
+    #[serde(skip)]
+    pub stale_symbols: Vec<String>,
+}
+
+impl ImpactedCaller {
+    /// `symbol` の利用が、直し忘れと言い切れるか。
+    pub(crate) fn is_unfixed(&self, symbol: &String) -> bool {
+        self.removed_symbols.contains(symbol) || self.stale_symbols.contains(symbol)
+    }
 }
 
 /// 変更内容と hunk 情報を含む解析済み diff ファイル。

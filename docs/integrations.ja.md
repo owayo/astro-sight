@@ -110,7 +110,7 @@ astro-sight session                                # NDJSON multi-query batch (s
 
 ## Stop hook で未解決の影響を止める
 
-`astro-sight impact --dir . --git` は、diff の外に未解決の呼び出し元が残っていれば exit 1 を返す。AI エージェントの Stop hook に登録すると、影響先を直すまで作業を終えさせない。claw-hooks での設定例と、Claude Code の hooks に直接登録したときの扱いは、[diff の解析](diff-analysis.ja.md) で `impact` を説明した節に書いた。
+`astro-sight impact --dir . --git` は、直していない呼び出し元が残っていれば exit 1 を返す。diff の外の呼び出し元と、変更したファイルに残った[古い呼び出し](diff-analysis.ja.md#差分のファイルに残った古い呼び出し)が当たる。AI エージェントの Stop hook に登録すると、影響先を直すまで作業を終えさせない。claw-hooks での設定例と、Claude Code の hooks に直接登録したときの扱いは、[diff の解析](diff-analysis.ja.md) で `impact` を説明した節に書いた。
 
 ## MCP サーバーとして登録
 

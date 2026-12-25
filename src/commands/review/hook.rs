@@ -580,15 +580,15 @@ fn impact_groups(groups: &BTreeMap<String, HookImpactGroup>) -> Vec<HookImpact<'
 /// 述語で絞って `BTreeMap<changed_path, group>` に積む」構造が同一で、残す symbol の条件
 /// (`keep_symbol`) だけが異なるため、述語を渡して共通化する。
 ///
-/// 消した宣言の利用は、残っていること自体が直し忘れなので、diff で触れた行にあっても残す。ほかの変更の
-/// 分類 (`keep_symbol`) では決めず、`keep_removed` のとき (`impacts`) だけ載せる。
+/// 直し忘れと言い切れる利用 ([`ImpactedCaller::is_unfixed`]) は、diff で触れたファイルにあっても残す。
+/// ほかの変更の分類 (`keep_symbol`) では決めず、`keep_unfixed` のとき (`impacts`) だけ載せる。
 fn accumulate_hook_impacts(
     target: &mut BTreeMap<String, HookImpactGroup>,
     change_path: &str,
     callers: &[ImpactedCaller],
     resolution: &DiffCallerResolution,
     dir: &str,
-    keep_removed: bool,
+    keep_unfixed: bool,
     keep_symbol: impl Fn(&str) -> bool,
 ) {
     for caller in callers {
@@ -597,8 +597,8 @@ fn accumulate_hook_impacts(
             .symbols
             .iter()
             .filter(|sym| {
-                if caller.removed_symbols.contains(sym) {
-                    keep_removed
+                if caller.is_unfixed(sym) {
+                    keep_unfixed
                 } else {
                     !is_resolved && keep_symbol(sym.as_str())
                 }

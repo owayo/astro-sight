@@ -96,6 +96,7 @@ pub(super) fn build_file_impact(
                 symbols,
                 confidence: None,
                 removed_symbols: Vec::new(),
+                stale_symbols: Vec::new(),
             }
         })
         .collect();
@@ -139,6 +140,7 @@ pub(super) fn build_file_impact(
                 symbols,
                 confidence: Some("low".to_string()),
                 removed_symbols: Vec::new(),
+                stale_symbols: Vec::new(),
             })
         })
         .collect();
@@ -172,6 +174,7 @@ pub(super) fn build_file_impact(
                 symbols,
                 confidence: Some("informational".to_string()),
                 removed_symbols: Vec::new(),
+                stale_symbols: Vec::new(),
             })
         })
         .collect();
