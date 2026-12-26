@@ -398,10 +398,19 @@ where
 
 pub(crate) type UnverifiedObjectMembers = HashMap<String, HashSet<String>>;
 
+/// 差分の後も利用の残るファイル直下の宣言。型・引数を変更した場合だけ旧新の署名を持つ。
+pub(crate) struct BindingChange {
+    pub(crate) path: String,
+    pub(crate) name: String,
+    pub(crate) kind: &'static str,
+    pub(crate) signatures: Option<(String, String)>,
+}
+
 #[derive(Default)]
 pub(crate) struct ReviewImpactEvidence {
     pub(crate) unverified_object_members: UnverifiedObjectMembers,
     pub(crate) ts_alias_references: HashSet<(String, String)>,
+    pub(crate) bindings: Vec<BindingChange>,
 }
 
 pub(crate) fn analyze_impact_at_checkout<F>(
@@ -503,8 +512,15 @@ where
 
     let sections = diff::FileSections::split(diff_input);
     let versions = removed::Versions::new(dir, &new_side_source, &diff_files, &sections);
-    let (field_removals, field_leftovers) =
-        removed::fields::leftovers(dir, &fields, &diff_files, &versions, removals.len());
+    let mut bindings = Vec::new();
+    let (field_removals, field_leftovers) = removed::fields::leftovers(
+        dir,
+        &fields,
+        &diff_files,
+        &versions,
+        removals.len(),
+        &mut bindings,
+    );
     removals.add_fields(field_removals);
 
     if all_symbol_names.is_empty() {
@@ -543,7 +559,10 @@ where
             on_file_impact(impact)?;
         }
         log_phase("context.assemble_no_cross", "end", t.elapsed().as_millis());
-        return Ok(ReviewImpactEvidence::default());
+        return Ok(ReviewImpactEvidence {
+            bindings,
+            ..Default::default()
+        });
     }
 
     let mut sym_ix: HashMap<String, usize> = HashMap::with_capacity(all_symbol_names.len());
@@ -682,6 +701,7 @@ where
     Ok(ReviewImpactEvidence {
         unverified_object_members: unverified,
         ts_alias_references,
+        bindings,
     })
 }
 

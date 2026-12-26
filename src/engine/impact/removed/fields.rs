@@ -22,6 +22,7 @@ use crate::engine::type_members::{self, Access, Kind, Member};
 use crate::language::LangId;
 use crate::models::impact::DiffFile;
 
+mod bindings;
 mod c_family;
 mod errors;
 mod search;
@@ -37,6 +38,7 @@ pub(in crate::engine::impact) struct Delta {
     path: String,
     gone: Vec<Gone>,
     grown: Vec<Grown>,
+    bindings: Vec<bindings::Changed>,
 }
 
 /// 列挙子を足した enum。
@@ -62,10 +64,58 @@ struct Gone {
 }
 
 impl Delta {
+    pub(in crate::engine::impact) fn deleted(file: &DiffFile) -> Option<Self> {
+        let path = &file.old_path;
+        if file.new_path != "/dev/null"
+            || !super::is_safe_diff_path(path)
+            || is_test_file_path(path)
+        {
+            return None;
+        }
+        let source = file.deleted_old_source.as_deref()?;
+        let (tree, lang) = parser::parse_file(Utf8Path::new(path), source).ok()?;
+        let bindings = bindings::compare(path, lang, (tree.root_node(), source), None);
+        (!bindings.is_empty()).then(|| Self {
+            lang,
+            path: path.clone(),
+            gone: Vec::new(),
+            grown: Vec::new(),
+            bindings,
+        })
+    }
+
     pub(in crate::engine::impact) fn compare(
         input: &DeclarationChangeInput<'_>,
         old_side: &LazyOldSide,
     ) -> Option<Self> {
+        let members = Self::members(input, old_side);
+        if is_test_file_path(input.file_path) || input.facts.deletion_gaps.is_empty() {
+            return members;
+        }
+        let Some((old, source, _)) = old_side.declarations(input) else {
+            return members;
+        };
+        let bindings = bindings::compare(
+            input.old_file_path,
+            input.lang_id,
+            (old, source),
+            Some((input.root, input.source)),
+        );
+        if bindings.is_empty() {
+            return members;
+        }
+        let mut delta = members.unwrap_or_else(|| Self {
+            lang: input.lang_id,
+            path: input.file_path.to_owned(),
+            gone: Vec::new(),
+            grown: Vec::new(),
+            bindings: Vec::new(),
+        });
+        delta.bindings = bindings;
+        Some(delta)
+    }
+
+    fn members(input: &DeclarationChangeInput<'_>, old_side: &LazyOldSide) -> Option<Self> {
         let lang = input.lang_id;
         let has_removed = !input.facts.deletion_gaps.is_empty();
         let is_out_of_reach =
@@ -162,6 +212,7 @@ impl Delta {
             path: input.file_path.to_owned(),
             gone,
             grown,
+            bindings: Vec::new(),
         })
     }
 }
@@ -287,6 +338,7 @@ pub(in crate::engine::impact) fn leftovers(
     diff_files: &[DiffFile],
     versions: &Versions<'_>,
     first: usize,
+    changes: &mut Vec<crate::engine::impact::BindingChange>,
 ) -> (Vec<Removal>, Vec<Leftover>) {
     let mut rows = Rows {
         removals: Vec::new(),
@@ -308,6 +360,7 @@ pub(in crate::engine::impact) fn leftovers(
         }
     }
     for (group, deltas) in groups {
+        bindings::find(&sources, &mut types, group, &deltas, &mut rows, changes);
         switches::find(&sources, &mut types, group, &deltas, &mut rows);
         search::find(&sources, &mut types, group, &deltas, &mut rows);
     }

@@ -271,6 +271,12 @@ A line is dropped only when the syntax alone shows that it does not refer to the
 
 The rules for Go are in the previous section, those for Python under [Python Variables and Argument Names](#python-variables-and-argument-names), and those for Rust under [context](#context-smart-context-diff--impact-analysis).
 
+### Changes to file-scope declarations
+
+When a file-scope constant, variable, type alias, macro, C# delegate, or Java annotation type or element disappears or changes name, `impact` shows other files that still use its old name. `review` lists the removal in `api.rm`. A change to a written type or alias target with remaining uses appears in `api.mod`. For example, changing only the integer value in Go's `const Limit int = 10` does not trigger this check. It does not infer types or check assignability.
+
+For macros, the comparison covers the parameter list in C and C++ and the left side of each Rust rule marked with `#[macro_export]`. Changes to the expansion alone do not trigger this check. The search uses evidence such as a shared package or namespace, a direct import, or an include. It skips files with a competing file-scope declaration of the same name. It does not resolve dynamic loads or chains of re-exports.
+
 ### Leftover uses of removed declarations
 
 When a declaration outside the public API is removed or renamed and another file still uses the old name, that line is reported as an unresolved impact in `impact` and under `impacts` in `review`. This covers functions, methods, types, constants, and variables. On the changed side, the declaration appears in `affected_symbols` with `change_type: "removed"`. A removal with no uses left is not reported.

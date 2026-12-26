@@ -15,6 +15,7 @@ mod containers;
 mod cpp;
 mod entrypoint;
 mod exported;
+pub(crate) mod file_scope;
 mod framework;
 mod go_test;
 pub(crate) mod js_module_exports;
@@ -175,15 +176,35 @@ pub fn extract_symbols(root: Node<'_>, source: &[u8], lang_id: LangId) -> Result
     extract_builtin_symbols(root, source, lang_id, true)
 }
 
-/// `symbols` の一覧に出すシンボル。[`extract_symbols`] に、名前では利用を探せない宣言 ([`listed`]) を加える。
+/// `symbols` の一覧。死蔵の判定に使わない宣言も含める。
 pub fn list_symbols(root: Node<'_>, source: &[u8], lang_id: LangId) -> Result<Vec<Symbol>> {
     let listed = listed::query(lang_id);
-    if listed.is_empty() {
-        return extract_symbols(root, source, lang_id);
+    let mut symbols = if listed.is_empty() {
+        extract_symbols(root, source, lang_id)?
+    } else {
+        let query = format!("{}{listed}", symbol_query(lang_id));
+        let functions = exported_functions(root, source, lang_id);
+        run_symbol_query(root, source, lang_id, &query, functions, true)?
+    };
+    let bindings = file_scope::read(root, source, lang_id);
+    if !bindings.is_empty() {
+        // 既存の型別名や、匿名構造体に付いた typedef は既に一覧にある。
+        let mut seen: std::collections::HashSet<_> = symbols
+            .iter()
+            .filter_map(|symbol| {
+                let at = symbol.name_span?.start;
+                Some((at.line, at.column))
+            })
+            .collect();
+        for binding in bindings {
+            let at = binding.name.start_position();
+            if seen.insert((at.row, at.column)) {
+                symbols.push(binding.symbol(source));
+            }
+        }
+        symbols.sort_by_key(|symbol| (symbol.range.start.line, symbol.range.start.column));
     }
-    let query = format!("{}{listed}", symbol_query(lang_id));
-    let functions = exported_functions(root, source, lang_id);
-    run_symbol_query(root, source, lang_id, &query, functions, true)
+    Ok(symbols)
 }
 
 /// `extract_symbols` と同じシンボルを、循環的複雑度 (`complexity`) を計算せずに抽出する。
