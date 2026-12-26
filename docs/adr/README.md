@@ -12,3 +12,4 @@
 | [0006](0006-stale-imports-by-both-versions.md) | 移動と改名の直し忘れは、変更前と変更後の両方で名前を解いて見つける | 採用 |
 | [0007](0007-same-name-members-by-written-types.md) | 同じ名前のメソッドは、書いた型と、名前でたどった継承だけで見分ける | 採用 |
 | [0008](0008-type-headers-and-members.md) | 型の変更は、見出しは部品で比べ、メンバーは残った利用だけで決める | 採用 |
+| [0009](0009-required-method-implementations.md) | 必須メソッドの変更は実装の宣言までたどる | 採用 |

@@ -544,6 +544,7 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
         &diff_new_paths,
     );
     let mut api = ApiChanges {
+        implementations: Vec::new(),
         added_reference_summary,
         type_dependency_symbols,
         unresolved_modified_callers: closure_caches.unresolved_modified_callers,

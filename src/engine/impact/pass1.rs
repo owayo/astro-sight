@@ -40,6 +40,7 @@ pub(super) struct AffectedSymbolCollection {
     /// 消した宣言。残った利用を、参照の走査と一緒に探す。
     pub(super) removals: Removals,
     pub(super) fields: Vec<removed::fields::Delta>,
+    pub(super) contracts: Vec<super::contracts::Change>,
     pub(super) file_contexts: Vec<FileContext>,
     /// cross-file 参照検索で探す名前 (`ci_key` 正規化済み)。初出の順で、method の親型は
     /// その名前より先に並ぶ。
@@ -102,6 +103,7 @@ struct AnalyzedChangedFile {
     delta: Option<removed::Delta>,
     /// 消えたか、型の変わったフィールドや列挙子。
     fields: Option<removed::fields::Delta>,
+    contracts: Vec<super::contracts::Change>,
     context: FileContext,
     /// 全体の検索名へ登録する (名前, ファイルの中で合意した method の親型)。affected の順。
     registrations: Vec<(String, Option<String>)>,
@@ -173,6 +175,7 @@ pub(super) fn collect<'a>(
     let mut const_exports = crate::commands::ts_const_rebinding::AddedExports::default();
     let mut deltas = Vec::new();
     let mut fields = Vec::new();
+    let mut contracts = Vec::new();
     let mut is_opaque = false;
     for df in diff_files {
         let analyzed = analyze_changed_file(&inputs, df, &mut const_exports);
@@ -185,6 +188,11 @@ pub(super) fn collect<'a>(
         };
         deltas.extend(analyzed.delta);
         fields.extend(analyzed.fields);
+        for change in analyzed.contracts {
+            // 必須メソッドの追加だけでも、実装を調べるために Pass 2 へ進む。
+            registry.push_name(change.owner_name().to_owned());
+            contracts.push(change);
+        }
         for (name, arity) in analyzed.constructors {
             registry.push_name(name.clone());
             java_constructors
@@ -256,6 +264,7 @@ pub(super) fn collect<'a>(
         narrowed,
         removals,
         fields,
+        contracts,
         search_names: registry.names,
         included_count,
     }
@@ -1263,6 +1272,7 @@ fn analyze_changed_file(
         narrowed: super::narrowed::members(&declaration_input, &old_side),
         delta: removed::Delta::compare(&declaration_input, &old_side),
         fields: removed::fields::Delta::compare(&declaration_input, &old_side),
+        contracts: super::contracts::changes(&declaration_input, &old_side),
         context: FileContext {
             rebound_const_callers: HashMap::new(),
             new_path: df.new_path.clone(),

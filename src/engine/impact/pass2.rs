@@ -74,6 +74,7 @@ const IMPACT_DEFAULT_EXCLUDED_DIRS: &[&str] = &[
 ];
 
 pub(super) struct StreamCallerMaps {
+    pub(super) implementations: Vec<crate::models::review::ImplementationCheck>,
     pub(super) ts_alias_references: std::collections::HashSet<(String, String)>,
     pub(super) caller_maps: Vec<TypedCallerMap>,
     pub(super) low_caller_maps: Vec<TypedCallerMap>,
@@ -105,6 +106,7 @@ struct Pass2Scan {
 }
 
 pub(super) struct Pass2Evidence<'a> {
+    pub(super) contracts: &'a [super::contracts::Change],
     pub(super) options: &'a crate::models::impact::ContextAnalysisOptions,
     pub(super) reexport_moves: &'a super::reexport_move::ReexportMoveIndex,
     pub(super) cargo_graph_enabled: bool,
@@ -367,6 +369,7 @@ pub(super) fn stream_caller_maps(
     evidence: Pass2Evidence<'_>,
 ) -> Result<StreamCallerMaps> {
     let Pass2Evidence {
+        contracts,
         options,
         reexport_moves,
         cargo_graph_enabled,
@@ -384,6 +387,7 @@ pub(super) fn stream_caller_maps(
 
     // CI 言語 skip で解析を打ち切るときに返す空結果。
     let empty_result = || StreamCallerMaps {
+        implementations: Vec::new(),
         ts_alias_references: Default::default(),
         caller_maps: (0..n_fc).map(|_| new_typed_caller_map()).collect(),
         low_caller_maps: (0..n_fc).map(|_| new_typed_caller_map()).collect(),
@@ -468,6 +472,7 @@ pub(super) fn stream_caller_maps(
         pool: rayon_pool,
         extra_writer_paths,
     } = prepare_scan(all_symbol_names, dir, options, extra_writers)?;
+    let implementations = super::contracts::check(dir, &files, options.new_side, contracts);
     let mut ts_barrels = if options.new_side == crate::models::impact::DiffNewSide::WorkingTree {
         TsBarrelIndex::build(dir, &files, file_contexts)
     } else {
@@ -815,6 +820,7 @@ pub(super) fn stream_caller_maps(
         .into_inner()
         .expect("string pool mutex poisoned on unwrap");
     Ok(StreamCallerMaps {
+        implementations,
         ts_alias_references: ts_barrels
             .ts_alias_references
             .into_inner()

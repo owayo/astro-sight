@@ -463,7 +463,7 @@ pub(crate) trait Shape {
 --- same src/report.rs
 use crate::rates::Shape;
 pub struct Box2;
-impl Shape for Box2 {
+impl Shape for Box2 { // hit
     fn area(&self) -> u32 { 1 } // hit
 }
 pub fn show(s: &dyn Shape) -> u32 { s.area() } // hit

@@ -92,6 +92,9 @@ pub struct MissingCochange {
 /// (Issue 2026-05-28-meet-virtual-you-gemini-multi-select 対応)。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ApiChanges {
+    /// 契約の変更に追随していない実装と、判断を保留した理由。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub implementations: Vec<ImplementationCheck>,
     /// 新規公開名の参照状況。added の絞り込み・分類には使わない。
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub added_reference_summary: Vec<crate::models::added_reference_summary::AddedReferenceSummary>,
@@ -438,6 +441,31 @@ pub struct ApiSymbolChange {
     /// 互換・追随の証明を完了できなかった理由。分類・blocking は変えない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unverified: Option<ApiModificationUnverified>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImplementationCheck {
+    pub file: String,
+    pub owner: String,
+    pub member: String,
+    pub path: String,
+    pub implementor: String,
+    pub line: usize,
+    pub reason: ImplementationReason,
+    #[serde(skip)]
+    pub(crate) added: bool,
+    #[serde(skip)]
+    pub(crate) kind: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImplementationReason {
+    Missing,
+    StaleSignature,
+    ExternalBase,
+    AmbiguousType,
+    IncompleteBody,
 }
 
 impl ApiSymbolChange {

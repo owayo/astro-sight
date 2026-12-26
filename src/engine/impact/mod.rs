@@ -2,6 +2,7 @@ mod c_includes;
 mod collector;
 pub(crate) mod constructors;
 mod contested_names;
+mod contracts;
 mod declaration;
 mod filters;
 pub(crate) mod import_aliases;
@@ -408,6 +409,7 @@ pub(crate) struct BindingChange {
 
 #[derive(Default)]
 pub(crate) struct ReviewImpactEvidence {
+    pub(crate) implementations: Vec<crate::models::review::ImplementationCheck>,
     pub(crate) unverified_object_members: UnverifiedObjectMembers,
     pub(crate) ts_alias_references: HashSet<(String, String)>,
     pub(crate) bindings: Vec<BindingChange>,
@@ -488,6 +490,7 @@ where
         narrowed,
         mut removals,
         fields,
+        contracts,
         included_count,
     } = pass1::collect(
         diff_input,
@@ -585,6 +588,7 @@ where
         &sym_ix,
         dir,
         Pass2Evidence {
+            contracts: &contracts,
             options,
             java_constructors: &java_constructors,
             constructors,
@@ -600,6 +604,7 @@ where
     )?;
     log_phase("context.pass2", "end", t.elapsed().as_millis());
     let crate::engine::impact::pass2::StreamCallerMaps {
+        implementations,
         mut caller_maps,
         mut low_caller_maps,
         mut informational_caller_maps,
@@ -678,6 +683,7 @@ where
         other_types.drop_from(&changed_methods, &mut impact);
         removed_impacts.add_to(&mut impact);
         stale_calls.add_to(fc_ix, &mut impact);
+        contracts::attach(&implementations, &mut impact);
         // affected_symbols / impacted_callers / signature_changes / low_confidence_callers /
         // informational_callers が
         // すべて空の FileImpact は解析対象外（AST が抽出できなかった minified / dist / 生成物
@@ -699,6 +705,7 @@ where
     log_phase("context.pass34", "end", t.elapsed().as_millis());
 
     Ok(ReviewImpactEvidence {
+        implementations,
         unverified_object_members: unverified,
         ts_alias_references,
         bindings,

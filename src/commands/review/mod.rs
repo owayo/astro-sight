@@ -427,6 +427,7 @@ fn review_attempt_with_swift_protocols(
         .modified
         .extend(unverified_removals.map(unverified_modification));
     let binding_names = add_binding_changes(&mut api_changes, impact_evidence.bindings);
+    apply_implementation_checks(&mut api_changes, impact_evidence.implementations);
     super::api_changes::fill_modification_diagnostics(&mut api_changes.modified[previous..]);
     attach_contract_evidence(&api_changes, &mut impact);
     drop_reported_removals(&api_changes, &mut impact, &binding_names);
@@ -834,6 +835,36 @@ fn add_binding_changes(
         }
     }
     reported
+}
+
+fn apply_implementation_checks(
+    api: &mut ApiChanges,
+    checks: Vec<crate::models::review::ImplementationCheck>,
+) {
+    for check in &checks {
+        if !check.added || check.reason != crate::models::review::ImplementationReason::Missing {
+            continue;
+        }
+        let key = format!("{}.{}", check.owner, check.member);
+        api.added
+            .retain(|item| item.file != check.file || item.name != key);
+        api.added_reference_summary
+            .retain(|item| item.file != check.file || item.name != key);
+        if !api
+            .modified
+            .iter()
+            .any(|item| item.file == check.file && item.name == check.owner)
+        {
+            api.modified.push(ApiSymbolChange::new(
+                check.owner.clone(),
+                check.kind.to_owned(),
+                check.file.clone(),
+                None,
+                None,
+            ));
+        }
+    }
+    api.implementations = checks;
 }
 
 /// API で特定した型依存を、同じ宣言に由来する impact の根拠にも載せる。

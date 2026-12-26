@@ -548,7 +548,23 @@ impl<'tree, 'source> ExportSurfaceContext<'tree, 'source> {
         if matches!(sym.kind, SymbolKind::Module) {
             return true;
         }
-        let is_exported = if let Some(policy) = &self.python_export_policy {
+        let is_exported = if !self.exclude_framework_entrypoints
+            && self.lang_id == crate::language::LangId::Php
+            && sym.kind == SymbolKind::Method
+            && let Some(method) = self.root.descendant_for_point_range(
+                tree_sitter::Point::new(sym.range.start.line, sym.range.start.column),
+                tree_sitter::Point::new(sym.range.end.line, sym.range.end.column),
+            )
+            && method.kind() == "method_declaration"
+            && method.child_by_field_name("body").is_none()
+        {
+            // interface と抽象メソッドも API 差分では公開契約。未使用の判定からは引き続き外す。
+            !method.named_children(&mut method.walk()).any(|c| {
+                c.kind() == "visibility_modifier"
+                    && c.utf8_text(self.source)
+                        .is_ok_and(|v| v.eq_ignore_ascii_case("private"))
+            })
+        } else if let Some(policy) = &self.python_export_policy {
             crate::engine::symbols::is_python_symbol_exported_with_policy(
                 self.root,
                 self.source,

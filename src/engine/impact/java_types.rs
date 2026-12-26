@@ -14,7 +14,7 @@ pub(super) struct Project {
     packages: HashMap<String, HashSet<String>>,
 }
 
-fn path_text(text: &str) -> Option<String> {
+pub(super) fn path_text(text: &str) -> Option<String> {
     let parts: Vec<_> = text.split('.').map(str::trim).collect();
     parts
         .iter()
@@ -26,7 +26,7 @@ fn path_text(text: &str) -> Option<String> {
         .then(|| parts.join("."))
 }
 
-fn package(root: Node<'_>, source: &[u8]) -> Option<String> {
+pub(super) fn package(root: Node<'_>, source: &[u8]) -> Option<String> {
     if root.has_error() || memchr::memmem::find(source, br"\u").is_some() {
         return None;
     }
