@@ -16,6 +16,8 @@ format = "json"
 skip_generated = true
 ```
 
+トップレベルのキーを省略すると、そのキーの既定値を使う。未知のキーがあると、astro-sight はキー名を含むエラーを返して終了する。たとえば `format` を `formt` と書き間違えると、エラーに `formt` と表示する。
+
 `log_path` を省略した場合は、読み込んだ config ファイルと同じディレクトリの `logs/` を使う。`--config /path/to/config.toml` でカスタム config を使う場合も同じ。`log_path` を明示した場合は、その値が既定のパスと同じでも明示指定として尊重する。
 
 ## Swift のプロトコル要件

@@ -44,6 +44,7 @@ impl Default for Config {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawConfig {
     debug: Option<bool>,
     log_path: Option<PathBuf>,
@@ -108,8 +109,15 @@ impl ConfigService {
         let content = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
 
-        let raw: RawConfig = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+        let raw: RawConfig = toml::from_str(&content).map_err(|error| {
+            // CLI が表示する外側のエラーには、設定行を含めずに解析理由を載せる。
+            let message = format!(
+                "Failed to parse config file: {}: {}",
+                path.display(),
+                error.message()
+            );
+            anyhow::Error::new(error).context(message)
+        })?;
 
         // log_path は明示指定と未指定を区別する。値の一致で判定すると、
         // ユーザーが既定パスを明示した場合に未指定扱いしてしまう。
@@ -277,6 +285,28 @@ mod tests {
     }
 
     #[test]
+    fn test_load_rejects_unknown_root_keys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("config.toml");
+        for (key, content) in [
+            ("formt", "formt = \"toon\"\n"),
+            (
+                "skip_genrated",
+                "format = \"toon\"\nskip_genrated = false\n",
+            ),
+            ("debg", "debg = 'private-setting-value'\n"),
+            ("unknown_table", "[unknown_table]\ndebug = true\n"),
+        ] {
+            fs::write(&config_path, content).unwrap();
+            let err = ConfigService::load(Some(&config_path)).unwrap_err();
+            let (_, message) = crate::commands::classify_error(&err);
+            assert!(message.contains(key), "{message}");
+            assert!(message.contains("config.toml"), "{message}");
+            assert!(!message.contains("private-setting-value"), "{message}");
+        }
+    }
+
+    #[test]
     fn test_load_format_toon() {
         let dir = tempfile::TempDir::new().unwrap();
         let config_path = dir.path().join("config.toml");
@@ -284,6 +314,9 @@ mod tests {
 
         let config = ConfigService::load(Some(&config_path)).unwrap();
         assert_eq!(config.format, OutputFormat::Toon);
+        assert!(!config.debug);
+        assert!(config.skip_generated);
+        assert_eq!(config.log_path, dir.path().join("logs"));
     }
 
     #[test]
