@@ -559,7 +559,7 @@ pub fn cmd_context(service: &AppService, opts: &CmdContextOpts<'_>) -> Result<()
     } = opts;
     let source = resolve_diff_source(dir, diff, diff_file, git, base, staged)?;
     let evidence = load_rust_type_evidence(rust_type_evidence, dir, &source, staged)?;
-    let (diff_input, truncations) = match source {
+    let (diff_input, mut truncations) = match source {
         DiffSourceResolution::Diff {
             diff, truncations, ..
         } => (diff, truncations),
@@ -595,6 +595,7 @@ pub fn cmd_context(service: &AppService, opts: &CmdContextOpts<'_>) -> Result<()
     // コンパイラの証拠は出力直前に再検査するため、指定時だけ結果をまとめて返す。
     if !output.streams_compact_json() || options.rust_type_evidence.is_some() {
         let mut result = service.analyze_context(&diff_input, dir, &options)?;
+        truncations.append(&mut result.truncations);
         result.truncations = truncations;
         verify_rust_type_evidence(options.rust_type_evidence.as_deref(), dir)?;
         let text = serialize_cli_document(&result, output)?;
@@ -619,16 +620,23 @@ pub fn cmd_context(service: &AppService, opts: &CmdContextOpts<'_>) -> Result<()
     // JSON の後ろに付き、出力全体が壊れた JSON になる。
     let mut opened = false;
     let mut changes_count = 0usize;
-    service.analyze_context_streaming(&diff_input, dir, &options, |impact| {
-        let separator: &[u8] = if opened { b"," } else { b"{\"changes\":[" };
-        out.write_all(separator)
-            .map_err(|e| anyhow::anyhow!("stdout write failed: {e}"))?;
-        opened = true;
-        serde_json::to_writer(&mut out, &impact)
-            .map_err(|e| anyhow::anyhow!("json serialization failed: {e}"))?;
-        changes_count += 1;
-        Ok(())
-    })?;
+    let queried = service.analyze_context_streaming_at_checkout(
+        &diff_input,
+        dir,
+        &options,
+        dir,
+        |impact| {
+            let separator: &[u8] = if opened { b"," } else { b"{\"changes\":[" };
+            out.write_all(separator)
+                .map_err(|e| anyhow::anyhow!("stdout write failed: {e}"))?;
+            opened = true;
+            serde_json::to_writer(&mut out, &impact)
+                .map_err(|e| anyhow::anyhow!("json serialization failed: {e}"))?;
+            changes_count += 1;
+            Ok(())
+        },
+    )?;
+    truncations.extend(queried.truncations);
     if !opened {
         out.write_all(b"{\"changes\":[")?;
     }
@@ -809,11 +817,20 @@ pub fn cmd_impact(service: &AppService, opts: &CmdImpactOpts<'_>) -> Result<()> 
             serde_json::to_string(evidence.scope())?
         );
     }
-    if unresolved.is_empty() {
+    for failure in &result.truncations {
+        eprintln!(
+            "{}: {}",
+            failure.path.as_deref().unwrap_or("(global)"),
+            failure.message
+        );
+    }
+    if unresolved.is_empty() && result.truncations.is_empty() {
         return Ok(());
     }
 
-    eprintln!("Unresolved impacts found:\n");
+    if !unresolved.is_empty() {
+        eprintln!("Unresolved impacts found:\n");
+    }
     for (changed_path, callers) in &unresolved {
         // caller のシンボルを集約して表示用リストを作成
         let all_symbols: std::collections::BTreeSet<&str> = callers

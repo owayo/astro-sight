@@ -2858,7 +2858,7 @@ fn build_review_hook_json_blocks_incomplete_rust_reexports() {
 }
 
 /// 打ち切りの理由ごとの `trunc[].r` の文字列と、hook を止める理由を固定する (Stop hook の JSON 契約)。
-/// 期待値はモデルの serde から作らず、文字列で書く。止めるのは API の判定を確かめられない 4 種類だけ。
+/// 期待値はモデルの serde から作らず、文字列で書く。
 #[test]
 fn hook_truncation_reasons_have_fixed_keys_and_stop_categories() {
     use crate::models::truncation::{TruncationInfo, TruncationReason};
@@ -2877,6 +2877,10 @@ fn hook_truncation_reasons_have_fixed_keys_and_stop_categories() {
         (
             TruncationReason::SourceAnalysisFailed,
             "source_analysis_failed",
+        ),
+        (
+            TruncationReason::ImpactScanIncomplete,
+            "impact_scan_incomplete",
         ),
         (
             TruncationReason::TsExtensionProofUnavailable,
@@ -2918,6 +2922,7 @@ fn hook_truncation_reasons_have_fixed_keys_and_stop_categories() {
             "api.rust_module_availability_incomplete",
         ),
         ("rust_reexports_incomplete", "api.rust_reexports_incomplete"),
+        ("impact_scan_incomplete", "impacts.incomplete"),
     ];
     for (reason, key) in reasons {
         let result = ReviewResult {
@@ -2971,7 +2976,8 @@ fn hook_truncation_reasons_have_fixed_keys_and_stop_categories() {
             "api.diff_base_mismatch",
             "api.rust_dependents_incomplete",
             "api.rust_module_availability_incomplete",
-            "api.rust_reexports_incomplete"
+            "api.rust_reexports_incomplete",
+            "impacts.incomplete"
         ])
     );
     let keys: Vec<&str> = value["trunc"]

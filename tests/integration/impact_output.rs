@@ -1,4 +1,142 @@
-use super::support::TestRepo;
+use super::support::{TestRepo, cargo_bin};
+
+#[test]
+fn context_pass2_reports_oversized_callers() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.create_dir_all("src");
+    repo.write("changed.js", "export function target(a) {}\n");
+    let caller = "import { target } from '../changed.js';\ntarget(1);\n";
+    for path in ["src/z.js", "src/a.js"] {
+        repo.write(path, caller);
+    }
+    repo.commit_all("base");
+    repo.write("changed.js", "export function target(a, b) {}\n");
+    let hook = |command: &str| {
+        cargo_bin()
+            .args([command, "--git", "--hook", "--dir"])
+            .arg(repo.root())
+            .env("ASTRO_SIGHT_IMPACT_WORKERS", "2")
+            .output()
+            .unwrap()
+    };
+
+    let normal = repo.run_json("context", &["--git"]);
+    let callers = normal["changes"][0]["impacted_callers"].as_array().unwrap();
+    assert_eq!(callers.len(), 2, "{normal}");
+    assert!(normal.get("truncations").is_none(), "{normal}");
+    assert_eq!(hook("impact").status.code(), Some(1));
+
+    let diff = "--- a/changed.js\n+++ b/changed.js\n@@ -1 +1 @@\n-export function target(a) {}\n+export function target(a, b) {}\n";
+    let options = astro_sight::models::impact::ContextAnalysisOptions::default();
+    let stream = || {
+        astro_sight::service::AppService::new().analyze_context_streaming(
+            diff,
+            repo.root().to_str().unwrap(),
+            &options,
+            |_| Ok(()),
+        )
+    };
+    stream().unwrap();
+
+    // 呼び出し元は差分に含めず、大きいファイルを Git のオブジェクトにせずに済ませる。
+    repo.git(["update-index", "--assume-unchanged", "src/z.js", "src/a.js"]);
+    let enlarge = |path: &str| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(repo.path(path))
+            .unwrap()
+            .set_len(100 * 1024 * 1024 + 1)
+            .unwrap();
+    };
+    enlarge("src/z.js");
+    let mixed = repo.run_json("context", &["--git"]);
+    let callers = mixed["changes"][0]["impacted_callers"].as_array().unwrap();
+    assert_eq!(callers.len(), 1, "{mixed}");
+    assert_eq!(callers[0]["path"], "src/a.js", "{mixed}");
+    assert_eq!(mixed["truncations"][0]["path"], "src/z.js", "{mixed}");
+    let error = stream().unwrap_err();
+    assert!(error.to_string().contains("src/z.js"), "{error}");
+    let partial = hook("impact");
+    let stderr = String::from_utf8_lossy(&partial.stderr);
+    assert!(
+        stderr.contains("src/a.js:2") && stderr.contains("src/z.js"),
+        "{stderr}"
+    );
+
+    enlarge("src/a.js");
+    let context = repo.run_json("context", &["--git"]);
+    assert_eq!(context, repo.run_json("context", &["--git", "--pretty"]));
+    assert!(context["changes"][0].get("impacted_callers").is_none());
+    let failures = context["truncations"].as_array().unwrap();
+    assert_eq!(failures.len(), 2, "{context}");
+    let review = repo.run_json("review", &["--git"]);
+    let blocked = hook("impact");
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert_eq!(blocked.status.code(), Some(1), "{stderr}");
+    let review_hook = hook("review");
+    let report: serde_json::Value = serde_json::from_slice(&review_hook.stderr).unwrap();
+    assert_eq!(review_hook.status.code(), Some(1), "{report}");
+    assert!(
+        report["blocking_categories"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("impacts.incomplete")),
+        "{report}"
+    );
+    for (failure, path) in failures.iter().zip(["src/a.js", "src/z.js"]) {
+        assert_eq!(failure["path"], path, "{context}");
+        assert_eq!(failure["reason"], "impact_scan_incomplete", "{context}");
+        let message = failure["message"].as_str().unwrap();
+        assert!(
+            message.contains("104857601 bytes > 104857600 bytes"),
+            "{message}"
+        );
+        assert!(!message.contains(repo.root().to_string_lossy().as_ref()));
+        assert!(
+            review["truncations"].as_array().unwrap().contains(failure),
+            "{review}"
+        );
+        assert!(
+            report["trunc"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!({"r":"impact_scan_incomplete", "f":path})),
+            "{report}"
+        );
+        assert!(
+            stderr.contains(path) && stderr.contains(message),
+            "{stderr}"
+        );
+    }
+    let excluded = repo.run_json("context", &["--git", "--exclude-dir", "src"]);
+    assert!(excluded.get("truncations").is_none(), "{excluded}");
+}
+
+#[test]
+fn context_staged_ignores_worktree_only_callers() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write("changed.js", "export function target(a) {}\n");
+    repo.commit_all("base");
+    repo.write("changed.js", "export function target(a, b) {}\n");
+    repo.stage_all();
+    repo.write(
+        "untracked.js",
+        "import { target } from './changed.js';\ntarget(1);\n",
+    );
+    let context = repo.run_json("context", &["--git", "--staged"]);
+    assert_eq!(context["changes"][0]["path"], "changed.js", "{context}");
+    assert!(context["changes"][0].get("impacted_callers").is_none());
+    assert!(context.get("truncations").is_none(), "{context}");
+    let hook = cargo_bin()
+        .args(["impact", "--git", "--staged", "--hook", "--dir"])
+        .arg(repo.root())
+        .output()
+        .unwrap();
+    assert!(hook.status.success(), "{hook:?}");
+    assert!(hook.stderr.is_empty(), "{hook:?}");
+}
 
 #[test]
 fn cross_file_caller_names_keep_the_first_caller_and_all_symbols_on_a_line() {

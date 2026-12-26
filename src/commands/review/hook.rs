@@ -32,6 +32,8 @@ enum HookBlockingCategory {
     /// 変わった `use` が再公開する名前を探し切れなかった (Issue #306・#318)。
     #[serde(rename = "api.rust_reexports_incomplete")]
     ApiRustReexportsIncomplete,
+    #[serde(rename = "impacts.incomplete")]
+    ImpactScanIncomplete,
     #[serde(rename = "impacts")]
     Impacts,
     #[serde(rename = "api.rm")]
@@ -50,7 +52,7 @@ enum HookBlockingCategory {
 }
 
 impl HookBlockingCategory {
-    /// 打ち切りの理由のうち、API の判定を確かめられないので hook を止めるもの。ほかの理由は申告だけ
+    /// 打ち切りの理由のうち、API や影響の判定を確かめられず hook を止めるもの。ほかの理由は申告だけ
     /// にする。理由を足したら、止めるかどうかをここで決める (`_` を置かない)。
     fn for_truncation(reason: TruncationReason) -> Option<Self> {
         match reason {
@@ -60,6 +62,7 @@ impl HookBlockingCategory {
                 Some(Self::ApiRustModuleAvailabilityIncomplete)
             }
             TruncationReason::RustReexportsIncomplete => Some(Self::ApiRustReexportsIncomplete),
+            TruncationReason::ImpactScanIncomplete => Some(Self::ImpactScanIncomplete),
             TruncationReason::ParseErrorRegion
             | TruncationReason::UntrackedFileTooLarge
             | TruncationReason::UnanalyzableSource

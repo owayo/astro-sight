@@ -394,7 +394,7 @@ pub fn analyze_impact_streaming<F>(
 where
     F: FnMut(FileImpact) -> Result<()>,
 {
-    analyze_impact_at_checkout(diff_input, dir, options, dir, on_file_impact).map(drop)
+    analyze_impact_at_checkout(diff_input, dir, options, dir, on_file_impact)?.ensure_complete()
 }
 
 pub(crate) type UnverifiedObjectMembers = HashMap<String, HashSet<String>>;
@@ -409,10 +409,26 @@ pub(crate) struct BindingChange {
 
 #[derive(Default)]
 pub(crate) struct ReviewImpactEvidence {
+    pub(crate) truncations: Vec<crate::models::truncation::TruncationInfo>,
     pub(crate) implementations: Vec<crate::models::review::ImplementationCheck>,
     pub(crate) unverified_object_members: UnverifiedObjectMembers,
     pub(crate) ts_alias_references: HashSet<(String, String)>,
     pub(crate) bindings: Vec<BindingChange>,
+}
+
+impl ReviewImpactEvidence {
+    /// 打ち切りを返せない公開 streaming API では、不完全な結果を成功扱いにしない。
+    pub(crate) fn ensure_complete(&self) -> Result<()> {
+        if let Some(first) = self.truncations.first() {
+            anyhow::bail!(
+                "impact scan incomplete for {} file(s): {} ({})",
+                self.truncations.len(),
+                first.message,
+                first.path.as_deref().unwrap_or("(global)")
+            );
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn analyze_impact_at_checkout<F>(
@@ -604,6 +620,7 @@ where
     )?;
     log_phase("context.pass2", "end", t.elapsed().as_millis());
     let crate::engine::impact::pass2::StreamCallerMaps {
+        truncations,
         implementations,
         mut caller_maps,
         mut low_caller_maps,
@@ -705,6 +722,7 @@ where
     log_phase("context.pass34", "end", t.elapsed().as_millis());
 
     Ok(ReviewImpactEvidence {
+        truncations,
         implementations,
         unverified_object_members: unverified,
         ts_alias_references,

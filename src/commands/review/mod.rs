@@ -496,6 +496,7 @@ fn review_attempt_with_swift_protocols(
     } = dead_phase;
     let mut truncations = truncations;
     truncations.extend(snapshot_notice);
+    truncations.append(&mut impact.truncations);
     truncations.extend(dead_truncations);
     truncations.append(&mut api_changes.parse_truncations);
     // dead-code と API 差分は同じ原因 (属性を解決できないなど) を別々に申告しうるので、

@@ -14,6 +14,7 @@ use lru::LruCache;
 
 use crate::engine::refs;
 use crate::language::LangId;
+use crate::models::truncation::TruncationInfo;
 
 use super::collector::{ImpactCollector, WorkerState};
 use super::ts_barrels::TsBarrelIndex;
@@ -74,6 +75,7 @@ const IMPACT_DEFAULT_EXCLUDED_DIRS: &[&str] = &[
 ];
 
 pub(super) struct StreamCallerMaps {
+    pub(super) truncations: Vec<TruncationInfo>,
     pub(super) implementations: Vec<crate::models::review::ImplementationCheck>,
     pub(super) ts_alias_references: std::collections::HashSet<(String, String)>,
     pub(super) caller_maps: Vec<TypedCallerMap>,
@@ -318,6 +320,7 @@ fn new_target_file_cache<V>() -> LruCache<String, V> {
 /// rayon fold の初期 worker local state。
 fn new_worker_state(n_fc: usize, n_sym: usize) -> WorkerState {
     WorkerState {
+        truncations: Vec::new(),
         local_maps: (0..n_fc).map(|_| new_typed_caller_map()).collect(),
         local_low_maps: (0..n_fc).map(|_| new_typed_caller_map()).collect(),
         local_informational_maps: (0..n_fc).map(|_| new_typed_caller_map()).collect(),
@@ -387,6 +390,7 @@ pub(super) fn stream_caller_maps(
 
     // CI 言語 skip で解析を打ち切るときに返す空結果。
     let empty_result = || StreamCallerMaps {
+        truncations: Vec::new(),
         implementations: Vec::new(),
         ts_alias_references: Default::default(),
         caller_maps: (0..n_fc).map(|_| new_typed_caller_map()).collect(),
@@ -623,6 +627,7 @@ pub(super) fn stream_caller_maps(
     let mut removed_uses = Vec::new();
     let mut rejected_calls = Vec::new();
     let mut narrowed_uses = Vec::new();
+    let mut truncations = Vec::new();
 
     for chunk in files.chunks(CHUNK_SIZE) {
         let chunk_state = rayon_pool.install(|| {
@@ -631,6 +636,13 @@ pub(super) fn stream_caller_maps(
                 .par_iter()
                 .fold(init_state, |mut state, path| {
                     let Some(path_str) = path.to_str() else {
+                        let relative = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
+                        state
+                            .truncations
+                            .push(TruncationInfo::impact_scan_incomplete(
+                                &crate::git_support::normalize_workspace_separators(&relative),
+                                "the path is not UTF-8",
+                            ));
                         return state;
                     };
                     let utf8_path = camino::Utf8Path::new(path_str);
@@ -644,12 +656,21 @@ pub(super) fn stream_caller_maps(
                         .and_then(|p| p.to_str())
                         .map(crate::git_support::normalize_workspace_separators);
                     let display_path_str = display_path.as_deref().unwrap_or(path_str);
+                    let ref_lang = LangId::from_path(utf8_path).ok();
+                    let index = index_modules
+                        .as_ref()
+                        .filter(|_| ref_lang.is_some_and(super::import_facts::lang_is_ts_family));
+                    // 作業ツリーにしかないファイルは index の読み込み失敗に数えない。
+                    if index.is_some_and(|i| i.omits_index_path(display_path_str)) {
+                        return state;
+                    }
 
                     // 本 per-file の可変バッファを `ImpactCollector` にまとめて borrow し、
                     // `visit_refs_and_defs_in_file_cb` の内部から callback で直接流す。
                     // `Vec<Vec<SymbolReference>>` のような per-file の中間バッファを作らない。
                     {
                         let WorkerState {
+                            truncations,
                             local_maps,
                             local_low_maps,
                             local_informational_maps,
@@ -664,7 +685,6 @@ pub(super) fn stream_caller_maps(
                             rejected_calls,
                             narrowed_uses,
                         } = &mut state;
-                        let ref_lang = crate::language::LangId::from_path(utf8_path).ok();
                         let dir_str = dir.to_str().unwrap_or("");
                         let mut collector = ImpactCollector {
                             new_side_is_worktree: options.new_side
@@ -749,10 +769,13 @@ pub(super) fn stream_caller_maps(
                             js_reached: HashSet::new(),
                             js_members: HashSet::new(),
                         };
-                        let visited = if let Some(index) = index_modules.as_ref().filter(|_| {
-                            ref_lang.is_some_and(super::import_facts::lang_is_ts_family)
-                        }) {
-                            index.index_source(display_path_str).is_some_and(|source| {
+                        let visited = if let Some(index) = index {
+                            index.index_source(display_path_str).ok_or_else(|| {
+                                format!(
+                                    "the staged file could not be read within the {} byte limit",
+                                    crate::commands::MAX_INPUT_SIZE
+                                )
+                            }).and_then(|source| {
                                 refs::visit_refs_and_defs_in_source_cb(
                                     all_symbol_names,
                                     &ac,
@@ -760,7 +783,7 @@ pub(super) fn stream_caller_maps(
                                     &crate::engine::parser::SourceBuf::Vec(source),
                                     &mut collector,
                                 )
-                                .is_ok()
+                                .map_err(|_| refs::PARSE_FAILURE_CAUSE.to_owned())
                             })
                         } else {
                             refs::visit_refs_and_defs_in_file_cb(
@@ -769,13 +792,16 @@ pub(super) fn stream_caller_maps(
                                 utf8_path,
                                 &mut collector,
                             )
-                            .is_ok()
                         };
-                        if visited {
-                            collector.finish_file();
-                        } else {
-                            // visit に失敗した場合でもバッファだけはクリアして再利用
-                            collector.reset_buffers();
+                        match visited {
+                            Ok(()) => collector.finish_file(),
+                            Err(cause) => {
+                                collector.reset_buffers();
+                                truncations.push(TruncationInfo::impact_scan_incomplete(
+                                    display_path_str,
+                                    &cause,
+                                ));
+                            }
                         }
                     }
                     state
@@ -792,6 +818,7 @@ pub(super) fn stream_caller_maps(
                     acc.removed_uses.extend(local.removed_uses);
                     acc.rejected_calls.extend(local.rejected_calls);
                     acc.narrowed_uses.extend(local.narrowed_uses);
+                    acc.truncations.extend(local.truncations);
                     acc
                 })
         });
@@ -808,7 +835,10 @@ pub(super) fn stream_caller_maps(
         removed_uses.extend(chunk_state.removed_uses);
         rejected_calls.extend(chunk_state.rejected_calls);
         narrowed_uses.extend(chunk_state.narrowed_uses);
+        truncations.extend(chunk_state.truncations);
     }
+    truncations
+        .sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| a.message.cmp(&b.message)));
     settle_unaffected(
         unaffected_maps,
         &rivals,
@@ -820,6 +850,7 @@ pub(super) fn stream_caller_maps(
         .into_inner()
         .expect("string pool mutex poisoned on unwrap");
     Ok(StreamCallerMaps {
+        truncations,
         implementations,
         ts_alias_references: ts_barrels
             .ts_alias_references

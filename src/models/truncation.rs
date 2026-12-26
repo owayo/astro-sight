@@ -62,6 +62,8 @@ pub enum TruncationReason {
     /// 中の参照を数えられなかった。dead-code はそのファイルから参照されうる候補を
     /// dead / test_only と断定しない (`dead-code` の出力では `unverified_symbols` に載せる)。
     SourceAnalysisFailed,
+    /// 読み込み・構文解析に失敗し、変更した宣言の呼び出し元を調べ切れなかった。
+    ImpactScanIncomplete,
     /// TS の拡張子変更で、設定・ソースの証拠を読み切れず同一モジュールと証明しなかった。
     TsExtensionProofUnavailable,
     /// `.gitattributes` の `linguist-generated` を解決できず (属性ファイルや index を読めない、
@@ -155,6 +157,14 @@ impl TruncationInfo {
             Some(path.to_string()),
             TruncationReason::SourceAnalysisFailed,
             message,
+        )
+    }
+
+    pub(crate) fn impact_scan_incomplete(path: &str, cause: &str) -> Self {
+        Self::new(
+            Some(path.to_owned()),
+            TruncationReason::ImpactScanIncomplete,
+            format!("could not check callers because {cause}"),
         )
     }
 
