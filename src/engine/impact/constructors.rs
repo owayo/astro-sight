@@ -111,6 +111,7 @@ struct Class {
     /// 宣言に書いた名前。
     name: String,
     constructors: Vec<Constructor>,
+    record: Option<Box<csharp::Record>>,
     otherwise: Otherwise,
     /// モジュールの外から取り込むときの名前 (JavaScript と TypeScript)。
     exports: BTreeSet<String>,
@@ -126,6 +127,7 @@ impl Class {
             path,
             package,
             constructors: Vec::new(),
+            record: None,
             otherwise: Otherwise::Unknown,
             exports: BTreeSet::new(),
             range: declaration.range().into(),
@@ -160,6 +162,8 @@ pub(super) struct Change {
     previous: Vec<Constructor>,
     /// 変えた後に使えるコンストラクター。分からなければ `None`。
     current: Option<Vec<Constructor>>,
+    /// C# の位置指定 record が分解できなくなった個数。
+    lost_deconstruction: Option<usize>,
 }
 
 impl Change {
@@ -362,7 +366,13 @@ fn changed_classes(lang: LangId, file: &str, old: &[Class], current: &[Class]) -
             .into_iter()
             .filter(|constructor| is_changed(constructor))
             .collect();
-        if previous.is_empty() {
+        // 省略可能な引数を足すと、生成の呼び出しがすべて通っても分解は壊れる。
+        let lost_deconstruction = class
+            .record
+            .as_ref()
+            .zip(present.record.as_ref())
+            .and_then(|(old, new)| old.lost_arity(new));
+        if previous.is_empty() && lost_deconstruction.is_none() {
             continue;
         }
         // 継承したコンストラクターが変わったなら、書いた基底の変更として載せる。
@@ -386,6 +396,7 @@ fn changed_classes(lang: LangId, file: &str, old: &[Class], current: &[Class]) -
             },
             previous,
             current: available,
+            lost_deconstruction,
         });
     }
     changes
@@ -470,11 +481,16 @@ pub(super) struct Site {
     pub(super) end_row: usize,
 }
 
-/// 言語ごとに集めた、変更したクラスを指しうる生成の呼び出し。
+#[derive(Clone)]
+enum Operation {
+    Construct(Arguments, Scope),
+    Deconstruct(usize),
+}
+
+/// 言語ごとに集めた、変更したクラスを指しうる生成と分解。
 struct Call {
     change: usize,
-    arguments: Arguments,
-    scope: Scope,
+    operation: Operation,
     row: usize,
     column: usize,
     is_unproven: bool,
@@ -484,11 +500,14 @@ struct Call {
 
 impl Call {
     fn new(change: usize, arguments: Arguments, scope: Scope, at: Node<'_>) -> Self {
+        Self::at(change, Operation::Construct(arguments, scope), at)
+    }
+
+    fn at(change: usize, operation: Operation, at: Node<'_>) -> Self {
         let start = at.start_position();
         Self {
             change,
-            arguments,
-            scope,
+            operation,
             row: start.row,
             column: start.column,
             is_unproven: false,
@@ -606,18 +625,32 @@ impl Index {
             .into_iter()
             .filter_map(|call| {
                 let change = &self.changes[call.change];
-                // 非公開のコンストラクターも、宣言したファイルの中では使える。
-                let scope = if change.file == file.path {
-                    Scope::Inside
-                } else {
-                    call.scope
+                let is_rejected = match call.operation {
+                    Operation::Construct(arguments, scope) => {
+                        // 非公開のコンストラクターも、宣言したファイルの中では使える。
+                        let scope = if change.file == file.path {
+                            Scope::Inside
+                        } else {
+                            scope
+                        };
+                        if !change.breaks(&arguments, scope) {
+                            return None;
+                        }
+                        change.rejects(&arguments, scope)
+                    }
+                    Operation::Deconstruct(count) => {
+                        if change.lost_deconstruction != Some(count) {
+                            return None;
+                        }
+                        true
+                    }
                 };
-                change.breaks(&call.arguments, scope).then(|| Site {
+                Some(Site {
                     change: call.change,
                     row: call.row,
                     column: call.column,
                     is_unproven: call.is_unproven,
-                    is_rejected: change.rejects(&call.arguments, scope),
+                    is_rejected,
                     bytes: call.bytes,
                     end_row: call.end_row,
                 })

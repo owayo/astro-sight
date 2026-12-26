@@ -7,8 +7,8 @@ use tree_sitter::Node;
 
 use super::contract::{Arguments, Contract, Kind, Parameter, Rules};
 use super::{
-    Call, CallerFile, Class, Constructor, Index, Meaning, Otherwise, Product, Scope, children,
-    compact, enclosing, has_token, lookup, name_parts, text,
+    Call, CallerFile, Class, Constructor, Index, Meaning, Operation, Otherwise, Product, Scope,
+    children, compact, enclosing, has_token, lookup, name_parts, text,
 };
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 
@@ -73,6 +73,9 @@ pub(super) fn classes(root: Node<'_>, source: &[u8]) -> Vec<Class> {
             "class_declaration" | "struct_declaration" | "record_declaration" => {
                 let mut class = Class::new(nesting.path().to_vec(), nesting.package(), node);
                 class.constructors = constructors(node, source);
+                if node.kind() == "record_declaration" {
+                    class.record = Some(Box::new(Record::read(node, source)));
+                }
                 class.otherwise = if modifiers(node, source).contains(&"partial") {
                     Otherwise::Unknown
                 } else {
@@ -101,6 +104,67 @@ fn header_parameters(declaration: Node<'_>) -> Option<Node<'_>> {
     children(declaration)
         .into_iter()
         .find(|child| child.kind() == "parameter_list")
+}
+
+/// 主コンストラクターから生成される Deconstruct と、本体に書いたものの出力型。
+#[derive(Clone, Debug)]
+pub(super) struct Record {
+    generated: Vec<String>,
+    declared: Vec<Vec<String>>,
+}
+
+impl Record {
+    fn read(node: Node<'_>, source: &[u8]) -> Self {
+        let header = header_parameters(node);
+        let generated = header
+            .into_iter()
+            .flat_map(children)
+            .filter(|param| param.kind() == "parameter")
+            .filter_map(|param| param.child_by_field_name("type"))
+            // `params` の型だけは引数の並びの直下にある。
+            .chain(header.and_then(|list| list.child_by_field_name("type")))
+            .map(|ty| compact(ty, source))
+            .collect();
+        let declared = node
+            .child_by_field_name("body")
+            .into_iter()
+            .flat_map(children)
+            .filter_map(|member| deconstruct_outputs(member, source))
+            .collect();
+        Self {
+            generated,
+            declared,
+        }
+    }
+
+    pub(super) fn lost_arity(&self, new: &Self) -> Option<usize> {
+        let count = self.generated.len();
+        (count > 0 && new.generated.len() != count && !new.declared.contains(&self.generated))
+            .then_some(count)
+    }
+}
+
+fn deconstruct_outputs(method: Node<'_>, source: &[u8]) -> Option<Vec<String>> {
+    if method.kind() != "method_declaration"
+        || plain_name(method.child_by_field_name("name")?, source) != "Deconstruct"
+        || text(method.child_by_field_name("returns")?, source) != "void"
+        || method.child_by_field_name("type_parameters").is_some()
+    {
+        return None;
+    }
+    let flags = modifiers(method, source);
+    if !flags.contains(&"public") || flags.contains(&"static") {
+        return None;
+    }
+    children(method.child_by_field_name("parameters")?)
+        .into_iter()
+        .map(|param| {
+            if !modifiers(param, source).contains(&"out") {
+                return None;
+            }
+            Some(compact(param.child_by_field_name("type")?, source))
+        })
+        .collect()
 }
 
 fn constructors(declaration: Node<'_>, source: &[u8]) -> Vec<Constructor> {
@@ -287,13 +351,119 @@ impl Names {
     }
 }
 
+/// 分解する値の型。修飾を残して、生成と同じ名前空間・別名の規則で照合する。
+#[derive(Default)]
+struct Locals<'t, 's> {
+    bindings: HashMap<&'s str, Vec<Binding<'t>>>,
+}
+
+struct Binding<'t> {
+    end: usize,
+    ty: Option<Node<'t>>,
+}
+
+impl<'t, 's> Locals<'t, 's> {
+    fn value_type(&mut self, mut value: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+        while value.kind() == "parenthesized_expression" {
+            value = *children(value).first()?;
+        }
+        match value.kind() {
+            "object_creation_expression" | "cast_expression" => value.child_by_field_name("type"),
+            "identifier" => {
+                let bindings = self.bindings.get_mut(plain_name(value, source))?;
+                while bindings
+                    .last()
+                    .is_some_and(|binding| binding.end <= value.start_byte())
+                {
+                    bindings.pop();
+                }
+                bindings.last()?.ty
+            }
+            _ => None,
+        }
+    }
+
+    /// 宣言を記録しながら、分解なら右辺の型と受け取る個数を返す。
+    fn deconstruction(
+        &mut self,
+        node: Node<'t>,
+        ancestors: &[Node<'t>],
+        source: &'s [u8],
+    ) -> Option<(TypeName, usize)> {
+        let field = |name| node.child_by_field_name(name);
+        let (value, count) = match node.kind() {
+            "parameter" => {
+                let [.., owner, _list] = ancestors else {
+                    return None;
+                };
+                let name = plain_name(field("name")?, source);
+                self.bindings.entry(name).or_default().push(Binding {
+                    end: owner.end_byte(),
+                    ty: field("type"),
+                });
+                return None;
+            }
+            "variable_declarator" => {
+                let parts = children(node);
+                let first = *parts.first()?;
+                if first.kind() != "tuple_pattern" {
+                    let [.., outer, statement, declaration] = ancestors else {
+                        return None;
+                    };
+                    let name = plain_name(field("name")?, source);
+                    let ty = declaration.child_by_field_name("type")?;
+                    let ty = if ty.kind() == "implicit_type" {
+                        self.value_type(*parts.get(1)?, source)
+                    } else {
+                        Some(ty)
+                    };
+                    let end = match statement.kind() {
+                        "local_declaration_statement" if outer.kind() == "global_statement" => {
+                            ancestors.first()?.end_byte()
+                        }
+                        "local_declaration_statement" | "field_declaration" => outer.end_byte(),
+                        _ => statement.end_byte(),
+                    };
+                    self.bindings
+                        .entry(name)
+                        .or_default()
+                        .push(Binding { end, ty });
+                    return None;
+                }
+                (*parts.get(1)?, children(first).len())
+            }
+            "assignment_expression" => {
+                let left = field("left")?;
+                if left.kind() != "tuple_expression" {
+                    return None;
+                }
+                (field("right")?, children(left).len())
+            }
+            "invocation_expression" => {
+                let method = field("function")?;
+                if method.kind() != "member_access_expression"
+                    || plain_name(method.child_by_field_name("name")?, source) != "Deconstruct"
+                {
+                    return None;
+                }
+                let args = children(field("arguments")?);
+                if !args.iter().all(|arg| has_token(*arg, "out")) {
+                    return None;
+                }
+                (method.child_by_field_name("expression")?, args.len())
+            }
+            _ => return None,
+        };
+        let ty = self.value_type(value, source)?;
+        Some((TypeName::read(ty, source)?, count))
+    }
+}
+
 struct Request<'t> {
     name: TypeName,
     /// 書いた場所の名前空間と型。
     scope: Vec<String>,
-    arguments: Arguments,
-    /// 使う側の近さ。
-    reach: Scope,
+    operation: Operation,
     at: Node<'t>,
     /// 引数の終わりまでの節。
     call: Node<'t>,
@@ -304,6 +474,11 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
     let mut nesting = Nesting::default();
     let mut names = Names::default();
     let mut requests: Vec<Request<'_>> = Vec::new();
+    let mut locals = index
+        .changes
+        .iter()
+        .any(|change| change.lost_deconstruction.is_some())
+        .then(Locals::default);
     // 開いている型の、深さと基底。
     let mut open: Vec<(usize, Option<TypeName>)> = Vec::new();
     let mut ancestors: Vec<Node<'_>> = Vec::new();
@@ -314,6 +489,17 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
         }
         nesting.enter(node, depth, source);
         let scope = || nesting.path().to_vec();
+        if let Some(locals) = &mut locals
+            && let Some((name, count)) = locals.deconstruction(node, &ancestors, source)
+        {
+            requests.push(Request {
+                name,
+                scope: scope(),
+                operation: Operation::Deconstruct(count),
+                at: node,
+                call: node,
+            });
+        }
         match node.kind() {
             "using_directive" => {
                 names.using(node, source);
@@ -327,8 +513,7 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
                     requests.extend(inherited.into_iter().map(|(arguments, at)| Request {
                         name: name.clone(),
                         scope: scope(),
-                        arguments,
-                        reach: Scope::Derived,
+                        operation: Operation::Construct(arguments, Scope::Derived),
                         at,
                         call: at,
                     }));
@@ -344,8 +529,7 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
                 requests.extend(name.map(|name| Request {
                     name,
                     scope: scope(),
-                    arguments: arguments(node, source),
-                    reach: Scope::Derived,
+                    operation: Operation::Construct(arguments(node, source), Scope::Derived),
                     at: node,
                     call: node,
                 }));
@@ -357,8 +541,7 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
                     requests.push(Request {
                         name,
                         scope: scope(),
-                        arguments: arguments(node, source),
-                        reach: Scope::Outside,
+                        operation: Operation::Construct(arguments(node, source), Scope::Outside),
                         at: ty.unwrap_or(node),
                         call: node,
                     });
@@ -372,8 +555,7 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
     let mut found = Vec::new();
     for request in requests {
         for change in names.targets(index, file, &request.name, &request.scope) {
-            let arguments = request.arguments.clone();
-            let call = Call::new(change, arguments, request.reach, request.at);
+            let call = Call::at(change, request.operation.clone(), request.at);
             found.push(call.up_to(request.call));
         }
     }

@@ -471,6 +471,59 @@ fn typescript_overloads_hide_the_implementation() {
 }
 
 #[test]
+fn csharp_record_deconstruction_is_independent_of_constructor_overloads() {
+    let before = "namespace Shop; public record struct Rate(int A, int B);";
+    let caller = r#"using Shop;
+class Report {
+    void Read(Rate input) {
+        Rate point = new(1, 2);
+        var (a, b) = point;
+        (int x, int y) = input;
+        (x, y) = new Shop.Rate(1, 2);
+        var (u, v, _) = point;
+        var copy = point;
+        copy.Deconstruct(out x, out y);
+    }
+    void Other() {
+        var point = new Other.Rate(1, 2);
+        var (a, b) = point;
+    }
+}"#;
+    let rows = |body: &str| {
+        let after = format!(
+            "namespace Shop; public record struct Rate(int A, int B, int C = 0) {{ {body} }}"
+        );
+        broken_rows(LangId::CSharp, before, &after, caller)
+    };
+    let expected = BTreeSet::from([4, 5, 6, 9]);
+    assert_eq!(rows(""), expected);
+    assert_eq!(
+        rows("public Rate(int A, int B) : this(A, B, 0) {}"),
+        expected
+    );
+    assert_eq!(rows("public void Deconstruct(int a, int b) {}"), expected);
+    assert!(rows("public void Deconstruct(out int a, out int b) => (a, b) = (A, B);").is_empty());
+    assert_eq!(
+        broken_rows(
+            LangId::CSharp,
+            before,
+            "namespace Shop; public record struct Rate(int A, int B, params int[] Rest);",
+            "var price = new Shop.Rate(1, 2);\nvar (_, tax) = price;",
+        ),
+        BTreeSet::from([1])
+    );
+    assert_eq!(
+        broken_rows(
+            LangId::CSharp,
+            before,
+            "namespace Shop; public record struct Rate(int A, int B, int C);",
+            "using Price = Shop.Rate;\nvar price = new Price(1, 2, 3);\nvar (_, tax) = price;",
+        ),
+        BTreeSet::from([2])
+    );
+}
+
+#[test]
 fn csharp_arguments_check_names_modifiers_and_params() {
     check(
         LangId::CSharp,
@@ -597,9 +650,9 @@ fn constructor_node_names_exist_in_every_grammar() {
         ),
         (
             LangId::CSharp,
-            "file_scoped_namespace_declaration namespace_declaration class_declaration struct_declaration record_declaration interface_declaration constructor_declaration constructor_initializer base_list primary_constructor_base_type modifier parameter_list parameter argument_list object_creation_expression implicit_object_creation_expression nullable_type using_directive variable_declarator property_declaration method_declaration local_function_statement arrow_expression_clause return_statement lambda_expression anonymous_method_expression block",
-            "name body parameters type returns",
-            "this struct =",
+            "file_scoped_namespace_declaration namespace_declaration class_declaration struct_declaration record_declaration interface_declaration constructor_declaration constructor_initializer base_list primary_constructor_base_type modifier parameter_list parameter argument_list object_creation_expression implicit_object_creation_expression nullable_type using_directive variable_declarator property_declaration method_declaration local_function_statement arrow_expression_clause return_statement lambda_expression anonymous_method_expression block identifier implicit_type local_declaration_statement field_declaration global_statement tuple_pattern tuple_expression assignment_expression parenthesized_expression cast_expression invocation_expression member_access_expression",
+            "name body parameters type returns type_parameters left right function arguments expression",
+            "this struct = out",
         ),
         (
             LangId::Swift,
