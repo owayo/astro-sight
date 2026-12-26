@@ -979,8 +979,8 @@ mod batch;
 mod session_handler;
 
 pub use batch::{
-    BatchSymbolsOpts, batch_ast, batch_calls, batch_imports, batch_lint, batch_sequence,
-    batch_symbols,
+    AstSelection, BatchSymbolsOpts, batch_ast, batch_ast_with_selection, batch_calls,
+    batch_imports, batch_lint, batch_sequence, batch_symbols,
 };
 pub use session_handler::handle_request;
 

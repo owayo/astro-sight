@@ -487,6 +487,8 @@ astro-sight sequence --paths src/lib.rs,src/main.rs --function main
 
 `--paths` / `--paths-file` need at least one valid path; an empty list returns `INVALID_REQUEST`. `--paths-file` is read with a 100MB limit.
 
+For `ast`, `--line` and `--col` select the same position in every file. Add `--end-line` and `--end-col` to select a range. Each result matches a separate `--path` invocation. Errors for unreadable files keep their place in the input order.
+
 An error for an individual file is printed as a JSON error on its line (the process still succeeds):
 ```jsonl
 {"path":"src/lib.rs","lang":"rust","symbols":[...]}

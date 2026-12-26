@@ -201,6 +201,70 @@ fn ast_full_file() {
 }
 
 #[test]
+fn ast_batch_matches_single_file_selection() {
+    let repo = TestRepo::new();
+    repo.write("a.py", "def alpha(): return 1\ndef beta(): return 2\n");
+    repo.write("b.py", "def gamma(): return 3\ndef zeta(): return 4\n");
+    repo.write("paths.txt", "a.py\nmissing.py\nb.py\n");
+
+    let run = |mode: &str, input: &str, options: &[&str]| {
+        let output = cargo_bin()
+            .current_dir(repo.root())
+            .args(["ast", "--no-cache", mode, input])
+            .args(options)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    let check = |options: &[&str]| {
+        let first = run("--path", "a.py", options);
+        let second = run("--path", "b.py", options);
+        for (mode, input) in [
+            ("--paths", "a.py,missing.py,b.py"),
+            ("--paths-file", "paths.txt"),
+        ] {
+            let batch = run(mode, input, options);
+            assert_eq!(batch.len(), 3);
+            assert_eq!(batch[0], first[0], "{mode} {options:?}");
+            assert_eq!(batch[1]["error"]["code"], "FILE_NOT_FOUND");
+            assert_eq!(batch[2], second[0], "{mode} {options:?}");
+        }
+        first[0]["ast"].as_array().unwrap().clone()
+    };
+
+    let point = check(&["--line", "0", "--col", "4"]);
+    assert_eq!(point.len(), 1);
+    assert_eq!(point[0]["text"], "alpha");
+
+    let range = check(&[
+        "--line",
+        "1",
+        "--col",
+        "4",
+        "--end-line",
+        "1",
+        "--end-col",
+        "10",
+        "--full",
+        "--context",
+        "0",
+    ]);
+    assert_eq!(range.len(), 2);
+    assert_eq!(range[0]["text"], "beta");
+    assert_eq!(range[1]["kind"], "parameters");
+
+    let entire = check(&[]);
+    assert_eq!(entire.len(), 2);
+    assert!(entire.iter().all(|n| n["kind"] == "function_definition"));
+}
+
+#[test]
 fn ast_cache_keeps_path_separate_for_same_content() {
     let tmp = tempfile::TempDir::new().unwrap();
     let first = tmp.path().join("first.rs");

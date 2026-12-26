@@ -5,11 +5,11 @@ use tracing::info;
 
 use astro_sight::cli::{Cli, Commands};
 use astro_sight::commands::{
-    self, BatchSymbolsOpts, CmdAstOpts, CmdContextOpts, CmdDeadCodeOpts, CmdImpactOpts,
-    CmdReviewOpts, CmdSymbolsDirOpts, batch_ast, batch_calls, batch_imports, batch_lint,
-    batch_sequence, batch_symbols, cmd_ast, cmd_calls, cmd_cochange, cmd_context,
-    cmd_dead_code_with_swift_protocols, cmd_doctor, cmd_impact, cmd_imports, cmd_lint, cmd_mcp,
-    cmd_refs, cmd_refs_batch, cmd_review_with_swift_protocols, cmd_sequence, cmd_session,
+    self, AstSelection, BatchSymbolsOpts, CmdAstOpts, CmdContextOpts, CmdDeadCodeOpts,
+    CmdImpactOpts, CmdReviewOpts, CmdSymbolsDirOpts, batch_ast_with_selection, batch_calls,
+    batch_imports, batch_lint, batch_sequence, batch_symbols, cmd_ast, cmd_calls, cmd_cochange,
+    cmd_context, cmd_dead_code_with_swift_protocols, cmd_doctor, cmd_impact, cmd_imports, cmd_lint,
+    cmd_mcp, cmd_refs, cmd_refs_batch, cmd_review_with_swift_protocols, cmd_sequence, cmd_session,
     cmd_symbols, cmd_symbols_dir,
 };
 use astro_sight::config::ConfigService;
@@ -326,7 +326,20 @@ fn dispatch_command(
                     };
                     cmd_ast(service, &opts)
                 }
-                PathInput::Batch(ps) => batch_ast(service, &ps, depth, context, full, output),
+                PathInput::Batch(ps) => batch_ast_with_selection(
+                    service,
+                    &ps,
+                    AstSelection {
+                        line,
+                        col,
+                        end_line,
+                        end_col,
+                    },
+                    depth,
+                    context,
+                    full,
+                    output,
+                ),
             }
         }
         Commands::Symbols {
