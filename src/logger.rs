@@ -61,7 +61,24 @@ pub fn init(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// 3 日より古いログファイルを削除する。
+/// 日次ログのファイル名にある日付。桁数と数字を確かめ、符号付きの数値も除く。
+fn daily_log_date(name: &str) -> Option<time::Date> {
+    let (year, rest) = name.strip_prefix("astro-sight.")?.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    for (part, width) in [(year, 4), (month, 2), (day, 2)] {
+        if part.len() != width || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let year = year.parse().ok()?;
+    if year == 0 {
+        return None;
+    }
+    let month = time::Month::try_from(month.parse::<u8>().ok()?).ok()?;
+    time::Date::from_calendar_date(year, month, day.parse().ok()?).ok()
+}
+
+/// 更新から 3 日を過ぎた日次ログを削除する。
 pub fn cleanup_old_logs(log_path: &Path) -> Result<()> {
     use std::time::{Duration, SystemTime};
 
@@ -74,27 +91,21 @@ pub fn cleanup_old_logs(log_path: &Path) -> Result<()> {
 
     for entry in fs::read_dir(log_path)? {
         let entry = entry?;
-        let path = entry.path();
-
-        if !path.is_file() {
-            continue;
-        }
-
-        let filename = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n,
-            None => continue,
-        };
-
-        // astro-sight のログファイルだけを処理する
-        if !filename.starts_with("astro-sight") {
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(daily_log_date)
+            .is_none()
+        {
             continue;
         }
 
         if let Ok(metadata) = entry.metadata()
+            && metadata.is_file()
             && let Ok(modified) = metadata.modified()
             && modified < cutoff
         {
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(entry.path());
         }
     }
 
@@ -121,13 +132,13 @@ mod tests {
         let log_path = dir.path();
 
         // 4 日前の古いログファイルを作成する
-        let old_file = log_path.join("astro-sight.2020-01-01");
+        let old_file = log_path.join("astro-sight.2020-02-29");
         fs::write(&old_file, "old log").unwrap();
         let four_days_ago = SystemTime::now() - Duration::from_secs(4 * 24 * 60 * 60);
         set_file_modified_time(&old_file, four_days_ago).unwrap();
 
-        // 新しいログファイルを作成する
-        let recent_file = log_path.join("astro-sight.2026-02-28");
+        // ファイル名の日付が古くても、更新時刻が新しければ残す。
+        let recent_file = log_path.join("astro-sight.2020-01-01");
         fs::write(&recent_file, "recent log").unwrap();
 
         cleanup_old_logs(log_path).unwrap();
@@ -137,23 +148,40 @@ mod tests {
     }
 
     #[test]
-    fn test_cleanup_ignores_non_astro_sight_files() {
+    fn test_cleanup_keeps_files_without_a_valid_daily_log_name() {
         let dir = tempfile::TempDir::new().unwrap();
         let log_path = dir.path();
 
-        let other_file = log_path.join("other-app.log");
-        fs::write(&other_file, "other log").unwrap();
+        let names = [
+            "other-app.log",
+            "astro-sight-notes.txt",
+            "astro-sight",
+            "astro-sight.2020-01-01.bak",
+            "astro-sight.0000-01-01",
+            "astro-sight.2020-1-01",
+            "astro-sight.2020-+1-01",
+            "astro-sight.2020-13-01",
+            "astro-sight.2020-04-31",
+            "astro-sight.2021-02-29",
+        ];
         let four_days_ago = SystemTime::now() - Duration::from_secs(4 * 24 * 60 * 60);
-        set_file_modified_time(&other_file, four_days_ago).unwrap();
+        for name in names {
+            let path = log_path.join(name);
+            fs::write(&path, "keep").unwrap();
+            set_file_modified_time(&path, four_days_ago).unwrap();
+        }
 
         cleanup_old_logs(log_path).unwrap();
 
-        assert!(other_file.exists(), "Non-astro-sight file should be kept");
+        for name in names {
+            assert!(log_path.join(name).exists(), "{name}");
+        }
     }
 
     #[test]
     fn test_cleanup_nonexistent_dir() {
-        let result = cleanup_old_logs(Path::new("/tmp/nonexistent_astro_sight_test_dir"));
+        let dir = tempfile::TempDir::new().unwrap();
+        let result = cleanup_old_logs(&dir.path().join("nonexistent"));
         assert!(result.is_ok(), "Should return Ok for nonexistent directory");
     }
 
@@ -169,7 +197,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let log_path = dir.path();
 
-        let subdir = log_path.join("astro-sight.subdir");
+        let subdir = log_path.join("astro-sight.2020-01-01");
         fs::create_dir(&subdir).unwrap();
 
         cleanup_old_logs(log_path).unwrap();
