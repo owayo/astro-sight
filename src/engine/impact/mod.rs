@@ -1015,10 +1015,13 @@ fn find_parent_type_name(
 
     let mut current = Some(node);
     while let Some(n) = current {
+        if lang_id == LangId::Php && n.kind() == "anonymous_class" {
+            return None;
+        }
         if n.kind() == "impl_item" && lang_id == LangId::Rust {
             return n
                 .child_by_field_name("type")
-                .and_then(|t| extract_type_name(t, source));
+                .and_then(|t| crate::engine::symbols::simple_type_name(t, source));
         }
         // Zig は `const Foo = struct { ... };` の形なので親型名は宣言ノード自身ではなく、
         // 1つ上の variable_declaration の identifier から取る。
@@ -1065,7 +1068,7 @@ fn find_parent_type_name(
         ) {
             if let Some(name) = n
                 .child_by_field_name("name")
-                .and_then(|name| extract_type_name(name, source))
+                .and_then(|name| crate::engine::symbols::simple_type_name(name, source))
             {
                 return Some(name);
             }
@@ -1110,25 +1113,6 @@ fn zig_container_binding_name(node: tree_sitter::Node, source: &[u8]) -> Option<
         }
     }
     None
-}
-
-/// tree-sitter の型ノードから型名を抽出する（ジェネリクスやスコープ付き型を処理）。
-///
-/// Swift の `simple_identifier` / C++ の `qualified_identifier` も
-/// 親型ノードの name field として現れるので拾えるようにしてある。
-fn extract_type_name(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
-    match node.kind() {
-        "type_identifier" | "identifier" | "simple_identifier" => {
-            node.utf8_text(source).ok().map(|s| s.to_string())
-        }
-        "generic_type" => node
-            .child_by_field_name("type")
-            .and_then(|t| extract_type_name(t, source)),
-        "scoped_type_identifier" | "qualified_identifier" => node
-            .child_by_field_name("name")
-            .and_then(|n| extract_type_name(n, source)),
-        _ => node.utf8_text(source).ok().map(|s| s.to_string()),
-    }
 }
 
 /// diff パスが安全か検証する（絶対パスやトラバーサルコンポーネントを拒否）。

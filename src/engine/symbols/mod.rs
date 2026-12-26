@@ -69,7 +69,8 @@ pub(crate) use exported::{
     rust_node_has_unrestricted_pub_visibility, visit_js_ts_export_clause_specifiers,
 };
 
-use containers::assign_enclosing_containers;
+pub(crate) use containers::simple_type_name;
+use containers::{DeclaredOwner, assign_enclosing_containers};
 use cpp::{cpp_enclosing_function_definition, cpp_is_type_use, cpp_qualified_declarator_name};
 use js_module_exports::{ExportedFunction, ModuleExports};
 
@@ -340,6 +341,7 @@ fn run_symbol_query<'tree>(
 
     let declarations = read_declarations(root, source, lang_id, &captures);
     let mut symbols = Vec::new();
+    let mut anonymous = Vec::new();
     let overloads = std::cell::OnceCell::new();
     for (Captured { node, role }, declaration) in captures.into_iter().zip(declarations) {
         let Some(declaration) = declaration else {
@@ -361,6 +363,7 @@ fn run_symbol_query<'tree>(
             });
             continue;
         }
+        let mut owner = declaration.owner;
         let (node, kind) = match role {
             CaptureRole::Listed => continue,
             CaptureRole::Pattern => {
@@ -368,7 +371,12 @@ fn run_symbol_query<'tree>(
                 continue;
             }
             CaptureRole::CppQualified => match cpp_qualified_declarator_name(node) {
-                Some(name) => (name, SymbolKind::Method),
+                Some((name, scope)) => {
+                    if let Some(scope) = scope {
+                        owner = DeclaredOwner::Named(scope);
+                    }
+                    (name, SymbolKind::Method)
+                }
                 None => continue,
             },
             CaptureRole::Name(kind) => (node, kind),
@@ -412,6 +420,15 @@ fn run_symbol_query<'tree>(
         // Go のメソッドはトップレベルに並ぶので、範囲の包含関係ではなくレシーバから所属を決める。
         let container = if lang_id == LangId::Go && kind == SymbolKind::Method {
             go_receiver_type_name(range_node, source)
+        } else if matches!(kind, SymbolKind::Function | SymbolKind::Method) {
+            match owner {
+                DeclaredOwner::Named(name) => simple_type_name(name, source),
+                DeclaredOwner::Anonymous => {
+                    anonymous.push(symbols.len());
+                    None
+                }
+                DeclaredOwner::FromRange => None,
+            }
         } else {
             None
         };
@@ -429,6 +446,10 @@ fn run_symbol_query<'tree>(
     }
 
     assign_enclosing_containers(&mut symbols);
+    // 無名クラスを越えて外側の型に所属させない。
+    for index in anonymous {
+        symbols[index].container = None;
+    }
     Ok(symbols)
 }
 
@@ -534,6 +555,7 @@ impl<'tree> From<ExportedFunction<'tree>> for Captured<'tree> {
 
 /// 捕捉した名前の宣言。
 struct SymbolDeclaration<'tree> {
+    owner: DeclaredOwner<'tree>,
     range_node: Node<'tree>,
     /// 直前に続けて書いたコメント。
     doc: Option<String>,
@@ -609,6 +631,7 @@ fn read_declarations<'tree>(
             found[index] = declaration.map(|(range_node, anchor)| {
                 let comments = anchor.checked_sub(outer).map(|depth| &comments[depth]);
                 SymbolDeclaration {
+                    owner: containers::declared_owner(&path[..anchor], lang),
                     range_node,
                     doc: comments.and_then(|comments| comments.text(source)),
                     listed,

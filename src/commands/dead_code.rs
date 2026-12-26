@@ -445,7 +445,7 @@ mod swift_protocol_candidate_tests {
         let temporary = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temporary.path()).unwrap();
         let path = root.join("Point.swift");
-        std::fs::write(&path, "public struct A: Hashable {}\nextension A {\n public func hash(into value: inout Hasher) {}\n}\npublic struct B<T> {}\nextension B where T: Equatable {\n public func hash(into value: inout Hasher) {}\n}\n").unwrap();
+        std::fs::write(&path, "public struct A: Hashable {}\nextension A {\n public func hash(into value: inout Hasher) {}\n}\npublic struct B<T> { public struct A {} }\nextension B.A where T: Equatable {\n public func hash(into value: inout Hasher) {}\n}\n").unwrap();
         let files = vec![path];
         let dir = root.to_str().unwrap();
         let mut candidates =
@@ -454,7 +454,7 @@ mod swift_protocol_candidate_tests {
             candidates
                 .all_syms
                 .iter()
-                .filter(|(name, _, _, _)| name == "hash")
+                .filter(|(name, _, _, _)| name == "A.hash")
                 .count(),
             2
         );
@@ -465,7 +465,7 @@ mod swift_protocol_candidate_tests {
             candidates
                 .all_syms
                 .iter()
-                .filter(|(name, _, _, _)| name == "hash")
+                .filter(|(name, _, _, _)| name == "A.hash")
                 .count(),
             2,
             "unsupported owner's helper must not share the witness exclusion"

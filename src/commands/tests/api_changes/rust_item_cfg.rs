@@ -520,12 +520,12 @@ fn rust_item_cfg_moved_methods_are_compared_per_owner() {
         ],
     );
     assert!(
-        api.moved.iter().any(|symbol| symbol.name == "f"),
+        api.moved.iter().any(|symbol| symbol.name == "S.f"),
         "{:?}",
         api.moved
     );
     assert_eq!(
-        classify(&api, "f"),
+        classify(&api, "S.f"),
         ("rm_dead", cfg(&[&[]], &[&["cfg(feature = \"x\")"]]))
     );
 }
@@ -590,12 +590,12 @@ fn rust_item_cfg_moved_methods_follow_rewritten_owners() {
         ],
     );
     assert!(
-        api.moved.iter().any(|symbol| symbol.name == "f"),
+        api.moved.iter().any(|symbol| symbol.name == "S.f"),
         "{:?}",
         api.moved
     );
     assert_eq!(
-        classify(&api, "f"),
+        classify(&api, "S.f"),
         ("rm_dead", cfg(&[&[]], &[&["cfg(feature = \"x\")"]]))
     );
 }
@@ -627,7 +627,7 @@ fn rust_item_cfg_same_signature_branches_keep_contracts() {
 #[test]
 fn rust_item_cfg_moves_pair_declarations_by_owner_and_signature() {
     let lib = "pub mod a;\npub mod b;\n\npub struct S<T>(pub T);\n";
-    let removed = |old_a: &str, new_b: &str| {
+    let removed = |name: &str, old_a: &str, new_b: &str| {
         let api = api_changes(
             &[
                 ("src/lib.rs", lib),
@@ -640,15 +640,16 @@ fn rust_item_cfg_moves_pair_declarations_by_owner_and_signature() {
             ],
         );
         assert!(
-            api.moved.iter().any(|symbol| symbol.name == "f"),
+            api.moved.iter().any(|symbol| symbol.name == name),
             "{:?}",
             api.moved
         );
-        classify(&api, "f").0
+        classify(&api, name).0
     };
     // `#[cfg]` の分岐の条件を入れ替えて移す (unix の戻り値の型が変わる)
     assert_eq!(
         removed(
+            "f",
             "#[cfg(unix)]\npub fn f() -> u8 {\n    0\n}\n\n#[cfg(not(unix))]\npub fn f() -> u16 {\n    0\n}\n",
             "#[cfg(not(unix))]\npub fn f() -> u8 {\n    0\n}\n\n#[cfg(unix)]\npub fn f() -> u16 {\n    0\n}\n",
         ),
@@ -657,6 +658,7 @@ fn rust_item_cfg_moves_pair_declarations_by_owner_and_signature() {
     // 2 つの型のメソッドを、型の書き方を変えて移し、片方にだけ条件を足す
     assert_eq!(
         removed(
+            "S.f",
             "impl crate::S<u8> {\n    pub fn f(&self) {}\n}\n\nimpl crate::S<u16> {\n    pub fn f(&self) -> u32 {\n        0\n    }\n}\n",
             "#[cfg(feature = \"x\")]\nimpl super::S<u8> {\n    pub fn f(&self) {}\n}\n\nimpl super::S<u16> {\n    pub fn f(&self) -> u32 {\n        0\n    }\n}\n",
         ),

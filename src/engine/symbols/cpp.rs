@@ -248,12 +248,16 @@ pub(super) fn cpp_is_type_use(specifier: Node<'_>, parent: Option<Node<'_>>) -> 
 
 /// C++ のクラス外定義の宣言子 (`a::b::C::name`) の、末尾の名前。デストラクター・演算子・テンプレート引数の
 /// 付いた名前は `None`。
-pub(super) fn cpp_qualified_declarator_name(qualified: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn cpp_qualified_declarator_name(
+    qualified: Node<'_>,
+) -> Option<(Node<'_>, Option<Node<'_>>)> {
     let mut node = qualified;
+    let mut owner = None;
     while node.kind() == "qualified_identifier" {
+        owner = node.child_by_field_name("scope");
         node = node.child_by_field_name("name")?;
     }
-    (node.kind() == "identifier").then_some(node)
+    (node.kind() == "identifier").then_some((node, owner))
 }
 
 /// C++: メソッドの可視性を `access_specifier` から判定する。

@@ -554,17 +554,7 @@ fn method_facts(node: Node<'_>, owner: &str, source: &[u8]) -> Option<Method> {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let container = node.parent()?.parent()?;
-    let is_extension = container
-        .child_by_field_name("declaration_kind")?
-        .utf8_text(source)
-        .ok()?
-        == "extension";
-    let exported_name = if is_extension {
-        name.clone()
-    } else {
-        format!("{}.{}", owner.rsplit('.').next()?, name)
-    };
+    let exported_name = format!("{}.{}", owner.rsplit('.').next()?, name);
     Some(Method {
         owner: owner.to_owned(),
         exported_name,

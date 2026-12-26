@@ -667,7 +667,7 @@ fn swift_headers_are_compared_by_contract() {
         // 公開範囲を書いた extension の中では、書かない宣言もその範囲になる。
         Case {
             lang: LangId::Swift,
-            name: "sum",
+            name: "Box.sum",
             source: "public extension Box {\n    static func sum(_ a: Int) -> Int {\n        return a\n    }\n}\n",
             same: &[],
             different: &[
@@ -1038,7 +1038,7 @@ fn zig_and_shell_headers_are_compared_by_contract() {
         // エラーの種類を書かない戻り値は、本体が決める。
         Case {
             lang: LangId::Zig,
-            name: "load",
+            name: "S.load",
             source: "pub const S = struct {\n    pub fn load(self: S) !u8 {\n        return error.Missing;\n    }\n};\n",
             same: &[("(self: S)", "(\n        s: S,\n    )")],
             different: &[

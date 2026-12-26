@@ -240,8 +240,8 @@ fn impl_parameters_follow_the_self_type() {
         &format!("{head}impl a::S {{\n{METHOD}\n}}\n"),
         &format!("{head}impl b::S {{\n{METHOD}\n}}\n"),
     );
-    // 経路で修飾した型の impl のメソッドの名前には型が入らない (`f`。Issue #322)。組にして変更を消さない。
-    assert_ne!(bucket(&api, "f"), "none", "{api:?}");
+    // 所属の表示名が同じでも、型の経路を変えたことは報告する。
+    assert_eq!(bucket(&api, "S.f"), "mod", "{api:?}");
     let head = "pub struct S<T, const N: usize>(pub T);\npub trait A {}\npub trait B {}\nimpl A for String {}\n\n";
     let api = api_changes(
         &format!("{head}impl<T: A, const A: usize> S<T, {{ A }}> {{\n{METHOD}\n}}\n"),

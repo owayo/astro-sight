@@ -2094,14 +2094,14 @@ int (*fp)(int) = callback;
     for args in [&[][..], &["--git"][..]] {
         let report = repo.run_json("dead-code", args);
         let dead = report["dead_symbols"].as_array().unwrap();
-        for name in ["never_called", "before", "plain", "cold"] {
+        for name in ["never_called", "before", "plain", "C.cold"] {
             let item = dead
                 .iter()
                 .find(|s| s["name"] == name)
                 .unwrap_or_else(|| panic!("{name}: {report}"));
             assert_eq!(item["reference_evidence"]["references"]["total"], 0);
         }
-        for name in ["active", "warm", "callback"] {
+        for name in ["active", "C.warm", "callback"] {
             assert!(dead.iter().all(|s| s["name"] != name), "{report}");
         }
     }
@@ -2123,7 +2123,7 @@ int (*fp)(int) = callback;
     let report: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
     let dead = report["dead"].as_array().unwrap();
     assert!(dead.iter().any(|s| s["n"] == "never_called"), "{report}");
-    for name in ["active", "warm", "callback"] {
+    for name in ["active", "C.warm", "callback"] {
         assert!(dead.iter().all(|s| s["n"] != name), "{report}");
     }
 }

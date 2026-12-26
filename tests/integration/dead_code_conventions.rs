@@ -355,11 +355,11 @@ public class Preferences: NSViewController {
         dead.iter().any(|s| s["name"] == "Point.hash"),
         "hash(with:) must remain: {value}"
     );
-    for name in ["Point.helper", "unusedMenuHelper"] {
+    for name in ["Point.helper", "Delegate.unusedMenuHelper"] {
         assert!(dead.iter().any(|s| s["name"] == name), "{name}: {value}");
     }
     for name in [
-        "menuNeedsUpdate",
+        "Delegate.menuNeedsUpdate",
         "Delegate.applicationShouldTerminateAfterLastWindowClosed",
         "Canvas.makeNSView",
         "Canvas.updateNSView",
@@ -772,7 +772,7 @@ fn dead_code_swift_protocol_cross_file_conformances_use_the_whole_target() {
         .collect();
     assert_eq!(methods.len(), 1, "{value}");
     assert_eq!(methods[0]["file"], "Sources/Third/Point.swift", "{value}");
-    for name in ["unusedFirstHelper", "Point.unusedSecondHelper"] {
+    for name in ["Point.unusedFirstHelper", "Point.unusedSecondHelper"] {
         assert!(
             value["dead_symbols"]
                 .as_array()
