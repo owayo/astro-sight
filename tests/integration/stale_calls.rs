@@ -274,9 +274,14 @@ fn repository(parameters: usize, arguments: usize) -> TestRepo {
 
 /// `impact` の未解決の行。
 fn unresolved(repo: &TestRepo) -> Vec<String> {
+    unresolved_with(repo, false)
+}
+
+fn unresolved_with(repo: &TestRepo, staged: bool) -> Vec<String> {
     let output = cargo_bin()
         .args(["impact", "--git", "--dir"])
         .arg(repo.root())
+        .args(staged.then_some("--staged"))
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -292,6 +297,10 @@ fn unresolved(repo: &TestRepo) -> Vec<String> {
 
 /// `review --hook` の `impacts` の行。
 fn hook(repo: &TestRepo, staged: bool) -> Vec<String> {
+    hook_with_status(repo, staged).1
+}
+
+fn hook_with_status(repo: &TestRepo, staged: bool) -> (Option<i32>, Vec<String>) {
     let output = cargo_bin()
         .args(["review", "--git", "--hook", "--dir"])
         .arg(repo.root())
@@ -299,7 +308,7 @@ fn hook(repo: &TestRepo, staged: bool) -> Vec<String> {
         .output()
         .unwrap();
     if output.stderr.is_empty() {
-        return Vec::new();
+        return (output.status.code(), Vec::new());
     }
     let json: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     let groups = json["impacts"].as_array().into_iter().flatten();
@@ -315,7 +324,7 @@ fn hook(repo: &TestRepo, staged: bool) -> Vec<String> {
     if !rows.is_empty() {
         assert_eq!(output.status.code(), Some(1));
     }
-    rows
+    (output.status.code(), rows)
 }
 
 /// `impact` と `review --hook` が、作業ツリーでも index でも、`expected` の行だけを止める。
@@ -374,6 +383,53 @@ fn assert_declaration(files: &[(&str, &str, [&str; 2])], expected: &[&str]) {
         .map(|(path, before, after)| (*path, before.as_str(), after.as_str()))
         .collect();
     assert_rows(&changed(&files), expected);
+}
+
+#[test]
+fn rust_edited_calls_with_too_few_arguments() {
+    let manifest = "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let lib = "mod scale;\nmod other;\nmod bill;\nmod alias;\nmod switched;\nmod renamed;\nmod removed;\npub use bill::cost;\n";
+    let unary = "pub(crate) fn weigh(x: i32) -> i32 { x * 2 }\n";
+    let binary = "pub(crate) fn weigh(x: i32, bias: i32) -> i32 { x * 2 + bias }\n";
+    let bill = |expr: &str| format!("use crate::scale;\npub fn cost() -> i32 {{ {expr} }}\n");
+    let before = bill("scale::weigh(4)");
+    let repo = changed(&[
+        ("Cargo.toml", manifest, manifest),
+        ("src/lib.rs", lib, lib),
+        ("src/scale.rs", unary, binary),
+        ("src/other.rs", unary, unary),
+        ("src/bill.rs", &before, &before),
+        (
+            "src/alias.rs",
+            &before,
+            &bill("use crate::other as scale; scale::weigh(8)"),
+        ),
+        ("src/switched.rs", &before, &bill("crate::other::weigh(8)")),
+        (
+            "src/renamed.rs",
+            &before,
+            "use crate::other as scale;\npub fn cost() -> i32 { scale::weigh(8) }\n",
+        ),
+        ("src/removed.rs", &before, &bill("8")),
+    ]);
+    let stale = &["src/bill.rs:2"][..];
+    for (expr, expected) in [
+        ("scale::weigh(4)", stale),
+        ("scale::weigh(8)", stale),
+        ("scale::weigh(8, 1)", &[]),
+    ] {
+        repo.write("src/bill.rs", bill(expr));
+        for staged in [false, true] {
+            if staged {
+                repo.stage_all();
+            }
+            let case = format!("{expr}, staged={staged}");
+            assert_eq!(unresolved_with(&repo, staged), expected, "{case}");
+            let (code, rows) = hook_with_status(&repo, staged);
+            assert_eq!(code, Some(i32::from(!expected.is_empty())), "{case}");
+            assert_eq!(rows, expected, "{case}");
+        }
+    }
 }
 
 #[test]

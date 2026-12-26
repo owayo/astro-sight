@@ -1120,6 +1120,8 @@ condition = { command_exists = "astro-sight" }
 2. 書いた引数が、変える前の宣言には合い、変えた後の同じ名前の宣言のどれにも合わない
 3. 名前から引数の終わりまでの行を、差分で変えていない（引数に渡した関数の本体は数えない）
 
+Rust の自由関数では、変更した関数を呼んでいると一意に決まれば、3 の条件を外す。たとえば `scale::weigh` に必須の引数を 1 つ増やしたとき、`scale::weigh(4)` を `scale::weigh(8)` に書き換えてもフックは止まる。`scale::weigh(8, 1)` のように引数を両方渡すと警告は消える。
+
 ```python
 # rates.py
 def convert(value, rate):    # rate を足した

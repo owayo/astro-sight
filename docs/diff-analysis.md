@@ -1114,6 +1114,8 @@ Callers in a file that has changed symbols are taken as reviewed in the same dif
 2. Its arguments fit the declaration before the change and fit none of the declarations with that name after the change.
 3. The diff does not touch the lines from the name to the end of the arguments. The body of a function passed as an argument does not count.
 
+For Rust free functions, condition 3 does not apply when the call resolves unambiguously to the changed function. If `scale::weigh` gains a second required argument, changing `scale::weigh(4)` to `scale::weigh(8)` still blocks the hook. Passing both arguments as in `scale::weigh(8, 1)` clears the warning.
+
 ```python
 # rates.py
 def convert(value, rate):    # rate was added

@@ -287,6 +287,31 @@ pub(super) fn names_file(
     })
 }
 
+/// 編集した Rust の呼び出しでは、別の対象を同じ名前で取り込んでいれば、
+/// 修飾とファイル名の一致だけで直し忘れとしない。
+pub(super) fn has_competing_import(imports: &[Import], call: &super::Call, path: &str) -> bool {
+    let local = match &call.target {
+        super::Target::Bare => &call.written,
+        super::Target::Named(parts) => {
+            let [name] = parts.as_slice() else {
+                return true;
+            };
+            name
+        }
+        super::Target::Own(_) => return true,
+    };
+    let mut bindings = imports.iter().filter(|import| import.local == *local);
+    let Some(binding) = bindings.next() else {
+        return false;
+    };
+    bindings.next().is_some()
+        || matches!(call.target, super::Target::Named(_))
+            && binding
+                .name
+                .as_deref()
+                .is_none_or(|name| !module_names(LangId::Rust, path).contains(&name))
+}
+
 /// `qualifier` が、`path` のファイルのモジュールを指すか。
 pub(super) fn is_module(
     lang: LangId,
