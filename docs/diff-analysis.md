@@ -250,6 +250,8 @@ The following are not covered.
 
 When you change a function's parameters, a line that only uses a variable, parameter, or member of the same spelling is not an impact, and neither is a line that only calls the file's own function. Such lines are dropped from the impacts of `context`, `impact`, and `review`, and from the check behind `api.mod_closed` that every call was updated. The output of `refs` does not change.
 
+If the file name does not identify the language of a potential caller, the analysis uses the shebang on the first line. For example, changing the parameters of a Rust function named `install` leaves `./helper.sh install` in an extensionless `#!/bin/bash` script out of the impacts. `refs` still finds that line.
+
 A line is dropped only when the syntax alone shows that it does not refer to the changed function.
 
 | Language | Dropped | Kept |
