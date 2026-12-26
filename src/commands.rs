@@ -8,6 +8,7 @@ use crate::models::cochange::{CoChangeOptions, CoChangeResult};
 use crate::models::reference::RefsResult;
 use crate::models::result_summary::ResultLimits;
 use crate::models::skip::SkipInfo;
+use crate::output::write_cli_output;
 use crate::service::{AppService, AstParams};
 
 mod common;
@@ -98,8 +99,7 @@ where
             cached = true,
             "💾 cache hit"
         );
-        std::io::Write::write_all(&mut std::io::stdout(), &cached)?;
-        return Ok(());
+        return write_cli_output(cached);
     }
 
     let (text, analyzed_hash) = produce()?;
@@ -122,8 +122,7 @@ where
         let _ = cache.put(&hash, cache_key, text.as_bytes());
     }
 
-    print!("{text}");
-    Ok(())
+    write_cli_output(text)
 }
 
 pub fn cmd_ast(service: &AppService, opts: &CmdAstOpts<'_>) -> Result<()> {
@@ -259,8 +258,7 @@ pub fn cmd_calls(
         serialize_cli_document(&result.to_compact(), output)?
     };
     info!(command = "calls", path = path, function = ?function, output_bytes = text.len(), "command completed");
-    print!("{text}");
-    Ok(())
+    write_cli_output(text)
 }
 
 pub fn cmd_imports(service: &AppService, path: &str, output: OutputOptions) -> Result<()> {
@@ -272,8 +270,7 @@ pub fn cmd_imports(service: &AppService, path: &str, output: OutputOptions) -> R
         output_bytes = text.len(),
         "command completed"
     );
-    print!("{text}");
-    Ok(())
+    write_cli_output(text)
 }
 
 pub fn cmd_lint(
@@ -291,8 +288,7 @@ pub fn cmd_lint(
         output_bytes = text.len(),
         "command completed"
     );
-    print!("{text}");
-    Ok(())
+    write_cli_output(text)
 }
 
 pub fn cmd_sequence(
@@ -304,8 +300,7 @@ pub fn cmd_sequence(
     let result = service.generate_sequence(path, function)?;
     let text = serialize_cli_document(&result, output)?;
     info!(command = "sequence", path = path, function = ?function, output_bytes = text.len(), "command completed");
-    print!("{text}");
-    Ok(())
+    write_cli_output(text)
 }
 
 pub fn cmd_refs(
@@ -320,8 +315,7 @@ pub fn cmd_refs(
     let result = service.find_references_with_generated(name, dir, glob, include_generated)?;
     let (text, shown, total) = render_refs_within_limits(result, limits, output)?;
     info!(command = "refs", name = name, dir = dir, glob = ?glob, shown = shown, total = total, output_bytes = text.len(), "command completed");
-    print!("{text}");
-    Ok(())
+    write_cli_output(text)
 }
 
 /// `refs` 単一結果を上限内で描画する。返り値は `(本文, 出力件数, 総件数)`。
@@ -438,8 +432,7 @@ pub fn cmd_cochange(
             skipped: Some(skip),
         };
         let text = serialize_cli_document(&result, output)?;
-        print!("{text}");
-        return Ok(());
+        return write_cli_output(text);
     }
     let result = service.analyze_cochange(dir, opts)?;
     let text = serialize_cli_document(&result, output)?;
@@ -456,8 +449,7 @@ pub fn cmd_cochange(
         output_bytes = text.len(),
         "command completed"
     );
-    print!("{text}");
-    Ok(())
+    write_cli_output(text)
 }
 
 mod git_input;
@@ -577,8 +569,7 @@ pub fn cmd_context(service: &AppService, opts: &CmdContextOpts<'_>) -> Result<()
                 skipped: Some(skip),
                 ..Default::default()
             };
-            print!("{}", serialize_cli_document(&result, output)?);
-            return Ok(());
+            return write_cli_output(serialize_cli_document(&result, output)?);
         }
         DiffSourceResolution::NotRequested => {
             let stdin = std::io::stdin();
@@ -614,8 +605,7 @@ pub fn cmd_context(service: &AppService, opts: &CmdContextOpts<'_>) -> Result<()
             output_bytes = text.len(),
             "command completed"
         );
-        print!("{text}");
-        return Ok(());
+        return write_cli_output(text);
     }
 
     // compact 出力: streaming API で `FileImpact` を 1 件ずつ stdout に flush し、
@@ -920,8 +910,7 @@ pub fn cmd_doctor(output: OutputOptions) -> Result<()> {
         output_bytes = text.len(),
         "command completed"
     );
-    print!("{text}");
-    Ok(())
+    write_cli_output(text)
 }
 
 pub fn cmd_session(output: OutputOptions) -> Result<()> {

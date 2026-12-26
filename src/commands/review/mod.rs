@@ -8,7 +8,7 @@ use crate::models::review::{ApiChanges, ApiSymbol, ApiSymbolChange, DeadSymbol, 
 use crate::service::AppService;
 
 use super::api_changes::{api_diff_files, detect_api_changes_with_renames_and_blobs};
-use crate::output::{OutputOptions, serialize_cli_document};
+use crate::output::{OutputOptions, serialize_cli_document, write_cli_output};
 
 use super::common::{MAX_INPUT_SIZE, log_phase, read_to_string_limited, timed, timed_ok};
 use super::dead_code::{
@@ -577,8 +577,7 @@ fn review_attempt_with_swift_protocols(
         output_bytes = text.len(),
         "command completed"
     );
-    print!("{text}");
-    Ok(())
+    write_cli_output(text)
 }
 
 /// 解析の間に index / 作業ツリー側が変わった場合、異なる時点の情報を混ぜた結果を返さない。
@@ -1782,8 +1781,7 @@ fn emit_review_short_circuit(
     }
 
     let text = serialize_cli_document(&result, output)?;
-    print!("{text}");
-    Ok(())
+    write_cli_output(text)
 }
 
 /// dead symbol 検出フェーズの入力。引数が多いため `CmdAstOpts` と同じく struct にまとめる。
