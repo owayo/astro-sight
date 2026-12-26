@@ -341,3 +341,45 @@ fn type_headers_are_compared_by_their_parts() {
         check(&["--staged"]);
     }
 }
+
+#[test]
+fn go_alias_spacing_keeps_the_contract_but_changing_the_type_does_not() {
+    for (before, after, changed) in [
+        ("= int", "=  int", false),
+        ("= int", "=/* units */int", false),
+        ("= int", "= string", true),
+        ("= int", "int", true),
+        (
+            "= struct {\n X int `json:\"x y\"`\n}",
+            "= struct {\n X int `json:\"x  y\"`\n}",
+            true,
+        ),
+        ("= struct { X Y }", "= struct { X\n Y }", true),
+    ] {
+        let repo = TestRepo::new();
+        repo.init_git();
+        let write =
+            |ty: &str| repo.write("types.go", format!("package bakery\n\ntype Loaves {ty}\n"));
+        write(before);
+        let usage = if before.contains("struct") {
+            "type X int\ntype Y int\nvar dozen Loaves"
+        } else {
+            "var dozen Loaves = 12"
+        };
+        repo.write("order.go", format!("package bakery\n\n{usage}\n"));
+        repo.commit_all("before");
+        write(after);
+        for args in [&[][..], &["--staged"][..]] {
+            if !args.is_empty() {
+                repo.stage_all();
+            }
+            let (code, json) = hook(&repo, args);
+            assert_eq!(code, Some(i32::from(changed)), "{after}: {json}");
+            assert_eq!(
+                array(&json["api"]["mod"]).any(|item| item["n"] == "Loaves"),
+                changed,
+                "{after}: {json}"
+            );
+        }
+    }
+}

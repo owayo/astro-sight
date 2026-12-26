@@ -154,7 +154,7 @@ fn rules(lang: LangId) -> Option<Rules> {
             ..NONE
         },
         LangId::Go => Rules {
-            declarations: &["type_spec"],
+            declarations: &["type_spec", "type_alias"],
             bodies: &["field_declaration_list"],
             type_parameters: &["type_parameter_list"],
             braced: &["interface_type"],
@@ -373,6 +373,13 @@ fn read<'t>(
         body: None,
         is_inline: false,
     };
+    // Go の別名は、構造体やインターフェースの中身も参照先の型の一部。
+    if lang == LangId::Go && declaration.kind() == "type_alias" {
+        let words = tokens_with_separators(declaration, source, GO_ALIAS_MEMBERS)?;
+        header.display = format!("type {}", words.join(" "));
+        header.subject = words.into_iter().map(str::to_owned).collect();
+        return Some(header);
+    }
     // 見出しの節を、書いた順に並べる。
     let mut parts: Vec<Node<'t>> = Vec::new();
     let mut open = children(declaration);
@@ -411,8 +418,18 @@ fn read<'t>(
     Some(header)
 }
 
+const GO_ALIAS_MEMBERS: &[&str] = &["field_declaration", "method_elem", "type_elem"];
+
 /// `node` の葉の字句。構文エラーがあれば `None`。
 fn tokens<'t>(node: Node<'t>, source: &'t [u8]) -> Option<Vec<&'t str>> {
+    tokens_with_separators(node, source, &[])
+}
+
+fn tokens_with_separators<'t>(
+    node: Node<'t>,
+    source: &'t [u8],
+    members: &[&str],
+) -> Option<Vec<&'t str>> {
     let mut found = Vec::new();
     let result = walk_preorder(node, Children::All, |node, _| {
         if node.is_error() || node.is_missing() {
@@ -420,6 +437,10 @@ fn tokens<'t>(node: Node<'t>, source: &'t [u8]) -> Option<Vec<&'t str>> {
         }
         if node.is_extra() {
             return ControlFlow::Continue(Walk::Skip);
+        }
+        // Go の改行で入る暗黙のセミコロンを復元し、単一の欄「X Y」と埋め込みの「X; Y」を区別する。
+        if members.contains(&node.kind()) && !matches!(found.last(), Some(&"{" | &";")) {
+            found.push(";");
         }
         if node.child_count() > 0 && !is_literal_node(node.kind()) {
             return ControlFlow::Continue(Walk::Descend);
