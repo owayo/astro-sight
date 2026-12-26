@@ -1387,7 +1387,7 @@ impl ImpactCollector<'_> {
         } else {
             u32::MAX
         };
-        let rust_private_call_target = node
+        let mut rust_private_call_target = node
             .filter(|_| {
                 !is_import
                     && rust_macro_site.is_none()
@@ -1494,6 +1494,34 @@ impl ImpactCollector<'_> {
                     .contains(&self.all_symbol_names[ix])
             })
         });
+        // include! で同じモジュールに入る自由関数は use なしで直接呼べる (Issue #944)。
+        if rust_private_function_candidate
+            && let (Some(node), Some((_, ancestors))) = (node, rust_scope)
+            && node.kind() == "identifier"
+            && rust_expression_is_called(node)
+        {
+            let index = self
+                .rust_path_owner
+                .get_or_init(|| super::rust_path_owner::RustPathOwnerIndex::build(node, source));
+            if let Some(&fc) = self.sym_to_fc[ix].iter().find(|&&fc| {
+                self.file_contexts[fc as usize]
+                    .rust_private_root_functions
+                    .contains(&self.all_symbol_names[ix])
+                    && self.rust_source_paths[fc as usize]
+                        .as_deref()
+                        .is_some_and(|changed| {
+                            index.directly_includes(
+                                ancestors,
+                                source,
+                                Path::new(self.path_str),
+                                self.rust_path_owner_project,
+                                changed,
+                            )
+                        })
+            }) {
+                rust_private_call_target = PrivateCall::Changed(fc);
+            }
+        }
         let rust_name_site = match (node, rust_format_capture) {
             (Some(node), _)
                 if self.ref_lang == Some(LangId::Rust) && rust_private_function_candidate =>
@@ -3548,7 +3576,7 @@ impl<'a> ImpactCollector<'a> {
         {
             CallerRoute::Low
         } else {
-            let bound_method = e.rust_private_call_target == PrivateCall::Changed(fc_ix as u32);
+            let bound_call = e.rust_private_call_target == PrivateCall::Changed(fc_ix as u32);
             let has_parent_type = self.parent_type_in_this_file(e, fc_ix).is_some();
             let mut route = RouteDecisionContext {
                 filter_disabled,
@@ -3570,8 +3598,8 @@ impl<'a> ImpactCollector<'a> {
                 e,
                 ctx,
                 sym_key_canonical,
-                has_parent_type || bound_method,
-                facts.base_route_low && !bound_method,
+                has_parent_type || bound_call,
+                facts.base_route_low && !bound_call,
                 member_unchanged,
             );
             if route == CallerRoute::Low
@@ -3598,7 +3626,7 @@ impl<'a> ImpactCollector<'a> {
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
             if route == CallerRoute::Normal
-                && !bound_method
+                && !bound_call
                 && !e.rust_attribute_call
                 && ctx
                     .rust_private_method_owners

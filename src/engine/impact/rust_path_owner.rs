@@ -146,6 +146,8 @@ pub(super) struct RustPathOwnerIndex {
     json_calls: RefCell<HashMap<usize, bool>>,
     tracing_fields: std::cell::OnceCell<Option<HashSet<usize>>>,
     visibility_imports: visibility_names::Imports,
+    /// モジュールの構文ノードごとに、直に取り込むファイルを一度だけ調べる。
+    direct_includes: RefCell<HashMap<usize, HashSet<PathBuf>>>,
     local_type_names: HashSet<String>,
     local_value_names: HashSet<String>,
     closed_local_rule: OnceLock<Option<usize>>,
@@ -300,9 +302,8 @@ pub(super) struct RustPathOwnerProjectProof {
     /// 公開し得る属性の付いた `macro_rules!` の名前。走査できなければ `None`。
     macro_definitions: OnceLock<Option<HashSet<String>>>,
     safe_macro_value_environment: OnceLock<bool>,
-    /// 中身ごと確かめた字面のパスの `include!` の一覧 ([`include_inventory::IncludeInventory`])。
-    /// 木を読み切れなければ `None`。
-    include_inventory: OnceLock<Option<include_inventory::IncludeInventory>>,
+    /// 字面のパスの取り込み先と、全件を中身まで確かめて除外の根拠にもできるか。
+    include_inventory: OnceLock<Option<(IncludeInventory, bool)>>,
     /// 差分で変わったファイル (root 相対) と、その場で書き換えた変更か (追加・削除・名前の変更は偽)。
     changed_files: HashMap<PathBuf, bool>,
     /// 差分の入力 (変わった `.rs` でない取り込み先の旧側の中身を組み立てる)。
@@ -2050,15 +2051,20 @@ impl RustPathOwnerProjectProof {
     /// 中身ごと確かめた字面の `include!` の一覧 (木に `include!` が無ければ空)。確かめられない取り込みが
     /// 木のどこかにあれば `None`。
     fn verified_includes(&self) -> Option<&IncludeInventory> {
+        let (inventory, verified) = self.scanned_includes()?;
+        verified.then_some(inventory)
+    }
+
+    fn scanned_includes(&self) -> Option<&(IncludeInventory, bool)> {
         self.include_inventory
             .get_or_init(|| {
                 if scan_no_source_inclusion(&self.root, None) {
-                    return Some(IncludeInventory::default());
+                    return Some((IncludeInventory::default(), true));
                 }
                 let inventory = IncludeInventory::scan(&self.root, self)?;
-                (!inventory.targets.is_empty()
-                    && scan_no_source_inclusion(&self.root, Some(&inventory)))
-                .then_some(inventory)
+                let verified = !inventory.targets.is_empty()
+                    && scan_no_source_inclusion(&self.root, Some(&inventory));
+                Some((inventory, verified))
             })
             .as_ref()
     }
@@ -2745,6 +2751,7 @@ impl RustPathOwnerIndex {
             json_calls: RefCell::default(),
             tracing_fields: Default::default(),
             visibility_imports: Default::default(),
+            direct_includes: Default::default(),
             local_type_names,
             local_value_names,
             closed_local_rule: OnceLock::new(),

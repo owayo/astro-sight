@@ -278,11 +278,9 @@ fn check(work: &Work) {
     }
 }
 
-/// `include!` が変更した関数に届く中身を取り込むなら、その参照は残す: 変更元のモジュールの中に
-/// 取り込んだファイルの `super::run`・裸の `run` の呼び出しと、変更元のファイルそのものを取り込んだ
-/// モジュールの呼び出し (Issue #744 の見逃しの対照)。どのモジュールにも宣言されないファイルと
-/// インラインの `mod` の中の裸の名前の呼び出しは、修正前と同じく低確信度に残る (除外しない)。
-/// どの構成も、変更元を葉と証明しないので bin の `run` の呼び出しで hook は止まる。
+/// `super::run` と、変更元を直接取り込むインラインモジュールの `run(5)` は hook を止める。
+/// 呼び出し側が取り込まれる `probe_tail.rs` の `run(4)` は低確信度の参照として残す。
+/// どの構成でも bin の `run` の呼び出しは影響先に残る (Issue #744)。
 #[test]
 fn rust_private_function_keeps_callers_reached_through_includes() {
     let inner = "pub(crate) fn call() -> usize {\n    super::run(3)\n}\n";
@@ -315,7 +313,7 @@ fn rust_private_function_keeps_callers_reached_through_includes() {
             vec![("engine/src/main.rs", main_copy.as_str())],
             "engine/src/main.rs",
             line_of(&main_copy, "run(5)"),
-            false,
+            true,
         ),
     ] {
         let repo = probe_workspace(&extra);
@@ -673,6 +671,136 @@ fn impact_with(repo: &TestRepo, extra: &[&str]) -> (i32, Vec<String>) {
 
 const STAGED: [&[&str]; 2] = [&[], &["--staged"]];
 
+/// 独自の include! が別の関数を取り込む場合や、同名のローカル関数は対象外。
+#[test]
+fn rust_private_function_called_beside_its_include_respects_shadowing() {
+    let custom = "macro_rules! include { ($path:literal) => { use crate::other::*; }; }\n";
+    let call = "include!(\"units.rs\");\npub fn cost() -> i32 { weigh(4) }\n";
+    let local = r#"include!("units.rs");
+pub fn cost() -> i32 {
+    fn weigh(k: i32) -> i32 { k }
+    weigh(4)
+}
+pub fn extra() -> i32 {
+    let weigh = |k| k;
+    weigh(2)
+}
+"#;
+    for (prefix, bill) in [
+        ("", format!("{custom}{call}")),
+        (custom, call.to_owned()),
+        ("", local.to_owned()),
+    ] {
+        let lib = format!("{prefix}mod units;\nmod other;\nmod bill;\npub use bill::cost;\n");
+        let repo = changed_repo(
+            &[
+                ("Cargo.toml", ENGINE),
+                ("src/lib.rs", &lib),
+                ("src/units.rs", "fn weigh(k: i32) -> i32 { k * 2 }\n"),
+                ("src/bill.rs", &bill),
+                ("src/other.rs", "pub(crate) fn weigh(k: i32) -> i32 { k }\n"),
+            ],
+            &[(
+                "src/units.rs",
+                "fn weigh(k: i32, bias: i32) -> i32 { k * 2 + bias }\n",
+            )],
+        );
+        assert_eq!(hook(&repo), (0, Vec::new()), "{lib}{bill}");
+    }
+}
+
+/// 同じファイルの兄弟モジュールが別の同名ファイルを取り込んでも、呼び出しを混ぜない。
+#[test]
+fn rust_private_function_called_beside_its_include_in_inline_modules() {
+    let old = "fn weigh(k: i32) -> i32 { k * 2 }\n";
+    let lib = r#"mod bill {
+    pub fn cost() -> i32 { weigh(4) }
+    include!("./units.rs");
+}
+mod other {
+    include!("other/units.rs");
+    pub fn cost() -> i32 { weigh(2) }
+}
+pub fn total() -> i32 { bill::cost() + other::cost() }
+"#;
+    let repo = changed_repo(
+        &[
+            ("Cargo.toml", ENGINE),
+            ("src/lib.rs", lib),
+            ("src/units.rs", old),
+            ("src/other/units.rs", old),
+        ],
+        &[(
+            "src/units.rs",
+            "fn weigh(k: i32, bias: i32) -> i32 { k * 2 + bias }\n",
+        )],
+    );
+    assert_eq!(hook(&repo), (1, vec![("src/lib.rs".to_owned(), 1)]));
+}
+
+/// 直に取り込んだ非公開関数の未修正の呼び出しは、修飾がなくても影響先になる (Issue #944)。
+#[test]
+fn rust_private_function_called_beside_its_include() {
+    let units = "src/units.rs";
+    let bill = "src/bill.rs";
+    let old = "fn weigh(k: i32) -> i32 { k * 2 }\n";
+    let new = "fn weigh(k: i32, bias: i32) -> i32 { k * 2 + bias }\n";
+    for prefix in ["", "self::"] {
+        let call =
+            format!("include!(\"units.rs\");\npub fn cost() -> i32 {{ {prefix}weigh(4) }}\n");
+        let files = [
+            ("Cargo.toml", ENGINE),
+            (
+                "src/lib.rs",
+                "mod units;\nmod bill;\nmod other;\npub use bill::cost;\n",
+            ),
+            (units, old),
+            (bill, &call),
+            (
+                "src/other.rs",
+                "fn weigh(k: i32) -> i32 { k }\nfn price() -> i32 { weigh(2) }\n",
+            ),
+        ];
+        let repo = changed_repo(&files, &[(units, new)]);
+        for flags in STAGED {
+            if !flags.is_empty() {
+                repo.stage_all();
+            }
+            let context = repo.run_json("context", &[&["--git"], flags].concat());
+            let change = &context["changes"][0];
+            let caller = &change["impacted_callers"][0];
+            assert_eq!(caller["path"], bill, "{prefix} {flags:?}: {context}");
+            assert_eq!(caller["line"], 1, "{prefix} {flags:?}: {context}");
+            assert_eq!(
+                impact_with(&repo, flags),
+                (1, vec![format!("→ {bill}:2 [weigh]")]),
+                "{prefix} {flags:?}"
+            );
+            assert_eq!(
+                hook_with(&repo, flags),
+                (1, vec![(bill.to_owned(), 1)]),
+                "{prefix} {flags:?}"
+            );
+        }
+        repo.write(bill, call.replace("weigh(4)", "weigh(4, 1)"));
+        for flags in STAGED {
+            if !flags.is_empty() {
+                repo.stage_all();
+            }
+            assert_eq!(
+                impact_with(&repo, flags),
+                (0, Vec::new()),
+                "{prefix} {flags:?}"
+            );
+            assert_eq!(
+                hook_with(&repo, flags),
+                (0, Vec::new()),
+                "{prefix} {flags:?}"
+            );
+        }
+    }
+}
+
 /// 変更元に外部の子モジュールがあり、同じ package の別のファイルに `include!` があっても、依存の無い
 /// 別の package の同名の参照を影響に出さない (Issue #833)。参照元の target の置き方にはよらず、作業ツリーと
 /// index で同じ判定になる。
@@ -832,9 +960,7 @@ const SHARED: &str = "pub fn total() -> usize {\n    super::count(\"shared\")\n}
 const SHARED_MAIN: &str = "mod shared;\n\nfn count(name: &str) -> usize {\n    name.len()\n}\n\nfn main() {\n    println!(\"{} {}\", shared::total(), count(\"own\"));\n}\n";
 
 /// 変更元か参照元が `include!`・`#[path]` で別の場所にも入る構成では、別の package の参照を残す。
-/// どの構成も変更の前はコンパイルでき、変更の後は `broken` の行が引数の不足で壊れる。変更元か呼び出しを
-/// `include!` で取り込んだモジュールの中の、裸の名前の呼び出しは低確信度なので、`shop` が取り込む構成では、
-/// `tally` の行を残さないと壊れる呼び出しがあるのに hook が通ってしまう。
+/// どの構成も変更の前はコンパイルでき、変更の後は `broken` の行が引数の不足で壊れる。
 #[test]
 fn rust_private_function_beside_an_include_keeps_shared_sources() {
     let detail_alone = "pub fn size() -> usize {\n    1\n}\n";
@@ -871,7 +997,7 @@ fn rust_private_function_beside_an_include_keeps_shared_sources() {
                 ("shop/src/detail.rs", detail_alone),
             ],
             ("shop/src/copy.rs", 3),
-            vec![("tally/src/main.rs", 1)],
+            vec![("shop/src/copy.rs", 3), ("tally/src/main.rs", 1)],
         ),
         (
             "a child module includes its calls",
@@ -904,7 +1030,7 @@ fn rust_private_function_beside_an_include_keeps_shared_sources() {
                 ("shop/src/detail.rs", detail_alone),
             ],
             ("tally/src/main.rs", 4),
-            Vec::new(),
+            vec![("tally/src/main.rs", 4)],
         ),
         (
             "the changed file mounts a tally source",
@@ -944,10 +1070,6 @@ fn rust_private_function_beside_an_include_keeps_shared_sources() {
             callers.contains(&(broken.0.to_owned(), broken.1)),
             "{name}: {callers:?}"
         );
-        // 壊れる行が低確信度にしか出ず、ほかの行も無い構成の終了コードは、今までどおり確かめない。
-        if kept.is_empty() {
-            continue;
-        }
         for flags in STAGED {
             if !flags.is_empty() {
                 repo.stage_all();
