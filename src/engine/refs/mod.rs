@@ -184,23 +184,51 @@ fn present_indices_with_escapes<'a>(
     present_indices
 }
 
-/// NFC の字面が変わる Rust の入力は、バイト一致だけで参照候補を捨てない。
-fn extend_rust_nfc_candidates(
+/// NFC や Unicode エスケープで識別子の表記が変わる場合は、原文に無い名前も AST で照合する。
+fn extend_normalized_candidates(
     path: &camino::Utf8Path,
     source: &[u8],
     names: &[String],
     present: &mut std::collections::HashSet<usize>,
 ) {
-    if LangId::detect(path, source).ok() != Some(LangId::Rust) {
+    if present.len() == names.len() {
         return;
     }
-    if rust_nfc_source_can_change(source) {
+    let Ok(lang @ (LangId::Rust | LangId::Javascript | LangId::Typescript | LangId::Tsx)) =
+        LangId::detect(path, source)
+    else {
+        return;
+    };
+    if source_may_change_spelling(lang, source) {
         present.extend(0..names.len());
     } else {
-        present.extend(names.iter().enumerate().filter_map(|(index, name)| {
-            (!name.is_ascii() && !unicode_normalization::is_nfc(name)).then_some(index)
-        }));
+        present.extend(
+            names
+                .iter()
+                .enumerate()
+                .filter_map(|(index, name)| name_may_change_spelling(lang, name).then_some(index)),
+        );
     }
+}
+
+fn name_may_change_spelling(lang: LangId, name: &str) -> bool {
+    match lang {
+        LangId::Rust => !name.is_ascii() && !unicode_normalization::is_nfc(name),
+        LangId::Javascript | LangId::Typescript | LangId::Tsx => name.contains(r"\u"),
+        _ => false,
+    }
+}
+
+fn has_js_identifier_escape(lang: Option<LangId>, source: &[u8]) -> bool {
+    matches!(
+        lang,
+        Some(LangId::Javascript | LangId::Typescript | LangId::Tsx)
+    ) && memchr::memmem::find(source, br"\u").is_some()
+}
+
+fn source_may_change_spelling(lang: LangId, source: &[u8]) -> bool {
+    (lang == LangId::Rust && rust_nfc_source_can_change(source))
+        || has_js_identifier_escape(Some(lang), source)
 }
 
 fn rust_nfc_source_can_change(source: &[u8]) -> bool {
@@ -444,9 +472,9 @@ fn find_refs_in_file(
     let detected_lang = LangId::detect(path, source).ok();
     let is_ci = detected_lang.is_some_and(|l| l.is_case_insensitive());
     if !is_ci
-        && !(detected_lang == Some(LangId::Rust)
-            && ((!symbol_name.is_ascii() && !unicode_normalization::is_nfc(symbol_name))
-                || rust_nfc_source_can_change(source)))
+        && !detected_lang.is_some_and(|lang| {
+            name_may_change_spelling(lang, symbol_name) || source_may_change_spelling(lang, source)
+        })
     {
         // PHP は関数/メソッド/クラス名が case-insensitive なため、大小無視で事前フィルタして
         // case 違いの参照を取りこぼさない。他の case-sensitive 言語は従来どおり memmem で弾く。
@@ -527,7 +555,7 @@ impl SourceReferenceBatch {
         }
         let mut present_indices =
             ac_present_indices_multi(&self.acs, source, self.symbol_names.len());
-        extend_rust_nfc_candidates(path, source, &self.symbol_names, &mut present_indices);
+        extend_normalized_candidates(path, source, &self.symbol_names, &mut present_indices);
         if present_indices.is_empty() {
             return Ok(SourceReferenceScan {
                 references,
@@ -1055,6 +1083,7 @@ fn stream_present_indices(
         file,
         STREAM_SCAN_CHUNK,
         STREAM_SCAN_LIMIT,
+        detect_source_lang(path.as_std_path()),
     )
 }
 
@@ -1067,11 +1096,12 @@ fn stream_present_indices_from(
     mut reader: impl std::io::Read,
     chunk_size: usize,
     limit: u64,
+    lang: Option<LangId>,
 ) -> Option<Vec<usize>> {
-    if symbol_names
-        .iter()
-        .any(|name| !name.is_ascii() && !unicode_normalization::is_nfc(name))
-    {
+    if symbol_names.iter().any(|name| {
+        name_may_change_spelling(LangId::Rust, name)
+            || has_js_identifier_escape(lang, name.as_bytes())
+    }) {
         return Some((0..symbol_names.len()).collect());
     }
     let overlap = symbol_names
@@ -1105,7 +1135,8 @@ fn stream_present_indices_from(
         buf.extend_from_slice(&chunk[..read]);
         format_seen |= definition::rust_format::has_format_marker(&buf);
         escape_seen |= definition::rust_format::has_escape_marker(&buf);
-        if format_seen && escape_seen {
+        // 復号後の名前は任意の数のチャンクをまたぐので、候補を絞れない。
+        if (format_seen && escape_seen) || has_js_identifier_escape(lang, &buf) {
             return Some((0..num).collect());
         }
         present.extend(ac_present_indices_multi(acs, &buf, num));
@@ -1146,7 +1177,7 @@ pub(crate) fn visit_refs_and_defs_in_source_cb<V: RefVisitor>(
 ) -> Result<()> {
     let num = symbol_names.len();
     let mut present_indices = ac_present_indices(ac, source.as_bytes(), num);
-    extend_rust_nfc_candidates(path, source.as_bytes(), symbol_names, &mut present_indices);
+    extend_normalized_candidates(path, source.as_bytes(), symbol_names, &mut present_indices);
     visitor.begin(&present_indices, source.as_bytes());
     present_indices.retain(|&index| visitor.wants(index));
     let alias_scan =
@@ -1186,7 +1217,7 @@ pub(crate) fn visit_ref_positions_in_file(
 ) -> Result<bool> {
     let source = parser::read_file(path)?;
     let mut present_indices = ac_present_indices(ac, source.as_bytes(), symbol_names.len());
-    extend_rust_nfc_candidates(path, source.as_bytes(), symbol_names, &mut present_indices);
+    extend_normalized_candidates(path, source.as_bytes(), symbol_names, &mut present_indices);
     if present_indices.is_empty() {
         return Ok(true);
     }
@@ -1231,7 +1262,7 @@ fn find_refs_batch_with_syntax_status<const OCCURRENCES: bool>(
 
     // マルチパターン事前フィルタ (AC は ASCII CI で構築済、超集合フィルタ)
     let mut present_indices = ac_present_indices_multi(acs, source, num);
-    extend_rust_nfc_candidates(path, source, symbol_names, &mut present_indices);
+    extend_normalized_candidates(path, source, symbol_names, &mut present_indices);
     if present_indices.is_empty() {
         return Ok((vec![Vec::new(); num], false));
     }
@@ -1310,7 +1341,7 @@ fn count_refs_in_source(
 ) -> FileRefCount {
     let num = symbol_names.len();
     let mut present_indices = ac_present_indices_multi(acs, source, num);
-    extend_rust_nfc_candidates(path, source, symbol_names, &mut present_indices);
+    extend_normalized_candidates(path, source, symbol_names, &mut present_indices);
     if present_indices.is_empty() {
         return FileRefCount::Counted(vec![0; num]);
     }

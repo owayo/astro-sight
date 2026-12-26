@@ -186,7 +186,7 @@ fn proven_added_declarations(
         return proven_python_class_additions(old_root, old, new_root, new);
     }
     if !matches!(lang, LangId::Javascript | LangId::Typescript | LangId::Tsx)
-        // JS の Unicode escape は normalize_identifier で同一視できない。
+        // JS の Unicode エスケープを含む入力からは宣言の追加を証明しない。
         || has_js_unicode_escape(old)
         || has_js_unicode_escape(new)
     {

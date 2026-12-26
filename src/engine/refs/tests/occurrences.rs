@@ -38,6 +38,27 @@ fn check(file: &str, source: &str, name: &str, expected: &[(usize, usize, bool)]
 }
 
 #[test]
+fn js_unicode_escapes_preserve_original_declarations_and_calls() {
+    let escaped = r"export function \u0066oo() {} f\u{6F}o(); \u0066ox();";
+    for file in ["a.js", "a.ts", "a.tsx"] {
+        let refs = occurrences(file, escaped, "foo");
+        assert_eq!(refs.len(), 2, "{file}: {refs:?}");
+        assert_eq!(refs[0].kind, Some(RefKind::Definition));
+        assert_eq!(refs[1].kind, Some(RefKind::Reference));
+        assert_eq!((refs[0].column, refs[1].column), (16, 30));
+        assert!(refs.iter().all(|r| r.context.as_deref() == Some(escaped)));
+        check(file, escaped, "fox", &[(0, 42, false)]);
+        check(file, "foo(); fox();", r"\u0066oo", &[(0, 0, false)]);
+        check(
+            file,
+            r"foo(); \u0066oo();",
+            "foo",
+            &[(0, 0, false), (0, 7, false)],
+        );
+    }
+}
+
+#[test]
 fn js_shorthand_bindings_and_assignment() {
     let source = "function f({ a }) { return a; }\nconst g = ({ a = 1 }) => a;\nfor (const { a } of xs) {}\ntry {} catch ({ a }) {}\n({ a } = obj);\nconst { a } = obj;";
     for file in ["a.js", "a.ts", "a.tsx"] {

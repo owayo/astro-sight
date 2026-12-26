@@ -548,6 +548,7 @@ impl std::fmt::Display for DetectedLang {
 /// - Swift / Kotlin の囲みの backtick (`` `default` ``) を外す。backtick は予約語などを名前に
 ///   するための書き方で、名前の一部ではない (Swift の `Registry.default()` のように、
 ///   参照側は書かないことがある)。
+/// - JS / TS / TSX は識別子中の Unicode エスケープを展開する。
 ///
 /// 該当しなければゼロコピーで `Cow::Borrowed` を返す。
 pub fn normalize_identifier(lang: LangId, name: &str) -> std::borrow::Cow<'_, str> {
@@ -555,6 +556,13 @@ pub fn normalize_identifier(lang: LangId, name: &str) -> std::borrow::Cow<'_, st
     let name = match lang {
         LangId::Rust => name.strip_prefix("r#").unwrap_or(name),
         LangId::Swift | LangId::Kotlin => strip_identifier_backticks(name),
+        LangId::Javascript | LangId::Typescript | LangId::Tsx if name.contains('\\') => {
+            // 文字列では使える \xNN や行継続は識別子に使えない。
+            if name.split('\\').skip(1).all(|part| part.starts_with('u')) {
+                return crate::engine::js_string::decoded(name).unwrap_or(Cow::Borrowed(name));
+            }
+            return Cow::Borrowed(name);
+        }
         _ => name,
     };
     if lang == LangId::Rust && !name.is_ascii() && !unicode_normalization::is_nfc(name) {
@@ -746,6 +754,31 @@ mod tests {
         let v = normalize_identifier(LangId::Rust, "MyVar");
         assert!(matches!(v, std::borrow::Cow::Borrowed(_)));
         assert_eq!(&*v, "MyVar");
+    }
+
+    #[test]
+    fn normalize_js_unicode_escapes_only_in_identifiers() {
+        for lang in [LangId::Javascript, LangId::Typescript, LangId::Tsx] {
+            assert_eq!(normalize_identifier(lang, r"\u0066\u{6F}o"), "foo");
+            assert_eq!(normalize_identifier(lang, r"a\u{10400}"), "a𐐀");
+            assert_eq!(normalize_identifier(lang, r"e\u0301"), "e\u{301}");
+            for raw in [
+                "foo",
+                r"\x66oo",
+                r"\u{}",
+                r"\u{110000}",
+                r"\uD800",
+                r"\u0066\x6fo",
+            ] {
+                assert!(matches!(
+                    normalize_identifier(lang, raw),
+                    std::borrow::Cow::Borrowed(s) if s == raw
+                ));
+            }
+        }
+        for lang in [LangId::Python, LangId::Rust, LangId::Kotlin] {
+            assert_eq!(normalize_identifier(lang, r"\u0066oo"), r"\u0066oo");
+        }
     }
 
     #[test]
