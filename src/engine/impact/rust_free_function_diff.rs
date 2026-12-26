@@ -636,6 +636,13 @@ impl SourceReaders {
     /// `extern crate` があるとき、`ref_path` を指すパスがあるときは偽。
     pub(super) fn allows(&self, root: &Path, ref_path: &str) -> bool {
         self.index(root)
+            .filter(|index| !index.test_methods_only)
+            .is_some_and(|index| index.embedded_names.is_empty() && !index.names(root, ref_path))
+    }
+
+    /// 別 package の結合テストの、標準マクロ内でメソッドと確認できた位置にだけ使う。
+    pub(super) fn allows_test_method(&self, root: &Path, ref_path: &str) -> bool {
+        self.index(root)
             .is_some_and(|index| index.embedded_names.is_empty() && !index.names(root, ref_path))
     }
 
@@ -646,13 +653,15 @@ impl SourceReaders {
         ref_path: &str,
         name: &str,
     ) -> bool {
-        self.index(root).is_some_and(|index| {
-            index
-                .embedded_names
-                .iter()
-                .all(|n| n.eq_ignore_ascii_case(name))
-                && !index.names(root, ref_path)
-        })
+        self.index(root)
+            .filter(|index| !index.test_methods_only)
+            .is_some_and(|index| {
+                index
+                    .embedded_names
+                    .iter()
+                    .all(|n| n.eq_ignore_ascii_case(name))
+                    && !index.names(root, ref_path)
+            })
     }
 
     fn index(&self, root: &Path) -> Option<&ReaderIndex> {
@@ -671,6 +680,8 @@ impl SourceReaders {
 
 /// 解析するソースが読みうるファイルの索引。
 struct ReaderIndex {
+    /// ホストでの実行があるため、通常の参照を低確信度にする証明には使わない。
+    test_methods_only: bool,
     /// 1 MiB 超の非 UTF-8 データの ASCII 識別子の一部としてだけ現れた変更名。
     embedded_names: HashSet<String>,
     /// 文字列リテラルのパス (エスケープを解き、小文字にそろえた要素を末尾から並べたもの)。末尾の
@@ -754,6 +765,7 @@ impl ReaderIndex {
             short_names,
         } = walk(root)?;
         let mut index = ReaderIndex {
+            test_methods_only: false,
             embedded_names: HashSet::new(),
             paths: HashMap::new(),
             names: HashSet::new(),
@@ -791,6 +803,7 @@ impl ReaderIndex {
         let mut packages = HashMap::new();
         let mut library_roots = Vec::new();
         let mut has_host_target = false;
+        let mut local_build_only = true;
         for file in &walked {
             let name = file.components.last().map_or("", String::as_str);
             if name.ends_with(".rs") {
@@ -805,6 +818,11 @@ impl ReaderIndex {
                     enqueue(&mut roles, &mut pending, target, Role::Code);
                 }
                 for path in manifest.executed {
+                    local_build_only &= path == directory.join("build.rs")
+                        && changed.first().is_some_and(|first| {
+                            root.join(first).starts_with(directory.join("src"))
+                                && changed.iter().all(|name| name == first)
+                        });
                     // ホストのモジュールを通常の Rust ターゲットから切り離せない構成は証明しない。
                     let parent = path.canonicalize().ok()?.parent()?.to_path_buf();
                     if changed.iter().any(|name| {
@@ -842,7 +860,12 @@ impl ReaderIndex {
                         .any(|lib| lib.parent().is_some_and(|dir| path.starts_with(dir)))
             })
         {
-            return None;
+            // 変更元自身の独立した build.rs は、その package のライブラリに依存できない。
+            // 別 package の結合テストが取り込まれていないかの照合だけは続ける。
+            if !local_build_only {
+                return None;
+            }
+            index.test_methods_only = true;
         }
         let reach = |path: &[String],
                      role: Role,
@@ -2738,6 +2761,31 @@ mod tests {
         )
         .unwrap();
         assert!(ReaderIndex::scan(root.path(), &changed, false).is_none());
+    }
+
+    #[test]
+    fn local_build_script_only_allows_test_method_evidence() {
+        let caller = "other/tests/wire.rs";
+        let (root, _) = reader_index(
+            &[
+                ("app/build.rs", "fn main() {}\n"),
+                ("other/Cargo.toml", "[package]\nname='other'\n"),
+                (caller, "fn send(x: Task) { x.run(); }\n"),
+            ],
+            false,
+        );
+        let root = root.path();
+        let readers = || SourceReaders::new(vec!["app/src/ui.rs".into()], false, &["run".into()]);
+        let proof = readers();
+        assert!(proof.allows_test_method(root, caller));
+        assert!(!proof.allows(root, caller));
+        assert!(!proof.allows_with_compiler_binding(root, caller, "run"));
+        std::fs::write(
+            root.join("app/src/alias.rs"),
+            "#[path=\"../../other/tests/wire.rs\"] mod wire;\n",
+        )
+        .unwrap();
+        assert!(!readers().allows_test_method(root, caller));
     }
 
     #[test]

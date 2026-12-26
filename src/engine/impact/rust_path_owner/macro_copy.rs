@@ -598,6 +598,8 @@ pub(in crate::engine::impact) struct ReaderSites {
     environment: std::cell::OnceCell<Option<Environment>>,
     /// 標準と証明した呼び出しを書き換えた写し。
     copy: std::cell::OnceCell<Option<MacroCopy>>,
+    /// 独立した結合テストで、メソッドの呼び出し位置だけを確かめる写し。
+    test_copy: std::cell::OnceCell<Option<MacroCopy>>,
     /// 組み込みでない属性が書き換え得る範囲と、マクロの引数の範囲。
     opaque: std::cell::OnceCell<(OpaqueAttributeScopes, TokenTreeSpans)>,
     /// 名前の束縛を確かめられないスコープと項目の id ([`uncertain_scopes`])。
@@ -611,6 +613,7 @@ impl ReaderSites {
             tree,
             environment: std::cell::OnceCell::new(),
             copy: std::cell::OnceCell::new(),
+            test_copy: std::cell::OnceCell::new(),
             opaque: std::cell::OnceCell::new(),
             uncertain: std::cell::OnceCell::new(),
         })
@@ -624,6 +627,37 @@ impl ReaderSites {
         self.environment
             .get_or_init(|| macro_environment(&project.root, ref_path, project, true))
             .clone()
+    }
+
+    /// tests/ 直下の単一ファイルのクレートなら、祖先モジュールからマクロを継承しない。
+    /// このファイルを別の場所から読まないことは呼び出し側が確かめる。
+    pub(in crate::engine::impact) fn test_method_site(
+        &self,
+        source: &[u8],
+        position: tree_sitter::Point,
+        path: &Path,
+        project: &RustPathOwnerProjectProof,
+    ) -> Option<Node<'_>> {
+        let root = self.tree.root_node();
+        let node = root.descendant_for_point_range(position, position)?;
+        if node.kind() != "identifier" || !MacroCopy::candidate(node, source) {
+            return None;
+        }
+        let copy = self.test_copy.get_or_init(|| {
+            let package = project.enclosing_package(path)?;
+            if path.parent()? != package.join("tests")
+                || path.extension()? != "rs"
+                || !project.keeps_dependency_sources(package)
+                || tree_has_external_child_module(root, source)
+                || has_parent_glob(root)
+            {
+                return None;
+            }
+            super::format_owner::integration_package(&project.root, package, project)?;
+            let base = environment(root, source, None, true)?;
+            MacroCopy::rewrite_file(root, source, base, project)
+        });
+        Some(copy.as_ref()?.site(node)?.0)
     }
 
     /// `position` が、標準のマクロと同じ名前の呼び出し (一番外側) の引数の中か。同じ名前の別のマクロでも

@@ -181,6 +181,115 @@ const TABLE: &[u8] = include!(concat!(env!("OUT_DIR"), "/table.rs"));
     assert!(report.contains("child.rs:1 [key]"), "{report}");
 }
 
+#[test]
+fn rust_private_leaf_ignores_external_methods_with_generated_include() {
+    let path = "units/shop/src/report.rs";
+    let reader = "units/tally/tests/receipt.rs";
+    let receipt = r#"use rates::{Count, PRICE};
+fn receipt(label: &str, data: &[u8]) -> String {
+    format!("{label}:{}", String::from_utf8(PRICE.total(data)).unwrap())
+}
+#[test]
+fn print_receipt() { assert_eq!(receipt("a", b"b"), "a:b"); }
+"#;
+    let rates = r#"pub trait Count { fn total(&self, data: &[u8]) -> Vec<u8>; }
+pub struct Rate;
+pub const PRICE: Rate = Rate;
+impl Count for Rate { fn total(&self, data: &[u8]) -> Vec<u8> { data.to_vec() } }
+"#;
+    let workspace = |report: &str, updated: &str, caller: &str| {
+        changed_repo(
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers=['units/shop','units/tally','units/rates']\nresolver='2'\n",
+                ),
+                (
+                    "units/shop/Cargo.toml",
+                    "[package]\nname='shop'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ntally={path='../tally'}\n",
+                ),
+                (
+                    "units/shop/build.rs",
+                    r#"fn main() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("prices.rs"), "const VALUE: usize = 1;").unwrap();
+}
+"#,
+                ),
+                (
+                    "units/shop/src/lib.rs",
+                    "mod report;\nmod data;\npub fn live() -> bool { tally::active() && data::constant() > report::measure() }\n",
+                ),
+                (
+                    "units/shop/src/data.rs",
+                    "include!(concat!(env!(\"OUT_DIR\"), \"/prices.rs\"));\npub fn constant() -> usize { VALUE }\n",
+                ),
+                (path, report),
+                (
+                    "units/tally/Cargo.toml",
+                    "[package]\nname='tally'\nversion='0.1.0'\nedition='2021'\n[dev-dependencies]\nrates={path='../rates'}\n",
+                ),
+                (
+                    "units/tally/src/lib.rs",
+                    "pub fn active() -> bool { true }\n",
+                ),
+                (
+                    "units/rates/Cargo.toml",
+                    "[package]\nname='rates'\nversion='0.1.0'\nedition='2021'\n",
+                ),
+                ("units/rates/src/lib.rs", rates),
+                (reader, caller),
+            ],
+            &[(path, updated)],
+        )
+    };
+    let report = r#"// Sales.
+
+fn total(data: &[u8]) -> usize { data.len() }
+
+pub fn measure() -> usize { total(b"sale") }
+"#;
+    let stale = report
+        .replace("data: &[u8]", "data: &[u8], tax: usize")
+        .replace("data.len()", "data.len() + tax");
+    let fixed = stale.replace("total(b\"sale\")", "total(b\"sale\", 1)");
+    for comment in ["//", "//!"] {
+        let header = |s: &str| s.replacen("//", comment, 1);
+        let repo = workspace(&header(report), &header(&fixed), receipt);
+        for args in STAGED {
+            if !args.is_empty() {
+                repo.stage_all();
+            }
+            assert_eq!(impact_with(&repo, args), (0, vec![]), "{comment} {args:?}");
+            assert_eq!(hook_with(&repo, args), (0, vec![]), "{comment} {args:?}");
+        }
+        let refs = repo.run_json("refs", &["--name", "total"]);
+        assert!(
+            refs["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["path"] == reader && r["ln"] == 2),
+            "{refs}"
+        );
+    }
+    let repo = workspace(report, &stale, receipt);
+    assert_eq!(
+        impact_with(&repo, &[]),
+        (1, vec![format!("→ {path}:5 [total]")])
+    );
+    assert_eq!(hook(&repo), (1, vec![(path.to_owned(), 4)]));
+
+    // 局所的に差し替えたマクロの引数は、展開後もメソッドのままか分からない。
+    for prefix in [
+        "use std::format;",
+        "macro_rules! format { ($($args:tt)*) => { std::format!($($args)*) } }",
+    ] {
+        let repo = workspace(report, &fixed, &format!("{prefix}\n{receipt}"));
+        assert_eq!(hook(&repo), (1, vec![(reader.to_owned(), 3)]), "{prefix}");
+    }
+}
+
 /// Issue #744 の workspace。`engine/src/probe.rs` の非公開の `run` に引数を足す。
 fn probe_workspace(extra: &[(&str, &str)]) -> TestRepo {
     let mut files = vec![
