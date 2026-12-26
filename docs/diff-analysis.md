@@ -838,6 +838,8 @@ For Go type aliases, the comparison includes the equals sign and every token on 
 
 Adding a parameter to a positional C# `record` adds an output to the generated `Deconstruct` method, even if the parameter is optional. After you update the constructor call to `var p = new Pixel(3, 5, 1);`, `impact` still flags `var (x, y) = p;` and `review` reports `api.mod`. Change the line to `var (x, y, _) = p;` or provide a public `Deconstruct` method on the record with the original output types in order. The check relies on types it can infer from declarations and `new` expressions in the same file.
 
+The check also covers positional patterns such as `item is Pixel(var x, var y)` and those in a `switch`, deconstruction in `foreach (var (x, y) in pixels)` when the array element type is known, and conditional calls such as `p?.Deconstruct(out var x, out var y)`. The public API check runs separately even when the deconstruction remains valid.
+
 For Rust and TypeScript, this comparison only tells whether the change is limited to formatting. Other changes are compared by the public shape of the type.
 
 When it cannot be decided whether a change breaks anything, it is reported only if the first line of the declaration changed. Examples are adding a base to an interface, removing an annotation from a type, and a header that cannot be read because of an unexpanded macro.

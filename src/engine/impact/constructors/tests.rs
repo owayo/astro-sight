@@ -561,6 +561,54 @@ class Another {
 }
 
 #[test]
+fn csharp_record_positional_patterns_track_the_matched_type() {
+    check(
+        LangId::CSharp,
+        "namespace Shapes; public record Rect({params});",
+        r#"using Shapes;
+using Box = Shapes.Rect;
+class Canvas {
+    void Draw(Rect box, Rect[] boxes, Other.Rect other, Other.Rect[] others, object item) {
+        {call}
+    }
+}"#,
+        &[Case {
+            params: ["int W, int H", "int W, int H, int Page"],
+            broken: &[
+                "if (item is Box(var w, var h)) {}",
+                "if (item is Shapes.Rect(_, _)) {}",
+                "if (item is Rect(> 0, _) { H: > 0 }) {}",
+                "if (item is not Rect(_, _)) {}",
+                "if (item is Rect(var w, var h) && w > h) {}",
+                "if (box is (var w, var h)) {}",
+                "if (box is var (w, h)) {}",
+                "var area = item switch { Rect(var w, var h) => w * h, _ => 0 };",
+                "var area = box switch { (var w, var h) => w * h, _ => 0 };",
+                "var ok = item switch { Rect(_, _) => true, _ => false };",
+                "switch (item) { case Rect(var w, var h): break; }",
+                "switch (box) { case (var w, var h): break; }",
+                "foreach ((int w, int h) in boxes) {}",
+                "var local = new Rect[1]; foreach (var (w, h) in local) {}",
+                "box?.Deconstruct(out _, out _);",
+            ],
+            kept: &[
+                "if (item is Other.Rect(var w, var h)) {}",
+                "if (item is Rect { W: 2, H: 3 }) {}",
+                "if (other is (var w, var h)) {}",
+                "var area = item switch { Rect(var w, var h, _) => w * h, _ => 0 };",
+                "var ok = item switch { Rect(_, _, _) => true, _ => false };",
+                "foreach (var (w, h) in others) {}",
+                "foreach (var value in boxes) {}",
+                "other?.Deconstruct(out _, out _);",
+                "box?.Other(out _, out _);",
+                "box?.Deconstruct(1, 2);",
+                "Rect(1, 2);",
+            ],
+        }],
+    );
+}
+
+#[test]
 fn csharp_arguments_check_names_modifiers_and_params() {
     check(
         LangId::CSharp,
@@ -687,8 +735,8 @@ fn constructor_node_names_exist_in_every_grammar() {
         ),
         (
             LangId::CSharp,
-            "file_scoped_namespace_declaration namespace_declaration class_declaration struct_declaration record_declaration interface_declaration constructor_declaration constructor_initializer base_list primary_constructor_base_type modifier parameter_list parameter argument_list object_creation_expression implicit_object_creation_expression nullable_type using_directive variable_declarator property_declaration method_declaration local_function_statement arrow_expression_clause return_statement lambda_expression anonymous_method_expression block identifier implicit_type local_declaration_statement field_declaration global_statement tuple_pattern tuple_expression assignment_expression parenthesized_expression cast_expression invocation_expression member_access_expression with_expression element_access_expression array_type",
-            "name body parameters type returns type_parameters left right function arguments expression",
+            "file_scoped_namespace_declaration namespace_declaration class_declaration struct_declaration record_declaration interface_declaration constructor_declaration constructor_initializer base_list primary_constructor_base_type modifier parameter_list parameter argument_list object_creation_expression implicit_object_creation_expression nullable_type using_directive variable_declarator property_declaration method_declaration local_function_statement arrow_expression_clause return_statement lambda_expression anonymous_method_expression block identifier implicit_type local_declaration_statement field_declaration global_statement tuple_pattern tuple_expression assignment_expression parenthesized_expression cast_expression invocation_expression member_access_expression with_expression element_access_expression array_type array_creation_expression foreach_statement recursive_pattern declaration_pattern positional_pattern_clause parenthesized_variable_designation is_pattern_expression switch_expression_arm switch_section is_expression negated_pattern constant_pattern binary_expression conditional_access_expression member_binding_expression",
+            "name body parameters type returns type_parameters left right function arguments expression pattern value condition",
             "this struct = out",
         ),
         (
