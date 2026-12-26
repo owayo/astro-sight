@@ -2516,6 +2516,13 @@ fn build_review_hook_json_preserves_unanalyzable_source_detail() {
             TruncationInfo::unanalyzable_source("vue", 12, &["a.vue".into(), "b.vue".into()]),
             TruncationInfo::unanalyzable_source("svelte", 2, &[]),
             TruncationInfo::untracked_file_too_large("large.ts", "lines", 6000, 5000),
+            TruncationInfo::untracked_diff_size_limit(
+                "rs".into(),
+                9,
+                vec!["late.rs".into()],
+                101,
+                100,
+            ),
         ],
         ..Default::default()
     };
@@ -2554,6 +2561,10 @@ fn build_review_hook_json_preserves_unanalyzable_source_detail() {
         assert_eq!(
             value["trunc"][2],
             serde_json::json!({"f":"large.ts", "r":"untracked_file_too_large"})
+        );
+        assert_eq!(
+            value["trunc"][3],
+            serde_json::json!({"r":"untracked_diff_size_limit", "d":{"x":"rs", "n":9, "e":["late.rs"]}})
         );
     }
 }
@@ -2890,6 +2901,10 @@ fn hook_truncation_reasons_have_fixed_keys_and_stop_categories() {
         (
             TruncationReason::RustReexportsIncomplete,
             "rust_reexports_incomplete",
+        ),
+        (
+            TruncationReason::UntrackedDiffSizeLimit,
+            "untracked_diff_size_limit",
         ),
     ];
     let stopping = [
