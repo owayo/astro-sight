@@ -262,6 +262,7 @@ pub(crate) struct RefEnvironment<'a> {
     line_index: Option<&'a LineIndex>,
     last_line: std::cell::Cell<Option<(usize, TrimmedLine<'a>)>>,
     lang_id: LangId,
+    inline_test: bool,
     /// Rust の closure 束縛判定で使う名前別メモ。walk 1 回 (= 1 ファイル) の寿命に
     /// 閉じることで、ポインタ再利用による前ファイル結果の誤用を構造的に防ぐ。
     rust_binding_cache: RustPatternBindingCache,
@@ -350,6 +351,7 @@ impl RefMatcher for IndexedMatcher<'_, '_> {
 /// 型レベルで宣言し、不要な sink (CountSink) では呼び出し側が LineIndex 構築を省ける。
 pub(crate) trait RawRefSink {
     const NEEDS_LINE_INDEX: bool;
+    const DEAD_CODE: bool = false;
     /// 公開の出現検索では、同名の別の束縛や Bash の変数も返す。
     const PUBLIC_OCCURRENCES: bool;
 
@@ -527,7 +529,7 @@ impl<V: RefVisitor> RawRefSink for VisitorAdapter<'_, V> {
     }
 }
 
-/// 位置と定義フラグだけを渡す。行文字列と caller 用の補助索引は作らない。
+/// 利用箇所の位置とテスト内かどうかを渡す。行文字列と caller 用の補助索引は作らない。
 pub(crate) struct PositionSink<'a, F> {
     pub(crate) callback: &'a mut F,
 }
@@ -537,9 +539,14 @@ impl<F: FnMut(usize, usize, usize, bool)> RawRefSink for PositionSink<'_, F> {
     const PUBLIC_OCCURRENCES: bool = false;
     const EXCLUDES_NON_CALLABLE_FIELDS: bool = true;
 
-    fn on_hit(&mut self, hit: RawRefHit<'_, '_>, _env: &RefEnvironment<'_>) {
+    const DEAD_CODE: bool = true;
+
+    fn on_hit(&mut self, hit: RawRefHit<'_, '_>, env: &RefEnvironment<'_>) {
+        if hit.is_def {
+            return;
+        }
         hit.matches.for_each_index(|ix| {
-            (self.callback)(ix, hit.line, hit.column, hit.is_def);
+            (self.callback)(ix, hit.line, hit.column, env.inline_test);
         });
     }
 }
@@ -552,6 +559,7 @@ const _: () = assert!(
 /// NEEDS_LINE_INDEX=false で、呼び出し側の LineIndex 構築を省ける。
 pub(crate) struct CountSink<'a> {
     pub(crate) counts: &'a mut [usize],
+    pub(crate) inline_counts: Option<&'a [std::sync::atomic::AtomicUsize]>,
 }
 
 impl RawRefSink for CountSink<'_> {
@@ -561,12 +569,21 @@ impl RawRefSink for CountSink<'_> {
     // 構造的に確定するので数えない (shorthand は述語から外したのでここでも残る)。
     const EXCLUDES_NON_CALLABLE_FIELDS: bool = true;
 
-    fn on_hit(&mut self, hit: RawRefHit<'_, '_>, _env: &RefEnvironment<'_>) {
-        // Definition は count 対象外 (旧 count_identifier_refs の guard 相当)。
+    const DEAD_CODE: bool = true;
+
+    fn on_hit(&mut self, hit: RawRefHit<'_, '_>, env: &RefEnvironment<'_>) {
         if hit.is_def {
             return;
         }
-        hit.matches.for_each_index(|ix| self.counts[ix] += 1);
+        if env.inline_test
+            && let Some(tests) = self.inline_counts
+        {
+            hit.matches.for_each_index(|ix| {
+                tests[ix].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+        } else {
+            hit.matches.for_each_index(|ix| self.counts[ix] += 1);
+        }
     }
 }
 
@@ -663,6 +680,8 @@ fn visit_ref_node<M: RefMatcher, S: RawRefSink>(
         && !(S::EXCLUDES_NON_CALLABLE_FIELDS
             && lang_id == LangId::Rust
             && is_rust_struct_field_non_callable(node))
+        && !(S::DEAD_CODE && matches!(lang_id, LangId::C | LangId::Cpp)
+            && super::definition::cpp::is_function_prototype(node, ancestors))
         // closure パラメータが同名を束縛していれば、その配下の識別子は外側シンボルの
         // 参照ではない (シャドーイング)。参照として数えると dead-code が fail-open する。
         && !(!S::PUBLIC_OCCURRENCES && lang_id == LangId::Rust
@@ -795,6 +814,55 @@ fn visit_ref_node<M: RefMatcher, S: RawRefSink>(
     }
 }
 
+/// Rust の外側属性は次の項目と兄弟になる。属性の子を通過しても同じ深さまで印を保つ。
+#[derive(Default)]
+struct InlineTests {
+    marked_depth: Option<usize>,
+    end: usize,
+}
+
+impl InlineTests {
+    fn enter(&mut self, lang: LangId, node: Node<'_>, depth: usize, source: &[u8]) -> bool {
+        if node.start_byte() < self.end {
+            return true;
+        }
+        if lang == LangId::Zig {
+            if node.kind() == "test_declaration" {
+                self.end = node.end_byte();
+                return true;
+            }
+            return false;
+        }
+        if lang != LangId::Rust || self.marked_depth.is_some_and(|d| d < depth) {
+            return false;
+        }
+        if self.marked_depth.is_some_and(|d| d > depth) {
+            self.marked_depth = None;
+        }
+        match node.kind() {
+            "line_comment" | "block_comment" => {}
+            "attribute_item" => {
+                if let Some(attr) = node
+                    .named_child(0)
+                    .filter(|n| n.kind() == "attribute" && !n.has_error())
+                    && let Some(name) = attr.named_child(0).and_then(|n| n.utf8_text(source).ok())
+                    && ((name == "test" && attr.named_child_count() == 1)
+                        || (name == "cfg" && crate::engine::rust_cfg::is_cfg_test(attr, source)))
+                {
+                    self.marked_depth = Some(depth);
+                }
+            }
+            _ => {
+                if self.marked_depth.take().is_some() && node.is_named() && !node.is_error() {
+                    self.end = node.end_byte();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// 共通の前順走査で全ノードを判定し、根からの祖先列を持ち回す。
 /// `Node::parent` の反復による深さの 2 乗の再探索を避け、保持量は深さに比例する。
 /// 部分木の外の祖先も最初に補い、部分木を起点とする場合の判定を維持する。
@@ -802,13 +870,17 @@ fn walk_refs<M: RefMatcher, S: RawRefSink>(
     root: Node<'_>,
     matcher: &M,
     sink: &mut S,
-    env: &RefEnvironment<'_>,
+    env: &mut RefEnvironment<'_>,
     definition_kinds: &[&str],
 ) {
+    let mut tests = InlineTests::default();
     let mut ancestors = tree_walk::ancestors(root);
     let outer_depth = ancestors.len();
     let _: std::ops::ControlFlow<()> = walk_preorder(root, Children::All, |node, depth| {
         ancestors.truncate(outer_depth + depth);
+        if S::DEAD_CODE && matches!(env.lang_id, LangId::Rust | LangId::Zig) {
+            env.inline_test = tests.enter(env.lang_id, node, depth, env.source);
+        }
         visit_ref_node(node, &ancestors, matcher, sink, env, definition_kinds);
         ancestors.push(node);
         std::ops::ControlFlow::Continue(Walk::Descend)
@@ -826,7 +898,8 @@ pub(crate) fn run_ref_walk<M: RefMatcher, S: RawRefSink>(
     sink: &mut S,
 ) {
     let line_index = S::NEEDS_LINE_INDEX.then(|| LineIndex::new(source));
-    let env = RefEnvironment {
+    let mut env = RefEnvironment {
+        inline_test: false,
         source,
         line_index: line_index.as_ref(),
         last_line: std::cell::Cell::new(None),
@@ -845,5 +918,5 @@ pub(crate) fn run_ref_walk<M: RefMatcher, S: RawRefSink>(
         },
         php_receivers: PhpReceiverCache::default(),
     };
-    walk_refs(root, matcher, sink, &env, definition_kinds);
+    walk_refs(root, matcher, sink, &mut env, definition_kinds);
 }

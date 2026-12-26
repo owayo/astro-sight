@@ -1,8 +1,31 @@
-//! Rust の排他的な `cfg` 分岐で表された同一定数を識別する。
+//! Rust の条件付きコンパイルを判定する。
 
 use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
+
+/// `cfg` 属性の引数が `cfg(test)` か。引数のトークンは、コメントを除いて `(`・識別子 `test`・(末尾のカンマ 1 つ)・
+/// `)` だけとし、字面ではなく構文木の全トークン (名前の無い区切りを含む) で確かめる
+/// (`cfg(te st)` は 2 つの識別子、`cfg(test,,)` はカンマが 2 つ)。
+pub(crate) fn is_cfg_test(attribute: Node<'_>, source: &[u8]) -> bool {
+    let Some(arguments) = attribute.child_by_field_name("arguments") else {
+        return false;
+    };
+    if arguments.kind() != "token_tree" || attribute.child_by_field_name("value").is_some() {
+        return false;
+    }
+    let mut cursor = arguments.walk();
+    let tokens: Vec<_> = arguments
+        .children(&mut cursor)
+        .filter(|token| !matches!(token.kind(), "line_comment" | "block_comment"))
+        .map(|token| (token.kind(), token.utf8_text(source).unwrap_or("")))
+        .collect();
+    matches!(
+        tokens.as_slice(),
+        [("(", _), ("identifier", "test"), (")", _)]
+            | [("(", _), ("identifier", "test"), (",", _), (")", _)]
+    )
+}
 
 struct ConstArm {
     predicate: Option<String>,

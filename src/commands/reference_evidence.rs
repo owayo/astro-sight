@@ -44,8 +44,21 @@ pub(super) fn record(
     line: usize,
     column: usize,
 ) {
-    let test_rules = test_rules(file);
-    let test = super::dead_code::is_test_path(Path::new(file));
+    record_site(observations, file, line, column, false);
+}
+
+fn record_site(
+    observations: &mut ReferenceObservations,
+    file: &str,
+    line: usize,
+    column: usize,
+    inline_test: bool,
+) {
+    let mut test_rules = test_rules(file);
+    if inline_test {
+        test_rules.push("inline_test".to_owned());
+    }
+    let test = inline_test || super::dead_code::is_test_path(Path::new(file));
     observations.total += 1;
     if test {
         observations.test_total += 1;
@@ -159,9 +172,9 @@ pub(crate) fn attach_dead(
                 ));
                 continue;
             };
-            let mut collect = |index: usize, line: usize, column: usize, is_def: bool| {
-                if !is_def && let Some(observations) = observations.get_mut(index) {
-                    record(observations, &file, line, column);
+            let mut collect = |index: usize, line: usize, column: usize, inline_test: bool| {
+                if let Some(observations) = observations.get_mut(index) {
+                    record_site(observations, &file, line, column, inline_test);
                 }
             };
             if !matches!(
@@ -742,11 +755,10 @@ mod tests {
             &names,
             &ac,
             camino::Utf8Path::from_path(&path).unwrap(),
-            &mut |index, line, column, is_def| {
+            &mut |index, line, column, inline_test| {
                 assert_eq!(index, 0);
-                if !is_def {
-                    record(&mut observations, "tests.js", line, column);
-                }
+                assert!(!inline_test);
+                record(&mut observations, "tests.js", line, column);
             },
         )
         .unwrap();

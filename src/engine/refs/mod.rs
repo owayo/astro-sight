@@ -931,7 +931,7 @@ where
             }
             Ok((utf8, source)) => record(
                 path,
-                count_refs_in_source(symbol_names, &acs, utf8, &source),
+                count_refs_in_source(symbol_names, &acs, utf8, &source, Some(&test_counts)),
             ),
             Err(per_file) => record(path, per_file),
         }
@@ -948,7 +948,7 @@ where
                 }
                 Ok((utf8, source)) => record(
                     path,
-                    count_refs_in_source(symbol_names, &acs, utf8, &source),
+                    count_refs_in_source(symbol_names, &acs, utf8, &source, Some(&test_counts)),
                 ),
                 Err(per_file) => record(path, per_file),
             }
@@ -1176,7 +1176,7 @@ pub(crate) fn visit_refs_and_defs_in_source_cb<V: RefVisitor>(
     Ok(())
 }
 
-/// 件数集計と同じフィルタで位置を返し、エラーノードの有無を申告する。
+/// 件数集計と同じフィルタで位置とテスト内かどうかを返し、エラーノードの有無を申告する。
 pub(crate) fn visit_ref_positions_in_file(
     symbol_names: &[String],
     ac: &aho_corasick::AhoCorasick,
@@ -1293,7 +1293,7 @@ fn count_refs_in_file(
     path: &camino::Utf8Path,
 ) -> FileRefCount {
     match open_for_count(symbol_names, acs, path.as_std_path()) {
-        Ok((path, source)) => count_refs_in_source(symbol_names, acs, path, &source),
+        Ok((path, source)) => count_refs_in_source(symbol_names, acs, path, &source, None),
         Err(uncounted) => uncounted,
     }
 }
@@ -1305,6 +1305,7 @@ fn count_refs_in_source(
     acs: &[(usize, aho_corasick::AhoCorasick)],
     path: &camino::Utf8Path,
     source: &[u8],
+    inline_counts: Option<&[std::sync::atomic::AtomicUsize]>,
 ) -> FileRefCount {
     let num = symbol_names.len();
     let mut present_indices = ac_present_indices_multi(acs, source, num);
@@ -1353,6 +1354,7 @@ fn count_refs_in_source(
         name_index: &name_index,
     };
     let mut sink = CountSink {
+        inline_counts,
         counts: &mut counts,
     };
     // CountSink::NEEDS_LINE_INDEX = false のため run_ref_walk は LineIndex を構築せず、
