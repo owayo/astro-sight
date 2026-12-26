@@ -41,6 +41,12 @@ pub use framework::{
 };
 pub(crate) use go_test::is_go_test_entrypoint;
 pub(crate) use listed::cpp_special_name;
+
+/// 特殊なメソッドの名前を calls と symbols でそろえる。
+pub(crate) fn listed_method_name(path: &[Node<'_>], source: &[u8], lang: LangId) -> Option<String> {
+    Some(listed::read(path, source, lang)?.name)
+}
+
 pub use operator::is_syntax_invoked_method;
 pub use overrides::is_override_method;
 pub use python_decorator::{PythonDecoratorImports, has_framework_entrypoint_decorator_python};
