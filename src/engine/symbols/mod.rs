@@ -50,6 +50,7 @@ pub(crate) fn listed_method_name(path: &[Node<'_>], source: &[u8], lang: LangId)
 
 pub use operator::is_syntax_invoked_method;
 pub use overrides::is_override_method;
+pub(crate) use overrides::{JavaOverrideIndex, JavaOverrideProject, OverrideMethods};
 pub use python_decorator::{PythonDecoratorImports, has_framework_entrypoint_decorator_python};
 pub(crate) use python_tests::{
     ProjectModule, ProjectTests, PythonModuleFacts, PythonTestEntrypoints, is_io_protocol_name,

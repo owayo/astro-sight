@@ -26,6 +26,7 @@ use super::test_context::is_in_test_context;
 /// うち変化するのは `sym` だけで、残りはすべて「その diff ファイル」に固定された値。
 /// ファイルごとに 1 度だけ組み立てて affected ループから使い回す。
 pub(super) struct CrossFileFilterContext<'a> {
+    pub(super) overrides: symbols::OverrideMethods,
     pub(super) sig_changes: &'a [SignatureChange],
     pub(super) rust_kind_changes: &'a HashSet<String>,
     pub(super) rust_alias_changes: &'a HashSet<String>,
@@ -116,7 +117,8 @@ impl CrossFileFilterContext<'_> {
         // 下流互換性にも影響せず、本体変更は impl 変更として扱い api.mod から除外する。
         if (sym.kind == "function" || sym.kind == "method")
             && overlapping.is_some_and(|s| {
-                symbols::is_override_method(self.root, self.source, self.lang_id, &s.range)
+                self.overrides
+                    .contains(self.root, self.source, self.lang_id, &s.range)
             })
         {
             return false;
@@ -841,6 +843,7 @@ mod tests {
             .map(|name| (*name).to_string())
             .collect();
         let ctx = CrossFileFilterContext {
+            overrides: Default::default(),
             published: &symbol_reach::Published::default(),
             rust_kind_changes: &HashSet::new(),
             rust_alias_changes: &rust_alias_changes,
@@ -974,6 +977,7 @@ mod tests {
         let deletion_gaps =
             crate::engine::diff::extract_changed_line_facts(diff_input, "mod.ts").deletion_gaps;
         let ctx = CrossFileFilterContext {
+            overrides: Default::default(),
             published: &symbol_reach::Published::default(),
             rust_kind_changes: &HashSet::new(),
             rust_alias_changes: &HashSet::new(),
@@ -1158,6 +1162,7 @@ mod tests {
         let deletion_gaps = HashSet::new();
         let include = |sig_changes: &[SignatureChange]| {
             CrossFileFilterContext {
+                overrides: Default::default(),
                 published: &symbol_reach::Published::default(),
                 rust_kind_changes: &HashSet::new(),
                 rust_alias_changes: &HashSet::new(),
@@ -1210,6 +1215,7 @@ mod tests {
             crate::engine::diff::extract_changed_line_facts(diff, "src/lib.rs").deletion_gaps;
         let include = |value_only: &HashMap<String, declaration::RustValueOnlyConstant>| {
             CrossFileFilterContext {
+                overrides: Default::default(),
                 published: &symbol_reach::Published::default(),
                 rust_kind_changes: &HashSet::new(),
                 rust_alias_changes: &HashSet::new(),
