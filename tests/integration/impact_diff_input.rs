@@ -6,6 +6,72 @@
 #[allow(unused_imports)]
 use super::support::*;
 
+#[test]
+fn untracked_source_read_failure_blocks_hooks() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("src");
+    repo.write(".gitignore", "ignored.rs\n");
+    repo.init_git();
+    repo.commit_all("initial");
+
+    // 読めないものでも gitignore 対象と非ソースは影響しない。
+    repo.write("ignored.rs", [0xff]);
+    repo.write("data.bin", [0xff]);
+    let path = "src/sibling.rs";
+    let source = "pub fn helper() -> i32 { 1 }\n";
+    repo.write(path, source);
+    let check_readable = || {
+        let context = repo.run_json("context", &["--git"]);
+        assert_eq!(context["changes"].as_array().unwrap().len(), 1, "{context}");
+        assert_eq!(context["changes"][0]["path"], path, "{context}");
+        assert!(context.get("truncations").is_none(), "{context}");
+    };
+    check_readable();
+
+    #[cfg(windows)]
+    let lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(repo.path(path))
+            .unwrap()
+    };
+    // root での実行でも読み込みに失敗するよう UTF-8 として不正な内容を使う。
+    #[cfg(not(windows))]
+    repo.write(path, [0xff]);
+
+    for command in ["context", "impact", "review"] {
+        let mut cli = cargo_bin();
+        cli.args([command, "--git", "--dir"]).arg(repo.root());
+        if command != "context" {
+            cli.arg("--hook");
+        }
+        let output = cli.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["error"]["code"], "IO_ERROR", "{result}");
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("untracked")
+                && message
+                    .split_once("src/sibling.rs: ")
+                    .is_some_and(|(_, reason)| !reason.is_empty()),
+            "{command}: {result}"
+        );
+
+        // index には変更が無く、未追跡のファイルは解析対象外。
+        let staged = cli.arg("--staged").output().unwrap();
+        assert!(staged.status.success(), "{command}: {staged:?}");
+    }
+
+    #[cfg(windows)]
+    drop(lock);
+    #[cfg(not(windows))]
+    repo.write(path, source);
+    check_readable();
+}
+
 /// `impact --git --hook` (+ 追加引数) を実行し、(成功したか, stderr) を返す。
 fn impact_hook(repo: &TestRepo, extra: &[&str]) -> (bool, String) {
     let output = cargo_bin()

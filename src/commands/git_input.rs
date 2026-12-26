@@ -879,6 +879,41 @@ pub(in crate::commands) fn run_git_diff_with_extension_proof(
     truncations: &mut Vec<TruncationInfo>,
     replay: Option<&TsExtensionProof>,
 ) -> Result<(String, TsExtensionProof)> {
+    let target = if staged {
+        DiffTarget::Index
+    } else {
+        DiffTarget::Worktree
+    };
+    read_git_diff(dir, base, target, truncations, replay)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffTarget {
+    Index,
+    Worktree,
+    StagedReviewCheck,
+}
+
+/// staged review の前後で作業ツリーの変化だけを調べる。未追跡は index の解析入力には含まれない。
+pub(super) fn worktree_for_staged_review(dir: &str, base: &str) -> Result<String> {
+    read_git_diff(
+        dir,
+        base,
+        DiffTarget::StagedReviewCheck,
+        &mut Vec::new(),
+        None,
+    )
+    .map(|(diff, _)| diff)
+}
+
+fn read_git_diff(
+    dir: &str,
+    base: &str,
+    target: DiffTarget,
+    truncations: &mut Vec<TruncationInfo>,
+    replay: Option<&TsExtensionProof>,
+) -> Result<(String, TsExtensionProof)> {
+    let staged = target == DiffTarget::Index;
     validate_git_revision(base, "--base")?;
     // git config `diff.renames` がユーザー環境で無効化されていても rename を検出できるよう、
     // 明示的に `--find-renames` を指定する。ファイル rename が api.rm/api.add の誤発報源に
@@ -984,7 +1019,8 @@ pub(in crate::commands) fn run_git_diff_with_extension_proof(
     // 「diff 外の未解決影響」と誤報される (ファイル分割リファクタで高頻度)。
     // staged / `--diff` / `--diff-file` 経路は対象外 (それぞれ明示された範囲を尊重する)。
     if !staged {
-        append_untracked_added_diffs(dir, &mut diff, truncations);
+        let untracked = collect_untracked_source_files(dir, target, truncations)?;
+        append_untracked_added_diffs(&mut diff, &untracked, truncations);
     }
     let proof = ts_extensions::normalize(dir, base, staged, &mut diff, replay, truncations);
     Ok((diff, proof))
@@ -999,21 +1035,18 @@ pub(in crate::commands) fn run_git_diff_with_extension_proof(
 ///   rename (git --find-renames で Modified 処理) と未コミット rename の api_changes が一致する。
 /// - 残りの未追跡は従来通り「全行追加の新規ファイル」として合成する
 /// - 100MB 上限 (MAX_INPUT_SIZE) を超えたら打ち切り (既存 git diff と合算)
-///
-/// 未追跡取得失敗や個別ファイル読込失敗は fail-open (合成せず従来通り) とし、解析本体を止めない。
 fn append_untracked_added_diffs(
-    dir: &str,
     diff: &mut String,
+    untracked: &[UntrackedSourceFile],
     truncations: &mut Vec<TruncationInfo>,
 ) {
-    let untracked = collect_untracked_source_files(dir, truncations);
     if untracked.is_empty() {
         return;
     }
 
     // rename 検出: diff 内の削除候補と未追跡を high-confidence pair に対応付ける。
     let deleted = collect_deleted_rename_candidates(diff);
-    let pairs = pair_untracked_renames(&deleted, &untracked);
+    let pairs = pair_untracked_renames(&deleted, untracked);
 
     // 採用 pair をサイズ予測し、上限内のみ反映する。上限超過 pair は削除 block も Modified も
     // 触らず元の Deleted+Added を残す (削除 block 除去後に Modified 合成途中で打ち切ると
@@ -1076,7 +1109,7 @@ fn append_untracked_added_diffs(
 
     append_unpaired_untracked_diffs(
         diff,
-        &untracked,
+        untracked,
         &paired_untracked,
         MAX_INPUT_SIZE,
         truncations,
@@ -1156,19 +1189,16 @@ pub(crate) const MAX_UNTRACKED_FILE_SIZE: usize = 256 * 1024;
 /// 1 行が短い生成コードはサイズ上限に達しないまま数万シンボルを持ちうるため、行数でも切る。
 pub(crate) const MAX_UNTRACKED_FILE_LINES: usize = 5_000;
 
-/// 未追跡ファイルのうち言語判定できる regular file を読み込んで返す。symlink / 巨大 /
-/// 非 UTF-8 / 空 / NUL・改行を含むパスは除外 (従来の合成フィルタと同一基準)。
+/// 言語を判定できる未追跡の通常ファイルを読み込む。
 ///
 /// 取り込み上限 (`MAX_UNTRACKED_FILE_SIZE` / `MAX_UNTRACKED_FILE_LINES`) を超えたファイルは
 /// `truncations` に理由付きで記録する (No silent caps: 解析対象から外したことを出力に残す)。
 fn collect_untracked_source_files(
     dir: &str,
+    target: DiffTarget,
     truncations: &mut Vec<TruncationInfo>,
-) -> Vec<UntrackedSourceFile> {
-    let untracked = match list_untracked_files(dir, truncations) {
-        Ok(paths) => paths,
-        Err(_) => return Vec::new(),
-    };
+) -> Result<Vec<UntrackedSourceFile>> {
+    let untracked = list_untracked_files(dir, truncations)?;
     let mut out = Vec::new();
     for rel_path in untracked {
         // パスにNUL/改行を含むものは合成 diff を壊すため除外 (ls-files -z 由来では稀)。
@@ -1184,19 +1214,22 @@ fn collect_untracked_source_files(
         if crate::language::LangId::from_path(utf8_path).is_err() {
             continue;
         }
-        let full = std::path::Path::new(dir).join(&rel_path);
-        // symlink_metadata でリンク自身を見る。symlink は追わない (パス境界)。regular file
-        // 以外 (symlink / dir / fifo 等) と巨大ファイルは skip。
-        let Ok(meta) = std::fs::symlink_metadata(&full) else {
-            continue;
+        let content = match read_untracked_source_file(dir, &rel_path, truncations) {
+            Ok(Some(content)) if !content.is_empty() => content,
+            Ok(_) => continue,
+            // index の内容は未追跡に依存しない。変化の照合には従来どおり読めたものだけを使う。
+            Err(_) if target == DiffTarget::StagedReviewCheck => continue,
+            Err(e) => {
+                anyhow::bail!(AstroError::new(
+                    ErrorCode::IoError,
+                    format!("failed to read untracked source {rel_path}: {e}"),
+                ));
+            }
         };
-        if !meta.file_type().is_file() || meta.len() as usize > MAX_INPUT_SIZE {
-            continue;
-        }
         // 取り込み上限超過は「解析対象から外した」ことを記録する。リストからは落とさず
         // `oversized` で印を付けるだけにするのは、rename ペアリングの相手として残すため
         // (詳細は `UntrackedSourceFile::oversized`)。
-        let size = meta.len() as usize;
+        let size = content.len();
         let mut oversized = size > MAX_UNTRACKED_FILE_SIZE;
         if oversized {
             truncations.push(TruncationInfo::untracked_file_too_large(
@@ -1205,13 +1238,6 @@ fn collect_untracked_source_files(
                 size,
                 MAX_UNTRACKED_FILE_SIZE,
             ));
-        }
-        // 非 UTF-8 / 読込不可 / 空は skip (fail-open)。
-        let Ok(content) = std::fs::read_to_string(&full) else {
-            continue;
-        };
-        if content.is_empty() {
-            continue;
         }
         // 1 行が短い生成コードはサイズ上限に達しないまま数万シンボルを持つため行数でも切る。
         // サイズ超過で既に報告済みなら二重報告しない。
@@ -1233,8 +1259,34 @@ fn collect_untracked_source_files(
             oversized,
         });
     }
-    out
+    Ok(out)
 }
+
+fn read_untracked_source_file(
+    dir: &str,
+    rel_path: &str,
+    truncations: &mut Vec<TruncationInfo>,
+) -> Result<Option<String>> {
+    let full = std::path::Path::new(dir).join(rel_path);
+    let meta = std::fs::symlink_metadata(&full)?;
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    // 読み込み上限を超えたものは rename の候補にも使わない。
+    if meta.len() > MAX_INPUT_SIZE as u64 {
+        truncations.push(TruncationInfo::untracked_file_too_large(
+            rel_path,
+            "size",
+            usize::try_from(meta.len()).unwrap_or(usize::MAX),
+            MAX_UNTRACKED_FILE_SIZE,
+        ));
+        return Ok(None);
+    }
+    let file = std::fs::File::open(full)?;
+    let bytes = super::common::read_bytes_limited(file, MAX_INPUT_SIZE, rel_path)?;
+    Ok(Some(String::from_utf8(bytes)?))
+}
+
 /// rename ペア検出用の削除ファイル候補。元 diff 内の block 原文を保持し、ペア成立時に
 /// その block を diff から除去する。
 struct DeletedRenameCandidate {
@@ -1526,11 +1578,21 @@ fn list_untracked_files(dir: &str, truncations: &mut Vec<TruncationInfo>) -> Res
         .env_remove("LANGUAGE")
         .output()
         .map_err(|e| {
-            AstroError::new(ErrorCode::InvalidRequest, format!("Failed to run git: {e}"))
+            AstroError::new(
+                ErrorCode::IoError,
+                format!("failed to run git ls-files --others in {dir}: {e}"),
+            )
         })?;
     if !output.status.success() {
-        // 取得失敗は fail-open: 未追跡を含めず従来通りの diff で続行する。
-        return Ok(Vec::new());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(AstroError::new(
+            ErrorCode::IoError,
+            format!(
+                "git ls-files --others failed in {dir} ({}): {}",
+                output.status,
+                stderr.trim()
+            ),
+        ));
     }
     // Git は .gitignore を読めなくても成功し、除外対象まで列挙する。判定できない一覧は使わない。
     if has_gitignore_access_warning(&output.stderr) {
@@ -1581,6 +1643,25 @@ fn synthesize_added_file_diff(rel_path: &str, content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untracked_enumeration_failure_is_not_an_empty_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        // 壊れた gitfile で git 自身の失敗、存在しない作業ディレクトリで起動失敗を起こす。
+        std::fs::write(dir.path().join(".git"), "invalid gitfile\n").unwrap();
+        for root in [dir.path().to_path_buf(), dir.path().join("missing")] {
+            let result = collect_untracked_source_files(
+                root.to_str().unwrap(),
+                DiffTarget::Worktree,
+                &mut Vec::new(),
+            );
+            let error = result.err().expect("未追跡の列挙失敗を伝播する");
+            let error = error.downcast_ref::<AstroError>().unwrap();
+            assert_eq!(error.code, ErrorCode::IoError);
+            assert!(error.message.contains("git ls-files"), "{error}");
+            assert!(error.message.contains(root.to_str().unwrap()), "{error}");
+        }
+    }
 
     #[test]
     fn unpaired_untracked_files_report_diff_size_limit() {

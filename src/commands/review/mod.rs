@@ -242,7 +242,7 @@ fn review_attempt_with_swift_protocols(
     let working_tree_diff = if staged {
         pinned_base
             .as_deref()
-            .map(|commit| run_git_diff(dir, commit, false))
+            .map(|commit| super::git_input::worktree_for_staged_review(dir, commit))
             .transpose()?
     } else {
         None
@@ -600,7 +600,7 @@ fn ensure_review_diff_unchanged(
             .into());
         }
         if let Some(original) = original_working_tree_diff {
-            let current = run_git_diff(dir, base, false)?;
+            let current = super::git_input::worktree_for_staged_review(dir, base)?;
             if current != original {
                 return Err(AstroError::new(
                     ErrorCode::ReviewInputChanged,
