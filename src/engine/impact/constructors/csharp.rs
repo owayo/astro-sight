@@ -429,7 +429,7 @@ impl<'t, 's> Locals<'t, 's> {
                     indices += 1;
                     value = value.child_by_field_name("expression")?;
                 }
-                "object_creation_expression" | "cast_expression" => {
+                "object_creation_expression" | "array_creation_expression" | "cast_expression" => {
                     break value.child_by_field_name("type")?;
                 }
                 _ => break self.named_type(value, source)?,
@@ -552,24 +552,126 @@ impl<'t, 's> Locals<'t, 's> {
                 }
                 (field("right")?, children(left).len())
             }
-            "invocation_expression" => {
-                let method = field("function")?;
-                if method.kind() != "member_access_expression"
-                    || plain_name(method.child_by_field_name("name")?, source) != "Deconstruct"
+            "tuple_pattern" | "tuple_expression" => {
+                // foreach の本体を呼び出しの範囲に含めない。
+                let statement = ancestors.last()?;
+                if statement.kind() != "foreach_statement"
+                    || statement.child_by_field_name("left") != Some(node)
                 {
                     return None;
                 }
-                let args = children(field("arguments")?);
+                let collection = statement.child_by_field_name("right")?;
+                let mut array = self.value_type(collection, source)?;
+                if array.kind() == "nullable_type" {
+                    array = array.child_by_field_name("type")?;
+                }
+                if array.kind() != "array_type" {
+                    return None;
+                }
+                let element = array.child_by_field_name("type")?;
+                return Some((TypeName::read(element, source)?, children(node).len()));
+            }
+            "recursive_pattern" | "declaration_pattern" => {
+                let positions = children(node).into_iter().find(|part| {
+                    matches!(
+                        part.kind(),
+                        "positional_pattern_clause" | "parenthesized_variable_designation"
+                    )
+                })?;
+                let count = children(positions).len();
+                if let Some(ty) = field("type").filter(|ty| ty.kind() != "implicit_type") {
+                    return Some((TypeName::read(ty, source)?, count));
+                }
+                (pattern_value(ancestors)?, count)
+            }
+            "invocation_expression" => {
+                let method = field("function")?;
+                let arguments = field("arguments")?;
+                if let Some(ty) = invocation_pattern(node, method, ancestors) {
+                    let ty = if ty.kind() == "implicit_type" {
+                        self.value_type(method.child_by_field_name("left")?, source)?
+                    } else {
+                        ty
+                    };
+                    return Some((TypeName::read(ty, source)?, children(arguments).len()));
+                }
+                let receiver = deconstruct_receiver(method, source)?;
+                let args = children(arguments);
                 if !args.iter().all(|arg| has_token(*arg, "out")) {
                     return None;
                 }
-                (method.child_by_field_name("expression")?, args.len())
+                (receiver, args.len())
             }
             _ => return None,
         };
         let ty = self.value_type(value, source)?;
         Some((TypeName::read(ty, source)?, count))
     }
+}
+
+/// 型を書かなかった位置パターンが直接照合する値。
+fn pattern_value<'t>(ancestors: &[Node<'t>]) -> Option<Node<'t>> {
+    let (parent, outer) = ancestors.split_last()?;
+    match parent.kind() {
+        "is_pattern_expression" => parent.child_by_field_name("expression"),
+        "switch_expression_arm" => {
+            let switch = outer.last()?;
+            let mut cursor = switch.walk();
+            switch
+                .named_children(&mut cursor)
+                .find(|child| !child.is_extra())
+        }
+        "switch_section" => {
+            let [.., switch, _body] = outer else {
+                return None;
+            };
+            switch.child_by_field_name("value")
+        }
+        _ => None,
+    }
+}
+
+/// 文法上、`x is Rect(a, b)` は `(x is Rect)(a, b)` または `x is (Rect(a, b))` の形にもなる。
+fn invocation_pattern<'t>(
+    node: Node<'t>,
+    method: Node<'t>,
+    ancestors: &[Node<'t>],
+) -> Option<Node<'t>> {
+    if method.kind() == "is_expression" {
+        return method.child_by_field_name("right");
+    }
+    if method.kind() == "is_pattern_expression" {
+        let mut pattern = method.child_by_field_name("pattern")?;
+        while pattern.kind() == "negated_pattern" {
+            pattern = *children(pattern).first()?;
+        }
+        return (pattern.kind() == "constant_pattern").then_some(pattern);
+    }
+    let (parent, outer) = ancestors.split_last()?;
+    match parent.kind() {
+        "constant_pattern" | "switch_section" => Some(method),
+        "binary_expression"
+            if parent.child_by_field_name("left") == Some(node)
+                && outer.last()?.kind() == "constant_pattern" =>
+        {
+            Some(method)
+        }
+        _ => None,
+    }
+}
+
+fn deconstruct_receiver<'t>(method: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+    let (value, member) = match method.kind() {
+        "member_access_expression" => (method.child_by_field_name("expression")?, method),
+        "conditional_access_expression" => {
+            let member = children(method)
+                .into_iter()
+                .find(|part| part.kind() == "member_binding_expression")?;
+            (method.child_by_field_name("condition")?, member)
+        }
+        _ => return None,
+    };
+    (plain_name(member.child_by_field_name("name")?, source) == "Deconstruct").then_some(value)
 }
 
 struct Request<'t> {

@@ -351,6 +351,60 @@ public static class Canvas
 }
 
 #[test]
+fn csharp_record_patterns_and_conditional_calls_report_stale_deconstruction() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write(".gitattributes", "* -text\n");
+    repo.write("Rect.cs", "public record Rect(int W, int H);\n");
+    let caller = r#"public record Pair(int A, int B);
+public class Canvas {
+    public void Draw(Rect box, Rect[] boxes, object item) {
+        if (box is Rect(var w, var h)) {}
+        foreach (var (x, y) in boxes) {}
+        box?.Deconstruct(out var a, out var b);
+        if (item is Pair(var i, var j)) {}
+    }
+}
+"#;
+    repo.write("Canvas.cs", caller);
+    repo.commit_all("before");
+    let header = "public record Rect(int W, int H, int Page)";
+    repo.write("Rect.cs", format!("{header};\n"));
+    let check = |args: &[&str], expected: &[u64]| {
+        let (code, json) = hook(&repo, args);
+        let mut lines: Vec<_> = array(&json["impacts"])
+            .flat_map(|group| array(&group["refs"]))
+            .filter(|place| place["p"] == "Canvas.cs")
+            .map(|place| place["ln"].as_u64().unwrap())
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, expected, "{args:?}: {json}");
+        let has = |key: &str| array(&json["api"][key]).any(|one| one["n"] == "Rect");
+        assert_eq!(has("mod"), !expected.is_empty(), "{json}");
+        assert_eq!(has("mod_closed"), expected.is_empty(), "{json}");
+        assert_eq!(code, Some(i32::from(!expected.is_empty())), "{json}");
+    };
+    let stale = &[3, 4, 5];
+    check(&[], stale);
+    repo.stage_all();
+    let updated = caller
+        .replace("var w, var h", "var w, var h, _")
+        .replace("(x, y)", "(x, y, _)")
+        .replace("out var b", "out var b, out _");
+    repo.write("Canvas.cs", updated);
+    check(&["--staged"], stale);
+    check(&[], &[]);
+    repo.write("Canvas.cs", caller);
+    repo.write(
+        "Rect.cs",
+        format!(
+            "{header}\n{{\n    public void Deconstruct(out int w, out int h) => (w, h) = (W, H);\n}}\n"
+        ),
+    );
+    check(&[], &[]);
+}
+
+#[test]
 fn type_headers_are_compared_by_their_parts() {
     for case in CASES {
         let repo = TestRepo::new();
