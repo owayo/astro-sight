@@ -1858,7 +1858,8 @@ This Ruby evidence requires one ordinary class and one direct instance initializ
 
 Declarations invoked through syntax or external libraries may have no named callers. When a runtime call is possible but uncertain, the candidate appears in `unverified_symbols`. Other methods in the same class are assessed individually. These rules leave API comparisons and `refs` unchanged.
 
-- Go checks method parameters and results for `ServeHTTP`, `MarshalJSON`, `Error`, `Len`, `Less` and `Swap`. Python checks base classes for `Thread.run`, `Handler.emit`, `JSONEncoder.default` and HTTP handler `do_*` methods.
+- Go checks method parameters and results for `ServeHTTP`, `MarshalJSON`, `Error`, `Len`, `Less` and `Swap`. Result names do not affect the check. For example, `MarshalJSON() (data []byte, err error)` matches the same signature as `MarshalJSON() ([]byte, error)`.
+- Python checks base classes for `Thread.run`, `Handler.emit`, `JSONEncoder.default` and HTTP handler `do_*` methods.
 - Ruby checks operators, indexing, `method_missing` and `respond_to_missing?` against their arity. An assignment such as `obj.level = 3` counts as a use of `level=`. PHP covers magic methods and `JsonSerializable.jsonSerialize`.
 - C# covers `Dispose`, `Deconstruct` and classes containing only extension methods. Java covers `toString` and `Runnable.run`. C++ covers range-based `for` methods `begin` and `end` and explicit overrides. Zig covers top-level `main` and type-level `format`.
 - JavaScript and TypeScript cover `toJSON`, `toString`, React component lifecycle methods and Web Components callbacks.
