@@ -18,6 +18,8 @@ use crate::models::symbol::Symbol;
 /// 同じ名前のファイル直下の項目 (`cfg` で出し分けるものは 1 つにまとめる)。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PrivateItem {
+    /// 属性のない非公開の型別名が一つだけで、同名の trait にはなり得ない。
+    pub(super) plain_type_alias: bool,
     /// `pub(crate)` のように、変更元のモジュールの外からも名指せるか。
     pub(super) restricted: bool,
     /// 項目の名前を書かずに使える、列挙子と trait の項目の名前。
@@ -48,6 +50,7 @@ pub(super) fn collect(
         let attributes = std::mem::take(&mut attributes);
         if let Some((name, item)) = private_item(node, &attributes, source) {
             let merged = items.entry(name).or_default();
+            merged.plain_type_alias = merged.declarations == 0 && item.plain_type_alias;
             merged.restricted |= item.restricted;
             merged.members.extend(item.members);
             merged.declarations += 1;
@@ -75,6 +78,7 @@ pub(super) fn changed(
         let key = ci_key(LangId::Rust, &symbol.name);
         if let (Some(before), Some(after)) = (old.get(&key), new.get(&key)) {
             let mut item = before.clone();
+            item.plain_type_alias &= after.plain_type_alias;
             item.restricted |= after.restricted;
             item.members.extend(after.members.iter().cloned());
             found.insert(key, item);
@@ -117,11 +121,32 @@ fn private_item(
     Some((
         ci_key(LangId::Rust, name),
         PrivateItem {
+            plain_type_alias: node.kind() == "type_item"
+                && visibility.is_none()
+                && attributes.is_empty(),
             restricted: visibility.is_some(),
             members,
             declarations: 1,
         },
     ))
+}
+
+/// impl の trait 名だけを認める。型引数・修飾子・実装対象の型には別名を使える。
+pub(super) fn is_impl_trait_name(mut node: Node<'_>) -> bool {
+    if node.kind() != "type_identifier" {
+        return false;
+    }
+    for (kind, field) in [("scoped_type_identifier", "name"), ("generic_type", "type")] {
+        if let Some(parent) = node.parent()
+            && parent.kind() == kind
+            && parent.child_by_field_name(field) == Some(node)
+        {
+            node = parent;
+        }
+    }
+    node.parent().is_some_and(|item| {
+        item.kind() == "impl_item" && item.child_by_field_name("trait") == Some(node)
+    })
 }
 
 /// 列挙子か trait の項目の名前。trait の中のマクロの呼び出しが作る項目は分からないので `None`。

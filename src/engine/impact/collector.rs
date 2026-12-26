@@ -123,6 +123,7 @@ pub(super) struct RefEventMini {
     pub(super) rust_call_owner_id: u32,
     /// マクロ展開先のスコープに移り得る参照には、ファイルの可視性を適用しない。
     pub(super) rust_private_type_site: bool,
+    rust_impl_trait_name: bool,
     /// Rust: 参照の名前を、参照元のクレートのそのモジュールで解決すると構文から言えるか
     /// ([`super::rust_macro_site::macro_site`])。言えなければ別のクレートの参照として除かない。
     pub(super) rust_name_site: super::rust_macro_site::MacroSite,
@@ -1540,6 +1541,24 @@ impl ImpactCollector<'_> {
             (None, Some(_)) => super::rust_macro_site::MacroSite::Unknown,
             _ => super::rust_macro_site::MacroSite::Plain,
         };
+        let rust_impl_trait_name = self.ref_lang == Some(LangId::Rust)
+            && node.is_some_and(|node| {
+                node.kind() == "type_identifier"
+                    && self.sym_to_fc[ix].iter().any(|&fc| {
+                        self.file_contexts[fc as usize]
+                            .rust_private_root_items
+                            .get(&self.all_symbol_names[ix])
+                            .is_some_and(|item| item.plain_type_alias)
+                    })
+                    && super::rust_private_items::is_impl_trait_name(node)
+                    && !self
+                        .rust_opaque_attributes
+                        .get_or_init(|| {
+                            super::rust_macro_site::OpaqueAttributeScopes::build(node, source)
+                        })
+                        .contains(node)
+                    && self.binding_view(source).is_some()
+            });
         let rust_private_type_site = self.ref_lang == Some(LangId::Rust)
             && self.sym_to_fc.get(ix).is_some_and(|contexts| {
                 contexts.iter().any(|&fc_ix| {
@@ -2245,6 +2264,7 @@ impl ImpactCollector<'_> {
             rust_private_call_target,
             rust_call_owner_id,
             rust_private_type_site,
+            rust_impl_trait_name,
             rust_name_site,
             rust_module_scope_site,
             rust_std_origin,
@@ -2960,6 +2980,15 @@ impl<'a> ImpactCollector<'a> {
         let all_symbol_names = self.all_symbol_names;
         let name = &all_symbol_names[e.sym_ix as usize];
         let filter_disabled = evidence.filter_disabled;
+        if !filter_disabled
+            && e.rust_impl_trait_name
+            && ctx
+                .rust_private_root_items
+                .get(name)
+                .is_some_and(|item| item.plain_type_alias)
+        {
+            return true;
+        }
         if ctx.lang_id == LangId::Python && e.python_non_method_site {
             return true;
         }
@@ -3780,6 +3809,7 @@ mod tests {
             rust_private_call_target: PrivateCall::Unknown,
             rust_call_owner_id: u32::MAX,
             rust_private_type_site: false,
+            rust_impl_trait_name: false,
             rust_name_site: super::super::rust_macro_site::MacroSite::Plain,
             rust_module_scope_site: false,
             rust_std_origin: false,
