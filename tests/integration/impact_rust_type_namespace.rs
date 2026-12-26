@@ -4,6 +4,186 @@ use std::collections::BTreeSet;
 
 use super::support::*;
 
+const HANDLERS: &str = "pub trait Handler {}\n#[cfg(test)]\nmod tests;\n";
+const IPC_PLATFORM: &str = r#"#[cfg(unix)]
+#[path = "ipc/unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "ipc/windows.rs"]
+mod platform;
+"#;
+
+fn handler_workspace() -> TestRepo {
+    let repo = TestRepo::new();
+    repo.create_dir_all("app/src/ipc");
+    repo.create_dir_all("app/src/daemon");
+    repo.create_dir_all("net/src");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = ['app', 'net']\nresolver = '2'\n",
+    );
+    repo.write("app/Cargo.toml", "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\nnet = { path = '../net' }\n");
+    repo.write(
+        "net/Cargo.toml",
+        "[package]\nname = 'net'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    repo.write("app/src/lib.rs", "mod daemon;\nmod ipc;\n");
+    repo.write(
+        "app/src/daemon.rs",
+        "use net::Handler;\nstruct Client;\nmod sync;\n",
+    );
+    repo.write(
+        "app/src/daemon/sync.rs",
+        "use super::*;\nimpl Handler for Client {}\n",
+    );
+    repo.write("net/src/lib.rs", HANDLERS);
+    repo.write(
+        "net/src/tests.rs",
+        "use super::*;\nstruct Server;\nimpl Handler for Server {}\n",
+    );
+    repo.write("app/src/ipc/unix.rs", "");
+    repo.write("app/src/ipc/windows.rs", "");
+    repo.write(
+        "app/src/ipc.rs",
+        format!("{IPC_PLATFORM}type Handler = dyn Fn(u32);\n"),
+    );
+    repo
+}
+
+#[test]
+fn impact_rust_private_alias_ignores_impl_trait_names() {
+    let repo = handler_workspace();
+    repo.write(
+        "app/src/ipc.rs",
+        format!("{IPC_PLATFORM}type Handler = dyn Fn(u32, bool);\n"),
+    );
+    let refs = repo.run_json("refs", &["--name", "Handler"]);
+    for path in ["app/src/daemon/sync.rs", "net/src/tests.rs"] {
+        assert!(
+            refs["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|site| site["path"] == path),
+            "{refs}"
+        );
+    }
+    repo.write(
+        "update.diff",
+        "diff --git a/app/src/ipc.rs b/app/src/ipc.rs\n--- a/app/src/ipc.rs\n+++ b/app/src/ipc.rs\n@@ -7 +7 @@\n-type Handler = dyn Fn(u32);\n+type Handler = dyn Fn(u32, bool);\n",
+    );
+    let run = |args: &[&str]| {
+        cargo_bin()
+            .args(args)
+            .arg("--dir")
+            .arg(repo.root())
+            .stdin(std::fs::File::open(repo.path("update.diff")).unwrap())
+            .env("__CARGO_TEST_ROOT", repo.root().canonicalize().unwrap())
+            .output()
+            .unwrap()
+    };
+    let impact = run(&["impact"]);
+    assert_eq!(
+        impact.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&impact.stderr)
+    );
+    let hook = run(&["review", "--hook"]);
+    let json: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
+    assert!(json.get("impacts").is_none(), "{json}");
+    assert_eq!(hook.status.code(), Some(1), "{json}");
+    for reason in [
+        "rust_dependents_incomplete",
+        "rust_module_availability_incomplete",
+    ] {
+        assert!(
+            json["trunc"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["r"] == reason),
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn impact_rust_private_alias_preserves_impl_type_positions() {
+    let repo = handler_workspace();
+    repo.init_git();
+    repo.write(
+        "net/src/lib.rs",
+        HANDLERS.replace("trait Handler", "trait Handler<T: ?Sized = ()>"),
+    );
+    repo.write(
+        "app/src/ipc/unix.rs",
+        "use super::*;\ntrait Local<T: ?Sized> {}\nstruct Client;\n\
+         impl Local<Handler> for Client {}\nimpl Local<Client> for Handler {}\n\
+         impl net::Handler<bool> for Client {}\nimpl net::Handler<Handler> for Client {}\n",
+    );
+    repo.commit_all("alias used as a type argument and an implementation target");
+    repo.write(
+        "app/src/ipc.rs",
+        format!("{IPC_PLATFORM}type Handler = dyn Fn(u32, bool);\n"),
+    );
+    let context = repo.run_json("context", &["--git"]);
+    let change = &context["changes"][0];
+    assert!(
+        !change["impacted_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |caller| repo.caller_source_line(caller) == "impl net::Handler<bool> for Client {}"
+            ),
+        "{context}"
+    );
+    for (bucket, expected) in [
+        ("impacted_callers", "impl Local<Handler> for Client {}"),
+        (
+            "impacted_callers",
+            "impl net::Handler<Handler> for Client {}",
+        ),
+        (
+            "low_confidence_callers",
+            "impl Local<Client> for Handler {}",
+        ),
+    ] {
+        assert!(
+            change[bucket]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|caller| repo.caller_source_line(caller) == expected),
+            "{context}"
+        );
+    }
+}
+
+#[test]
+fn impact_rust_private_alias_preserves_trait_changes() {
+    let repo = handler_workspace();
+    repo.init_git();
+    repo.commit_all("private alias and a trait with the same name");
+    repo.write(
+        "net/src/lib.rs",
+        HANDLERS.replace("{}", "{ fn handle(&self); }"),
+    );
+    let context = repo.run_json("context", &["--git"]);
+    let callers = &context["changes"][0]["impacted_callers"];
+    for path in ["app/src/daemon/sync.rs", "net/src/tests.rs"] {
+        assert!(
+            callers
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|caller| caller["path"] == path),
+            "{context}"
+        );
+    }
+}
+
 const ADMIN_OLD: &str = "use super::*;\npub(super) struct Administration {\n    settings: Mutex<config::Config>,\n}\nimpl Administration {\n    pub(super) fn current(&self) -> bool {\n        self.settings.lock().unwrap().learning\n    }\n}\n";
 /// 非公開の `struct Settings` と `impl Settings` を、ほかの行の書き換えと同じ hunk で足す。
 const ADMIN_NEW: &str = "use super::*;\npub(super) struct Administration {\n    settings: Mutex<Settings>,\n}\n/// The settings in force.\nstruct Settings {\n    config: config::Config,\n    unreadable: bool,\n}\nimpl Settings {\n    fn readable(&self) -> bool {\n        !self.unreadable\n    }\n}\nimpl Administration {\n    pub(super) fn current(&self) -> bool {\n        let current = self.settings.lock().unwrap();\n        current.readable() && current.config.learning\n    }\n}\n";
