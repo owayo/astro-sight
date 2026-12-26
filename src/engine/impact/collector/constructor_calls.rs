@@ -71,8 +71,11 @@ impl ImpactCollector<'_> {
             } else {
                 CallerRoute::Normal
             };
-            if site.is_rejected && !site.is_unproven {
+            if let Some(operation) = site.rejected
+                && !site.is_unproven
+            {
                 self.rejected_calls.push(RejectedCall {
+                    operation,
                     context: change.context,
                     path: self.path_str.to_owned(),
                     name: change.symbol.clone(),
