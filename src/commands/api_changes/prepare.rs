@@ -1,6 +1,7 @@
 //! diff の前処理。解析対象の絞り込みと、ファイル単位の事実 (exported / callees / export surface) の先取り抽出を行う。
 
 use super::*;
+use crate::engine::symbols::{JavaOverrideIndex, JavaOverrideProject};
 
 /// 属性を解決できずに API 差分の対象に残したファイルと原因。
 pub(crate) type GeneratedUndetermined = (
@@ -257,6 +258,8 @@ pub(crate) enum PreparedDiffFile {
 
 /// Phase 0 の結果。diff ファイルごとの事実と、cross-file 参照判定で検索する名前。
 pub(crate) struct PreparedDiff {
+    java_old: JavaOverrideIndex,
+    java_new: JavaOverrideIndex,
     pub(crate) retargeted_exports: super::ts_export_bindings::RetargetedExports,
     /// `diff_files` と同じ順に並ぶ。
     pub(crate) files: Vec<PreparedDiffFile>,
@@ -359,6 +362,8 @@ impl PreparedDiff {
         rust_crates: &super::RustCrates<'_>,
     ) -> Self {
         let mut prepared = Self {
+            java_old: Default::default(),
+            java_new: Default::default(),
             retargeted_exports: Default::default(),
             files: Vec::with_capacity(diff_files.len()),
             index_names: HashSet::new(),
@@ -675,7 +680,7 @@ impl PreparedDiff {
             return self.prepare_added_file(dir, df, strip_internal);
         }
         if df.new_path == "/dev/null" {
-            return self.prepare_deleted_file(df, base_blobs, "deleted file", strip_internal);
+            return self.prepare_deleted_file(dir, df, base_blobs, "deleted file", strip_internal);
         }
         // hunk の無い rename (内容同一) はシンボルが変わらない。旧側が拡張子で判定できる
         // ソースで、新側が対応言語の外へ出た (拡張子でも shebang でも言語を判定できない) 場合
@@ -685,7 +690,13 @@ impl PreparedDiff {
             let leaves_source = renames_out_of_known_extension(df)
                 && extract_new_file_facts(dir, &df.new_path, strip_internal).language_unknown;
             if leaves_source {
-                return self.prepare_deleted_file(df, base_blobs, "renamed file", strip_internal);
+                return self.prepare_deleted_file(
+                    dir,
+                    df,
+                    base_blobs,
+                    "renamed file",
+                    strip_internal,
+                );
             }
             // 内容が同じ rename でも、旧新のパスに当たる `stripInternal` の設定が違えば、宣言
             // ファイルの面が変わる (Issue #287)。
@@ -709,7 +720,8 @@ impl PreparedDiff {
         strip_internal: &super::ts_strip_internal::StripInternal,
     ) -> PreparedDiffFile {
         // new_path を 1 回 read+parse して exported / callees を導出 (perf #2)。
-        let mut facts = extract_new_file_facts(dir, &df.new_path, strip_internal);
+        let mut facts =
+            extract_new_file_facts_with_java(dir, &df.new_path, strip_internal, &self.java_new);
         self.parse_truncations.extend(facts.parse_truncations);
         let rust_declarations = facts
             .exported
@@ -734,12 +746,18 @@ impl PreparedDiff {
     /// `subject` は base と照合できなかったときの申告の主語 (`deleted file` など)。
     fn prepare_deleted_file(
         &mut self,
+        dir: &str,
         df: &crate::models::impact::DiffFile,
         base_blobs: &crate::commands::git_input::GitBlobBatch,
         subject: &str,
         strip_internal: &super::ts_strip_internal::StripInternal,
     ) -> PreparedDiffFile {
-        let facts = extract_deleted_file_exported_symbols(base_blobs, df, strip_internal);
+        let java = JavaOverrideProject {
+            index: &self.java_old,
+            dir: dir.as_ref(),
+            blobs: Some(base_blobs),
+        };
+        let facts = extract_deleted_file_exported_symbols(base_blobs, df, strip_internal, java);
         if facts.old_source_unverified && facts.analyzable_source {
             self.unverified_deleted_paths.insert(df.old_path.clone());
             self.parse_truncations
@@ -797,12 +815,21 @@ impl PreparedDiff {
             }
         }
         // rename 差分では base 側に新パスが存在しないため、旧版は old_path から読む。
-        let mut old_facts =
-            extract_exported_file_facts_from_git(base_blobs, &df.old_path, strip_internal);
+        let mut old_facts = extract_exported_file_facts_from_git(
+            base_blobs,
+            JavaOverrideProject {
+                index: &self.java_old,
+                dir: dir.as_ref(),
+                blobs: Some(base_blobs),
+            },
+            &df.old_path,
+            strip_internal,
+        );
         // new_path を 1 回 read+parse して exported / callees / export surface を導出 (perf #2)。
         // export surface は process_modified_file が再 parse せず使えるよう
         // PreparedDiffFile に持たせる。
-        let mut facts = extract_new_file_facts(dir, &df.new_path, strip_internal);
+        let mut facts =
+            extract_new_file_facts_with_java(dir, &df.new_path, strip_internal, &self.java_new);
         self.parse_truncations.extend(facts.parse_truncations);
         // 対応言語でないファイルへの rename (`api.ts` → `api.ts.bak`) は、新側に API 面が
         // 無いので旧ファイルの削除と同じ。変更ファイルとして扱うと新側のシンボルが取れず
@@ -1044,6 +1071,7 @@ pub(crate) fn extract_deleted_file_exported_symbols(
     base_blobs: &crate::commands::git_input::GitBlobBatch,
     df: &crate::models::impact::DiffFile,
     strip_internal: &super::ts_strip_internal::StripInternal,
+    java: JavaOverrideProject<'_>,
 ) -> DeletedSourceFacts {
     let base_source = base_blobs.read(&df.old_path);
     let diff_source = df.deleted_old_source.as_deref();
@@ -1084,7 +1112,12 @@ pub(crate) fn extract_deleted_file_exported_symbols(
             || source.is_some_and(|src| crate::engine::parser::detect_lang(path, src).is_ok()));
     let (symbols, rust_declarations) = source
         .and_then(|src| {
-            super::exported::extract_deleted_exported_facts(&df.old_path, src, strip_internal)
+            super::exported::extract_deleted_facts_with_java(
+                &df.old_path,
+                src,
+                strip_internal,
+                Some(java),
+            )
         })
         .map_or((None, None), |(symbols, declarations)| {
             (Some(symbols), declarations)
@@ -1185,6 +1218,20 @@ pub(crate) fn extract_new_file_facts(
     file_path: &str,
     strip_internal: &super::ts_strip_internal::StripInternal,
 ) -> NewFileFacts {
+    extract_new_file_facts_with_java(
+        dir,
+        file_path,
+        strip_internal,
+        &JavaOverrideIndex::default(),
+    )
+}
+
+fn extract_new_file_facts_with_java(
+    dir: &str,
+    file_path: &str,
+    strip_internal: &super::ts_strip_internal::StripInternal,
+    java: &JavaOverrideIndex,
+) -> NewFileFacts {
     let mut facts = NewFileFacts {
         unparsed_declarations: Vec::new(),
         parse_truncations: Vec::new(),
@@ -1256,7 +1303,7 @@ pub(crate) fn extract_new_file_facts(
         && safe
         && let Ok(syms) = crate::engine::symbols::extract_symbols(root, source, lang_id)
     {
-        facts.exported = Some(filter_exported_file_facts(
+        facts.exported = Some(super::exported::filter_file_facts_with_java(
             &syms,
             root,
             source,
@@ -1265,6 +1312,11 @@ pub(crate) fn extract_new_file_facts(
             false,
             Some(file_path),
             strip_internal.applies(file_path, lang_id, source),
+            Some(JavaOverrideProject {
+                index: java,
+                dir: dir.as_ref(),
+                blobs: None,
+            }),
         ));
     }
 

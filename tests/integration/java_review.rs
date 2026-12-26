@@ -15,6 +15,78 @@ fn hook(repo: &TestRepo, exit: i32) -> Value {
     serde_json::from_slice(&out.stderr).unwrap()
 }
 
+#[test]
+fn java_override_resolution_keeps_custom_annotations_and_plain_methods() {
+    let other = "package meta;\npublic @interface Override {}";
+    let local = "package demo;\n@interface Override {}";
+    for (annotation, imports, declaration, blocks) in [
+        ("@meta.Override", "", other, true),
+        ("@Override", "import meta.Override;", other, true),
+        ("@Override", "", local, true),
+        ("", "", other, true),
+        ("@Override", "", other, false),
+        ("@java.lang.Override", "", local, false),
+        ("@Override", "import java.lang.Override;", local, false),
+    ] {
+        let repo = TestRepo::new();
+        repo.init_git();
+        // パッケージ限定の型は、型名とファイル名が一致するとは限らない。
+        let file = if declaration == other {
+            "Override.java"
+        } else {
+            "Markers.java"
+        };
+        repo.write(file, format!("{declaration}\n"));
+        let inherited = if blocks {
+            ""
+        } else {
+            "public int work(int x) { return x; } public int work(int x, int y) { return y; }"
+        };
+        repo.write(
+            "Base.java",
+            format!("package demo; class Base {{ {inherited} }}\n"),
+        );
+        let (modifier, receiver) = if matches!(annotation, "@meta.Override" | "") {
+            ("static ", "Service")
+        } else {
+            ("", "s")
+        };
+        repo.write(
+            "Main.java",
+            format!("package demo;\nclass Main {{\n    int run(Service s) {{ return {receiver}.work(1); }}\n}}\n"),
+        );
+        let service = |params: &str| {
+            repo.write("Service.java", format!(
+                "package demo;\n{imports}\npublic class Service extends Base {{\n    {annotation} public {modifier}int work({params}) {{ return x; }}\n}}\n"
+            ));
+        };
+        service("int x");
+        repo.commit_all("base");
+        service("int x, int y");
+        let context = repo.run_json("context", &["--git"]);
+        let callers = &context["changes"][0]["impacted_callers"];
+        assert_eq!(
+            callers.as_array().is_some_and(|sites| {
+                sites.iter().any(|site| {
+                    site["path"] == "Main.java"
+                        && site["name"] == "run"
+                        && site["symbols"][0] == "work"
+                })
+            }),
+            blocks,
+            "{annotation} {imports} {declaration}: {context}"
+        );
+        let review = hook(&repo, i32::from(blocks));
+        assert_eq!(
+            review["api"]["mod"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["n"] == "Service.work")),
+            blocks,
+            "{annotation} {imports} {declaration}: {review}"
+        );
+    }
+}
+
 fn type_clients() -> TestRepo {
     let repo = TestRepo::new();
     repo.init_git();

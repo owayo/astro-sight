@@ -279,6 +279,8 @@ If you add a required `close()` to `Sink`, `impact` points to the declaration of
 
 When the parameter count changes, the check also locates implementations and overrides that still have the old count. The `api_changes.implementations` array in `review` (`api.implementations` in the hook) identifies the changed type and method, the implementing type, its file and zero-based line, and the reason. A missing method is reported as `missing`, an outdated implementation as `stale_signature`. An external base (`external_base`), ambiguous name (`ambiguous_type`), or incomplete declaration such as a macro or partial class (`incomplete_body`) produces an informational finding.
 
+For Java methods, the analysis distinguishes the standard `@java.lang.Override` from a custom annotation such as `@meta.Override` or an `@Override` declared in the same package. Calls with outdated arguments remain visible for custom annotations. For the simple name `@Override`, the analysis checks explicit imports and declarations in the same package. If it cannot identify the annotation, it keeps the call in the results.
+
 The check follows explicit inheritance and implementation declarations in Java, Kotlin, C#, Swift, Rust, Python, PHP, TypeScript, and C++. In Go it checks only assertions of the form `var _ Sink = (*FileSink)(nil)` in the same directory. PHP interface and abstract methods participate in API comparisons and stay out of dead-code candidates. Matching uses names and parameter counts. It cannot verify type compatibility, implicit implementations, or relationships introduced by aliases or macros.
 
 ### Changes to functions stored in fields and variables

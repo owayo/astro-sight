@@ -3,6 +3,7 @@
 mod runtime;
 
 use super::*;
+use crate::engine::symbols::{JavaOverrideProject, OverrideMethods};
 
 /// API 表示用シグネチャと、同じ parse で抽出した Rust の引数パターン・`const` 比較用証拠。
 #[derive(Default)]
@@ -174,6 +175,7 @@ pub(crate) fn bare_name(qualname: &str) -> &str {
 /// 旧 blob の公開面と Rust の引数パターン比較用証拠を、同じ parse から抽出する。
 pub(crate) fn extract_exported_file_facts_from_git(
     base_blobs: &crate::commands::git_input::GitBlobBatch,
+    java: JavaOverrideProject<'_>,
     file_path: &str,
     strip_internal: &super::ts_strip_internal::StripInternal,
 ) -> Option<ExportedFileFacts> {
@@ -185,7 +187,13 @@ pub(crate) fn extract_exported_file_facts_from_git(
     // 旧版は常駐 `git cat-file --batch` で読む (ファイルごとの `git show` 起動を避ける)。
     // revision / path の検証と取得失敗時の None は git_show_blob と同一。
     let old_source = base_blobs.read(file_path)?;
-    extract_exported_file_facts_from_source(file_path, &old_source, true, strip_internal)
+    extract_exported_file_facts_from_source(
+        file_path,
+        &old_source,
+        true,
+        strip_internal,
+        Some(java),
+    )
 }
 
 /// 与えられた旧側ソースから export シンボル一覧を抽出する。
@@ -211,9 +219,19 @@ pub(crate) fn extract_deleted_exported_facts(
     source: &[u8],
     strip_internal: &super::ts_strip_internal::StripInternal,
 ) -> Option<(ExportedSymbols, Option<Vec<super::RustDeclarationContext>>)> {
+    extract_deleted_facts_with_java(file_path, source, strip_internal, None)
+}
+
+pub(super) fn extract_deleted_facts_with_java(
+    file_path: &str,
+    source: &[u8],
+    strip_internal: &super::ts_strip_internal::StripInternal,
+    java: Option<JavaOverrideProject<'_>>,
+) -> Option<(ExportedSymbols, Option<Vec<super::RustDeclarationContext>>)> {
     let rust = crate::language::LangId::from_path(camino::Utf8Path::new(file_path)).ok()
         == Some(crate::language::LangId::Rust);
-    let facts = extract_exported_file_facts_from_source(file_path, source, rust, strip_internal)?;
+    let facts =
+        extract_exported_file_facts_from_source(file_path, source, rust, strip_internal, java)?;
     Some((facts.symbols, facts.rust_declarations))
 }
 
@@ -222,7 +240,7 @@ pub(crate) fn extract_exported_symbols_from_source_with(
     source: &[u8],
     strip_internal: &super::ts_strip_internal::StripInternal,
 ) -> Option<ExportedSymbols> {
-    extract_exported_file_facts_from_source(file_path, source, false, strip_internal)
+    extract_exported_file_facts_from_source(file_path, source, false, strip_internal, None)
         .map(|facts| facts.symbols)
 }
 
@@ -231,6 +249,7 @@ fn extract_exported_file_facts_from_source(
     source: &[u8],
     collect_metadata: bool,
     strip_internal: &super::ts_strip_internal::StripInternal,
+    java: Option<JavaOverrideProject<'_>>,
 ) -> Option<ExportedFileFacts> {
     if is_test_path(std::path::Path::new(file_path)) {
         return Some(ExportedFileFacts::default());
@@ -250,10 +269,18 @@ fn extract_exported_file_facts_from_source(
     // に誤計上されるのを避けるため、API 変更検出でも trait impl メソッドを除外する。
     // 旧側を読む経路は API 変更検出 (api.rm 比較) のみで使われる。
     // dead-code は最新コミット側だけを見るため framework entrypoint の除外は不要。
-    let context =
-        ExportSurfaceContext::new(&syms, root, source, lang_id, true, false, Some(file_path))
-            // 旧版のソースは base の版の設定で判定する (Issue #287)。
-            .with_strip_internal(strip_internal.applies_old(file_path, lang_id, source));
+    let context = ExportSurfaceContext::new(
+        &syms,
+        root,
+        source,
+        lang_id,
+        true,
+        false,
+        Some(file_path),
+        java,
+    )
+    // 旧版のソースは base の版の設定で判定する (Issue #287)。
+    .with_strip_internal(strip_internal.applies_old(file_path, lang_id, source));
     Some(filter_exported_with_metadata(
         &syms,
         &context,
@@ -339,6 +366,7 @@ pub(crate) struct ExportSurfaceContext<'tree, 'source> {
     exclude_framework_entrypoints: bool,
     file_path: Option<&'source str>,
     containers: Vec<&'source Symbol>,
+    overrides: OverrideMethods,
     /// Rust の関連定数の owner 候補 (型宣言 / trait / impl ブロック)。Rust 以外では空。
     rust_const_owners: Vec<&'source Symbol>,
     /// Python のファイル単位の facts と、それから求めた、unittest と pytest が既定の規約で
@@ -361,6 +389,7 @@ pub(crate) struct ExportSurfaceContext<'tree, 'source> {
 }
 
 impl<'tree, 'source> ExportSurfaceContext<'tree, 'source> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         syms: &'source [Symbol],
         root: tree_sitter::Node<'tree>,
@@ -369,6 +398,7 @@ impl<'tree, 'source> ExportSurfaceContext<'tree, 'source> {
         exclude_trait_impls: bool,
         exclude_framework_entrypoints: bool,
         file_path: Option<&'source str>,
+        java: Option<JavaOverrideProject<'_>>,
     ) -> Self {
         let source_str = std::str::from_utf8(source).unwrap_or("");
         let lines = source_str.lines().collect();
@@ -444,6 +474,7 @@ impl<'tree, 'source> ExportSurfaceContext<'tree, 'source> {
             exclude_framework_entrypoints,
             file_path,
             containers,
+            overrides: OverrideMethods::for_file(root, source, lang_id, java),
             rust_const_owners,
             python_tests,
             python_export_policy,
@@ -656,12 +687,9 @@ impl<'tree, 'source> ExportSurfaceContext<'tree, 'source> {
         // のいずれでも偽陽性になるため除外する。
         if self.exclude_trait_impls
             && matches!(sym.kind, SymbolKind::Method | SymbolKind::Function)
-            && crate::engine::symbols::is_override_method(
-                self.root,
-                self.source,
-                self.lang_id,
-                &sym.range,
-            )
+            && self
+                .overrides
+                .contains(self.root, self.source, self.lang_id, &sym.range)
         {
             return true;
         }
@@ -1047,6 +1075,7 @@ pub(crate) fn filter_exported_symbols(
         exclude_trait_impls,
         exclude_framework_entrypoints,
         file_path,
+        None,
     );
     filter_exported_with_metadata(syms, &context, false).symbols
 }
@@ -1067,7 +1096,8 @@ pub(crate) fn filter_dead_code_candidates(
     lang_id: crate::language::LangId,
     file_path: Option<&str>,
 ) -> DeadCodeExports {
-    let mut context = ExportSurfaceContext::new(syms, root, source, lang_id, true, true, file_path);
+    let mut context =
+        ExportSurfaceContext::new(syms, root, source, lang_id, true, true, file_path, None);
     let mut facts = filter_exported_with_metadata(syms, &context, false);
     let uncertain = runtime::filter(root, source, lang_id, &mut facts.symbols, &mut facts.starts);
     DeadCodeExports {
@@ -1089,6 +1119,31 @@ pub(crate) fn filter_exported_file_facts(
     file_path: Option<&str>,
     strip_internal: bool,
 ) -> ExportedFileFacts {
+    filter_file_facts_with_java(
+        syms,
+        root,
+        source,
+        lang_id,
+        exclude_trait_impls,
+        exclude_framework_entrypoints,
+        file_path,
+        strip_internal,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn filter_file_facts_with_java(
+    syms: &[Symbol],
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    lang_id: crate::language::LangId,
+    exclude_trait_impls: bool,
+    exclude_framework_entrypoints: bool,
+    file_path: Option<&str>,
+    strip_internal: bool,
+    java: Option<JavaOverrideProject<'_>>,
+) -> ExportedFileFacts {
     let context = ExportSurfaceContext::new(
         syms,
         root,
@@ -1097,6 +1152,7 @@ pub(crate) fn filter_exported_file_facts(
         exclude_trait_impls,
         exclude_framework_entrypoints,
         file_path,
+        java,
     )
     .with_strip_internal(strip_internal);
     filter_exported_with_metadata(syms, &context, true)
@@ -1356,7 +1412,7 @@ pub(crate) fn unfiltered_declaration_signatures(
     source: &[u8],
     lang_id: crate::language::LangId,
 ) -> ExportedSymbols {
-    let context = ExportSurfaceContext::new(syms, root, source, lang_id, false, false, None);
+    let context = ExportSurfaceContext::new(syms, root, source, lang_id, false, false, None, None);
     let file = super::signature::SignatureFile::new(&context.lines);
     syms.iter()
         .map(|sym| {

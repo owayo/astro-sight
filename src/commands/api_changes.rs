@@ -116,6 +116,7 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
         parse_truncations,
         strip_internal,
         rechecks,
+        ..
     } = PreparedDiff::new(
         dir,
         diff_files,

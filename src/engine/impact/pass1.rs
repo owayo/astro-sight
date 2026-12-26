@@ -66,6 +66,7 @@ struct Pass1Inputs<'a> {
     /// JS 系の旧側監査は、追加候補を見つけたときに一度だけ実行する。
     old_js_declarations: OnceCell<Option<OldJsDeclarations>>,
     complete_diff: OnceCell<bool>,
+    java_overrides: symbols::JavaOverrideIndex,
     receiver_layout: &'a dyn Fn() -> Option<&'a super::rust_path_owner::RustPathOwnerProjectProof>,
     receiver_project: OnceCell<Option<super::rust_receivers::Project<'a>>>,
 }
@@ -163,6 +164,7 @@ pub(super) fn collect<'a>(
         single_in_place_file: matches!(diff_files, [only] if only.old_path == only.new_path),
         old_js_declarations: OnceCell::new(),
         complete_diff: OnceCell::new(),
+        java_overrides: Default::default(),
         receiver_layout,
         receiver_project: OnceCell::new(),
     };
@@ -1067,6 +1069,19 @@ fn analyze_changed_file(
     let published = symbol_reach::Published::default();
     let hidden = super::narrowed::hidden(&declaration_input, &old_side, &originals, &published);
     let cross_file_filter = filters::CrossFileFilterContext {
+        overrides: symbols::OverrideMethods::for_file(
+            root,
+            &source,
+            lang_id,
+            Some(symbols::JavaOverrideProject {
+                index: &inputs.java_overrides,
+                dir,
+                blobs: match new_side_source {
+                    NewSideSource::WorkingTree => None,
+                    NewSideSource::Index(blobs) => blobs.as_ref(),
+                },
+            }),
+        ),
         type_changes: &type_changes,
         published: &published,
         sig_changes: &sig_changes,

@@ -278,6 +278,8 @@ Go の規則は前の節に、Python は[同名の変数と引数の名前](#pyt
 
 引数の数を変えると、変更前の形が残った実装やオーバーライドの行も調べます。`review` の `api_changes.implementations`（hook では `api.implementations`）に、変更した型とメソッド、実装のファイル・名前・行（0 始まり）、理由が出ます。`missing` は実装の不足、`stale_signature` は古い引数のままの実装です。外部の基底型（`external_base`）、同名の型（`ambiguous_type`）、マクロや分割された宣言（`incomplete_body`）で判断がつかない場合は情報として出します。
 
+Java のメソッドでは、独自の `@meta.Override` や、同じパッケージで宣言された `@Override` を標準の `@java.lang.Override` と区別する。独自のアノテーションが付いていても、変更前の引数で呼ぶ行は影響先に残る。単純名の `@Override` では、明示的な import と同じパッケージの宣言を調べ、解決先を確認できない場合も影響先に残す。
+
 Java・Kotlin・C#・Swift・Rust・Python・PHP・TypeScript・C++ では、継承や実装を明記した型をたどります。Go では同じディレクトリの `var _ Sink = (*FileSink)(nil)` という宣言だけを調べます。PHP の interface と抽象メソッドは API 差分に含め、未使用の判定からは引き続き外します。照合には名前と引数の数を使います。型の互換性、暗黙の実装、別名やマクロが作る関係は判定できません。
 
 ### フィールドや変数に入れた関数の変更
