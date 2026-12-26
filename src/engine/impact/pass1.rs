@@ -924,7 +924,7 @@ fn analyze_changed_file(
     );
 
     let t = std::time::Instant::now();
-    let mut call_edges = calls::extract_calls(root, &source, lang_id, None).unwrap_or_default();
+    let mut call_edges = calls::expression_calls(root, &source, lang_id);
     log_phase(
         &format!("context.pass1.extract_calls n={}", call_edges.len()),
         "end",

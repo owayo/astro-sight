@@ -1,11 +1,15 @@
 use anyhow::Result;
 use std::collections::HashSet;
-use streaming_iterator::StreamingIterator;
-use tree_sitter::{Node, QueryCursor};
+use std::ops::ControlFlow;
+use tree_sitter::Node;
 
+use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 use crate::language::LangId;
 use crate::models::call::{CallEdge, CallEndpoint, CallSite};
 use crate::models::location::Range;
+
+mod ruby;
+mod targets;
 
 /// パース済み AST からコールエッジを抽出する。
 /// `filter_function` 指定時は caller が一致するもののみ返す。
@@ -15,79 +19,148 @@ pub fn extract_calls(
     lang_id: LangId,
     filter_function: Option<&str>,
 ) -> Result<Vec<CallEdge>> {
-    let query_src = call_query(lang_id);
-    if query_src.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let query = crate::engine::query_cache::cached_query(lang_id, query_src)?;
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, root, source);
-
-    // callee の capture を、match の順・capture の順のまま集める (出力の順序)。
-    let mut callees = Vec::new();
-    while let Some(m) = matches.next() {
-        for capture in m.captures() {
-            let capture_name = &query.capture_names()[capture.index as usize];
-            if capture_name.ends_with("callee") {
-                callees.push(capture.node);
-            }
-        }
-    }
-    let contexts = CallerContexts::collect(root, &callees, source, lang_id);
-
-    let mut edges = Vec::new();
-    for node in callees {
-        let callee_name = node.utf8_text(source).unwrap_or("").to_string();
-        if callee_name.is_empty() {
-            continue;
-        }
-
-        // Find the enclosing function (caller) and the call_expression (the parent of the
-        // callee identifier)
-        let (caller, call_node) = contexts.caller_and_call_node(node, source, lang_id);
-        let caller = match caller {
-            Some(c) => c,
-            None => continue, // top-level call, skip
-        };
-
-        if let Some(filter) = filter_function
-            && caller.name != filter
-        {
-            continue;
-        }
-
-        let callee_range = Range::from(call_node.range());
-
-        edges.push(CallEdge {
-            caller,
-            callee: CallEndpoint {
-                name: callee_name,
-                range: callee_range,
-            },
-            call_site: CallSite {
-                line: node.start_position().row,
-                column: node.start_position().column,
-            },
-        });
-    }
-
-    Ok(edges)
+    Ok(call_edges(
+        root,
+        source,
+        lang_id,
+        filter_function,
+        CallMode::IncludeInferred,
+    ))
 }
 
-/// 呼び出し (callee の capture) ごとの、呼び出し元 (最も近い名前を解決できる関数の祖先) と
-/// 呼び出し式のノード (callee の親)。
-///
-/// `Node::parent` は根から降りて親を探すので、呼び出しごとに祖先を `parent` でたどると
-/// 入れ子の呼び出し (`wrap(wrap(…(() => 1)…))`) では深さの 2 乗以上の時間がかかり、
-/// 5 万段で終わらなかった。木を 1 回だけ前順にたどり、祖先の列と「その位置で最も近い
-/// 名前付きの関数」を持ち回して求める。結果は `find_enclosing_function` で祖先をたどった
-/// 場合と同じ。
-struct CallerContexts<'tree> {
-    /// 名前を解決できた関数 (出現順)。
-    callers: Vec<CallEndpoint>,
-    /// callee のノード id → (呼び出し元の `callers` の添字、呼び出し式のノード)。
-    by_callee: std::collections::HashMap<usize, (Option<usize>, Node<'tree>)>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallMode {
+    Expressions,
+    IncludeInferred,
+}
+
+/// 同一ファイルの影響判定は呼び出し式を照合する。マクロ引数の字句や
+/// Ruby の裸の名前から推測した呼び出しは、修正漏れの根拠にしない。
+pub(crate) fn expression_calls(root: Node<'_>, source: &[u8], lang: LangId) -> Vec<CallEdge> {
+    call_edges(root, source, lang, None, CallMode::Expressions)
+}
+
+fn call_edges(
+    root: Node<'_>,
+    source: &[u8],
+    lang_id: LangId,
+    filter_function: Option<&str>,
+    mode: CallMode,
+) -> Vec<CallEdge> {
+    let mut edges = Vec::new();
+    walk_calls(root, source, lang_id, mode, |node, parent, caller| {
+        let Some(caller) = caller else { return };
+        if filter_function.is_some_and(|filter| caller.name != filter) {
+            return;
+        }
+        let Some(name) = node.utf8_text(source).ok().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let at = node.start_position();
+        edges.push(CallEdge {
+            caller: caller.clone(),
+            callee: CallEndpoint {
+                name: name.to_owned(),
+                range: Range::from(parent.range()),
+            },
+            call_site: CallSite {
+                line: at.row,
+                column: at.column,
+            },
+        });
+    });
+    edges
+}
+
+/// 名前のノードを訪れたときに出力する。チェーンの外側の呼び出し式に先に
+/// 入っても、名前は内側からソース順に並ぶ。
+fn walk_calls<'a>(
+    root: Node<'a>,
+    source: &[u8],
+    lang: LangId,
+    mode: CallMode,
+    mut visit: impl FnMut(Node<'a>, Node<'a>, Option<&CallEndpoint>),
+) {
+    let mut pending = HashSet::new();
+    let mut locals = ruby::Locals::default();
+    let mut callers: Vec<(usize, CallEndpoint)> = Vec::new();
+    let mut macro_depth = None;
+    walk_declarations(root, source, lang, |node, path, name| {
+        let depth = path.len();
+        while callers.last().is_some_and(|(d, _)| *d >= depth) {
+            callers.pop();
+        }
+        if let Some(name) = name {
+            callers.push((
+                depth,
+                CallEndpoint {
+                    name,
+                    range: node.range().into(),
+                },
+            ));
+        }
+        if lang == LangId::Rust && mode == CallMode::IncludeInferred {
+            if macro_depth.is_some_and(|d| d >= depth) {
+                macro_depth = None;
+            }
+            if node.kind() == "macro_invocation" {
+                macro_depth = Some(depth);
+            } else if macro_depth.is_some() && node.kind() == "token_tree" {
+                targets::token_tree(node, source, &mut pending);
+            }
+        }
+        if lang == LangId::Bash && node.kind() == "command" {
+            targets::command(node, source, &mut pending);
+        } else if let Some(target) = targets::callee(node, lang, source) {
+            pending.insert(target.id());
+        }
+        let bare = lang == LangId::Ruby
+            && mode == CallMode::IncludeInferred
+            && locals.bare_call(node, path, source);
+        if pending.remove(&node.id()) || bare {
+            visit(
+                node,
+                path.last().copied().unwrap_or(node),
+                callers.last().map(|(_, c)| c),
+            );
+        }
+    });
+}
+
+/// 名前を持つ宣言と祖先の列を calls と impact で共有する。
+fn walk_declarations<'a>(
+    root: Node<'a>,
+    source: &[u8],
+    lang: LangId,
+    mut visit: impl FnMut(Node<'a>, &[Node<'a>], Option<String>),
+) {
+    let kinds = function_node_kinds(lang);
+    let mut path = Vec::new();
+    let mut properties = Vec::new();
+    let _: ControlFlow<()> = walk_preorder(root, Children::All, |node, depth| {
+        path.truncate(depth);
+        let mut name = None;
+        if kinds.contains(&node.kind()) {
+            path.push(node);
+            name = find_function_name(&path, source, lang);
+            path.pop();
+        }
+        // Kotlin の改行した getter / setter はプロパティと同じ深さに現れる。
+        if lang == LangId::Kotlin {
+            properties.truncate(depth + 1);
+            if node.kind() == "property_declaration" {
+                properties.resize(depth + 1, None);
+                properties[depth] = name.clone();
+            } else if matches!(node.kind(), "getter" | "setter") {
+                name = properties.get(depth).cloned().flatten();
+            } else if node.is_named() && !node.is_extra() {
+                properties.truncate(depth);
+            }
+        }
+        visit(node, &path, name);
+        path.push(node);
+        ControlFlow::Continue(Walk::Descend)
+    });
 }
 
 /// 参照位置から最も内側の名前付き関数を引く。隣接する宣言は列でも区別する。
@@ -99,19 +172,10 @@ pub(crate) struct EnclosingCallers {
 
 impl EnclosingCallers {
     pub(crate) fn collect(root: Node<'_>, source: &[u8], lang: LangId) -> Self {
-        use crate::engine::tree_walk::{Children, Walk, walk_preorder};
-        use std::ops::ControlFlow;
-
         let mut index = Self::default();
-        let kinds = function_node_kinds(lang);
-        let mut ancestors = Vec::new();
         let mut open = Vec::<(tree_sitter::Point, usize)>::new();
-        let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, depth| {
-            ancestors.truncate(depth);
-            if kinds.contains(&node.kind())
-                && let Some(name) =
-                    find_function_name(node, ancestors.last().copied(), source, lang)
-            {
+        walk_declarations(root, source, lang, |node, _, name| {
+            if let Some(name) = name {
                 let start = node.start_position();
                 while open.last().is_some_and(|&(end, _)| end <= start) {
                     let (end, _) = open.pop().unwrap();
@@ -122,8 +186,6 @@ impl EnclosingCallers {
                 index.boundaries.push((start, Some(i)));
                 open.push((node.end_position(), i));
             }
-            ancestors.push(node);
-            ControlFlow::Continue(Walk::Descend)
         });
         while let Some((end, _)) = open.pop() {
             index.boundaries.push((end, open.last().map(|&(_, i)| i)));
@@ -141,78 +203,6 @@ impl EnclosingCallers {
     }
 }
 
-impl<'tree> CallerContexts<'tree> {
-    fn collect(root: Node<'tree>, callees: &[Node<'tree>], source: &[u8], lang_id: LangId) -> Self {
-        use std::ops::ControlFlow;
-
-        use crate::engine::tree_walk::{Children, Walk, walk_preorder};
-
-        let mut contexts = Self {
-            callers: Vec::new(),
-            by_callee: std::collections::HashMap::with_capacity(callees.len()),
-        };
-        if callees.is_empty() {
-            return contexts;
-        }
-        let wanted: HashSet<usize> = callees.iter().map(|node| node.id()).collect();
-        let func_kinds = function_node_kinds(lang_id);
-        // 深さごとの祖先 (`path[d]` は深さ d の祖先)。
-        let mut path: Vec<Node<'tree>> = Vec::new();
-        // 祖先の関数ノードの (深さ, その関数の内側で最も近い名前付きの関数)。
-        let mut frames: Vec<(usize, Option<usize>)> = Vec::new();
-        let _: ControlFlow<()> = walk_preorder(root, Children::All, |node, depth| {
-            path.truncate(depth);
-            while frames
-                .last()
-                .is_some_and(|&(frame_depth, _)| frame_depth >= depth)
-            {
-                frames.pop();
-            }
-            let nearest = frames.last().and_then(|&(_, named)| named);
-            let parent = depth.checked_sub(1).map(|d| path[d]);
-            if wanted.contains(&node.id()) {
-                contexts
-                    .by_callee
-                    .insert(node.id(), (nearest, parent.unwrap_or(node)));
-            }
-            if func_kinds.contains(&node.kind()) {
-                // 名前を解決できない関数 (匿名 callback) は飛ばし、外側の名前付きの関数を使う。
-                let named = match find_function_name(node, parent, source, lang_id) {
-                    Some(name) => {
-                        contexts.callers.push(CallEndpoint {
-                            name,
-                            range: Range::from(node.range()),
-                        });
-                        Some(contexts.callers.len() - 1)
-                    }
-                    None => nearest,
-                };
-                frames.push((depth, named));
-            }
-            path.push(node);
-            ControlFlow::Continue(Walk::Descend)
-        });
-        contexts
-    }
-
-    /// `callee` の呼び出し元と呼び出し式のノード。走査で見つからなかった場合 (query の
-    /// capture は root の部分木にあるので起きない) は祖先をたどって求める。
-    fn caller_and_call_node(
-        &self,
-        callee: Node<'tree>,
-        source: &[u8],
-        lang_id: LangId,
-    ) -> (Option<CallEndpoint>, Node<'tree>) {
-        match self.by_callee.get(&callee.id()) {
-            Some(&(caller, call_node)) => (caller.map(|ix| self.callers[ix].clone()), call_node),
-            None => (
-                find_enclosing_function(callee, source, lang_id),
-                callee.parent().unwrap_or(callee),
-            ),
-        }
-    }
-}
-
 /// ファイル全体の呼び出し先名 (callee) の集合を抽出する。
 /// `extract_calls` はトップレベル呼び出し (caller が関数本体に属さないもの) を除外するため、
 /// CLI スクリプトの `main()` 呼び出しや bash エントリポイントのコマンド呼び出しを
@@ -222,30 +212,20 @@ pub fn extract_all_callees(
     source: &[u8],
     lang_id: LangId,
 ) -> Result<HashSet<String>> {
-    let query_src = call_query(lang_id);
-    if query_src.is_empty() {
-        return Ok(HashSet::new());
-    }
-
-    let query = crate::engine::query_cache::cached_query(lang_id, query_src)?;
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, root, source);
-
     let mut callees = HashSet::new();
-    while let Some(m) = matches.next() {
-        for capture in m.captures() {
-            let capture_name = &query.capture_names()[capture.index as usize];
-            if !capture_name.ends_with("callee") {
-                continue;
+    walk_calls(
+        root,
+        source,
+        lang_id,
+        CallMode::IncludeInferred,
+        |node, _, _| {
+            if let Ok(name) = node.utf8_text(source)
+                && !name.is_empty()
+            {
+                callees.insert(name.to_owned());
             }
-            let node = capture.node;
-            let callee_name = node.utf8_text(source).unwrap_or("").to_string();
-            if !callee_name.is_empty() {
-                callees.insert(callee_name);
-            }
-        }
-    }
-
+        },
+    );
     Ok(callees)
 }
 
@@ -254,13 +234,21 @@ pub fn extract_all_callees(
 /// 匿名 callback (binding の無い arrow/function expression) は名前解決に失敗するが、
 /// そこで打ち切らず外側の named function へ climb を続ける。即 None にすると
 /// 匿名 callback 内の呼び出し edge が丸ごと消失する。
+#[cfg(test)]
 fn find_enclosing_function(node: Node<'_>, source: &[u8], lang_id: LangId) -> Option<CallEndpoint> {
     let func_kinds = function_node_kinds(lang_id);
     let mut current = node.parent();
 
     while let Some(n) = current {
         if func_kinds.contains(&n.kind())
-            && let Some(name) = find_function_name(n, n.parent(), source, lang_id)
+            && let Some(name) = find_function_name(
+                &crate::engine::tree_walk::ancestors(n)
+                    .into_iter()
+                    .chain([n])
+                    .collect::<Vec<_>>(),
+                source,
+                lang_id,
+            )
         {
             return Some(CallEndpoint {
                 name,
@@ -299,11 +287,42 @@ fn function_node_kinds(lang_id: LangId) -> &'static [&'static str] {
             "generator_function",
         ],
         LangId::Go => &["function_declaration", "method_declaration"],
-        LangId::Php => &["function_definition", "method_declaration"],
-        LangId::Java => &["method_declaration", "constructor_declaration"],
-        LangId::Kotlin => &["function_declaration"],
-        LangId::Swift => &["function_declaration"],
-        LangId::CSharp => &["method_declaration", "constructor_declaration"],
+        LangId::Php => &[
+            "function_definition",
+            "method_declaration",
+            "property_declaration",
+        ],
+        LangId::Java => &[
+            "method_declaration",
+            "constructor_declaration",
+            "compact_constructor_declaration",
+            "variable_declarator",
+            "static_initializer",
+            "block",
+        ],
+        LangId::Kotlin => &[
+            "function_declaration",
+            "secondary_constructor",
+            "anonymous_initializer",
+            "property_declaration",
+        ],
+        LangId::Swift => &[
+            "function_declaration",
+            "init_declaration",
+            "deinit_declaration",
+            "subscript_declaration",
+            "property_declaration",
+        ],
+        LangId::CSharp => &[
+            "method_declaration",
+            "constructor_declaration",
+            "property_declaration",
+            "operator_declaration",
+            "conversion_operator_declaration",
+            "destructor_declaration",
+            "indexer_declaration",
+            "local_function_statement",
+        ],
         LangId::Bash => &["function_definition"],
         LangId::Ruby => &["method", "singleton_method"],
         LangId::Zig => &["function_declaration", "test_declaration"],
@@ -317,14 +336,51 @@ fn function_node_kinds(lang_id: LangId) -> &'static [&'static str] {
     }
 }
 
-/// 関数ノードの名前を抽出する。`parent` は `node` の親 (JS/TS の束縛名の解決に使う。
-/// 走査中の呼び出し元は祖先の列から渡し、`Node::parent` を呼ばずに済ませる)。
-fn find_function_name(
-    node: Node<'_>,
-    parent: Option<Node<'_>>,
-    source: &[u8],
-    lang_id: LangId,
-) -> Option<String> {
+/// 宣言を末尾に含む祖先の列から名前を解決する。
+fn find_function_name(path: &[Node<'_>], source: &[u8], lang_id: LangId) -> Option<String> {
+    let (&node, ancestors) = path.split_last()?;
+    let parent = ancestors.last().copied();
+    let outer = parent.map(|n| n.kind());
+    let text = |n: Node<'_>| n.utf8_text(source).ok().map(str::to_owned);
+    use targets::child;
+    match (lang_id, node.kind()) {
+        (LangId::Java, "static_initializer") => return Some("static".into()),
+        (LangId::Java, "block") => return (outer == Some("class_body")).then(|| "init".into()),
+        (LangId::Java, "variable_declarator") if outer != Some("field_declaration") => return None,
+        (LangId::Kotlin, "anonymous_initializer") => return Some("init".into()),
+        (LangId::Kotlin, "property_declaration") => {
+            if outer == Some("statements") {
+                return None;
+            }
+            return text(child(
+                child(node, "variable_declaration")?,
+                "simple_identifier",
+            )?);
+        }
+        (LangId::Swift, "property_declaration") if outer == Some("statements") => return None,
+        (LangId::Php, "property_declaration") => {
+            let variable = child(node, "property_element")?.child_by_field_name("name")?;
+            return text(child(variable, "name")?);
+        }
+        (LangId::Zig, "test_declaration") => {
+            if let Some(literal) = child(node, "string") {
+                return Some(literal.utf8_text(source).ok()?.trim_matches('"').to_owned());
+            }
+        }
+        (LangId::Kotlin, "secondary_constructor")
+        | (LangId::Swift, "init_declaration" | "deinit_declaration" | "subscript_declaration")
+        | (
+            LangId::CSharp,
+            "operator_declaration"
+            | "conversion_operator_declaration"
+            | "destructor_declaration"
+            | "indexer_declaration",
+        ) => {
+            return crate::engine::symbols::listed_method_name(path, source, lang_id);
+        }
+        _ => {}
+    }
+
     // JS/TS の arrow/function expression は自身の "name" では外部から参照できない
     // (named function expression の name は内部スコープ専用)。親の binding 名を
     // caller 名とし、binding が無い匿名 callback では偽名 (最初の identifier 子 =
@@ -469,7 +525,8 @@ fn c_function_name_from_declarator(decl: Node<'_>, source: &[u8]) -> Option<Stri
     })
 }
 
-/// 言語別の call expression 用 tree-sitter クエリを返す。
+/// 旧実装の出力と照合するためのクエリ。
+#[cfg(test)]
 fn call_query(lang_id: LangId) -> &'static str {
     match lang_id {
         // turbofish 付き呼び出し (`parse::<u8>()` / `s.fetch::<u32>()` / `T::make::<i32>()`) は
@@ -597,6 +654,8 @@ fn call_query(lang_id: LangId) -> &'static str {
 mod tests {
     use super::*;
     use crate::engine::parser;
+    use streaming_iterator::StreamingIterator;
+    use tree_sitter::QueryCursor;
 
     /// 修正前の再帰版 (浅い入力でだけ使う参照実装)。
     fn c_function_name_from_declarator_recursive(decl: Node<'_>, source: &[u8]) -> Option<String> {
@@ -901,6 +960,15 @@ mod tests {
         ];
         for lang in &languages {
             let kinds = function_node_kinds(*lang);
+            if !lang.is_lexer_only() {
+                for kind in kinds {
+                    let pattern = format!("({kind}) @probe");
+                    assert!(
+                        tree_sitter::Query::new(&lang.ts_language(), &pattern).is_ok(),
+                        "{lang} {kind}"
+                    );
+                }
+            }
             assert!(
                 !kinds.is_empty(),
                 "{:?} should have function node kinds",
@@ -1139,3 +1207,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "calls/scenarios.rs"]
+mod scenarios;
