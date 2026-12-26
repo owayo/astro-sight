@@ -660,11 +660,42 @@ impl<'t> TypeHeader<'t> {
             return parts;
         }
         // 1 行に書いた本体は、先頭の行の比較がメンバーの変更も拾っていた。
-        if self.other_members() == new.other_members() {
+        if self.only_adds_record_methods(new) || self.other_members() == new.other_members() {
             parts
         } else {
             HeaderChange::Unknown
         }
+    }
+
+    /// C# の位置指定 record に足したメソッドは、型とは別のシンボルとして調べる。
+    /// 既存のメソッドの変更や削除、実装を要求する抽象メソッドの追加は除かない。
+    fn only_adds_record_methods(&self, new: &TypeHeader<'_>) -> bool {
+        if self.lang != LangId::CSharp
+            || self.subject.first().is_none_or(|word| word != "record")
+            || self.constructor.is_empty()
+            || self.body.is_some_and(|body| body.has_error())
+            || new.body.is_none_or(|body| body.has_error())
+        {
+            return false;
+        }
+        let mut old = self
+            .members()
+            .into_iter()
+            .map(|member| tokens(member, self.source))
+            .peekable();
+        for member in new.members() {
+            if old
+                .next_if(|words| words.is_some() && *words == tokens(member, new.source))
+                .is_some()
+            {
+                continue;
+            }
+            if member.kind() != "method_declaration" || member.child_by_field_name("body").is_none()
+            {
+                return false;
+            }
+        }
+        old.next().is_none()
     }
 
     fn compare_parts(&self, new: &TypeHeader<'_>) -> HeaderChange {

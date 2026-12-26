@@ -493,3 +493,60 @@ fn go_alias_spacing_keeps_the_contract_but_changing_the_type_does_not() {
         }
     }
 }
+
+#[test]
+fn csharp_record_methods_do_not_change_the_type_header() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write(".gitattributes", "* -text\n");
+    repo.write("Gauge.cs", "public record Gauge(int Row, int Column);\n");
+    let caller = r#"public class View
+{
+    public void Save(Gauge entry) {}
+    public int Sum()
+    {
+        var point = new Gauge(1, 2);
+        var (row, column) = point;
+        return row + column;
+    }
+}
+"#;
+    repo.write("View.cs", caller);
+    repo.commit_all("before");
+    let method = "public int Number() => Row;";
+    let overload =
+        "public void Deconstruct(out int row, out int col) => (row, col) = (Row, Column);";
+    let updated = caller.replace("Gauge(1, 2)", "Gauge(1, 2, 3)");
+    for (extra, member, source, expected) in [
+        ("", method, caller, &[][..]),
+        (", int Level", overload, caller, &[5]),
+        (", int Level", method, updated.as_str(), &[6]),
+        (", int Level", overload, updated.as_str(), &[]),
+    ] {
+        repo.write("View.cs", source);
+        for gap in [" ", "\n"] {
+            let record =
+                format!("public record Gauge(int Row, int Column{extra}) {{{gap}{member}{gap}}}\n");
+            repo.write("Gauge.cs", &record);
+            let (code, json) = hook(&repo, &[]);
+            let lines: Vec<_> = array(&json["impacts"])
+                .flat_map(|group| array(&group["refs"]))
+                .filter(|place| place["p"] == "View.cs")
+                .map(|place| place["ln"].as_u64().unwrap())
+                .collect();
+            assert_eq!(lines, expected, "{record}: {json}");
+            let has = |key: &str| array(&json["api"][key]).any(|one| one["n"] == "Gauge");
+            assert_eq!(has("mod"), !expected.is_empty(), "{record}: {json}");
+            assert_eq!(
+                has("mod_closed"),
+                !extra.is_empty() && expected.is_empty(),
+                "{record}: {json}"
+            );
+            assert_eq!(
+                code,
+                Some(i32::from(!expected.is_empty())),
+                "{record}: {json}"
+            );
+        }
+    }
+}
