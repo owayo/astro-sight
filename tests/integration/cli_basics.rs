@@ -44,6 +44,72 @@ fn cli_suppresses_broken_pipe_when_stdout_reader_drops() {
 }
 
 #[test]
+fn cli_handles_early_pipe_close_and_complete_toon_output() {
+    use std::io::{BufRead, BufReader};
+
+    let repo = TestRepo::new();
+    let source: String = (1..=5000)
+        .map(|i| format!("fn example_{i}() {{}}\n"))
+        .collect();
+    repo.write("sample.rs", source);
+    let mut command = cargo_bin();
+    command
+        .current_dir(repo.root())
+        .args([
+            "symbols",
+            "-p",
+            "sample.rs",
+            "--format",
+            "toon",
+            "--no-cache",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command.spawn().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut prefix = String::new();
+    for _ in 0..2 {
+        assert!(reader.read_line(&mut prefix).unwrap() > 0);
+    }
+    drop(reader);
+    let short = child.wait_with_output().unwrap();
+    assert!(
+        short.status.success(),
+        "{}",
+        String::from_utf8_lossy(&short.stderr)
+    );
+    assert!(short.stderr.is_empty(), "{short:?}");
+
+    let full = command.output().unwrap();
+    assert!(
+        full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let text = String::from_utf8(full.stdout).unwrap();
+    assert!(text.starts_with(&prefix));
+    assert!(text.lines().last().unwrap().contains("example_5000,"));
+    assert!(!text.ends_with('\n'));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_reports_stdout_failure_other_than_a_closed_pipe() {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = cargo_bin().arg("doctor").stdout(full).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        !stderr.is_empty() && !stderr.contains("panicked at"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn doctor_returns_json() {
     let output = cargo_bin().arg("doctor").output().expect("failed to run");
     assert!(output.status.success());

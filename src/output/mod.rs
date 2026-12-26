@@ -242,6 +242,18 @@ pub fn serialize_document<T: serde::Serialize + ?Sized>(
     Ok(serialize_document_with_format(value, output)?.0)
 }
 
+/// 直列化済みの CLI 出力を書き、読み手がパイプを閉じた場合だけ正常終了とする。
+pub fn write_cli_output(bytes: impl AsRef<[u8]>) -> Result<()> {
+    use std::io::{self, Write};
+
+    let mut out = io::stdout().lock();
+    // 末尾に改行のない TOON でも、書き込みの失敗を終了前に検出する。
+    match out.write_all(bytes.as_ref()).and_then(|()| out.flush()) {
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(Into::into),
+    }
+}
+
 /// CLI の単一ドキュメントを直列化する。
 ///
 /// JSON は従来の行指向契約を保つため末尾改行を付ける。一方、TOON の canonical

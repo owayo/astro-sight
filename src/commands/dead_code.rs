@@ -22,7 +22,7 @@ use super::dead_code_python_tests::{PythonTestLiveness, is_python_test_target};
 use super::dead_code_swift_protocol::SwiftProtocolLiveness;
 use super::git_input::{DiffSourceResolution, resolve_diff_source};
 use crate::config::SwiftProtocolMethods;
-use crate::output::{OutputOptions, serialize_cli_document};
+use crate::output::{OutputOptions, serialize_cli_document, write_cli_output};
 
 /// dead-code 検出の結果一式。
 #[derive(Debug, Default)]
@@ -2241,8 +2241,7 @@ pub fn cmd_dead_code_with_swift_protocols(
                     truncations,
                     generated_candidates_skipped: None,
                 };
-                print!("{}", serialize_cli_document(&result, output)?);
-                return Ok(());
+                return write_cli_output(serialize_cli_document(&result, output)?);
             }
 
             let parsed = crate::engine::diff::parse_unified_diff(&diff);
@@ -2265,8 +2264,7 @@ pub fn cmd_dead_code_with_swift_protocols(
                 truncations: Vec::new(),
                 generated_candidates_skipped: None,
             };
-            print!("{}", serialize_cli_document(&result, output)?);
-            return Ok(());
+            return write_cli_output(serialize_cli_document(&result, output)?);
         }
         DiffSourceResolution::NotRequested => ResolvedDeadCodeDiff {
             input: None,
@@ -2383,8 +2381,7 @@ pub fn cmd_dead_code_with_swift_protocols(
         dead_count = result.dead_symbols.len(),
         "command completed"
     );
-    print!("{text}");
-    Ok(())
+    write_cli_output(text)
 }
 
 #[cfg(test)]
