@@ -608,7 +608,7 @@ const UNCOUNTED_TRUNCATION_CAP: usize = 10;
 struct ClassifiedDead {
     dead: Vec<DeadSymbol>,
     test_only: Vec<DeadSymbol>,
-    /// 件数だけなら dead / test_only だが、数えられなかった参照がありうるので保留した候補。
+    /// 参照を数えきれないか、同名の定義のどれへの参照か決められない候補。
     unverified: Vec<DeadSymbol>,
 }
 
@@ -1034,9 +1034,7 @@ pub(super) fn normalized_bare_name(lang: crate::language::LangId, name: &str) ->
     crate::language::normalize_identifier(lang, key).into_owned()
 }
 
-/// 候補の正規化した bare name → 候補の数。同名 export が複数ファイル/複数コンテナに存在する
-/// 場合は保守的にスキップする (誤判定防止)。キーは bare name を言語別に正規化したもの (Xojo では
-/// `Foo` と `FOO` を同一視)。
+/// 言語ごとに正規化した bare name → 候補の数 (Xojo では `Foo` と `FOO` を同一視)。
 fn candidate_name_counts(
     candidates: &DeadCodeCandidates,
 ) -> std::collections::HashMap<String, usize> {
@@ -1292,9 +1290,8 @@ fn classify_dead_symbols(
                     .flatten()
             },
         };
-        // 同名シンボルが複数存在する場合は bare name では区別できないためスキップする。
-        // ただし TS/JS の class member については `JsTsMemberLiveness` で owner 一意推定
-        // が成立した場合のみ、duplicate スキップを緩和して通常判定に乗せる。
+        // 所有者を区別できるメンバーは、その判定を名前だけの件数より優先する。
+        let duplicate = index.name_counts.get(&key).copied().unwrap_or(0) > 1;
         let member_status = member_status_for_candidate(
             name,
             file,
@@ -1303,7 +1300,7 @@ fn classify_dead_symbols(
             &index.php_member_liveness,
             rust_member_liveness,
         );
-        if index.name_counts.get(&key).copied().unwrap_or(0) > 1
+        if duplicate
             || (*lang == crate::language::LangId::Rust
                 && matches!(
                     member_status,
@@ -1324,11 +1321,20 @@ fn classify_dead_symbols(
                     );
                     continue;
                 }
+                // メソッドも function になる。Bash だけは関数名自体にドットを含められる。
+                None if kind == "function" && (*lang == LangId::Bash || !name.contains('.')) => {}
                 Some(MemberStatus::Ambiguous) | None => continue,
             }
         }
 
         let (prod_cnt, test_cnt) = ref_counts_with_liveness(&key, file, index, counts);
+        // 同名の関数でも参照がなければ、帰属先を決める必要がない。
+        if duplicate && (prod_cnt > 0 || test_cnt > 0) {
+            if !asset_refs.contains_symbol(name) {
+                classified.unverified.push(symbol());
+            }
+            continue;
+        }
         let (default_prod, default_test) = export_liveness.counts_for(file, name);
         let (constructor_prod, constructor_test) = if *lang == crate::language::LangId::Ruby {
             index.ruby_constructor_liveness.counts_for(file, name)

@@ -6,7 +6,7 @@ use super::skip::{SkipInfo, SkippedFiles};
 /// dead-code コマンドのレスポンス。
 ///
 /// `test_only_symbols` は production 側コードからの参照が無く、
-/// test/spec ディレクトリ配下からのみ参照されるシンボル。
+/// テストファイルまたはファイル内のテストからのみ参照されるシンボル。
 /// 「テスト用 API として残しておくか、本当に dead として除去するか」を
 /// レビュアー判断に委ねるため、`dead_symbols` から分離して報告する。
 #[derive(Debug, Clone, Default, Serialize)]
@@ -19,9 +19,8 @@ pub struct DeadCodeResult {
     pub external_entry_symbols: Vec<DeadSymbol>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub test_only_symbols: Vec<DeadSymbol>,
-    /// 参照の件数だけなら dead / test_only だが、参照を数えられなかったファイル
-    /// (`truncations` の `source_analysis_failed`) から参照されているかもしれないため、
-    /// 断定を保留した候補。`dead_symbols` の意味 (参照が無いと確かめた) は変えない。
+    /// 参照を数えられなかったファイルがあるか、同名の関数のどれが参照されたかを
+    /// 絞れないため、判定を保留した候補。
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub unverified_symbols: Vec<DeadSymbol>,
     /// git 管理外 dir で `--git` が要求され diff を取得できず skip した場合の理由。

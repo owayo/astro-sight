@@ -2065,3 +2065,160 @@ fn dead_code_rust_unused_public_union_is_reported() {
     assert!(dead.contains(&("Unused", "union")), "{result}");
     assert!(!dead.iter().any(|(name, _)| *name == "Used"), "{result}");
 }
+
+#[test]
+fn dead_code_usage_prototypes_are_declarations_not_calls() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write("main.c", "int main(void) {return 0;}\n");
+    repo.commit_all("baseline");
+    repo.write("util.h", "int never_called(int); extern int active(int);\n");
+    repo.write(
+        "util.c",
+        r#"#include "util.h"
+int never_called(int v) { return v; }
+int active(int v) { return v; }
+int before(void);
+int before(void) {return 1;}
+int plain(void) {return 1;}
+int callback(int v) {return v;}
+int (*fp)(int) = callback;
+"#,
+    );
+    repo.write(
+        "main.c",
+        "#include \"util.h\"\nint main(void) {return active(1);}\n",
+    );
+    repo.write("cls.cpp", "class C { public: int cold(); static int warm(); };\nint C::cold() {return 0;}\nint C::warm() {return 1;}\nint call() {return C::warm();}\n");
+    repo.stage_all();
+    for args in [&[][..], &["--git"][..]] {
+        let report = repo.run_json("dead-code", args);
+        let dead = report["dead_symbols"].as_array().unwrap();
+        for name in ["never_called", "before", "plain", "cold"] {
+            let item = dead
+                .iter()
+                .find(|s| s["name"] == name)
+                .unwrap_or_else(|| panic!("{name}: {report}"));
+            assert_eq!(item["reference_evidence"]["references"]["total"], 0);
+        }
+        for name in ["active", "warm", "callback"] {
+            assert!(dead.iter().all(|s| s["name"] != name), "{report}");
+        }
+    }
+    let refs = repo.run_json("refs", &["--name", "never_called"]);
+    assert!(
+        refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["path"] == "util.h"),
+        "{refs}"
+    );
+    let hook = cargo_bin()
+        .args(["review", "--git", "--hook", "--include-wip-dead", "--dir"])
+        .arg(repo.root())
+        .output()
+        .unwrap();
+    assert_eq!(hook.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
+    let dead = report["dead"].as_array().unwrap();
+    assert!(dead.iter().any(|s| s["n"] == "never_called"), "{report}");
+    for name in ["active", "warm", "callback"] {
+        assert!(dead.iter().all(|s| s["n"] != name), "{report}");
+    }
+}
+
+#[test]
+fn dead_code_usage_duplicate_functions_need_evidence_of_a_use() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write("main.py", "");
+    repo.commit_all("baseline");
+    for stem in ["a", "b"] {
+        repo.write(format!("{stem}.rs"), "pub fn helper() {}\n");
+        repo.write(
+            format!("{stem}.py"),
+            "def helper_py(): pass\ndef ambiguous(): pass\n",
+        );
+    }
+    repo.write("main.py", "import a\na.ambiguous()\n");
+    repo.stage_all();
+    for args in [&[][..], &["--git"][..]] {
+        let report = repo.run_json("dead-code", args);
+        let dead = report["dead_symbols"].as_array().unwrap();
+        for name in ["helper", "helper_py"] {
+            assert_eq!(
+                dead.iter().filter(|s| s["name"] == name).count(),
+                2,
+                "{report}"
+            );
+        }
+        assert!(dead.iter().all(|s| s["name"] != "ambiguous"), "{report}");
+        assert_eq!(
+            report["unverified_symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["name"] == "ambiguous")
+                .count(),
+            2,
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn dead_code_usage_inline_tests_have_test_evidence() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write("lib.rs", "");
+    repo.commit_all("baseline");
+    repo.write(
+        "lib.rs",
+        r#"pub fn test_alone() {}
+pub fn both() {}
+pub fn direct() {}
+#[cfg(/* comment */ test,)]
+// keep the attribute
+#[allow(dead_code)]
+mod tests {
+    #[test] fn work() { super::test_alone(); super::both(); }
+}
+#[test] fn other() { direct(); }
+#[cfg(not(test))] pub fn run() { both(); }
+"#,
+    );
+    repo.write("main.zig", "pub fn zigTest() void {}\npub fn zigProd() void {}\ntest \"z\" { zigTest(); zigProd(); }\npub fn main() void { zigProd(); }\n");
+    repo.write("calc.go", "package calc\nfunc Plus() {}\n");
+    repo.write("calc_test.go", "package calc\nfunc TestPlus() { Plus() }\n");
+    repo.stage_all();
+    for args in [&[][..], &["--git"][..]] {
+        let report = repo.run_json("dead-code", args);
+        let tests = report["test_only_symbols"].as_array().unwrap();
+        for name in ["test_alone", "direct", "zigTest", "Plus"] {
+            let item = tests
+                .iter()
+                .find(|s| s["name"] == name)
+                .unwrap_or_else(|| panic!("{name}: {report}"));
+            let refs = &item["reference_evidence"]["references"];
+            assert_eq!(refs["test_total"], 1, "{item}");
+            assert_eq!(refs["production_total"], 0);
+            assert_eq!(refs["sites"][0]["test"], true);
+            assert!(
+                !refs["sites"][0]["test_rules"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        for name in ["both", "zigProd"] {
+            assert!(
+                tests
+                    .iter()
+                    .chain(report["dead_symbols"].as_array().unwrap())
+                    .all(|s| s["name"] != name),
+                "{report}"
+            );
+        }
+    }
+}

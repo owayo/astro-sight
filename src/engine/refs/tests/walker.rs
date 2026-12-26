@@ -552,7 +552,14 @@ int run(int v) { return CLAMP(v) + MULTI(v); }
                 .iter()
                 .filter(|r| r.kind != Some(RefKind::Definition))
                 .count();
-            assert_eq!(counts[ix], non_def, "count vs batch: {name} in {fname}");
+            // C/C++ のプロトタイプは出現には含めるが、利用には数えない。
+            let prototype = matches!(*fname, "equiv.c" | "equiv.cpp")
+                && matches!(name.as_str(), "clamp_impl" | "multi_helper");
+            assert_eq!(
+                counts[ix] + usize::from(prototype),
+                non_def,
+                "count vs batch: {name} in {fname}"
+            );
         }
 
         // synthetic 源が実際に発火していること (テストが空振り一致でないこと) を担保。
@@ -616,17 +623,16 @@ int run(int v) { return CLAMP(v) + MULTI(v); }
                 );
                 assert_eq!(count_of("status"), 0, "keyed hash key is not a reference");
             }
-            // clamp_impl / multi_helper はマクロ本体でのみ参照される (宣言は参照として数える
-            // ので +1)。`// multi_helper` はコメントなので数えない。
+            // 宣言とコメントを除き、マクロ本体での利用だけを数える。
             "equiv.c" | "equiv.cpp" => {
                 assert_eq!(
                     count_of("clamp_impl"),
-                    2,
+                    1,
                     "cpp macro body synthetic must fire"
                 );
                 assert_eq!(
                     count_of("multi_helper"),
-                    2,
+                    1,
                     "cpp macro body synthetic must fire (continuation line, not the comment)"
                 );
             }

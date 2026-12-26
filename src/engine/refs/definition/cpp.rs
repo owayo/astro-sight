@@ -136,6 +136,26 @@ fn cpp_tag_specifier_has_body(spec: Node<'_>) -> bool {
     })
 }
 
+/// 宣言子のうち、関数名だけを除く。引数の型、既定値の呼び出し、関数ポインタへの代入は残す。
+pub(crate) fn is_function_prototype(node: Node<'_>, ancestors: &[Node<'_>]) -> bool {
+    let mut child = node;
+    let mut function = false;
+    for &parent in ancestors.iter().rev() {
+        match parent.kind() {
+            "qualified_identifier" if parent.child_by_field_name("name") == Some(child) => {}
+            "parenthesized_declarator" => {}
+            "function_declarator" if parent.child_by_field_name("declarator") == Some(child) => {
+                function = true;
+            }
+            "pointer_declarator" | "reference_declarator" if function => {}
+            "declaration" | "field_declaration" => return function,
+            _ => return false,
+        }
+        child = parent;
+    }
+    false
+}
+
 /// 本体を持つ C/C++ function_definition の宣言子名だけを Definition とする。
 /// parameter / return type / local declaration の型名は Reference に倒す。
 fn cpp_function_definition_context(node: Node<'_>, ancestors: &[Node<'_>]) -> Option<bool> {
