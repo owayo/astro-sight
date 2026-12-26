@@ -46,6 +46,54 @@ fn tree_sitter_kotlin() -> *const std::ffi::c_void {
     unsafe { ffi_kotlin::tree_sitter_kotlin() }
 }
 
+/// env のオプションと環境変数の代入を読み飛ばし、実行するコマンドだけを返す。
+fn env_command(arguments: &str) -> Option<&str> {
+    // -S では、引用符で囲んだ値に含まれる空白は区切りにならない。
+    let mut quote = None;
+    let separator = |c: char| {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        }
+        quote.is_none() && c.is_ascii_whitespace()
+    };
+    let mut words = arguments.split(separator).filter(|word| !word.is_empty());
+    let mut options = true;
+    while let Some(word) = words.next() {
+        let word = if options {
+            word.strip_prefix("-S")
+                .or_else(|| word.strip_prefix("--split-string="))
+                .unwrap_or(word)
+        } else {
+            word
+        };
+        if word.is_empty() {
+            continue;
+        }
+        if options && word.starts_with('-') {
+            match word {
+                "-" | "--" => options = false,
+                "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0" | "-P" => {
+                    words.next()?;
+                }
+                "--help" | "--version" => return None,
+                _ => {}
+            }
+            continue;
+        }
+        if word.contains('=') {
+            options = false;
+            continue;
+        }
+        return match word.chars().next()? {
+            q @ ('\'' | '"') => word[1..].strip_suffix(q),
+            _ => Some(word),
+        };
+    }
+    None
+}
+
 impl LangId {
     /// tree-sitter バックエンドを持つ全言語。言語横断の契約テスト
     /// (ノード名テーブルの実在検証など) が対象を取りこぼさないために持つ。
@@ -134,32 +182,37 @@ impl LangId {
         Self::from_shebang(std::str::from_utf8(line).ok()?)
     }
 
-    /// Detect language from shebang line.
+    /// shebang の実行ファイル名だけで判定し、親ディレクトリや引数は見ない。
     pub fn from_shebang(first_line: &str) -> Option<Self> {
-        if !first_line.starts_with("#!") {
-            return None;
+        let line = first_line.strip_prefix("#!")?.trim_ascii_start();
+        let (path, arguments) = line
+            .split_once(|c: char| c.is_ascii_whitespace())
+            .unwrap_or((line, ""));
+        let mut name = path.rsplit(['/', '\\']).next()?;
+        if name.eq_ignore_ascii_case("env") {
+            name = env_command(arguments)?.rsplit(['/', '\\']).next()?;
         }
-        let line = first_line.to_lowercase();
-        if line.contains("python") {
-            Some(Self::Python)
-        } else if line.contains("node") || line.contains("deno") || line.contains("bun") {
-            Some(Self::Javascript)
-        } else if line.contains("php") {
-            Some(Self::Php)
-        } else if line.contains("kotlin") {
-            Some(Self::Kotlin)
-        } else if line.contains("swift") {
-            Some(Self::Swift)
-        } else if line.contains("bash")
-            || line.contains("/bin/sh")
-            || line.contains("env sh")
-            || line.contains("zsh")
-        {
-            Some(Self::Bash)
-        } else if line.contains("ruby") {
-            Some(Self::Ruby)
-        } else {
-            None
+        let name = name.to_ascii_lowercase();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        let versioned = |base: &str| {
+            name.strip_prefix(base).is_some_and(|version| {
+                version.is_empty()
+                    || version
+                        .split('.')
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            })
+        };
+        match name {
+            "pythonw" | "ipython" => Some(Self::Python),
+            "node" | "nodejs" | "deno" | "bun" | "ts-node" => Some(Self::Javascript),
+            "kotlin" | "kotlinc" => Some(Self::Kotlin),
+            "swift" => Some(Self::Swift),
+            "bash" | "sh" | "zsh" => Some(Self::Bash),
+            "jruby" => Some(Self::Ruby),
+            _ if versioned("python") => Some(Self::Python),
+            _ if versioned("php") => Some(Self::Php),
+            _ if versioned("ruby") => Some(Self::Ruby),
+            _ => None,
         }
     }
 
@@ -832,6 +885,65 @@ mod tests {
     #[test]
     fn shebang_ssh_not_bash() {
         assert_eq!(LangId::from_shebang("#!/usr/bin/ssh"), None);
+    }
+
+    #[test]
+    fn shebang_uses_only_the_interpreter_name() {
+        for (line, lang) in [
+            ("#!/tmp/python-env/bin/bash", LangId::Bash),
+            ("#!/usr/local/bin/sh -e", LangId::Bash),
+            ("#!/bin/bash -c python", LangId::Bash),
+            ("#!/opt/node/bin/python3.12 -u", LangId::Python),
+            ("#!/usr/bin/env nodejs", LangId::Javascript),
+            ("#!/usr/bin/env deno run", LangId::Javascript),
+            ("#!/usr/bin/bun", LangId::Javascript),
+            ("#!/usr/bin/php8.3", LangId::Php),
+            ("#!/usr/bin/env kotlinc -script", LangId::Kotlin),
+            ("#!/usr/bin/swift", LangId::Swift),
+            ("#!/usr/bin/ruby3.3", LangId::Ruby),
+        ] {
+            assert_eq!(LangId::from_shebang(line), Some(lang), "{line}");
+        }
+        for line in [
+            "#!/python/bin/unknown",
+            "#!/usr/bin/echo bash",
+            "#!/usr/bin/env other python",
+            "#!/usr/bin/env shellcheck",
+            "#!/usr/bin/python-config",
+            "#!/usr/bin/env node_modules",
+        ] {
+            assert_eq!(LangId::from_shebang(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn shebang_env_split_string() {
+        for line in [
+            "#!/usr/bin/env -S sh -e",
+            "#! /usr/bin/env\t-S\t/bin/sh -e",
+            "#!/usr/bin/env -S -i -u python -- X=node /opt/python/bin/bash",
+            "#!/usr/bin/env -S X='using python' /bin/sh -e",
+            "#!/usr/bin/env -S -C '/opt/python env' sh",
+            "#!/usr/bin/env --split-string=sh -e",
+            "#!/usr/bin/env -S 'sh' -c python",
+        ] {
+            assert_eq!(LangId::from_shebang(line), Some(LangId::Bash), "{line}");
+        }
+        for line in [
+            "#!/usr/bin/env -S",
+            "#!/usr/bin/env -S -u python",
+            "#!/usr/bin/env -S X=bash",
+        ] {
+            assert_eq!(LangId::from_shebang(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn shebang_yields_to_known_extension() {
+        assert_eq!(
+            LangId::detect(Utf8Path::new("script.py"), b"#!/usr/bin/env -S sh -e\n").unwrap(),
+            LangId::Python
+        );
     }
 
     #[test]

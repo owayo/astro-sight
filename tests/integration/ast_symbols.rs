@@ -268,6 +268,53 @@ fn symbols_cache_keeps_path_and_language_separate_for_same_content() {
     assert_eq!(json["lang"], "csharp");
 }
 
+const SHEBANG_COMMANDS: &[(&str, &str)] = &[
+    ("direct", "#!/bin/bash"),
+    ("env", "#!/usr/bin/env sh"),
+    ("nested", "#!/tmp/python-env/bin/bash"),
+    ("split", "#!/usr/bin/env -S sh -e"),
+    ("extension.sh", "#!/usr/bin/env python3"),
+];
+
+#[test]
+fn symbols_follow_shebang_interpreters() {
+    let repo = TestRepo::new();
+    for &(path, line) in SHEBANG_COMMANDS {
+        repo.write(path, format!("{line}\nfunction greet() {{ echo hi; }}\n"));
+        let output = cargo_bin()
+            .args(["symbols", "--no-cache", "--path"])
+            .arg(repo.path(path))
+            .output()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(output.status.success(), "{line}: {json}");
+        assert_eq!(json["lang"], "bash", "{line}: {json}");
+        assert_eq!(json["symbols"][0]["name"], "greet", "{line}: {json}");
+    }
+}
+
+#[test]
+fn refs_follow_shebang_interpreters() {
+    let repo = TestRepo::new();
+    for &(path, line) in SHEBANG_COMMANDS {
+        repo.write(
+            path,
+            format!("{line}\nfunction greet() {{ echo hi; }}\ngreet\n"),
+        );
+    }
+    let json = repo.run_json("refs", &["--name", "greet"]);
+    let refs = json["refs"].as_array().unwrap();
+    for &(path, line) in SHEBANG_COMMANDS {
+        for (row, kind) in [(1, "def"), (2, "ref")] {
+            assert!(
+                refs.iter()
+                    .any(|r| r["path"] == path && r["ln"] == row && r["kind"] == kind),
+                "{line}: {json}"
+            );
+        }
+    }
+}
+
 #[test]
 fn symbols_on_own_source() {
     let output = cargo_bin()
