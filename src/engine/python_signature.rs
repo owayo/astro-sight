@@ -4,10 +4,15 @@ use tree_sitter::Node;
 
 /// 本体を除いたヘッダをトークン単位で正規化する。解析不能なら判定を保留する。
 pub(crate) fn normalize_function_header(decl: Node<'_>, source: &[u8]) -> Option<String> {
-    if decl.kind() != "function_definition" {
-        return None;
-    }
-    let body = decl.child_by_field_name("body")?;
+    // `convert = lambda value: value` は、`:` までを見出しとする。
+    let function = match decl.kind() {
+        "function_definition" => decl,
+        "assignment" => decl
+            .child_by_field_name("right")
+            .filter(|value| value.kind() == "lambda")?,
+        _ => return None,
+    };
+    let body = function.child_by_field_name("body")?;
     normalize_signature_range(decl, source, decl.start_byte()..body.start_byte())
 }
 
@@ -27,6 +32,9 @@ pub(crate) fn normalize_signature_range(
         if node.is_error() || node.is_missing() {
             return None;
         }
+        if root.kind() == "assignment" && node.kind() == "line_continuation" {
+            continue;
+        }
         if node.kind() == "comment" {
             let comment = node.utf8_text(source).ok()?;
             // 型コメントは静的な契約に関わるため、通常コメントと区別する。
@@ -37,12 +45,18 @@ pub(crate) fn normalize_signature_range(
         }
         if node.kind() == ","
             && node.parent().is_some_and(|parent| {
-                matches!(parent.kind(), "parameters" | "argument_list") && {
+                matches!(
+                    parent.kind(),
+                    "parameters" | "argument_list" | "lambda_parameters"
+                ) && {
                     let mut next = node.next_sibling();
                     while next.is_some_and(|n| n.kind() == "comment") {
                         next = next.and_then(|n| n.next_sibling());
                     }
-                    next.is_some_and(|n| n.kind() == ")")
+                    match parent.kind() {
+                        "lambda_parameters" => next.is_none(),
+                        _ => next.is_some_and(|n| n.kind() == ")"),
+                    }
                 }
             })
         {

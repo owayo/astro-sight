@@ -874,6 +874,11 @@ impl PreparedDiff {
                 })
             });
         if let (Some(old), Some(new)) = (&old_facts, &facts.exported) {
+            if df.old_path == df.new_path {
+                facts
+                    .export_surface_names
+                    .extend(new.retained_bindings(old).cloned());
+            }
             self.retargeted_exports.compare(
                 &df.old_path,
                 &df.new_path,

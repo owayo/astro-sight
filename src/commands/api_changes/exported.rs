@@ -6,6 +6,9 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct ExportedFileFacts {
     pub(crate) symbols: ExportedSymbols,
+    /// 関数を直接代入した名前と、別の値を受ける同種の名前。クラスの static は区別する。
+    bound_functions: HashSet<(String, bool)>,
+    indirect_values: HashSet<(String, bool)>,
     /// `symbols` と同じ順の、宣言の開始位置 (行, 列)。
     pub(crate) starts: Vec<(usize, usize)>,
     pub(crate) type_dependencies: Option<super::ts_signature::DependencySnapshot>,
@@ -30,6 +33,15 @@ struct RustParameterContracts {
 }
 
 impl ExportedFileFacts {
+    pub(super) fn retained_bindings<'a>(
+        &'a self,
+        old: &'a Self,
+    ) -> impl Iterator<Item = &'a String> {
+        old.bound_functions
+            .intersection(&self.indirect_values)
+            .map(|(name, _)| name)
+    }
+
     pub(crate) fn from_symbols(symbols: ExportedSymbols) -> Self {
         Self {
             symbols,
@@ -506,6 +518,30 @@ impl<'tree, 'source> ExportSurfaceContext<'tree, 'source> {
 
     /// 定義または公開シンボルとして扱えない要素を除外する。
     fn is_non_definition(&self, sym: &Symbol) -> bool {
+        if self.exclude_framework_entrypoints
+            && matches!(
+                self.lang_id,
+                crate::language::LangId::Javascript
+                    | crate::language::LangId::Typescript
+                    | crate::language::LangId::Tsx
+            )
+            && matches!(sym.kind, SymbolKind::Method | SymbolKind::Function)
+        {
+            // 外部で実装する関数、実行時に登録するフィールド、識別子以外で呼ぶメソッドは未使用と断定できない。
+            let start = tree_sitter::Point::new(sym.range.start.line, sym.range.start.column);
+            let end = tree_sitter::Point::new(sym.range.end.line, sym.range.end.column);
+            if let Some(node) = self.root.descendant_for_point_range(start, end)
+                && match node.kind() {
+                    "function_signature" | "field_definition" | "public_field_definition" => true,
+                    "method_definition" => node
+                        .child_by_field_name("name")
+                        .is_none_or(|name| name.kind() != "property_identifier"),
+                    _ => false,
+                }
+            {
+                return true;
+            }
+        }
         // モジュール宣言 (`pub mod foo;`) はファイル構成の整理であり、
         // 公開 API 面としての意味は薄い。dead-code / api.add 両経路で除外する
         // (Rust `mod`, Python の module、他言語の同等表現)。
@@ -1190,6 +1226,24 @@ fn filter_exported_with_metadata(
                 .and_modify(|entry| *entry = None)
                 .or_insert(qualifier);
         }
+        if collect_metadata
+            && matches!(
+                lang_id,
+                crate::language::LangId::Javascript | crate::language::LangId::Go
+            )
+            && matches!(sym.kind, SymbolKind::Method | SymbolKind::Function)
+        {
+            let start = tree_sitter::Point::new(sym.range.start.line, sym.range.start.column);
+            let end = tree_sitter::Point::new(sym.range.end.line, sym.range.end.column);
+            if let Some(decl) = root.descendant_for_point_range(start, end)
+                && crate::engine::callable_contract::function_variable_name(decl, lang_id).is_some()
+            {
+                let is_static = decl
+                    .children(&mut decl.walk())
+                    .any(|n| n.kind() == "static");
+                result.bound_functions.insert((qualname.clone(), is_static));
+            }
+        }
         result
             .symbols
             .push((qualname, format!("{:?}", sym.kind).to_lowercase(), sig));
@@ -1200,7 +1254,70 @@ fn filter_exported_with_metadata(
             declarations.push(super::rust_declaration_context(sym, root, source));
         }
     }
+    if collect_metadata && !root.has_error() {
+        result.collect_indirect_values(root, source, lang_id);
+    }
     result
+}
+
+impl ExportedFileFacts {
+    fn collect_indirect_values(
+        &mut self,
+        root: tree_sitter::Node<'_>,
+        source: &[u8],
+        lang: crate::language::LangId,
+    ) {
+        use crate::engine::{symbols::file_scope, type_members};
+        use crate::language::LangId;
+        // 別の関数やファクトリーで初期化しても、利用者が参照する名前は残る。
+        if lang == LangId::Go {
+            for binding in file_scope::read(root, source, lang) {
+                if binding.kind == SymbolKind::Variable
+                    && binding.public
+                    && let Some(values) = binding.declaration.child_by_field_name("value")
+                    && values.named_child_count() == 1
+                    && values.named_child(0).is_some_and(|v| {
+                        matches!(
+                            v.kind(),
+                            "identifier" | "selector_expression" | "call_expression"
+                        )
+                    })
+                    && let Ok(name) = binding.name.utf8_text(source)
+                {
+                    self.indirect_values.insert((name.to_owned(), false));
+                }
+            }
+        } else if lang == LangId::Javascript {
+            let exported: HashSet<_> = self
+                .symbols
+                .iter()
+                .filter(|(_, kind, _)| kind == "class")
+                .map(|(name, _, _)| name.as_str())
+                .collect();
+            if exported.is_empty() {
+                return;
+            }
+            for member in type_members::read(lang, root, source).members {
+                if let [owner] = member.owner.as_slice()
+                    && exported.contains(owner.as_str())
+                    && member.access == type_members::Access::Anywhere
+                    && let Some(field) = member
+                        .at
+                        .parent()
+                        .filter(|f| f.kind() == "field_definition")
+                    && field.child_by_field_name("value").is_some_and(|value| {
+                        matches!(
+                            value.kind(),
+                            "identifier" | "member_expression" | "call_expression"
+                        )
+                    })
+                {
+                    self.indirect_values
+                        .insert((format!("{owner}.{}", member.name), member.is_static));
+                }
+            }
+        }
+    }
 }
 
 /// 非公開・ローカル宣言も含め、API と同じ qualname・kind・signature を作る。

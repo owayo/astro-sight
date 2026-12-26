@@ -321,7 +321,10 @@ pub(super) fn is_private_class_member_js_ts(node: Node, source: &[u8]) -> bool {
         if is_js_function_body(n) {
             return false;
         }
-        if matches!(n.kind(), "method_definition" | "public_field_definition") {
+        if matches!(
+            n.kind(),
+            "method_definition" | "public_field_definition" | "field_definition"
+        ) {
             // accessibility_modifier "private" の有無を確認
             let mut cursor = n.walk();
             for child in n.children(&mut cursor) {
@@ -333,7 +336,9 @@ pub(super) fn is_private_class_member_js_ts(node: Node, source: &[u8]) -> bool {
                 }
             }
             // ECMAScript `#private`: name が private_property_identifier
-            if let Some(name) = n.child_by_field_name("name")
+            if let Some(name) = n
+                .child_by_field_name("name")
+                .or_else(|| n.child_by_field_name("property"))
                 && name.kind() == "private_property_identifier"
             {
                 return true;

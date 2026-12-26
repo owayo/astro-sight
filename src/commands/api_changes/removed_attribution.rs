@@ -299,6 +299,7 @@ pub(crate) struct RefAttributionFacts {
     /// JS/TS: 出現の位置 (0 始まりの行・byte 列) ごとの分類。外部パッケージの束縛
     /// (`JsRefSite::External`) の出現は参照に数えない。
     js_sites: HashMap<(usize, usize), super::js_ref_sites::JsRefSite>,
+    pub(super) ts_overloads: HashSet<(usize, usize)>,
     pub js_member_evidence: HashMap<(usize, usize), Rc<super::js_member_origin::JsMemberEvidence>>,
     /// bash のみ Some: リテラル source の解決候補。
     pub bash_sourced_candidates: Option<Rc<HashSet<String>>>,
@@ -328,6 +329,7 @@ impl RefAttributionFacts {
             rust_members: HashMap::new(),
             java_methods: HashMap::new(),
             js_sites: HashMap::new(),
+            ts_overloads: HashSet::new(),
             js_member_evidence: HashMap::new(),
             bash_sourced_candidates: None,
             js_dependency_targets: None,
@@ -851,6 +853,10 @@ fn analyze_js_ts_facts(
     };
     let root = tree.root_node();
     let mut facts = opaque;
+    if matches!(lang, LangId::Typescript | LangId::Tsx) {
+        facts.ts_overloads =
+            crate::engine::symbols::implemented_signatures(root, &source, Some(symbol));
+    }
     let mut dependency_scan =
         super::js_member_origin::dependency_targets(dir, ref_path, &source, root);
     // 設定 (`moduleSuffixes`・`rootDirs`) が相対の探索を変えると、相対の依存先を網羅できない。

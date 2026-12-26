@@ -32,10 +32,10 @@ mod tests;
 
 pub(crate) use annotations::{TypeAnnotation, type_annotations};
 use bindings::Bindings;
-pub(crate) use header::is_literal as is_literal_node;
-use header::{Header, Token, as_name, declared_name, infers_return_type, is_comment};
+use header::{Header, Token, as_name, infers_return_type, is_comment};
+pub(crate) use header::{declared_name, is_literal as is_literal_node};
 use rules::{Rules, callable_body, is_ruby_visibility, owner_kinds};
-pub(crate) use rules::{bound_function, declaration_body, is_annotation};
+pub(crate) use rules::{bound_function, declaration_body, function_variable_name, is_annotation};
 
 /// 旧新のファイルの片側。
 #[derive(Clone, Copy)]
@@ -410,6 +410,10 @@ fn contract<'a, 'r>(
             .any(|frame| frame.section.is_some() || frame.node.kind() == "namespace_definition");
     let scope = scope(lang, rules, source, namespaced, frames)?;
     if lang == LangId::Python {
+        // lambda の式本体は API の一部。呼び出し側だけを比較する impact で見出しを読む。
+        if declaration.kind() != "function_definition" {
+            return None;
+        }
         let header = python_signature::normalize_function_header(declaration, source)?;
         return Some(Contract {
             scope,

@@ -18,6 +18,7 @@ pub(crate) mod rust_format;
 
 use tree_sitter::Node;
 
+use crate::engine::callable_contract::function_variable_name;
 use crate::language::LangId;
 
 use cpp::{is_cpp_definition_context, is_cpp_standalone_forward_declaration_tag_name};
@@ -36,6 +37,12 @@ pub(crate) fn is_definition_context(
     definition_kinds: &[&str],
     lang_id: LangId,
 ) -> bool {
+    // クラスの `onTick = (step) => …` と、Go の `var Scale = func(…)`。
+    if let Some(&parent) = ancestors.last()
+        && function_variable_name(parent, lang_id) == Some(node)
+    {
+        return true;
+    }
     match lang_id {
         LangId::Ruby => is_ruby_definition_context(node, ancestors),
         LangId::Php => is_php_definition_context(node, ancestors.last().copied()),
@@ -448,6 +455,8 @@ pub(crate) fn definition_node_kinds(lang_id: LangId) -> &'static [&'static str] 
             "class_declaration",
             "abstract_class_declaration",
             "method_definition",
+            // `declare function` と、オーバーロードの宣言。
+            "function_signature",
             "interface_declaration",
             "type_alias_declaration",
             "enum_declaration",

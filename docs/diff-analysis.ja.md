@@ -270,6 +270,12 @@ JavaScript と TypeScript では、宣言に `export` を付けたもののほ�
 
 Go の規則は前の節に、Python は[同名の変数と引数の名前](#python-の同名の変数と引数の名前)に、Rust は [context](#context---スマートコンテキストdiff--影響分析) の節にある。
 
+### フィールドや変数に入れた関数の変更
+
+`impact` は、JavaScript・TypeScript のクラスの `onTick = (step) => step`、TypeScript の `declare function`、Go のパッケージ直下の `var Scale = func(…)`、Python の `convert = lambda value: value` でも、引数を変えた後に残る呼び出しを探す。Python の式本体だけを変えたときは、呼び出しに影響を出さない。従来どおり `review` の API 比較には式本体も含む。
+
+TypeScript のオーバーロードに実装があるときは、実装を一つの関数として扱う。宣言だけを変えたときの呼び出しは `impact` の対象外。JavaScript・TypeScript の `#` で始まるメンバーは別ファイルで探さない。クラスの関数フィールドや本体のない関数は、登録先や実装先からの利用を追えないため、未使用と判定しない。
+
 ### ファイル直下の宣言の変更
 
 別のファイルで使う定数・変数・型別名・マクロ・C# のデリゲート・Java の注釈型や要素を削除または改名すると、`impact` は古い名前を使う行を示す。`review` はその削除を `api.rm` に載せる。明示した型や型別名の参照先を変えた場合は、利用が残ると `api.mod` に載せる。例えば Go の `const Limit int = 10` で、整数の値だけを変えてもこの判定では止めない。型推論や代入の可否の検査は行わない。

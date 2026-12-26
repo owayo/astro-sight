@@ -221,6 +221,10 @@ fn partition_identifier_references(
             });
             let attr = attribution_for_ref(facts, &x.path, &residual_defs, (x.line, x.column));
             if x.kind == Some(RefKind::Definition) {
+                // refs は各宣言を返す。残存する定義の数には実装だけを数える。
+                if facts.ts_overloads.contains(&(x.line, x.column)) {
+                    continue;
+                }
                 def_count += 1;
                 definition_attributions
                     .entry(r.symbol.clone())

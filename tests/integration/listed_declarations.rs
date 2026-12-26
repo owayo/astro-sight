@@ -107,6 +107,7 @@ fn symbols_lists_constructors_operators_and_namespaces() {
                 ("Geometry", "mod", "", 0),
                 ("area", "fn", "", 1),
                 ("shapes", "mod", "", 3),
+                ("side", "fn", "", 4),
                 ("A.B", "mod", "", 6),
                 ("C", "class", "", 7),
             ],

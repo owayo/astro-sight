@@ -110,7 +110,7 @@ fn function_declarator(definition: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// 宣言した名前のノード。
-pub(super) fn declared_name(lang: LangId, declaration: Node<'_>) -> Option<Node<'_>> {
+pub(crate) fn declared_name(lang: LangId, declaration: Node<'_>) -> Option<Node<'_>> {
     match lang {
         LangId::C | LangId::Cpp => {
             let mut name = function_declarator(declaration)?.child_by_field_name("declarator")?;
@@ -124,6 +124,13 @@ pub(super) fn declared_name(lang: LangId, declaration: Node<'_>) -> Option<Node<
             declaration
                 .named_children(&mut cursor)
                 .find(|child| child.kind() == "simple_identifier")
+        }
+        // `convert = lambda value: value`
+        LangId::Python if declaration.kind() == "assignment" => {
+            declaration.child_by_field_name("left")
+        }
+        LangId::Javascript if declaration.kind() == "field_definition" => {
+            declaration.child_by_field_name("property")
         }
         _ => declaration.child_by_field_name("name"),
     }
@@ -265,11 +272,43 @@ impl<'a, 'r> Header<'a, 'r> {
         self.names_are_contract |= decorated || self.has_unknown_annotation(function);
         self.bind_parameters(function, !inferred);
         let mut steps = Steps::new();
+        // JS の通常の矢印関数フィールドとメソッドでは、受け手と引数の並びを同じ形で比べる。
+        if self.lang == LangId::Javascript
+            && declaration.kind() == "field_definition"
+            && function.kind() == "arrow_function"
+            && function.child_by_field_name("parameters").is_some()
+            && !function
+                .children(&mut function.walk())
+                .any(|n| n.kind() == "async")
+        {
+            steps.push(open("method_definition"));
+            for (child, field) in self.children(declaration) {
+                if child != function && child.kind() != "=" {
+                    self.child(child, field, &mut steps);
+                }
+            }
+            for (child, field) in self.children(function) {
+                if Some(child) != body && child.kind() != "=>" {
+                    self.child(child, field, &mut steps);
+                }
+            }
+            steps.push(CLOSE);
+            self.run(steps);
+            return;
+        }
         let bound = declaration != function;
         if bound {
             steps.push(open(declaration.kind()));
-            steps.extend(declared_name(self.lang, declaration).map(Step::Node));
-            steps.extend(declaration.child_by_field_name("type").map(Step::Node));
+            if matches!(
+                declaration.kind(),
+                "field_definition" | "public_field_definition"
+            ) {
+                // static や readonly もフィールドの契約に含める。
+                self.parts(declaration, Until::Child(function), owner, &mut steps);
+            } else {
+                steps.extend(declared_name(self.lang, declaration).map(Step::Node));
+                steps.extend(declaration.child_by_field_name("type").map(Step::Node));
+            }
         }
         steps.push(open(function.kind()));
         if self.lang == LangId::Bash {

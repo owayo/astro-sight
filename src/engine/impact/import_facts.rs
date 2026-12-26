@@ -226,7 +226,8 @@ pub(super) fn specifier_basename(specifier: &str) -> Option<String> {
     let s = trimmed.trim_end_matches('/');
     let last = s.rsplit('/').next()?;
     let stem = match last.rsplit_once('.') {
-        Some((before, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")) => before,
+        Some((before, "ts" | "mts" | "cts")) => before.strip_suffix(".d").unwrap_or(before),
+        Some((before, "tsx" | "js" | "jsx" | "mjs" | "cjs")) => before,
         _ => last,
     };
     if stem.is_empty() {
@@ -245,6 +246,11 @@ pub(super) fn specifier_basename(specifier: &str) -> Option<String> {
 pub(super) fn path_basename(source_path: &str) -> Option<String> {
     let p = std::path::Path::new(source_path);
     let stem = p.file_stem().and_then(|s| s.to_str())?;
+    // `import "./lib"` の宣言ファイルは `lib.d.ts`。
+    let stem = match p.extension().and_then(|s| s.to_str()) {
+        Some("ts" | "mts" | "cts") => stem.strip_suffix(".d").unwrap_or(stem),
+        _ => stem,
+    };
     if matches!(stem, "index" | "mod") {
         let parent = p.parent()?;
         let last = parent.file_name().and_then(|s| s.to_str())?;
@@ -845,6 +851,16 @@ mod tests {
 
     #[test]
     fn path_basename_handles_index() {
+        assert_eq!(path_basename("lib/db/index.d.ts"), Some("db".into()));
+        assert_eq!(
+            path_basename("src/api.d.mts"),
+            specifier_basename("./api.mjs")
+        );
+        assert_eq!(
+            path_basename("src/api.d.cts"),
+            specifier_basename("./api.d.cts")
+        );
+        assert_eq!(path_basename("src/api.d.js"), Some("api.d".into()));
         assert_eq!(path_basename("lib/db/schema.ts"), Some("schema".into()));
         assert_eq!(path_basename("lib/db/index.ts"), Some("db".into()));
         assert_eq!(path_basename("schema.tsx"), Some("schema".into()));

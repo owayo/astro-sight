@@ -230,6 +230,8 @@ impl DependencySnapshot {
             } else {
                 statement
             };
+            let declaration = super::super::js_ts_call_arity::ambient_function(declaration)
+                .unwrap_or(declaration);
             let name = declaration
                 .child_by_field_name("name")
                 .and_then(|name| plain(name, source));
@@ -481,7 +483,13 @@ impl DependencySnapshot {
                 } else {
                     tokens_known = false;
                 }
-                let member_refs = header_references(member, source, &names);
+                let mut member_refs = header_references(member, source, &names);
+                if let Some(function) = crate::engine::callable_contract::bound_function(
+                    member,
+                    crate::language::LangId::Typescript,
+                ) {
+                    member_refs.extend(header_references(function, source, &names));
+                }
                 if member.kind() == "public_field_definition"
                     && member.child_by_field_name("type").is_none()
                 {

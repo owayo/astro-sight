@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use anyhow::Result;
@@ -340,6 +340,7 @@ fn run_symbol_query<'tree>(
 
     let declarations = read_declarations(root, source, lang_id, &captures);
     let mut symbols = Vec::new();
+    let overloads = std::cell::OnceCell::new();
     for (Captured { node, role }, declaration) in captures.into_iter().zip(declarations) {
         let Some(declaration) = declaration else {
             continue;
@@ -386,12 +387,25 @@ fn run_symbol_query<'tree>(
                 continue;
             }
         };
-        let name = node.utf8_text(source).unwrap_or("");
+        let name = match (lang_id, kind) {
+            (LangId::Javascript | LangId::Typescript | LangId::Tsx, SymbolKind::Method) => {
+                js_member_name(node, source)
+            }
+            _ => node.utf8_text(source).unwrap_or(""),
+        };
         // Rust の匿名定数は名前を導入しない。ほかの言語では `_` も識別子になり得る。
         if name.is_empty() || (lang_id == LangId::Rust && name == "_") {
             continue;
         }
         let range_node = declaration.range_node;
+        let at = node.start_position();
+        if range_node.kind() == "function_signature"
+            && overloads
+                .get_or_init(|| implemented_signatures(root, source, None))
+                .contains(&(at.row, at.column))
+        {
+            continue;
+        }
         let complexity = (with_complexity
             && matches!(kind, SymbolKind::Function | SymbolKind::Method))
         .then(|| calculate_complexity(range_node, lang_id));
@@ -416,6 +430,69 @@ fn run_symbol_query<'tree>(
 
     assign_enclosing_containers(&mut symbols);
     Ok(symbols)
+}
+
+/// メンバーを使うときの名前。`"quoted"() {}` と `["computed"]() {}` は、識別子として書ける名前なら引用符を除く。
+fn js_member_name<'a>(name: Node<'_>, source: &'a [u8]) -> &'a str {
+    let text = |node: Node<'_>| std::str::from_utf8(&source[node.byte_range()]).unwrap_or("");
+    let written = match name.kind() {
+        "computed_property_name" => name.named_child(0).unwrap_or(name),
+        _ => name,
+    };
+    if written.kind() != "string" {
+        return text(name);
+    }
+    let quoted = text(written);
+    let content = quoted.get(1..quoted.len().saturating_sub(1)).unwrap_or("");
+    let is_part = |c: char| c == '_' || c == '$' || c.is_alphanumeric();
+    let is_name =
+        content.chars().all(is_part) && !content.starts_with(|c: char| c.is_ascii_digit());
+    if is_name && !content.is_empty() {
+        return content;
+    }
+    text(name)
+}
+
+/// 同じブロックに実装が一つある TypeScript のオーバーロード宣言の名前の位置。
+/// 同名でも別の名前空間や `declare module` にある宣言は残す。
+pub(crate) fn implemented_signatures(
+    root: Node<'_>,
+    source: &[u8],
+    only: Option<&str>,
+) -> HashSet<(usize, usize)> {
+    if root.has_error() {
+        return HashSet::new();
+    }
+    let mut path = Vec::new();
+    let mut bodies = HashMap::new();
+    let mut signatures = Vec::new();
+    let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, depth| {
+        path.truncate(depth);
+        let parent = match path.last().map(Node::kind) {
+            Some("export_statement") => depth.checked_sub(2),
+            _ => depth.checked_sub(1),
+        };
+        path.push(node);
+        if matches!(node.kind(), "function_signature" | "function_declaration")
+            && let Some(scope) = parent.and_then(|index| path.get(index))
+            && let Some(name) = node.child_by_field_name("name")
+            && let Ok(text) = name.utf8_text(source)
+            && only.is_none_or(|wanted| wanted == text)
+        {
+            let key = (scope.id(), text);
+            if node.kind() == "function_signature" {
+                let at = name.start_position();
+                signatures.push((key, (at.row, at.column)));
+            } else if node.child_by_field_name("body").is_some() {
+                *bodies.entry(key).or_insert(0usize) += 1;
+            }
+        }
+        ControlFlow::Continue(Walk::Descend)
+    });
+    signatures
+        .into_iter()
+        .filter_map(|(key, at)| (bodies.get(&key) == Some(&1)).then_some(at))
+        .collect()
 }
 
 /// 捕捉したノードの使い方。
@@ -595,6 +672,13 @@ fn declaration_of<'tree>(
         && kind == SymbolKind::Function
         && path[anchor].kind() == "assignment"
         && crate::engine::python_callable::lambda_binding_name(path[anchor]).is_none()
+    {
+        return None;
+    }
+    if lang == LangId::Go
+        && kind == SymbolKind::Function
+        && path[anchor].kind() == "var_spec"
+        && crate::engine::callable_contract::bound_function(path[anchor], lang).is_none()
     {
         return None;
     }
@@ -853,7 +937,9 @@ fn symbol_query(lang_id: LangId) -> &'static str {
             (function_declaration name: (identifier) @function.name)
             (generator_function_declaration name: (identifier) @function.name)
             (class_declaration name: (identifier) @class.name)
-            (method_definition name: (property_identifier) @method.name)
+            (method_definition name: [(property_identifier) (private_property_identifier) (string) (number) (computed_property_name)] @method.name)
+            ; クラスのフィールドに入れた関数 (`onTick = (step) => step`) は、メソッドとして呼ぶ。
+            (field_definition property: [(property_identifier) (private_property_identifier)] @method.name value: [(arrow_function) (function_expression) (generator_function)])
             (lexical_declaration (variable_declarator name: (identifier) @variable.name))
             (variable_declaration (variable_declarator name: (identifier) @variable.name))
             (lexical_declaration (variable_declarator name: [(object_pattern) (array_pattern)] @variable.pattern))
@@ -866,7 +952,11 @@ fn symbol_query(lang_id: LangId) -> &'static str {
             (generator_function_declaration name: (identifier) @function.name)
             (class_declaration name: (type_identifier) @class.name)
             (abstract_class_declaration name: (type_identifier) @class.name)
-            (method_definition name: (property_identifier) @method.name)
+            (method_definition name: [(property_identifier) (private_property_identifier) (string) (number) (computed_property_name)] @method.name)
+            ; クラスのフィールドに入れた関数 (`onTick = (step: number) => step`) は、メソッドとして呼ぶ。
+            (public_field_definition name: [(property_identifier) (private_property_identifier)] @method.name value: [(arrow_function) (function_expression) (generator_function)])
+            ; 本体の無い宣言 (`declare function`)。実装のあるオーバーロードの宣言は、実装にまとめる。
+            (function_signature name: (identifier) @function.name)
             (interface_declaration name: (type_identifier) @interface.name)
             (type_alias_declaration name: (type_identifier) @type.name)
             (enum_declaration name: (identifier) @enum.name)
@@ -880,6 +970,9 @@ fn symbol_query(lang_id: LangId) -> &'static str {
             r#"
             (package_clause (package_identifier) @module.name)
             (function_declaration name: (identifier) @function.name)
+            ; パッケージの直下の変数に入れた関数。
+            (source_file (var_declaration (var_spec name: (identifier) @function.name value: (expression_list (func_literal)))))
+            (source_file (var_declaration (var_spec_list (var_spec name: (identifier) @function.name value: (expression_list (func_literal))))))
             (method_declaration name: (field_identifier) @method.name)
             (type_declaration (type_spec name: (type_identifier) @type.name))
             (type_declaration (type_alias name: (type_identifier) @type.name))

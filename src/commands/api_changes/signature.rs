@@ -154,6 +154,9 @@ pub(crate) fn extract_api_signature_with_original(
                 )
                 .unwrap_or_else(|| node.utf8_text(source).unwrap_or("").to_owned());
             }
+            if let Some(signature) = bound_function_signature(node, source, lang_id) {
+                return signature;
+            }
             let mut cur = node;
             loop {
                 match cur.kind() {
@@ -165,6 +168,8 @@ pub(crate) fn extract_api_signature_with_original(
                     | "constructor_declaration"
                     | "method_definition"
                     | "function_signature_item"
+                    // TypeScript の `declare function`。
+                    | "function_signature"
                     // Swift protocol requirement (body なしの宣言)。複数行 requirement でも
                     // 先頭行 fallback でなく AST から signature 全体を抽出する (codex 指摘)。
                     | "protocol_function_declaration" => {
@@ -291,6 +296,24 @@ pub(crate) fn extract_api_signature_with_original(
         .unwrap_or(&"")
         .trim()
         .to_string()
+}
+
+/// クラスのフィールドや Go の変数に関数を入れた宣言 `node` の、関数の本体の手前まで。
+fn bound_function_signature(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    lang: crate::language::LangId,
+) -> Option<String> {
+    use crate::engine::callable_contract::{bound_function, function_variable_name};
+    function_variable_name(node, lang)?;
+    let body = bound_function(node, lang)?.child_by_field_name("body")?;
+    let (start, end) = (node.start_byte(), body.start_byte());
+    Some(match lang {
+        crate::language::LangId::Typescript | crate::language::LangId::Tsx => {
+            normalize_typescript_destructure_signature(node, source, start, end)
+        }
+        _ => normalize_signature_whitespace(source.get(start..end)?),
+    })
 }
 
 /// 見出しを signature にする型か。Rust と TypeScript は、公開の形を並べた専用の signature を持つ。Zig の型は

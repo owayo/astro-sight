@@ -4544,3 +4544,130 @@ fn render() -> String { String::new() }
         );
     }
 }
+
+// ---- 名前に束縛した関数と、本体の無い関数宣言 ----
+
+fn assert_symbol(symbols: &[Symbol], name: &str, kind: SymbolKind, container: Option<&str>) {
+    let symbol = symbols
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("{name} がシンボルに無い"));
+    assert!(symbol.kind == kind, "{name} の種別が違う");
+    assert_eq!(
+        symbol.container.as_deref(),
+        container,
+        "{name} の container"
+    );
+}
+
+fn assert_no_symbol(symbols: &[Symbol], name: &str) {
+    assert!(
+        symbols.iter().all(|s| s.name != name),
+        "{name} をシンボルにしてはいけない"
+    );
+}
+
+#[test]
+fn js_and_ts_class_members_keep_private_and_computed_names() {
+    for lang in [LangId::Javascript, LangId::Typescript, LangId::Tsx] {
+        let symbols = syms_of(
+            r#"export class Timer {
+                #reset() {}
+                #tick = () => 1;
+                "quoted"() {}
+                ["computed"]() {}
+                [Symbol.iterator]() {}
+                "two  spaces"() {}
+            }"#,
+            lang,
+        );
+        for name in [
+            "#reset",
+            "#tick",
+            "quoted",
+            "computed",
+            "[Symbol.iterator]",
+            r#""two  spaces""#,
+        ] {
+            assert_symbol(&symbols, name, SymbolKind::Method, Some("Timer"));
+        }
+    }
+}
+
+#[test]
+fn js_class_function_fields_are_methods() {
+    let symbols = syms_of(
+        "export class Timer {\n  onTick = (step) => step;\n  static make = function (a) { return a; };\n  each = function* (a) { yield a; };\n  count = 0;\n  handler = makeHandler();\n  plain() {}\n}\n",
+        LangId::Javascript,
+    );
+    for name in ["onTick", "make", "each", "plain"] {
+        assert_symbol(&symbols, name, SymbolKind::Method, Some("Timer"));
+    }
+    // 対照: 値が関数リテラルでないフィールドは関数にしない。
+    for name in ["count", "handler"] {
+        assert_no_symbol(&symbols, name);
+    }
+}
+
+#[test]
+fn ts_class_function_fields_and_bodiless_functions_are_extracted() {
+    for lang in [LangId::Typescript, LangId::Tsx] {
+        let symbols = syms_of(
+            "export class Timer {\n  onTick = (step: number): number => step;\n  static make = function (a: number): number { return a; };\n  ready!: (step: number) => number;\n  count = 0;\n  plain(): void {}\n}\nexport declare function scale(value: number): number;\n",
+            lang,
+        );
+        for name in ["onTick", "make", "plain"] {
+            assert_symbol(&symbols, name, SymbolKind::Method, Some("Timer"));
+        }
+        assert_symbol(&symbols, "scale", SymbolKind::Function, None);
+        // 対照: 型だけのフィールドと、値が関数でないフィールドは関数にしない。
+        for name in ["ready", "count"] {
+            assert_no_symbol(&symbols, name);
+        }
+    }
+}
+
+#[test]
+fn ts_overload_signatures_fold_into_the_implementation() {
+    let count = |source: &str| {
+        syms_of(source, LangId::Typescript)
+            .iter()
+            .filter(|s| s.name == "pick")
+            .count()
+    };
+    assert_eq!(
+        count(
+            "export function pick(a: string): string;\nexport function pick(a: number): number;\nexport function pick(a: any): any { return a; }\n"
+        ),
+        1,
+        "実装があるオーバーロードは実装 1 件にまとめる"
+    );
+    // 対照: 実装の無い宣言は、宣言ごとに残す。
+    assert_eq!(
+        count(
+            "export function pick(x: number) { return x; }\ndeclare module 'other' { export function pick(x: string): string; }\n"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            "export declare function pick(a: string): string;\nexport declare function pick(a: number): number;\n"
+        ),
+        2
+    );
+}
+
+#[test]
+fn go_package_level_function_vars_are_functions() {
+    let symbols = syms_of(
+        "package demo\n\nvar Scale = func(v int) int { return v }\n\nvar (\n\tLimit   = 10\n\tGrouped = func(a int) int { return a }\n)\n\nvar Typed func(int) int = func(v int) int { return v }\n\nvar First, Second = func() {}, 2\n\nfunc Use() int {\n\tvar local = func(v int) int { return v }\n\treturn local(Scale(Limit))\n}\n",
+        LangId::Go,
+    );
+    for name in ["Scale", "Grouped", "Typed", "Use"] {
+        assert_symbol(&symbols, name, SymbolKind::Function, None);
+    }
+    // 対照: 関数でない var、名前と値が複数の var、関数の中の var は今までどおり出さない。
+    for name in ["Limit", "First", "Second", "local"] {
+        assert_no_symbol(&symbols, name);
+    }
+}
