@@ -284,7 +284,7 @@ pub(super) struct RustPathOwnerProjectProof {
     binary_source_inputs_known: OnceLock<bool>,
     independent_target_roots: OnceLock<HashSet<PathBuf>>,
     macro_glob_names: Mutex<HashMap<PathBuf, Option<Arc<HashSet<String>>>>>,
-    ordinary_files: Mutex<HashMap<RustModuleKey, Option<PathBuf>>>,
+    ordinary_files: Mutex<HashMap<RustModuleKey, Option<enum_owner::DeclaredModule>>>,
     macro_functions: macro_crate::FunctionFiles,
     foreign_pointers: OnceLock<Option<(PathBuf, HashSet<String>)>>,
     staged_bindings: OnceLock<Option<Box<(crate::commands::git_snapshot::IndexSnapshot, Self)>>>,
@@ -778,6 +778,10 @@ impl RustPathOwnerProjectProof {
     }
 
     pub(super) fn declared_module_file(&self, src: &Path, module: &[String]) -> Option<PathBuf> {
+        self.declared_module(src, module).map(|module| module.file)
+    }
+
+    fn declared_module(&self, src: &Path, module: &[String]) -> Option<enum_owner::DeclaredModule> {
         let key = (src.to_owned(), module.to_vec());
         if let Some(cached) = self
             .ordinary_files
@@ -787,12 +791,12 @@ impl RustPathOwnerProjectProof {
         {
             return cached.clone();
         }
-        let path = enum_owner::ordinary_module_file(&self.root, src, module);
+        let declared = enum_owner::find_module_file(&self.root, src, module, None, false);
         self.ordinary_files
             .lock()
             .expect("module cache poisoned")
-            .insert(key, path.clone());
-        path
+            .insert(key, declared.clone());
+        declared
     }
 
     pub(super) fn macro_tokens_stay_in_module(&self) -> bool {
@@ -2936,7 +2940,8 @@ impl RustPathOwnerIndex {
             .module_context
             .get_or_init(|| source_module_path(dir, ref_file))
             .as_ref()?;
-        if project.declared_module_file(src, modules)?.as_path() != ref_file {
+        let caller = project.declared_module(src, modules)?;
+        if caller.file != ref_file {
             return None;
         }
         let mut target = if imported {
@@ -2945,7 +2950,11 @@ impl RustPathOwnerIndex {
             modules.clone()
         };
         target.push(child.to_owned());
-        let owner = project.declared_module_file(src, &target)?;
+        let declaration = project.declared_module(src, &target)?;
+        if !declaration.covers(&caller) {
+            return None;
+        }
+        let owner = declaration.file;
         if project.reexport_old_sources.contains_key(&owner) {
             return None;
         }
