@@ -939,6 +939,193 @@ fn csharp_record_deconstruction_finds_fields_declared_after_use() {
     assert_eq!(json["api"]["mod"][0]["n"], "Rect", "{json}");
 }
 
+/// 拡張メソッドで分解が通っても、公開 record の契約変更は残す。
+#[test]
+fn impact_preserves_csharp_deconstruction_with_unique_extension() {
+    let repo = TestRepo::new();
+    let write = |first: &str, param: &str, arg: &str, body: &str| {
+        repo.write(
+            "Rect.cs",
+            format!(
+                "public record Rect({first}, int H{param}){body}\n\
+                 public static class Shapes {{\n\
+                     public static void Deconstruct(this Rect r, out int w, out int h) {{ w = r.W; h = r.H; }}\n\
+                 }}\n"
+            ),
+        );
+        repo.write(
+            "Canvas.cs",
+            format!(
+                "public class Canvas {{\n\
+                     public void Draw() {{\n\
+                         var box = new Rect(4, 6{arg});\n\
+                         var (w, h) = box;\n\
+                     }}\n\
+                 }}\n"
+            ),
+        );
+    };
+    write("int W", "", "", ";");
+    repo.init_git();
+    repo.commit_all("base");
+    write("int W", ", int Page", ", 2", ";");
+    assert_eq!(unresolved(&repo), (Some(0), vec![]));
+    assert!(hook_impacts(&repo).is_empty());
+    let review = repo.run_json("review", &["--git"]);
+    assert_eq!(
+        review["api_changes"]["modified"][0]["name"], "Rect",
+        "{review}"
+    );
+
+    // 別名で書いた候補や読めない宣言があれば、一意とは言えない。
+    for possible in [
+        "using Box = Rect; public static class More { public static void Deconstruct(this Box r, out int a, out int b) => (a, b) = (r.W, r.H); }",
+        "public static class More { public static void Deconstruct(this Rect r,",
+    ] {
+        repo.write("Possible.cs", possible);
+        assert_eq!(
+            unresolved(&repo),
+            (Some(1), vec!["Canvas.cs:4 [Rect]".to_owned()]),
+            "{possible}"
+        );
+    }
+    repo.remove_file("Possible.cs");
+
+    write("int W", ", int Page", "", ";");
+    assert_eq!(
+        unresolved(&repo),
+        (Some(1), vec!["Canvas.cs:3 [Rect]".to_owned()])
+    );
+
+    // 同じ個数のインスタンスメソッドや、参照していたプロパティの変更も確かめる。
+    for (first, body) in [
+        (
+            "int W",
+            "{ public void Deconstruct(out int w, out long h) => (w, h) = (W, H); }",
+        ),
+        ("long W", ";"),
+        ("int Width", ";"),
+    ] {
+        write(first, ", int Page", ", 2", body);
+        let rows = unresolved(&repo).1;
+        assert!(
+            rows.iter().any(|row| row == "Canvas.cs:4 [Rect]"),
+            "{first} {body}: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn csharp_deconstruction_extensions_require_an_exact_match() {
+    let repo = TestRepo::new();
+    let extension = r#"public static class Shapes {
+        public static void Deconstruct(this Rates r, out int a, out int b) => (a, b) = (r.A, r.B);
+    }"#;
+    let cases = [
+        ("Available", extension.to_owned(), false),
+        ("Missing", String::new(), true),
+        ("Separate", String::new(), true),
+        (
+            "Internal",
+            extension.replace("public static class", "static class"),
+            true,
+        ),
+        (
+            "OtherType",
+            extension.replace("this Rates", "this Other.Rates"),
+            true,
+        ),
+        (
+            "Outside",
+            format!("namespace Nested {{ {extension} }}"),
+            true,
+        ),
+        (
+            "Different",
+            extension.replace("out int b", "out long b"),
+            true,
+        ),
+        ("Ordinary", extension.replace("this Rates", "Rates"), true),
+        ("ByValue", extension.replace("out int b", "int b"), true),
+        (
+            "Generic",
+            extension.replace("Deconstruct(", "Deconstruct<T>("),
+            true,
+        ),
+        (
+            "Private",
+            extension.replace("public static void", "private static void"),
+            true,
+        ),
+        ("Competing", extension.to_owned(), true),
+        ("Overloaded", extension.to_owned(), true),
+    ];
+    repo.create_dir_all("OtherProject");
+    repo.write("App.csproj", r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Remove="OtherProject/**/*.cs" /></ItemGroup></Project>"#);
+    repo.write(
+        "OtherProject/Other.csproj",
+        r#"<Project Sdk="Microsoft.NET.Sdk" />"#,
+    );
+    repo.write(
+        "OtherProject/Shapes.cs",
+        format!("namespace Separate; {extension}\n"),
+    );
+    repo.write(
+        "Other.cs",
+        "namespace Other; public record Rates(int A, int B);\n",
+    );
+    repo.write(
+        "Conflict.cs",
+        format!(
+            "namespace Competing {{ {} }}\nnamespace Overloaded {{ {} }}\n",
+            extension.replace("Shapes", "More"),
+            extension
+                .replace("Shapes", "More")
+                .replace("out int b", "out long b")
+        ),
+    );
+    let outside = "namespace Consumer; class Consumer { void Read(Available.Rates r) {\nvar (x, y) = r; // hit\n} }\n";
+    let direct = r#"namespace Available; class Direct { void Read(global::Available.Rates r) {
+r.Deconstruct(out int a, out int b);
+r.Deconstruct(A: out var x, B: out var y); // hit
+_ = r switch { (var i, var j) => i, _ => 0 };
+_ = r switch { (A: var l, B: var m) => l, _ => 0 }; // hit
+} }
+"#;
+    repo.write("Consumer.cs", outside);
+    repo.write("Direct.cs", direct);
+    let mut reports = vec![
+        ("Consumer.cs".to_owned(), outside.to_owned()),
+        ("Direct.cs".to_owned(), direct.to_owned()),
+    ];
+    let write = |name: &str, methods: &str, extra: &str| {
+        repo.write(
+            format!("{name}.cs"),
+            format!(
+                "namespace {name} {{\npublic record Rates(int A, int B{extra});\n{methods}\n}}\n"
+            ),
+        );
+    };
+    for (name, methods, broken) in &cases {
+        write(name, methods, "");
+        let mark = if *broken { "// hit" } else { "" };
+        let path = format!("{name}Report.cs");
+        let source = format!(
+            "namespace {name}; class Report {{ void Read(global::{name}.Rates r) {{\nvar (x, y) = r; {mark}\n}} }}\n"
+        );
+        repo.write(&path, &source);
+        reports.push((path, source));
+    }
+    repo.init_git();
+    repo.commit_all("base");
+    for (name, methods, _) in cases {
+        write(name, &methods, ", int C");
+    }
+    let hits = marked(&reports);
+    assert_eq!(unresolved(&repo), (Some(1), hits.clone()));
+    assert_eq!(hook_impacts(&repo), hits);
+}
+
 /// オーバーロードのうち、変えたものを使う呼び出しだけが出る。
 #[test]
 fn impact_checks_only_the_changed_constructor_overload() {
