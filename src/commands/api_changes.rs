@@ -441,6 +441,7 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
             &ambiguous_relation_keys,
             &mut state.buckets.parse_truncations,
         );
+    rust_impl_moves::retain_owner_changes(&inputs, &added, &mut removed_dead, &mut removed_kept);
     source_exports.settle(&mut moved, &mut removed_kept);
     removed_kept.extend(unverified_removed);
     // 宣言は残っても、元の場所から取り込めなくなった名前を使うファイルがあれば、削除として扱う。

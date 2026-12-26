@@ -6,6 +6,106 @@ use crate::models::review::{ApiModificationUnverified, ApiModificationUnverified
 type Declaration<'a> = (&'a (String, String, String), &'a RustDeclarationContext);
 type Owner = (String, Vec<String>, String, &'static str);
 
+fn file_declarations(
+    prepared: &PreparedDiffFile,
+    old: bool,
+) -> impl Iterator<Item = Declaration<'_>> {
+    let facts = match (old, prepared) {
+        (
+            true,
+            PreparedDiffFile::Deleted {
+                old_syms,
+                rust_declarations,
+                ..
+            },
+        ) => old_syms.as_deref().zip(rust_declarations.as_deref()),
+        (
+            false,
+            PreparedDiffFile::Added {
+                new_syms,
+                rust_declarations,
+                ..
+            },
+        ) => new_syms.as_deref().zip(rust_declarations.as_deref()),
+        (
+            true,
+            PreparedDiffFile::Modified {
+                old_syms,
+                rust_declarations,
+                ..
+            },
+        ) => old_syms
+            .as_deref()
+            .zip(rust_declarations.as_ref().map(|pair| pair.old.as_slice())),
+        (
+            false,
+            PreparedDiffFile::Modified {
+                new_syms,
+                rust_declarations,
+                ..
+            },
+        ) => new_syms
+            .as_deref()
+            .zip(rust_declarations.as_ref().map(|pair| pair.new.as_slice())),
+        _ => None,
+    };
+
+    facts
+        .into_iter()
+        .flat_map(|(symbols, contexts)| symbols.iter().zip(contexts))
+}
+
+/// 修飾付き impl の所有者が変わると、同じメソッドでも公開名が異なり、
+/// 移動の照合を通らない。元の API の削除を参照数だけで安全とはしない。
+pub(super) fn retain_owner_changes(
+    inputs: &DetectionInputs<'_>,
+    added: &[ApiSymbolCandidate],
+    removed_dead: &mut Vec<ApiSymbolCandidate>,
+    removed_kept: &mut Vec<ApiSymbolCandidate>,
+) {
+    if removed_dead.is_empty() || added.is_empty() {
+        return;
+    }
+    let qualified = |old| {
+        let mut keys = HashSet::new();
+        for (diff, prepared) in inputs.diff_files.iter().zip(inputs.prepared) {
+            let path = if old { &diff.old_path } else { &diff.new_path };
+            for ((name, kind, _), context) in file_declarations(prepared, old) {
+                if kind == "function"
+                    && name.contains('.')
+                    && context.owner.iter().any(|token| token == "::")
+                {
+                    keys.insert((path.as_str(), name.as_str()));
+                }
+            }
+        }
+        keys
+    };
+    let new = qualified(false);
+    let mut destinations = std::collections::HashMap::new();
+    for c in added {
+        if new.contains(&(c.file.as_str(), c.name.as_str())) {
+            destinations
+                .entry((bare_name(&c.name), &c.signature))
+                .or_insert_with(HashSet::new)
+                .insert(c.name.as_str());
+        }
+    }
+    if destinations.is_empty() {
+        return;
+    }
+    let old = qualified(true);
+    let (changed, rest): (Vec<_>, Vec<_>) =
+        std::mem::take(removed_dead).into_iter().partition(|c| {
+            old.contains(&(c.file.as_str(), c.name.as_str()))
+                && destinations
+                    .get(&(bare_name(&c.name), &c.signature))
+                    .is_some_and(|names| names.len() > 1 || !names.contains(c.name.as_str()))
+        });
+    removed_kept.extend(changed);
+    *removed_dead = rest;
+}
+
 fn declarations<'a>(
     inputs: &'a DetectionInputs<'_>,
     symbol: &MovedSymbol,
@@ -21,57 +121,13 @@ fn declarations<'a>(
         if path != if old { &symbol.from } else { &symbol.to } {
             continue;
         }
-        let facts = match (old, prepared) {
-            (
-                true,
-                PreparedDiffFile::Deleted {
-                    old_syms,
-                    rust_declarations,
-                    ..
-                },
-            ) => old_syms.as_deref().zip(rust_declarations.as_deref()),
-            (
-                false,
-                PreparedDiffFile::Added {
-                    new_syms,
-                    rust_declarations,
-                    ..
-                },
-            ) => new_syms.as_deref().zip(rust_declarations.as_deref()),
-            (
-                true,
-                PreparedDiffFile::Modified {
-                    old_syms,
-                    rust_declarations,
-                    ..
-                },
-            ) => old_syms
-                .as_deref()
-                .zip(rust_declarations.as_ref().map(|pair| pair.old.as_slice())),
-            (
-                false,
-                PreparedDiffFile::Modified {
-                    new_syms,
-                    rust_declarations,
-                    ..
-                },
-            ) => new_syms
-                .as_deref()
-                .zip(rust_declarations.as_ref().map(|pair| pair.new.as_slice())),
-            _ => None,
-        };
-        if let Some((symbols, contexts)) = facts {
-            found.extend(
-                symbols
-                    .iter()
-                    .zip(contexts)
-                    .filter(|((name, kind, _), context)| {
-                        *name == symbol.name
-                            && *kind == symbol.kind
-                            && inline_module_of(context) == *inline_module
-                    }),
-            );
-        }
+        found.extend(
+            file_declarations(prepared, old).filter(|((name, kind, _), context)| {
+                *name == symbol.name
+                    && *kind == symbol.kind
+                    && inline_module_of(context) == *inline_module
+            }),
+        );
     }
     found
 }

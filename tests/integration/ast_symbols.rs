@@ -1228,3 +1228,219 @@ danger();
         );
     }
 }
+
+#[test]
+fn qualified_owner_symbols_use_the_innermost_named_type() {
+    let repo = TestRepo::new();
+    let mut errors = Vec::new();
+    for (ext, source, method, owner) in [
+        (
+            "swift",
+            "extension Account { func export() {} }",
+            "export",
+            Some("Account"),
+        ),
+        (
+            "swift",
+            "extension Shop.Rates { public func convert() {} }",
+            "convert",
+            Some("Rates"),
+        ),
+        (
+            "swift",
+            "extension Array<Int> { public func convert() {} }",
+            "convert",
+            Some("Array"),
+        ),
+        ("cpp", "void Buffer::flush() {}", "flush", Some("Buffer")),
+        (
+            "cpp",
+            "void shop::Buffer<int>::drain() {}",
+            "drain",
+            Some("Buffer"),
+        ),
+        (
+            "rs",
+            "impl model::User { fn id(&self) {} }",
+            "id",
+            Some("User"),
+        ),
+        (
+            "rs",
+            "impl<T> model::User<T> { fn id(&self) {} }",
+            "id",
+            Some("User"),
+        ),
+        (
+            "rb",
+            "module Billing\n  def helper; end\nend",
+            "helper",
+            Some("Billing"),
+        ),
+        (
+            "rb",
+            "class Shop::Rates\n  def convert; end\nend",
+            "convert",
+            Some("Rates"),
+        ),
+        (
+            "zig",
+            "const Stack = struct { pub fn push() void {} };",
+            "push",
+            Some("Stack"),
+        ),
+        ("js", "const Expr = class { m() {} }", "m", Some("Expr")),
+        (
+            "ts",
+            "const Expr = class Named { m() {} }",
+            "m",
+            Some("Named"),
+        ),
+        (
+            "java",
+            "class Flat { class In { void a() { } } }",
+            "a",
+            Some("In"),
+        ),
+        (
+            "cs",
+            "class Flat { class In { void a() { } } }",
+            "a",
+            Some("In"),
+        ),
+        (
+            "php",
+            "<?php class Outer { public function outer() { return new class { public function inner() {} }; } }",
+            "inner",
+            None,
+        ),
+        (
+            "php",
+            "<?php class Outer { public function outer() { return new class {}; } }",
+            "outer",
+            Some("Outer"),
+        ),
+        ("cpp", "void flush() {}", "flush", None),
+    ] {
+        let file = format!("owners.{ext}");
+        repo.write(&file, source);
+        let output = cargo_bin()
+            .args(["symbols", "--no-cache", "--path"])
+            .arg(repo.path(&file))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let symbol = json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == method)
+            .unwrap_or_else(|| panic!("{source}: {json}"));
+        if symbol["cn"].as_str() != owner {
+            errors.push(format!("{source}: {symbol} expected {owner:?}"));
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+fn assert_qualified_owner_change(
+    ext: &str,
+    before: &str,
+    after: &str,
+    call: &str,
+    owner: &str,
+    public: bool,
+) {
+    let repo = TestRepo::new();
+    repo.init_git();
+    let lib = format!("rates.{ext}");
+    let client = format!("report.{ext}");
+    repo.write(&lib, before);
+    repo.write(&client, call);
+    if ext == "rb" {
+        repo.write("shop.rb", "module Shop\nend\n");
+    }
+    repo.commit_all("before");
+    repo.write(&lib, after);
+    let out = cargo_bin()
+        .args(["impact", "--git", "--dir"])
+        .arg(repo.root())
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{after}: {text}");
+    assert!(text.contains(&client) && text.contains("convert"), "{text}");
+    if public {
+        let review = repo.run_json("review", &["--git"]);
+        let api = &review["api_changes"];
+        for key in ["added", "removed"] {
+            assert!(api[key].as_array().unwrap().is_empty(), "{api}");
+        }
+        assert!(
+            api["modified"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == format!("{owner}.convert")),
+            "{api}"
+        );
+    }
+}
+
+#[test]
+fn qualified_owner_ruby_class_impact() {
+    let before =
+        "require_relative 'shop'\nclass Shop::Rates\n  def convert(value)\n    value\n  end\nend\n";
+    assert_qualified_owner_change(
+        "rb",
+        before,
+        &before.replace("value)", "value, rate)"),
+        "require_relative 'rates'\nputs Shop::Rates.new.convert(1)\n",
+        "Rates",
+        true,
+    );
+}
+
+#[test]
+fn qualified_owner_swift_extension_impact() {
+    for (ty, receiver, prefix) in [
+        ("Shop", "Shop()", "public "),
+        ("Shop.Rates", "Shop.Rates()", ""),
+        ("Shop.Rates", "Shop.Rates()", "public "),
+        ("Shop.Rates", "Shop.Rates", "public static "),
+        ("Array<Int>", "xs", "public "),
+    ] {
+        let before = format!(
+            "extension {ty} {{\n    {prefix}func convert(_ value: Int) -> Int {{ value }}\n}}\n"
+        );
+        let call = format!("func report(_ xs: Array<Int>) {{ print({receiver}.convert(1)) }}\n");
+        let owner = match ty {
+            "Shop" => "Shop",
+            "Shop.Rates" => "Rates",
+            _ => "Array",
+        };
+        assert_qualified_owner_change(
+            "swift",
+            &before,
+            &before.replace("value: Int)", "value: Int, _ rate: Int)"),
+            &call,
+            owner,
+            !prefix.is_empty(),
+        );
+    }
+}
+
+#[test]
+fn qualified_owner_rust_impl_impact() {
+    let before =
+        "impl crate::model::User {\n    pub fn convert(&self, value: i32) -> i32 { value }\n}\n";
+    assert_qualified_owner_change(
+        "rs",
+        before,
+        &before.replace("value: i32)", "value: i32, rate: i32)"),
+        "use crate::model::User;\nfn report(user: User) { user.convert(1); }\n",
+        "User",
+        true,
+    );
+}

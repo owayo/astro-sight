@@ -20,7 +20,7 @@ fn after_change(old: &str, new: &str, methods: Option<&str>) -> ApiChanges {
 fn assert_owner_blocking(api: &ApiChanges) {
     assert!(
         api.modified.iter().any(|change| {
-            change.name == "f"
+            change.name == "S.f"
                 && change.unverified.as_ref().is_some_and(|unverified| {
                     matches!(
                         unverified.reason,
@@ -32,7 +32,7 @@ fn assert_owner_blocking(api: &ApiChanges) {
         "{api:?}"
     );
     assert!(
-        !api.moved.iter().any(|symbol| symbol.name == "f"),
+        !api.moved.iter().any(|symbol| symbol.name == "S.f"),
         "{api:?}"
     );
 }
@@ -67,10 +67,13 @@ fn qualified_impl_move_keeps_the_same_resolved_owner() {
     ] {
         let api = after_change(&old, &new, methods);
         assert!(
-            api.modified.iter().all(|change| change.name != "f"),
+            api.modified.iter().all(|change| change.name != "S.f"),
             "{api:?}"
         );
-        assert!(api.moved.iter().any(|symbol| symbol.name == "f"), "{api:?}");
+        assert!(
+            api.moved.iter().any(|symbol| symbol.name == "S.f"),
+            "{api:?}"
+        );
     }
 }
 
@@ -88,7 +91,7 @@ fn qualified_impl_move_still_checks_type_arguments_and_bounds() {
         let change = api
             .modified
             .iter()
-            .find(|change| change.name == "f")
+            .find(|change| change.name == "S.f")
             .unwrap_or_else(|| panic!("{old_header} -> {new_header}: {api:?}"));
         // guard の実定義の照合を通っても、後段が impl の型引数と境界の違いを報告する。
         assert!(
@@ -156,10 +159,13 @@ fn qualified_impl_move_follows_a_uniquely_moved_owner_type() {
     .unwrap();
     let api = detect_api_changes_from_worktree(repo);
     assert!(
-        api.modified.iter().all(|change| change.name != "f"),
+        api.modified.iter().all(|change| change.name != "S.f"),
         "{api:?}"
     );
-    assert!(api.moved.iter().any(|symbol| symbol.name == "f"), "{api:?}");
+    assert!(
+        api.moved.iter().any(|symbol| symbol.name == "S.f"),
+        "{api:?}"
+    );
 }
 
 #[test]
@@ -213,10 +219,20 @@ fn qualified_impl_move_under_multiple_paths_requires_an_absolute_same_owner() {
         let api = detect_api_changes_from_worktree(repo);
         if compatible {
             assert!(
-                api.modified.iter().all(|change| change.name != "f"),
+                api.modified.iter().all(|change| change.name != "S.f"),
                 "{api:?}"
             );
-            assert!(api.moved.iter().any(|symbol| symbol.name == "f"), "{api:?}");
+            assert!(
+                api.moved.iter().any(|symbol| symbol.name == "S.f"),
+                "{api:?}"
+            );
+        } else if new_owner == "crate::T" {
+            assert!(api.removed.iter().any(|s| s.name == "S.f"), "{api:?}");
+            assert!(api.added.iter().any(|s| s.name == "T.f"), "{api:?}");
+            assert!(
+                !api.moved.iter().any(|s| s.name == "S.f" || s.name == "T.f"),
+                "{api:?}"
+            );
         } else {
             assert_owner_blocking(&api);
         }

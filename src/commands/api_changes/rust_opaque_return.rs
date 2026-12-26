@@ -7241,7 +7241,7 @@ pub mod conditional {
     const SCOPE_ROOT: &str = "pub mod a {\n    pub type Hidden = ();\n}\npub mod b {\n    pub type Hidden = core::marker::PhantomData<std::rc::Rc<()>>;\n}\npub mod m;\npub fn outer() -> impl Copy {\n    m::child::make()\n}\nimpl m::Client {\n    pub async fn get(&self) {}\n}\npub async fn take(client: m::Client) {\n    drop(client);\n}\npub fn unrelated() -> impl Copy {\n    0u8\n}\n";
     /// `m` の中身。glob で取り込む `Hidden` を、フィールドと子の module の helper に使う。
     const SCOPE_MODULE: &str = "use crate::a::*;\npub struct Client {\n    pub inner: Hidden,\n}\npub mod child {\n    pub fn make() -> super::Hidden {\n        Default::default()\n    }\n}\n";
-    const SCOPE_OPAQUE: [&str; 4] = ["outer", "get", "take", "unrelated"];
+    const SCOPE_OPAQUE: [&str; 4] = ["outer", "Client.get", "take", "unrelated"];
 
     /// `src/lib.rs` を `root`、`src/m.rs` を `module` (と `extra`) でコミットし、`m.rs` の glob の先を `a` から
     /// `b` に変えたとき、[`SCOPE_OPAQUE`] のうち modified に出たもの。
@@ -7264,7 +7264,7 @@ pub mod conditional {
     /// 変化でも起点に入る。
     #[test]
     fn opaque_returns_follow_private_glob_scopes_outward() {
-        let precise = ["outer", "get", "take"];
+        let precise = ["outer", "Client.get", "take"];
         assert_eq!(scope_reported(SCOPE_ROOT, SCOPE_MODULE, &[]), precise);
         // 子の module のファイルを、範囲の外の module にも置く
         let root = format!("{SCOPE_ROOT}#[path = \"shared.rs\"]\npub mod elsewhere;\n");
@@ -7542,7 +7542,7 @@ pub mod conditional {
                 .collect()
         };
         // 範囲を確かめ切れる glob は、範囲の中の宣言の名前で外へ伝わる
-        assert_eq!(reported(SCOPE_MODULE, &[]), ["outer", "get", "take"]);
+        assert_eq!(reported(SCOPE_MODULE, &[]), ["outer", "Client.get", "take"]);
         // 範囲に読めないファイルがあると範囲を確かめ切れない (外へ効き得る構成は置かない)
         let module = format!("{SCOPE_MODULE}pub mod broken;\n");
         assert_eq!(
@@ -7768,7 +7768,7 @@ pub fn wide() -> impl Copy {
             &[("src/lib.rs", root), ("src/m.rs", module)],
             &[("src/m.rs", &changed)],
         );
-        for name in ["get", "take", "items"] {
+        for name in ["Client.get", "take", "items"] {
             assert!(modified(&api, name), "{name}: {api:?}");
         }
         for name in ["unrelated", "plain"] {
@@ -8171,7 +8171,7 @@ pub fn wide() -> impl Copy {
                 SCOPE_MODULE,
                 &[("scripts/expand.rs", "include!(\"generated.rs\");\n")]
             ),
-            ["outer", "get", "take"]
+            ["outer", "Client.get", "take"]
         );
     }
 
@@ -9117,7 +9117,7 @@ pub fn wide() -> impl Copy {
         ];
         let changed = client.replace("use crate::plain::Plain;", "use crate::ext::Ext;");
         let api = changes(&files, &[("src/client.rs", &changed)]);
-        assert!(modified(&api, "get"), "{api:?}");
+        assert!(modified(&api, "Client.get"), "{api:?}");
     }
 
     /// Issue #697: lib に取り込むファイル (どの module にも置かず、取り込んだ先の module が分からない) の use 宣言の

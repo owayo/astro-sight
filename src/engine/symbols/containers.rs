@@ -2,21 +2,132 @@
 
 use std::cmp::Reverse;
 
+use tree_sitter::Node;
+
+use crate::language::LangId;
+
 use crate::models::location::{Point, Range};
 use crate::models::symbol::{Symbol, SymbolKind};
 
-type Rank = (usize, usize);
+/// シンボルの所属と impact のファイル照合で同じ識別子を使う。
+pub(crate) fn simple_type_name(mut node: Node<'_>, source: &[u8]) -> Option<String> {
+    loop {
+        node = match node.kind() {
+            "generic_type" => node.child_by_field_name("type")?,
+            "scoped_type_identifier"
+            | "qualified_identifier"
+            | "scope_resolution"
+            | "template_type" => node.child_by_field_name("name")?,
+            // Swift の型引数は type_arguments の下にある。直下の末尾だけを取る。
+            "user_type" => node
+                .named_children(&mut node.walk())
+                .filter(|n| n.kind() == "type_identifier")
+                .last()?,
+            _ => return node.utf8_text(source).ok().map(str::to_owned),
+        };
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DeclaredOwner<'tree> {
+    FromRange,
+    Named(Node<'tree>),
+    Anonymous,
+}
+
+/// 所属を宣言の直上から取るときの、外側とその子のノード種別。
+fn owner_kinds(lang: LangId) -> &'static [(&'static str, &'static str)] {
+    match lang {
+        LangId::Swift => &[("class_declaration", "class_body")],
+        LangId::Ruby => &[("module", "body_statement"), ("class", "body_statement")],
+        LangId::Rust => &[("impl_item", "declaration_list")],
+        LangId::Zig => &[
+            ("variable_declaration", "struct_declaration"),
+            ("variable_declaration", "enum_declaration"),
+            ("variable_declaration", "union_declaration"),
+        ],
+        LangId::Javascript | LangId::Typescript | LangId::Tsx => &[("class", "class_body")],
+        LangId::Php => &[("anonymous_class", "declaration_list")],
+        LangId::Bash
+        | LangId::C
+        | LangId::Cpp
+        | LangId::CSharp
+        | LangId::Go
+        | LangId::Java
+        | LangId::Kotlin
+        | LangId::Python
+        | LangId::Xojo => &[],
+    }
+}
+
+/// 型そのものがシンボル一覧に載らないときも宣言を囲む構文は残る。
+pub(super) fn declared_owner<'tree>(path: &[Node<'tree>], lang: LangId) -> DeclaredOwner<'tree> {
+    use DeclaredOwner::{Anonymous, FromRange, Named};
+    let [.., outer, parent] = path else {
+        return FromRange;
+    };
+    let kinds = owner_kinds(lang);
+    if kinds.is_empty() || !kinds.contains(&(outer.kind(), parent.kind())) {
+        return FromRange;
+    }
+    let name = match lang {
+        LangId::Rust => outer.child_by_field_name("type").filter(|n| {
+            matches!(
+                n.kind(),
+                "type_identifier" | "generic_type" | "scoped_type_identifier"
+            )
+        }),
+        LangId::Zig => outer
+            .named_children(&mut outer.walk())
+            .find(|n| n.kind() == "identifier"),
+        LangId::Javascript | LangId::Typescript | LangId::Tsx => {
+            let binding = path
+                .iter()
+                .rev()
+                .nth(2)
+                .filter(|n| n.kind() == "variable_declarator");
+            return outer
+                .child_by_field_name("name")
+                .or_else(|| {
+                    binding?
+                        .child_by_field_name("name")
+                        .filter(|n| n.kind() == "identifier")
+                })
+                .map_or(Anonymous, Named);
+        }
+        LangId::Php => return Anonymous,
+        _ => outer.child_by_field_name("name"),
+    };
+    name.map_or(FromRange, Named)
+}
+
+#[test]
+fn qualified_owner_kinds_exist_in_every_grammar() {
+    for &lang in LangId::ALL_TREE_SITTER {
+        let grammar = lang.ts_language();
+        for (outer, inner) in owner_kinds(lang) {
+            for kind in [outer, inner] {
+                assert!(
+                    tree_sitter::Query::new(&grammar, &format!("({kind}) @probe")).is_ok(),
+                    "{lang}: {kind}"
+                );
+            }
+        }
+    }
+}
+
+type Position = (usize, usize);
+type Rank = ((Reverse<Position>, Position), usize);
 
 fn position(point: Point) -> (usize, usize) {
     (point.line, point.column)
 }
 
 fn rank(index: usize, range: Range) -> Rank {
-    // 従来は行数だけで比較し、同じ行数なら抽出順で最初の候補を選んでいた。
-    (range.end.line.saturating_sub(range.start.line), index)
+    ((Reverse(position(range.start)), position(range.end)), index)
 }
 
-/// 内包する候補のうち行数が最小のものを選び、確定済みの所属は上書きしない。
+/// 始点が最も遅く、終点が最も早い候補を選び、確定済みの所属は上書きしない。
 pub(super) fn assign_enclosing_containers(symbols: &mut [Symbol]) {
     let mut containers: Vec<_> = symbols
         .iter()
@@ -152,7 +263,7 @@ mod tests {
         }
     }
 
-    /// 変更前の全組合せ照合。列境界と行数だけによる優先順位も独立に照合する。
+    /// 直接比較と索引の両方を、全組合せの照合と比較する。
     fn original_owners(symbols: &[Symbol]) -> Vec<Option<String>> {
         symbols
             .iter()
@@ -186,7 +297,10 @@ mod tests {
                     {
                         continue;
                     }
-                    let size = outer.end.line.saturating_sub(outer.start.line);
+                    let size = (
+                        Reverse((outer.start.line, outer.start.column)),
+                        (outer.end.line, outer.end.column),
+                    );
                     if best.is_none_or(|(_, previous)| size < previous) {
                         best = Some((index, size));
                     }
@@ -246,7 +360,7 @@ mod tests {
                 ));
             }
             let expected = original_owners(&symbols);
-            assert_eq!(expected[2].as_deref(), Some("first"));
+            assert_eq!(expected[2].as_deref(), Some("inner"));
             assert_eq!(expected[3], None);
             assert_eq!(expected[4], None);
             assert_eq!(expected[7].as_deref(), Some("smaller"));
