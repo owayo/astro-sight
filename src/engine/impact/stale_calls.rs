@@ -5,7 +5,8 @@
 //!
 //! 1. 変えた関数を指すと、構文と取り込みで決まる。
 //! 2. 書いた引数が、変える前の宣言に合い、変えた後の同じ名前の宣言のどれにも合わない。
-//! 3. 名前から引数の終わりまでの行を、差分で変えていない。
+//! 3. 名前から引数の終わりまでの行を、差分で変えていない。Rust の自由関数は、呼び出し先が
+//!    決まれば、行を編集していても引数の個数を確かめる。
 //!
 //! 引数の型・並べ替え・渡した関数の本体・受け手の型が分からないメソッドは見ない。C++ は対象にしない。
 
@@ -278,12 +279,22 @@ impl StaleCalls {
             for call in &file.scan.calls {
                 let changes = input.changes.iter();
                 for change in changes.filter(|change| change.name == call.name) {
-                    let is_stale = change.hides_from(file.path)
-                        || change.breaks(&call.arguments)
-                            && !file.is_touched(&call.bytes, &call.rows);
-                    if !is_stale
-                        || !is_same_family(change.lang, file.lang)
-                        || file.tests.contains(call.at)
+                    if !is_same_family(change.lang, file.lang) || file.tests.contains(call.at) {
+                        continue;
+                    }
+                    let hidden = change.hides_from(file.path);
+                    if !hidden && !change.breaks(&call.arguments) {
+                        continue;
+                    }
+                    let edited = !hidden && file.is_touched(&call.bytes, &call.rows);
+                    if edited
+                        && (file.lang != LangId::Rust
+                            || !change.owner.is_empty()
+                            || imports::has_competing_import(
+                                &file.scan.imports,
+                                call,
+                                &change.path,
+                            ))
                     {
                         continue;
                     }
@@ -292,6 +303,7 @@ impl StaleCalls {
                     let rivals = match file.reach(change, call, &mut is_caller) {
                         Reach::No => continue,
                         Reach::Yes => None,
+                        Reach::Unless(_) if edited => continue,
                         Reach::Unless(rivals) => Some(rivals),
                     };
                     candidates.push(Candidate {
