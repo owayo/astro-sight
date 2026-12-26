@@ -153,6 +153,7 @@ Besides declarations of functions, methods, classes, structs, enums, types, and 
 - `var` declarations, generator functions (`function*`), and `abstract class`
 - JavaScript / TypeScript functions written directly in an export (`exports.convert = function (value) {…}`, `module.exports = { convert: (value) => value }`, `export default (value) => value`). The name is the export name. Without one, it is the function's own name, or `module.exports` / `default`. They are not covered by the public API diff or dead-code
 - Java / C# `record` (treated as `class`) and Go type aliases (`type A = B`)
+- JavaScript and TypeScript class fields initialized directly with an arrow or function expression have kind `method`. The list also includes private, quoted and computed method names. TypeScript `declare function`, a Go package-level `var` binding a single function literal and a Python `lambda` assigned to a single name have kind `function`. See [changes to functions stored in fields and variables](diff-analysis.md#changes-to-functions-stored-in-fields-and-variables).
 - Rust trait methods (including required methods without a body). They inherit the trait's visibility, so removing a method of a `pub trait` or changing its signature shows up as api.rm / api.mod. They are not covered by dead-code
 
 The following declarations appear only in the `symbols` list and in `metrics`. Impact analysis, the public API diff, and dead-code do not use them: they are invoked by syntax, so their uses cannot be found by name, or the declarations inside them are listed on their own.

@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use crate::engine::callable_contract::{
-    Side, UnchangedContracts, bound_function, declaration_body, is_annotation,
+    Side, UnchangedContracts, bound_function, declaration_body, declared_name, is_annotation,
 };
 use crate::engine::rust_signature::RustFileItems;
 use crate::engine::type_contract::{self, HeaderChange, TypeHeader};
@@ -171,7 +171,7 @@ pub(super) fn header_of(
     if lang_id == LangId::Python {
         let display = crate::engine::python_signature::normalize_function_header(decl, source)?;
         return Some(DeclarationHeader {
-            first_line: decl.child_by_field_name("name")?.start_position().row,
+            first_line: declared_name(lang_id, decl)?.start_position().row,
             last_line,
             tokens: vec![display.clone()],
             display,

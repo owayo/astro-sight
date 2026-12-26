@@ -1955,14 +1955,13 @@ pub(in crate::commands::api_changes) fn index_top_level_functions(
     };
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
-        let candidate = if child.kind() == "export_statement" {
-            let mut sub_cursor = child.walk();
-            child.children(&mut sub_cursor).find(|c| fn_kinds(c.kind()))
-        } else if fn_kinds(child.kind()) {
-            Some(child)
+        let decl = if child.kind() == "export_statement" {
+            child.child_by_field_name("declaration").unwrap_or(child)
         } else {
-            None
+            child
         };
+        let candidate = super::js_ts_call_arity::ambient_function(decl)
+            .or_else(|| fn_kinds(decl.kind()).then_some(decl));
         if let Some(fn_node) = candidate
             && let Some(name_node) = fn_node.child_by_field_name("name")
             && let Some(bytes) = source.get(name_node.start_byte()..name_node.end_byte())

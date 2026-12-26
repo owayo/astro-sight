@@ -33,10 +33,17 @@ pub(super) fn function_declaration_shapes(
         ],
         LangId::C | LangId::Cpp => &[("function_definition", BodyField)],
         LangId::Python => &[("function_definition", BodyField)],
-        LangId::Javascript | LangId::Typescript | LangId::Tsx => &[
+        LangId::Javascript => &[
             ("function_declaration", BodyField),
             ("generator_function_declaration", BodyField),
             ("method_definition", BodyField),
+        ],
+        LangId::Typescript | LangId::Tsx => &[
+            ("function_declaration", BodyField),
+            ("generator_function_declaration", BodyField),
+            ("method_definition", BodyField),
+            // `declare function` と、オーバーロードの宣言。本体は無い。
+            ("function_signature", BodyField),
         ],
         LangId::Go => &[
             ("function_declaration", BodyField),
@@ -72,11 +79,11 @@ pub(super) fn function_value_kinds(lang_id: LangId) -> &'static [&'static str] {
             "function_expression",
             "generator_function",
         ],
+        LangId::Go => &["func_literal"],
+        LangId::Python => &["lambda"],
         LangId::Rust
         | LangId::C
         | LangId::Cpp
-        | LangId::Python
-        | LangId::Go
         | LangId::Php
         | LangId::Java
         | LangId::Kotlin
@@ -89,20 +96,29 @@ pub(super) fn function_value_kinds(lang_id: LangId) -> &'static [&'static str] {
     }
 }
 
-/// 名前に関数の値を入れる宣言の種別と、値の欄。`const f = …`、`exports.f = …`、`{ f: … }`、`export default …`。
+/// 名前に関数の値を入れる宣言の種別と、値の欄。`const f = …`、`exports.f = …`、`{ f: … }`、`export default …`、
+/// クラスの `f = …`、Go の `var f = …`、Python の `f = lambda …`。
 fn binding_shapes(lang_id: LangId) -> &'static [(&'static str, &'static str)] {
     match lang_id {
-        LangId::Javascript | LangId::Typescript | LangId::Tsx => &[
+        LangId::Javascript => &[
             ("variable_declarator", "value"),
             ("assignment_expression", "right"),
             ("pair", "value"),
             ("export_statement", "value"),
+            ("field_definition", "value"),
         ],
+        LangId::Typescript | LangId::Tsx => &[
+            ("variable_declarator", "value"),
+            ("assignment_expression", "right"),
+            ("pair", "value"),
+            ("export_statement", "value"),
+            ("public_field_definition", "value"),
+        ],
+        LangId::Go => &[("var_spec", "value")],
+        LangId::Python => &[("assignment", "right")],
         LangId::Rust
         | LangId::C
         | LangId::Cpp
-        | LangId::Python
-        | LangId::Go
         | LangId::Php
         | LangId::Java
         | LangId::Kotlin
@@ -119,8 +135,31 @@ fn binding_shapes(lang_id: LangId) -> &'static [(&'static str, &'static str)] {
 pub(crate) fn bound_function(decl: Node<'_>, lang_id: LangId) -> Option<Node<'_>> {
     let mut shapes = binding_shapes(lang_id).iter();
     let (_, field) = shapes.find(|(kind, _)| *kind == decl.kind())?;
+    let mut value = decl.child_by_field_name(field)?;
+    if lang_id == LangId::Go {
+        // `var a, b = func() {}, 1` は、名前と値を並ぶ順で対応させるので、関数の宣言とみなさない。
+        let mut cursor = decl.walk();
+        if decl.children_by_field_name("name", &mut cursor).count() != 1 {
+            return None;
+        }
+        let mut cursor = value.walk();
+        let mut values = value.named_children(&mut cursor);
+        value = values.next().filter(|_| values.next().is_none())?;
+    }
+    function_value_kinds(lang_id)
+        .contains(&value.kind())
+        .then_some(value)
+}
+
+/// 関数を入れて、関数の宣言と同じに扱う宣言の名前。クラスのフィールドと、Go のパッケージの変数。
+pub(crate) fn function_variable_name(decl: Node<'_>, lang_id: LangId) -> Option<Node<'_>> {
+    let field = match decl.kind() {
+        "field_definition" => "property",
+        "public_field_definition" | "var_spec" => "name",
+        _ => return None,
+    };
+    bound_function(decl, lang_id)?;
     decl.child_by_field_name(field)
-        .filter(|value| function_value_kinds(lang_id).contains(&value.kind()))
 }
 
 /// 宣言ノードの本体を返す。外側の `None` は判定対象外の形、`Some(None)` は本体を持たない

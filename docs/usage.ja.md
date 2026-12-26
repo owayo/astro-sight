@@ -149,6 +149,7 @@ compact 出力例:
 - `var` 宣言、generator 関数（`function*`）、`abstract class`
 - JavaScript / TypeScript の、公開の文に直に書いた関数（`exports.convert = function (value) {…}`、`module.exports = { convert: (value) => value }`、`export default (value) => value`）。名前は公開名で、無ければ関数自身の名前か、`module.exports`・`default`。公開 API 差分と dead-code の対象にはしない
 - Java / C# の `record`（`class` として扱う）、Go の型エイリアス（`type A = B`）
+- JavaScript・TypeScript で矢印関数や関数式を直接代入したクラスのフィールドは `method`。非公開の `#reset` や、文字列・計算式で名前を書いたメソッドも出す。TypeScript の `declare function`、Go のパッケージ直下で関数リテラルを単独で代入した `var`、Python の単一名に代入した `lambda` は `function`。[引数の変更](diff-analysis.ja.md#フィールドや変数に入れた関数の変更)も参照
 - ファイル直下の Python の代入、Ruby・PHP の定数、Go の `const`・`var`、Swift の `let`・`var`、Kotlin のプロパティ、C・C++ の `extern` 変数と C++ の定数。Swift・Kotlin の `typealias`、C・C++ の `typedef`、C++ の `using` による型別名、C# の `delegate`、Java の注釈型と要素も出す。C・C++ の `#define` と Rust の `macro_rules!` の種別は `macro`。これらは dead-code の候補に加えない。[宣言を変えた後の利用](diff-analysis.ja.md#ファイル直下の宣言の変更)も参照
 - Rust の trait メソッド（本体のない必須メソッドを含む）。trait の可視性を継承し、`pub trait` のメソッドの削除・シグネチャ変更は api.rm / api.mod になる。dead-code の対象にはしない
 

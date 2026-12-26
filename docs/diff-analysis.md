@@ -271,6 +271,12 @@ A line is dropped only when the syntax alone shows that it does not refer to the
 
 The rules for Go are in the previous section, those for Python under [Python Variables and Argument Names](#python-variables-and-argument-names), and those for Rust under [context](#context-smart-context-diff--impact-analysis).
 
+### Changes to functions stored in fields and variables
+
+`impact` checks callers after parameter changes to JavaScript and TypeScript class fields such as `onTick = (step) => step`, TypeScript `declare function` declarations, Go package variables such as `var Scale = func(…)`, and Python assignments such as `convert = lambda value: value`. Changing only the lambda body leaves callers unaffected. The API comparison in `review` still includes the expression body.
+
+When TypeScript overloads have an implementation, the implementation represents the function. Changes confined to overload declarations do not trigger a caller search in `impact`. The search excludes private `#` members in other files. Dead-code detection excludes class function fields and functions without bodies because callbacks and external implementations can be invisible to the scanner.
+
 ### Changes to file-scope declarations
 
 When a file-scope constant, variable, type alias, macro, C# delegate, or Java annotation type or element disappears or changes name, `impact` shows other files that still use its old name. `review` lists the removal in `api.rm`. A change to a written type or alias target with remaining uses appears in `api.mod`. For example, changing only the integer value in Go's `const Limit int = 10` does not trigger this check. It does not infer types or check assignability.

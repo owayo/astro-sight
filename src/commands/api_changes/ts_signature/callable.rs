@@ -41,6 +41,14 @@ struct ConstCallable<'tree> {
 fn const_callable<'tree>(tree: JsTree<'tree>, name: &str) -> Option<ConstCallable<'tree>> {
     let source = tree.source;
     let (declarator, statement) = indexed_top_level_const(tree, name)?;
+    bound_callable(source, declarator, statement)
+}
+
+fn bound_callable<'tree>(
+    source: &[u8],
+    declarator: Node<'tree>,
+    statement: Node<'tree>,
+) -> Option<ConstCallable<'tree>> {
     let function = unwrap_parentheses(declarator.child_by_field_name("value")?)?;
     if !matches!(function.kind(), "arrow_function" | "function_expression") {
         return None;
@@ -74,6 +82,27 @@ pub(super) fn with_resolved_ts_callable_pair<T>(
     sources: &mut SignatureSourceCache<'_>,
     check: impl FnOnce(Node<'_>, &[u8], Node<'_>, &[u8]) -> Option<T>,
 ) -> Option<T> {
+    if site.kind == "method" {
+        let (class, name) = super::split_two_segment_qualname(site.name)?;
+        let lang = site.lang_in(TS_ONLY_LANGS)?;
+        let pair = sources.get(site)?.js_pair(lang)?;
+        let (old, new) = (pair.old_tree(), pair.new_tree());
+        let (left, right) = (
+            old.class_members(class, name),
+            new.class_members(class, name),
+        );
+        if let ([a], [b]) = (left.as_slice(), right.as_slice())
+            && a.kind() == "public_field_definition"
+            && b.kind() == a.kind()
+        {
+            let before = bound_callable(old.source, *a, *a)?;
+            let after = bound_callable(new.source, *b, *b)?;
+            if !same_const_declaration(&before, &after) {
+                return None;
+            }
+            return check(before.function, old.source, after.function, new.source);
+        }
+    }
     if !matches!(site.kind, "variable" | "constant") {
         return with_resolved_ts_fn_pair(site, sources, check);
     }

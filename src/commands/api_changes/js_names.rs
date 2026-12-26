@@ -165,6 +165,7 @@ impl<'a> JsTree<'a> {
             .nodes(self.root, name);
         match targets.as_slice() {
             [target] if target.kind() != "function_signature" => Some(*target),
+            [target] if target.parent()?.kind() == "ambient_declaration" => Some(*target),
             _ => None,
         }
     }

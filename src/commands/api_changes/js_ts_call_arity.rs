@@ -39,6 +39,15 @@ fn visit_identifiers(node: Node<'_>, source: &[u8], visit: &mut dyn FnMut(&str))
     }
 }
 
+/// `declare function` の内側の署名だけを取り出す。名前空間やクラスの中には入らない。
+pub(super) fn ambient_function(decl: Node<'_>) -> Option<Node<'_>> {
+    if decl.kind() != "ambient_declaration" {
+        return None;
+    }
+    decl.named_children(&mut decl.walk())
+        .find(|n| n.kind() == "function_signature")
+}
+
 /// 直下 (export 文の中を含む) の関数宣言とオーバーロードの宣言を、名前で引く索引。
 pub(super) fn index_call_targets(root: Node<'_>, source: &[u8]) -> NameNodes {
     let mut targets = NameNodes::default();
@@ -51,6 +60,7 @@ pub(super) fn index_call_targets(root: Node<'_>, source: &[u8]) -> NameNodes {
         } else {
             statement
         };
+        let declaration = ambient_function(declaration).unwrap_or(declaration);
         if matches!(
             declaration.kind(),
             "function_declaration" | "generator_function_declaration" | "function_signature"
@@ -148,7 +158,7 @@ fn uses_arguments(function: Node<'_>, source: &[u8]) -> bool {
 
 impl CallContract {
     fn from_function(function: Node<'_>, source: &[u8], lang: LangId) -> Option<Self> {
-        if uses_arguments(function, source) {
+        if function.kind() != "function_signature" && uses_arguments(function, source) {
             return None;
         }
         let params = function.child_by_field_name("parameters")?;

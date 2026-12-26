@@ -468,6 +468,16 @@ fn header(declaration: Node<'_>, body: Node<'_>, source: &[u8]) -> Option<String
     Some(format!("{prefix}{text}"))
 }
 
+fn is_function_field(element: Node<'_>) -> bool {
+    use crate::engine::callable_contract::function_variable_name;
+    function_variable_name(element, crate::language::LangId::Typescript).is_some_and(|name| {
+        matches!(
+            name.kind(),
+            "property_identifier" | "private_property_identifier"
+        )
+    })
+}
+
 /// クラスの宣言 `declaration` (`class_declaration`・`abstract_class_declaration`) の公開の形。
 fn class_shape(declaration: Node<'_>, source: &[u8], names: ParameterNames) -> Option<ClassShape> {
     let body = declaration.child_by_field_name("body")?;
@@ -542,6 +552,8 @@ fn class_shape(declaration: Node<'_>, source: &[u8], names: ParameterNames) -> O
                 let name = name?;
                 let ty = match annotation(element, source, "type") {
                     Some(ty) => ty,
+                    // 関数を入れたフィールドは、メソッドと同じく別のシンボル。
+                    None if is_function_field(element) => continue,
                     None => inferred_type(
                         element.child_by_field_name("value"),
                         source,
