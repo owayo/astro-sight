@@ -1,5 +1,7 @@
 //! 公開 API 面の抽出とフィルタ。定義・非 API 要素・実行時入口・qualname 規約による除外を担う。
 
+mod runtime;
+
 use super::*;
 
 /// API 表示用シグネチャと、同じ parse で抽出した Rust の引数パターン・`const` 比較用証拠。
@@ -1018,6 +1020,9 @@ pub(crate) fn filter_exported_symbols(
     exclude_framework_entrypoints: bool,
     file_path: Option<&str>,
 ) -> Vec<(String, String, String)> {
+    if exclude_trait_impls && exclude_framework_entrypoints {
+        return filter_dead_code_candidates(syms, root, source, lang_id, file_path).symbols;
+    }
     let context = ExportSurfaceContext::new(
         syms,
         root,
@@ -1030,6 +1035,13 @@ pub(crate) fn filter_exported_symbols(
     filter_exported_with_metadata(syms, &context, false).symbols
 }
 
+pub(crate) struct DeadCodeExports {
+    pub(crate) symbols: ExportedSymbols,
+    pub(crate) starts: Vec<(usize, usize)>,
+    pub(crate) python: Option<crate::engine::symbols::PythonModuleFacts>,
+    pub(crate) uncertain: Vec<String>,
+}
+
 /// dead-code の候補 (`filter_exported_symbols(..., true, true, ...)` と同じもの) と、その宣言の
 /// 開始位置、Python ならテストの判定に使ったファイル単位の facts (モジュールをまたぐ判定に渡す)。
 pub(crate) fn filter_dead_code_candidates(
@@ -1038,15 +1050,16 @@ pub(crate) fn filter_dead_code_candidates(
     source: &[u8],
     lang_id: crate::language::LangId,
     file_path: Option<&str>,
-) -> (
-    ExportedSymbols,
-    Vec<(usize, usize)>,
-    Option<crate::engine::symbols::PythonModuleFacts>,
-) {
+) -> DeadCodeExports {
     let mut context = ExportSurfaceContext::new(syms, root, source, lang_id, true, true, file_path);
-    let facts = filter_exported_with_metadata(syms, &context, false);
-    let python_facts = context.python_tests.take().map(|(facts, _)| facts);
-    (facts.symbols, facts.starts, python_facts)
+    let mut facts = filter_exported_with_metadata(syms, &context, false);
+    let uncertain = runtime::filter(root, source, lang_id, &mut facts.symbols, &mut facts.starts);
+    DeadCodeExports {
+        symbols: facts.symbols,
+        starts: facts.starts,
+        python: context.python_tests.take().map(|(facts, _)| facts),
+        uncertain,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1824,6 +1824,14 @@ This Ruby evidence requires one ordinary class and one direct instance initializ
 
 ### Excluding Run-Time Conventions Automatically
 
+Declarations invoked through syntax or external libraries may have no named callers. When a runtime call is possible but uncertain, the candidate appears in `unverified_symbols`. Other methods in the same class are assessed individually. These rules leave API comparisons and `refs` unchanged.
+
+- Go checks method parameters and results for `ServeHTTP`, `MarshalJSON`, `Error`, `Len`, `Less` and `Swap`. Python checks base classes for `Thread.run`, `Handler.emit`, `JSONEncoder.default` and HTTP handler `do_*` methods.
+- Ruby checks operators, indexing, `method_missing` and `respond_to_missing?` against their arity. An assignment such as `obj.level = 3` counts as a use of `level=`. PHP covers magic methods and `JsonSerializable.jsonSerialize`.
+- C# covers `Dispose`, `Deconstruct` and classes containing only extension methods. Java covers `toString` and `Runnable.run`. C++ covers range-based `for` methods `begin` and `end` and explicit overrides. Zig covers top-level `main` and type-level `format`.
+- JavaScript and TypeScript cover `toJSON`, `toString`, React component lifecycle methods and Web Components callbacks.
+- Registration annotations include Spring's `@GetMapping` and `@Scheduled` and C#'s `[ApiController]`, `[HttpGet]` and `[Fact]`. Unknown annotations, Python decorators and Rust attributes such as `#[wasm_bindgen]` may also register a declaration. Inert annotations such as `@SuppressWarnings` and `#[inline]` leave the classification unchanged.
+
 Symbols that frameworks and test runners call dynamically, by naming convention or reflection, cannot be traced to a caller through identifier-level cross-file references and would be false findings. The following conventions are therefore excluded from dead-code automatically:
 
 - **PHPUnit**: `*Test` / `*TestCase` / `*IntegrationTest` / `*FeatureTest` classes and `testXxx` / `setUp` / `tearDown` / `setUpBeforeClass` / `tearDownAfterClass` methods
@@ -1836,7 +1844,7 @@ Symbols that frameworks and test runners call dynamically, by naming convention 
 - **Angular**: lifecycle hooks of classes decorated with `@Component` / `@Directive` (`ngOnInit` / `ngOnDestroy` / `ngOnChanges` / `ngDoCheck` / `ngAfterContentInit` / `ngAfterContentChecked` / `ngAfterViewInit` / `ngAfterViewChecked`) are excluded because the Angular runtime calls them in the change detection cycle. `transform` of `@Pipe` classes (called from `| name` in templates) and `ngOnDestroy` of `@Injectable` / `@Pipe` classes (called when a service / pipe is destroyed) are excluded too. Other hooks of services and pipes (`ngOnInit`, and so on) are not called by Angular and are not excluded
 - **PHP annotations and attributes**: methods and classes whose docblock has an annotation starting with an uppercase letter (`@Route`, `@Entity`, ...) or a PHPUnit annotation such as `@test` / `@dataProvider`, and those with a PHP 8 attribute of the same name (`#[Route]`, `#[Test]`, ...)
 - **Methods called through syntax**: Kotlin `operator fun` and Swift `callAsFunction`. They are called through operators or call syntax, not by name. They stay in the API diff
-- **Swift external protocol witnesses** such as `windowShouldClose(_:)` are excluded when the owning type conforms to the protocol and the method signature matches a known requirement. Helpers and unused owners remain candidates. The [configuration guide](configuration.md#swift-protocol-methods) lists supported protocols and explains how to add requirements. API changes and `refs` are unchanged
+- **Swift external protocol witnesses** such as `windowShouldClose(_:)` are excluded when the owning type conforms to the protocol and the method signature matches a known requirement. An unrelated function marked `@discardableResult` or surrounded by `#if` does not affect the result. Matching methods remain unverified if macros or conditional type declarations prevent confirmation. Helpers and unused owners remain candidates. The [configuration guide](configuration.md#swift-protocol-methods) lists supported protocols and explains how to add requirements. API changes and `refs` are unchanged
 - **Program entry points**: the following are excluded (they stay in the API diff)
   - C / C++: global-scope `main`, Windows CRT entry points `wmain`, `WinMain`, `wWinMain`, and `DllMain`, and the `<tchar.h>` macros `_tmain` and `_tWinMain`
   - Kotlin: top-level `fun main`, and `@JvmStatic fun main` directly inside an `object` / `companion object`

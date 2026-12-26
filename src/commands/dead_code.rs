@@ -411,6 +411,16 @@ fn exclude_swift_protocol_witnesses(
         }) {
             continue;
         }
+        if signature
+            .as_deref()
+            .is_some_and(|sig| liveness.is_uncertain(file, name, sig))
+        {
+            candidates
+                .runtime_uncertain
+                .entry(file.clone())
+                .or_default()
+                .insert(name.clone());
+        }
         lines.push(
             signature
                 .as_deref()
@@ -749,6 +759,7 @@ fn extract_file_symbols(dir: &str, file_path: &str) -> Option<Vec<crate::models:
 
 /// 候補収集の中間状態。dead-code 候補シンボルと C/C++ liveness 補助情報を保持する。
 struct DeadCodeCandidates {
+    runtime_uncertain: std::collections::HashMap<String, HashSet<String>>,
     exports: std::collections::HashMap<String, ExportNames>,
     /// 全ファイルのエクスポートシンボル (original_name, kind, file, lang_id)。
     /// case-insensitive 言語では lang_id でシンボル名を正規化した比較を行うため lang も保持する。
@@ -816,6 +827,7 @@ fn collect_dead_code_candidates(
     let mut swift_signatures = Vec::new();
     let mut declaration_starts = Vec::new();
     let mut python_facts = std::collections::HashMap::new();
+    let mut runtime_uncertain = std::collections::HashMap::new();
     let mut exports = std::collections::HashMap::new();
     for (file, undetermined) in scanned {
         generated_undetermined.extend(undetermined);
@@ -830,7 +842,11 @@ fn collect_dead_code_candidates(
                     cpp_liveness,
                     python,
                     module_exports,
+                    uncertain,
                 } = candidates;
+                if !uncertain.is_empty() {
+                    runtime_uncertain.insert(rel.clone(), uncertain.into_iter().collect());
+                }
                 if !module_exports.is_empty() {
                     exports.insert(rel.clone(), module_exports);
                 }
@@ -856,6 +872,7 @@ fn collect_dead_code_candidates(
     }
 
     DeadCodeCandidates {
+        runtime_uncertain,
         exports,
         all_syms,
         swift_signatures,
@@ -927,6 +944,7 @@ fn scan_candidate_file(
 
 /// 1 ファイルぶんの dead-code 候補。
 struct FileCandidates {
+    uncertain: Vec<String>,
     module_exports: ExportNames,
     lang: crate::language::LangId,
     /// エクスポートシンボル (name, kind, signature)。trait impl メソッドと
@@ -964,6 +982,7 @@ fn extract_file_candidates(dir: &str, file_path: &str) -> Option<FileCandidates>
     // export 相当のシンボルを抽出する。
     if let crate::language::DetectedLang::LexerOnly(lexer_lang) = lang.detected() {
         return Some(FileCandidates {
+            uncertain: Vec::new(),
             module_exports: ExportNames::default(),
             lang,
             symbols: crate::engine::lexer::extract_exported_symbols(&source, lexer_lang, true),
@@ -976,8 +995,7 @@ fn extract_file_candidates(dir: &str, file_path: &str) -> Option<FileCandidates>
     let tree = parser::parse_source(&source, lang).ok()?;
     let root = tree.root_node();
     let syms = crate::engine::symbols::extract_declarations(root, &source, lang).ok()?;
-    let (symbols, starts, python) =
-        filter_dead_code_candidates(&syms, root, &source, lang, Some(file_path));
+    let candidates = filter_dead_code_candidates(&syms, root, &source, lang, Some(file_path));
     let cpp_liveness = if matches!(
         lang,
         crate::language::LangId::C | crate::language::LangId::Cpp
@@ -987,12 +1005,13 @@ fn extract_file_candidates(dir: &str, file_path: &str) -> Option<FileCandidates>
         Vec::new()
     };
     Some(FileCandidates {
-        module_exports: ExportNames::collect(root, &source, file_path, lang, &symbols),
+        uncertain: candidates.uncertain,
+        module_exports: ExportNames::collect(root, &source, file_path, lang, &candidates.symbols),
         lang,
-        symbols,
-        starts,
+        symbols: candidates.symbols,
+        starts: candidates.starts,
         cpp_liveness,
-        python: python.map(Box::new),
+        python: candidates.python.map(Box::new),
     })
 }
 
@@ -1272,7 +1291,14 @@ fn classify_dead_symbols(
                         .copied()
                         .flatten(),
                 );
-            (prod || default_prod, test || default_test || python_test)
+            let runtime = candidates
+                .runtime_uncertain
+                .get(file)
+                .is_some_and(|set| set.contains(name));
+            (
+                prod || default_prod || runtime,
+                test || default_test || python_test,
+            )
         };
         let symbol = || DeadSymbol {
             reference_evidence: None,
@@ -1300,7 +1326,11 @@ fn classify_dead_symbols(
             &index.php_member_liveness,
             rust_member_liveness,
         );
+        let php_constructor = *lang == LangId::Php
+            && bare_name(name).eq_ignore_ascii_case("__construct")
+            && name.contains('.');
         if duplicate
+            || php_constructor
             || (*lang == crate::language::LangId::Rust
                 && matches!(
                     member_status,
@@ -1319,6 +1349,10 @@ fn classify_dead_symbols(
                         status == MemberStatus::TestOnly,
                         unobserved_refs(),
                     );
+                    continue;
+                }
+                Some(MemberStatus::Ambiguous) | None if php_constructor => {
+                    classified.unverified.push(symbol());
                     continue;
                 }
                 // メソッドも function になる。Bash だけは関数名自体にドットを含められる。

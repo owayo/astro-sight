@@ -158,7 +158,11 @@ pub(crate) fn attach_dead(
     let mut observations = vec![ReferenceObservations::default(); names.len()];
     let ac = aho_corasick::AhoCorasickBuilder::new()
         .ascii_case_insensitive(true)
-        .build(&names);
+        .build(
+            names
+                .iter()
+                .map(|name| crate::engine::refs::prefilter_pattern::<true>(name)),
+        );
     if let Ok(ac) = ac {
         let mut paths = files.to_vec();
         paths.sort();

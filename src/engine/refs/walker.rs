@@ -721,7 +721,7 @@ fn visit_ref_node<M: RefMatcher, S: RawRefSink>(
 
     let exact = RefConfidence::ExactOwner;
 
-    if S::PUBLIC_OCCURRENCES
+    if (S::PUBLIC_OCCURRENCES || (S::DEAD_CODE && lang_id == LangId::Ruby))
         && let Some((name, offset)) = occurrence::alias(lang_id, node, ancestors, source)
     {
         let pos = node.start_position();

@@ -882,8 +882,13 @@ fn dead_code_swift_protocol_requires_matching_shape_and_unambiguous_names() {
             format!("{prefix}public struct {owner} {{\n {method}\n}}\n"),
         );
         let value = repo.run_json("dead-code", &[]);
+        let key = if prefix.starts_with("#declareTypes") || prefix.starts_with("@DeclarePeers") {
+            "unverified_symbols"
+        } else {
+            "dead_symbols"
+        };
         assert!(
-            value["dead_symbols"]
+            value[key]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -3185,4 +3190,407 @@ fn go_test_entrypoints_accept_alias_types_and_testmain_t() {
             "{json}"
         );
     }
+}
+
+fn check_runtime_callbacks(file: &str, source: &str, callbacks: &[&str], unused: &[&str]) {
+    let repo = TestRepo::new();
+    repo.write(file, source);
+    let report = repo.run_json("dead-code", &[]);
+    let dead = report["dead_symbols"].as_array().unwrap();
+    let names: Vec<_> = dead
+        .iter()
+        .map(|s| s["name"].as_str().unwrap().rsplit('.').next().unwrap())
+        .collect();
+    for name in callbacks {
+        assert!(!names.contains(name), "{file}: {name}: {names:?}");
+    }
+    for name in unused {
+        assert!(names.contains(name), "{file}: {name}: {names:?}");
+    }
+}
+
+#[test]
+fn runtime_callbacks_go() {
+    check_runtime_callbacks(
+        "s.go",
+        r##"package demo
+type Adapter struct{}
+func (a Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {}
+func (a Adapter) MarshalJSON() ([]byte,error) {return nil,nil}
+func (a Adapter) Error() string {return ""}
+func (a Adapter) Len() int {return 0}
+func (a Adapter) Less(i,j int) bool {return false}
+func (a Adapter) Swap(i,j int) {}
+func (a Adapter) SpareGo() {}
+func (a Adapter) Unused() {}
+"##,
+        &["ServeHTTP", "MarshalJSON", "Error", "Len", "Less", "Swap"],
+        &["SpareGo"],
+    );
+}
+
+#[test]
+fn runtime_callbacks_py() {
+    check_runtime_callbacks(
+        "s.py",
+        r##"import threading, logging, json
+from http.server import BaseHTTPRequestHandler
+class Worker(threading.Thread):
+    def run(self): pass
+    def spare_py(self): pass
+class Logger(logging.Handler):
+    def emit(self,record): pass
+class Encoder(json.JSONEncoder):
+    def default(self,obj): pass
+class Router(BaseHTTPRequestHandler):
+    def do_GET(self): pass
+@register("topic")
+def listener(): pass
+"##,
+        &["run", "emit", "default", "do_GET", "listener"],
+        &["spare_py"],
+    );
+}
+
+#[test]
+fn runtime_callbacks_rb() {
+    check_runtime_callbacks(
+        "s.rb",
+        r##"class Box
+  def level=(v); end
+  def <=>(other); 0; end
+  def [](key); 1; end
+  def method_missing(name, *args); end
+  def respond_to_missing?(name, all=false); true; end
+  def spare_rb; end
+  def spare_level=(v); end
+end
+b = Box.new
+b.level = 3
+"##,
+        &[
+            "level=",
+            "<=>",
+            "[]",
+            "method_missing",
+            "respond_to_missing?",
+        ],
+        &["spare_rb", "spare_level="],
+    );
+}
+
+#[test]
+fn runtime_callbacks_php() {
+    check_runtime_callbacks(
+        "unused.php",
+        "<?php class Dormant {public function __construct() {}}",
+        &[],
+        &["__construct"],
+    );
+    check_runtime_callbacks(
+        "s.php",
+        r##"<?php
+class Widget implements JsonSerializable {
+  public function __construct() {}
+  public function __toString(): string {return "";}
+  public function __get($prop) {}
+  public function __invoke() {}
+  public function jsonSerialize(): array {return [];}
+  public function sparePhp() {}
+}
+$widget = new Widget();
+"##,
+        &[
+            "__construct",
+            "__toString",
+            "__get",
+            "__invoke",
+            "jsonSerialize",
+        ],
+        &["sparePhp"],
+    );
+}
+
+#[test]
+fn runtime_callbacks_cs() {
+    check_runtime_callbacks(
+        "s.cs",
+        r##"public class Value : IDisposable {
+  public void Dispose() {}
+  public void Deconstruct(out int x, out int y) {x=y=0;}
+  public void SpareCs() {}
+}
+public static class Ext {
+  public static int Size(this string s) => s.Length;
+}
+[ApiController]
+public class WidgetController : ControllerBase {
+  [HttpGet] public void Fetch() {}
+  [Fact] public void Verify() {}
+  public void ExtraCs() {}
+}
+"##,
+        &[
+            "Dispose",
+            "Deconstruct",
+            "Ext",
+            "WidgetController",
+            "Fetch",
+            "Verify",
+        ],
+        &["ExtraCs", "SpareCs"],
+    );
+}
+
+#[test]
+fn runtime_callbacks_js() {
+    check_runtime_callbacks(
+        "s.js",
+        r##"export class Thing {
+  toJSON() {return {};}
+  toString() {return "";}
+  spareJs() {}
+}
+export class Panel extends React.Component {
+  componentDidMount() {}
+  render() {}
+  extraJs() {}
+}
+export class Element extends HTMLElement {
+  connectedCallback() {}
+  staleJs() {}
+}
+"##,
+        &[
+            "toJSON",
+            "toString",
+            "componentDidMount",
+            "render",
+            "connectedCallback",
+        ],
+        &["spareJs", "extraJs", "staleJs"],
+    );
+}
+
+#[test]
+fn runtime_callbacks_ts() {
+    check_runtime_callbacks(
+        "s.ts",
+        r##"export class Payload {
+  toJSON(): string {return "";}
+  toString(): string {return "";}
+  spareTs(): void {}
+}
+"##,
+        &["toJSON", "toString"],
+        &["spareTs"],
+    );
+}
+
+#[test]
+fn runtime_callbacks_java() {
+    check_runtime_callbacks(
+        "Demo.java",
+        r##"@RestController
+public class Demo implements Runnable {
+  public void run() {}
+  public String toString() {return "";}
+  @GetMapping("/") public String index() {return "";}
+  @SuppressWarnings("unused") public void spareJava() {}
+}
+"##,
+        &["Demo", "run", "toString", "index"],
+        &["spareJava"],
+    );
+}
+
+#[test]
+fn runtime_callbacks_kt() {
+    check_runtime_callbacks(
+        "s.kt",
+        r##"class Schedule {
+    @Scheduled(fixedRate = 5)
+    fun tick() {}
+    fun spareKt() {}
+}
+"##,
+        &["tick"],
+        &["spareKt"],
+    );
+}
+
+#[test]
+fn runtime_callbacks_cpp() {
+    check_runtime_callbacks(
+        "s.cpp",
+        r##"class Collection : public External {
+public:
+  int* begin() { return nullptr; }
+  int* end() { return nullptr; }
+  void check() override {}
+  void spareCpp() {}
+};
+"##,
+        &["begin", "end", "check"],
+        &["spareCpp"],
+    );
+}
+
+#[test]
+fn runtime_callbacks_zig() {
+    check_runtime_callbacks(
+        "main.zig",
+        r##"const std = @import("std");
+pub fn main() void {}
+pub const Row = struct {
+    pub fn format(self: Row, writer: *std.Io.Writer) std.Io.Writer.Error!void { _ = self; _ = writer; }
+    pub fn spareZig() void {}
+};
+"##,
+        &["main", "format"],
+        &["spareZig"],
+    );
+}
+
+#[test]
+fn runtime_callbacks_rs() {
+    check_runtime_callbacks(
+        "lib.rs",
+        r##"#[wasm_bindgen]
+pub fn register() {}
+#[inline]
+pub fn spare_rs() {}
+"##,
+        &["register"],
+        &["spare_rs"],
+    );
+}
+
+#[test]
+fn runtime_callbacks_swift() {
+    check_runtime_callbacks(
+        "Point.swift",
+        r##"public struct Point: Hashable {
+    public func hash(into hasher: inout Hasher) {}
+    public func spareSwift() {}
+}
+@discardableResult public func run() -> Int { 0 }
+#if DEBUG
+public func debugOnly() {}
+#endif
+"##,
+        &["hash"],
+        &["spareSwift"],
+    );
+}
+
+#[test]
+fn runtime_callbacks_controls_and_unverified() {
+    check_runtime_callbacks(
+        "a.go",
+        "package demo\ntype Data struct{}\nfunc (d Data) ServeHTTP(x int) {}\nfunc (d Data) Less(i int) bool {return false}\nfunc Error() string {return \"\"}\n",
+        &[],
+        &["ServeHTTP", "Less", "Error"],
+    );
+    check_runtime_callbacks(
+        "a.py",
+        "class Local:\n    def run(self): pass\n    def emit(self, value): pass\n",
+        &[],
+        &["run", "emit"],
+    );
+    check_runtime_callbacks(
+        "a.rb",
+        "class ArrayLike\n  def <=>(a,b); end\n  def unused=(v); end\nend\nx.unused\n",
+        &[],
+        &["<=>", "unused="],
+    );
+    check_runtime_callbacks(
+        "a.js",
+        "export class Local {render() {} connectedCallback() {}}\n",
+        &[],
+        &["render", "connectedCallback"],
+    );
+    let repo = TestRepo::new();
+    repo.write(
+        "a.py",
+        "@custom_entry\ndef registered(): pass\n@staticmethod\ndef plain(): pass\n",
+    );
+    let value = repo.run_json("dead-code", &[]);
+    assert!(
+        value["unverified_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "registered"),
+        "{value}"
+    );
+    assert!(
+        value["dead_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "plain"),
+        "{value}"
+    );
+}
+
+#[test]
+fn runtime_callbacks_ruby_writer_in_another_file() {
+    let repo = TestRepo::new();
+    repo.write("box.rb", "class Box\n def level=(v); end\nend\n");
+    repo.write("box_test.rb", "Box.new.level = 3\n");
+    let value = repo.run_json("dead-code", &[]);
+    let item = value["test_only_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Box.level=")
+        .unwrap();
+    assert_eq!(item["reference_evidence"]["references"]["test_total"], 1);
+    assert_eq!(
+        item["reference_evidence"]["references"]["sites"][0]["file"],
+        "box_test.rb"
+    );
+}
+
+#[test]
+fn runtime_callbacks_comment_on_thread_run_does_not_block_hook() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    let source = "import threading\nclass Worker(threading.Thread):\n    def run(self):\n        print('working')\n";
+    repo.write("worker.py", source);
+    repo.write("main.py", "from worker import Worker\nWorker().start()\n");
+    repo.commit_all("baseline");
+    repo.write(
+        "worker.py",
+        source.replace("run(self):", "run(self):  # worker"),
+    );
+    let hook = cargo_bin()
+        .args(["review", "--git", "--hook", "--dir"])
+        .arg(repo.root())
+        .output()
+        .unwrap();
+    assert!(
+        hook.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hook.stderr)
+    );
+    let refs = repo.run_json("refs", &["--name", "run"]);
+    assert!(
+        refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["kind"] == "def")
+    );
+    repo.write("worker.py", source.replace("run(self)", "run(self, value)"));
+    let review = repo.run_json("review", &["--git"]);
+    assert!(
+        review["api_changes"]["modified"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "Worker.run"),
+        "{review}"
+    );
 }

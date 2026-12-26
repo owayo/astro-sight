@@ -1858,6 +1858,14 @@ Ruby では `Builder.new`・`Demo::Builder.new`・`::Demo::Builder.new` のよ�
 
 ### 実行時規約の自動除外
 
+言語の構文や外部ライブラリから呼ばれる宣言も調べる。呼び出しの可能性が残る場合は `unverified_symbols` に出し、未使用の警告を保留する。クラス内のほかのメソッドは個別に判定する。これらの規則は API 差分と `refs` の出力には適用しない。
+
+- Go ではレシーバーと引数・結果の型を調べ、`ServeHTTP`、`MarshalJSON`、`Error`、`Len`、`Less`、`Swap` を判定する。Python では基底クラスを調べ、Thread の `run`、Handler の `emit`、JSONEncoder の `default`、HTTP ハンドラーの `do_*` を判定する。
+- Ruby では演算子、`[]`、`[]=`、`method_missing`、`respond_to_missing?` を引数の数と合わせて判定する。`obj.level = 3` は `level=` の利用に数える。PHP ではマジックメソッドと JsonSerializable の `jsonSerialize` を扱う。
+- C# では `Dispose`、`Deconstruct`、拡張メソッドだけを持つクラス、Java では `toString` と Runnable の `run`、C++ では範囲 for の `begin` と `end`、`override` のあるメソッド、Zig では最上位の `main` と型内の `format` を扱う。
+- JavaScript・TypeScript では `toJSON` と `toString`、React の Component と Web Components のライフサイクルメソッドを扱う。
+- Spring の `@GetMapping` や `@Scheduled`、C# の `[ApiController]`、`[HttpGet]`、`[Fact]` などの登録先を除外する。未知の注釈、Python のデコレータや Rust の属性（`#[wasm_bindgen]` など）による登録の可能性が残る場合は判定を保留する。`@SuppressWarnings` や `#[inline]` は判定を変えない。
+
 フレームワークやテストランナーが名前規約・リフレクションで動的に呼び出すシンボルは、識別子レベルのファイル間参照では呼び出し元を追跡できず誤検出になる。そのため、以下の規約は自動的に dead-code から除外される:
 
 - **PHPUnit**: `*Test` / `*TestCase` / `*IntegrationTest` / `*FeatureTest` クラスと `testXxx` / `setUp` / `tearDown` / `setUpBeforeClass` / `tearDownAfterClass` メソッド
@@ -1870,7 +1878,7 @@ Ruby では `Builder.new`・`Demo::Builder.new`・`::Demo::Builder.new` のよ�
 - **Angular**: `@Component` / `@Directive` 装飾クラスのライフサイクルフック（`ngOnInit` / `ngOnDestroy` / `ngOnChanges` / `ngDoCheck` / `ngAfterContentInit` / `ngAfterContentChecked` / `ngAfterViewInit` / `ngAfterViewChecked`）は Angular ランタイムが change detection サイクルで自動呼び出しするため除外。`@Pipe` 装飾クラスの `transform`（テンプレートの `| name` から呼ばれる）と、`@Injectable` / `@Pipe` 装飾クラスの `ngOnDestroy`（service / pipe の破棄時に呼ばれる）も除外する。service / pipe の他のフック（`ngOnInit` など）は Angular が呼ばないので除外しない
 - **PHP のアノテーションと属性**: docblock に大文字で始まるアノテーション（`@Route` / `@Entity` など）か PHPUnit の `@test` / `@dataProvider` などを書いたメソッド・クラスと、同じ名前の PHP 8 の属性（`#[Route]` / `#[Test]` など）を付けたもの
 - **構文から呼ばれるメソッド**: Kotlin の `operator fun` と Swift の `callAsFunction`。演算子や関数呼び出しの構文から呼ばれ、名前では参照されない。API 差分には残す
-- **Swift の外部プロトコルの要件を満たすメソッド**は、型の準拠とメソッドのシグネチャが確認できたときに除く。たとえば `NSWindowDelegate` の `windowShouldClose(_:)` が該当する。補助メソッドや型自体は候補に残す。対象のプロトコルと要件の追加方法は[設定](configuration.ja.md#swift-のプロトコル要件)を参照。API 差分と `refs` の出力は変わらない
+- **Swift の外部プロトコルの要件を満たすメソッド**は、型の準拠とメソッドのシグネチャが確認できたときに除く。たとえば `NSWindowDelegate` の `windowShouldClose(_:)` が該当する。別の関数に付いた `@discardableResult` や、無関係な関数を囲む `#if` は判定を変えない。要件に合っていてもマクロや条件付きの型宣言で準拠の確認ができない場合は、判定を保留する。補助メソッドや型自体は候補に残す。対象のプロトコルと要件の追加方法は[設定](configuration.ja.md#swift-のプロトコル要件)を参照。API 差分と `refs` の出力は変わらない
 - **プログラムのエントリポイント**: 次を除外する。API 差分には残す
   - C / C++: グローバルスコープの `main`、Windows CRT の入口 `wmain`・`WinMain`・`wWinMain`・`DllMain`、`<tchar.h>` のマクロ `_tmain`・`_tWinMain`
   - Kotlin: トップレベルの `fun main`、`object` / `companion object` 直下の `@JvmStatic fun main`
