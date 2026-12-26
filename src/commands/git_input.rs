@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 
 use crate::error::{AstroError, ErrorCode};
 use crate::models::skip::SkipInfo;
-use crate::models::truncation::TruncationInfo;
+use crate::models::truncation::{TruncationInfo, TruncationReason};
 
 use super::common::{
     MAX_INPUT_SIZE, read_bytes_limited_and_drain, read_file_to_string_limited,
@@ -1165,7 +1165,7 @@ fn collect_untracked_source_files(
     dir: &str,
     truncations: &mut Vec<TruncationInfo>,
 ) -> Vec<UntrackedSourceFile> {
-    let untracked = match list_untracked_files(dir) {
+    let untracked = match list_untracked_files(dir, truncations) {
         Ok(paths) => paths,
         Err(_) => return Vec::new(),
     };
@@ -1518,16 +1518,28 @@ fn simple_line_diff_hunk(old_lines: &[&str], new_lines: &[&str]) -> String {
 /// `-z` で NUL 区切り・クォートなしにし、空白/非 ASCII を含むパスも正しく扱う。
 /// stdout を NUL 区切りの byte slice 単位で UTF-8 検証し、非 UTF-8 パスは要素ごとに skip する
 /// (from_utf8_lossy の置換文字混入を避ける)。
-fn list_untracked_files(dir: &str) -> Result<Vec<String>> {
+fn list_untracked_files(dir: &str, truncations: &mut Vec<TruncationInfo>) -> Result<Vec<String>> {
     let output = crate::git_support::git_command_for_dir(dir)
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .current_dir(dir)
+        .env("LC_ALL", "C")
+        .env_remove("LANGUAGE")
         .output()
         .map_err(|e| {
             AstroError::new(ErrorCode::InvalidRequest, format!("Failed to run git: {e}"))
         })?;
     if !output.status.success() {
         // 取得失敗は fail-open: 未追跡を含めず従来通りの diff で続行する。
+        return Ok(Vec::new());
+    }
+    // Git は .gitignore を読めなくても成功し、除外対象まで列挙する。判定できない一覧は使わない。
+    if has_gitignore_access_warning(&output.stderr) {
+        truncations.push(TruncationInfo::new(
+            None,
+            TruncationReason::SourceAnalysisFailed,
+            "git ls-files could not read .gitignore, so all untracked files were omitted from the diff"
+                .to_string(),
+        ));
         return Ok(Vec::new());
     }
     Ok(output
@@ -1537,6 +1549,14 @@ fn list_untracked_files(dir: &str) -> Result<Vec<String>> {
         .filter_map(|seg| std::str::from_utf8(seg).ok())
         .map(|s| s.to_string())
         .collect())
+}
+
+fn has_gitignore_access_warning(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).lines().any(|line| {
+        line.strip_prefix("warning: unable to access '")
+            .and_then(|rest| rest.rsplit_once("': "))
+            .is_some_and(|(path, _)| path == ".gitignore" || path.ends_with("/.gitignore"))
+    })
 }
 
 /// 1 ファイル分の「全行追加の新規ファイル」unified diff を生成する。
@@ -1708,6 +1728,20 @@ mod tests {
             "空集合同士は弱証拠で不一致"
         );
         assert!(!exported_symbols_match(&None, &b), "None は不一致");
+    }
+
+    #[test]
+    fn gitignore_access_warning_distinguishes_other_git_diagnostics() {
+        assert!(has_gitignore_access_warning(
+            b"warning: unable to access '.gitignore': Permission denied\n"
+        ));
+        assert!(has_gitignore_access_warning(
+            b"trace: git ls-files\nwarning: unable to access 'pkg/.gitignore': Permission denied\r\n"
+        ));
+        assert!(!has_gitignore_access_warning(
+            b"trace: warning: unable to access '.gitignore': Permission denied\n\
+              warning: unable to access 'pkg/other.gitignore': Permission denied\n"
+        ));
     }
 
     #[test]

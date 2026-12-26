@@ -6,6 +6,57 @@ use super::support::*;
 use std::process::{Command, Stdio};
 
 #[test]
+fn untracked_ignore_rules_distinguish_excluded_and_visible_sources() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write("initial.txt", "base\n");
+    repo.commit_all("initial");
+    repo.create_dir_all("pkg");
+    repo.write("pkg/.gitignore", "excluded.rs\n");
+    repo.write("pkg/excluded.rs", "pub fn excluded() {}\n");
+    repo.write("pkg/visible.rs", "pub fn visible() {}\n");
+    let context = || {
+        repo.run_json_in(
+            "pkg",
+            [("GIT_TRACE", "1"), ("LANGUAGE", "ja")],
+            "context",
+            &["--git"],
+        )
+    };
+    let normal = context();
+    assert_eq!(normal["changes"].as_array().unwrap().len(), 1, "{normal}");
+    assert_eq!(normal["changes"][0]["path"], "visible.rs", "{normal}");
+    assert!(normal.get("truncations").is_none(), "{normal}");
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _lock = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(repo.path("pkg/.gitignore"))
+            .unwrap();
+        let locked = context();
+        assert!(locked["changes"].as_array().unwrap().is_empty(), "{locked}");
+        let failure = &locked["truncations"][0];
+        assert_eq!(failure["reason"], "source_analysis_failed", "{locked}");
+        assert!(
+            failure["message"].as_str().unwrap().contains(".gitignore"),
+            "{locked}"
+        );
+    }
+
+    repo.remove_file("pkg/visible.rs");
+    let excluded = context();
+    assert!(
+        excluded["changes"].as_array().unwrap().is_empty(),
+        "{excluded}"
+    );
+    assert!(excluded.get("truncations").is_none(), "{excluded}");
+}
+
+#[test]
 fn ts_inline_body_change_keeps_context_and_hooks_consistent() {
     for extension in ["ts", "tsx"] {
         let repo = TestRepo::new();

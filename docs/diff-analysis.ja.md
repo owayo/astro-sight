@@ -1196,6 +1196,8 @@ Python、JavaScript、TypeScript、Ruby、Go、Java、Kotlin、C#、PHP、C、Ru
 
 未追跡ファイルを 1 件加えると差分全体が 100 MiB を超える場合、そこで追加を止める。そのファイル以降の追加対象について、拡張子ごとの件数と代表パス（各 3 件まで）を `truncations` の `untracked_diff_size_limit` に記録する。フックの `trunc` にも同じ内訳を出す。すでにリネームとして処理したファイルと個別上限で申告したファイルは重複して数えない。
 
+Git が `.gitignore` を読めなかったと警告した場合、未追跡ファイルの一覧には除外対象が含まれる可能性がある。その回は未追跡ファイルの一覧を使わず、`truncations` に `source_analysis_failed` と理由を記録する。追跡済みの変更は引き続き解析する。
+
 ### staged review の書き出しの上限
 
 `review --git --staged` は通常、index 全体を一時ディレクトリに書き出す。通常ファイルが 50,000 件または合計 512 MiB を超えると、`truncations` に `staged_snapshot_unavailable` が出る。API 判定に使う変更ファイルと関連するソース・設定は、作業ツリーと index の一致にかかわらず index から読む。たとえば、関数の削除をステージした後に作業ツリーの宣言を元に戻しても、ステージした削除が報告される。この書き出しにも同じ件数・容量の上限を適用し、収まらなければエラーを返す。
