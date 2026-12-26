@@ -246,10 +246,15 @@ pub(super) fn js_candidates(base: &str, lang: LangId) -> Vec<Vec<String>> {
     if typescript && let Some(stem) = base.strip_suffix(".cjs") {
         return vec![vec![format!("{stem}.cts")], exact];
     }
-    if Path::new(base).extension().is_some() {
+    let extensions = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
+    // task.content のような名前では、末尾の .content もファイル名の一部。
+    if let Some(ext) = Path::new(base).extension().and_then(|ext| ext.to_str())
+        && extensions
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+    {
         return vec![exact];
     }
-    let extensions = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
     vec![
         exact,
         extensions

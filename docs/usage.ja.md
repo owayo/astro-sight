@@ -454,6 +454,8 @@ Rust の別名・glob による未確認の束縛、ブロック内の import、
 
 確認できる非ローカルの Cargo / package.json 依存と標準ライブラリ指定は `external_dependencies` に分ける。path・workspace 依存やローカルの上書きは外部と断定しない。`resolution_summary` は観測した静的 import のローカル解決・外部・未解決・曖昧の件数、動的 import、未対応・失敗ファイル数を返す。Rust のグループ展開後の指定を数えるため、重複をまとめたグラフの辺数とは異なる。`ambiguous_imports` は `unresolved_imports` の内数。`all_static_imports_resolved` は選択範囲で未解決や診断がなかったことを表し、実行時を含む完全性の保証ではない。
 
+JavaScript と TypeScript の相対 import では、ファイル名にドットがあっても拡張子を省略できる。たとえば `./user.model` は `user.model.ts`、`./task.content` は `task.content.tsx` に解決できる。`user.model.ts` と `user.model.tsx` が同じ順位で見つかった場合は、依存先を一つに決めず `ambiguous` と報告する。
+
 `unresolved_dependencies` / `diagnostics` / `truncations` / `skipped` / `limitations` を読んで値を解釈する。曖昧な指定は推測で辺にしない。読取・解析失敗のファイルも一覧に残すが、そのファイルで観測できなかった複雑度や依存は値に入らない。生成物は除外して申告し、`--include-generated` で含められる。ignore 規則を尊重し、`--glob` で選択範囲を狭めた場合は範囲外の依存先が未解決となる。循環 0 件はプロジェクト全体が非循環である証明ではない。全 AST や N×N 行列を保持せず、強連結成分に縮約したグラフの到達探索を線形の作業メモリで行う。
 
 ### 依存辺と代表循環経路の根拠
