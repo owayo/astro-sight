@@ -17,6 +17,49 @@ use crate::language::LangId;
 /// 入れ子の `include!` をたどる深さの上限。
 const MAX_NESTING: usize = 16;
 
+impl super::RustPathOwnerIndex {
+    /// 変更元を直接取り込むモジュールでの呼び出しか。独自の include! は対象外。
+    /// 呼び出しを残す根拠に限り、取り込み先に外部の子モジュールがあってもよい。
+    pub(in crate::engine::impact) fn directly_includes(
+        &self,
+        ancestors: &[Node<'_>],
+        source: &[u8],
+        file: &Path,
+        project: &RustPathOwnerProjectProof,
+        changed: &Path,
+    ) -> bool {
+        let Some(scope) = ancestors.iter().rev().find_map(|node| match node.kind() {
+            "source_file" => Some(*node),
+            "mod_item" => node.child_by_field_name("body"),
+            _ => None,
+        }) else {
+            return false;
+        };
+        self.direct_includes
+            .borrow_mut()
+            .entry(scope.id())
+            .or_insert_with(|| {
+                let mut cursor = scope.walk();
+                scope
+                    .named_children(&mut cursor)
+                    .filter_map(|item| {
+                        // ファイル直下の include! は expression_statement に包まれる。
+                        let site = if item.kind() == "expression_statement" {
+                            item.named_child(0)?
+                        } else {
+                            item
+                        };
+                        plain_include(site, source)?;
+                        let (inventory, _) = project.scanned_includes()?;
+                        let file = project.canonical_root.as_deref()?.join(file);
+                        inventory.offsets(&file)?.get(&site.start_byte()).cloned()
+                    })
+                    .collect()
+            })
+            .contains(changed)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct IncludeInventory {
     /// 取り込む側のファイル (正規化したパス) ごとの、確かめた `include!` の呼び出しの開始位置と取り込み先。
@@ -116,11 +159,12 @@ impl IncludeInventory {
             }
         }
         candidates.sort_unstable();
+        // マクロの束縛と字面のパスは確認済み。中身をその場に書いたとみなせなくても、
+        // 直接取り込む位置は残す。除外に使う targets の方は全件の検証を要求する。
+        let verified = candidates
+            .iter()
+            .all(|(_, _, target, _)| checker.check(target, 0));
         for (file, offset, target, current) in candidates {
-            // 拡張子を問わず全件を確かめる。#[path] で読んだファイルの取り込み漏れも葉の証明を妨げる。
-            if !checker.check(&target, 0) {
-                return Some(Self::default());
-            }
             if current {
                 checker.inventory.record(file, offset, target);
             } else {
@@ -128,6 +172,10 @@ impl IncludeInventory {
             }
         }
         let mut inventory = checker.inventory;
+        if !verified {
+            inventory.targets.clear();
+            return Some(inventory);
+        }
         inventory.targets.sort();
         inventory.targets.dedup();
         Some(inventory)
