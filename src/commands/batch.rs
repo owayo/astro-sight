@@ -405,13 +405,42 @@ pub fn batch_ast(
     full: bool,
     output: OutputOptions,
 ) -> Result<()> {
+    batch_ast_with_selection(
+        service,
+        paths,
+        AstSelection::default(),
+        depth,
+        context_lines,
+        full,
+        output,
+    )
+}
+
+/// 各ファイルに共通の抽出位置。指定がなければファイル全体を抽出する。
+#[derive(Default)]
+pub struct AstSelection {
+    pub line: Option<usize>,
+    pub col: Option<usize>,
+    pub end_line: Option<usize>,
+    pub end_col: Option<usize>,
+}
+
+pub fn batch_ast_with_selection(
+    service: &AppService,
+    paths: &[String],
+    selection: AstSelection,
+    depth: usize,
+    context_lines: usize,
+    full: bool,
+    output: OutputOptions,
+) -> Result<()> {
     batch_ndjson(paths, output, |p, output| {
         let params = AstParams {
             path: p,
-            line: None,
-            col: None,
-            end_line: None,
-            end_col: None,
+            line: selection.line,
+            col: selection.col,
+            end_line: selection.end_line,
+            end_col: selection.end_col,
             depth,
             context_lines,
         };
