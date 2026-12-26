@@ -41,6 +41,8 @@ fn assert_receivers(lang: LangId, source: &str) {
                 None => "?".to_owned(),
                 Some(Receiver::None) => "-".to_owned(),
                 Some(Receiver::Named(name)) => format!("@{name}"),
+                Some(Receiver::Likely(name)) => format!("@{name}?"),
+                Some(Receiver::Path(path)) => format!("{}/{}", path.ty, path.steps.join("/")),
                 Some(Receiver::Value(value)) if value.is_exact => format!("={}", value.ty),
                 Some(Receiver::Value(value)) => value.ty.clone(),
             })

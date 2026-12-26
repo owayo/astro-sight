@@ -50,6 +50,8 @@ pub(crate) mod swift_scope;
 pub(crate) mod swift_signature;
 pub mod symbols;
 pub(crate) mod tree_walk;
+pub(crate) mod type_contract;
+pub(crate) mod type_members;
 pub mod xml_refs;
 
 /// アプリが作るワーカースレッド (rayon のプール・MCP の tokio ランタイム) のスタックサイズ。

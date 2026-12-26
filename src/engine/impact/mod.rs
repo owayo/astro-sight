@@ -1,6 +1,6 @@
 mod c_includes;
 mod collector;
-mod constructors;
+pub(crate) mod constructors;
 mod contested_names;
 mod declaration;
 mod filters;
@@ -477,7 +477,8 @@ where
         constructors,
         callables,
         narrowed,
-        removals,
+        mut removals,
+        fields,
         included_count,
     } = pass1::collect(
         diff_input,
@@ -500,11 +501,15 @@ where
         0,
     );
 
+    let sections = diff::FileSections::split(diff_input);
+    let versions = removed::Versions::new(dir, &new_side_source, &diff_files, &sections);
+    let (field_removals, field_leftovers) =
+        removed::fields::leftovers(dir, &fields, &diff_files, &versions, removals.len());
+    removals.add_fields(field_removals);
+
     if all_symbol_names.is_empty() {
         let t = std::time::Instant::now();
         log_phase("context.assemble_no_cross", "start", 0);
-        let sections = diff::FileSections::split(diff_input);
-        let versions = removed::Versions::new(dir, &new_side_source, &diff_files, &sections);
         let stale = stale_calls::Input {
             dir,
             changes: &callables,
@@ -516,10 +521,15 @@ where
             sections: &sections,
         };
         let mut stale = stale_calls::StaleCalls::find(&stale, |_, _, _, _| false);
+        let mut removed_impacts = removed::Impacts::new(&removals, field_leftovers, &diff_files);
         for (index, mut change) in assemble_without_cross_file(file_contexts)
             .into_iter()
             .enumerate()
         {
+            for impact in removed_impacts.before(Some(&change.path)) {
+                on_file_impact(impact)?;
+            }
+            removed_impacts.add_to(&mut change);
             stale.add_to(index, &mut change);
             // streaming 経路 (pass34) と同じ空 FileImpact スキップを適用する。
             // 片側にしか無いと「全ファイルが候補ゼロ」の diff でだけ空エントリが出力され、
@@ -528,6 +538,9 @@ where
                 continue;
             }
             on_file_impact(change)?;
+        }
+        for impact in removed_impacts.before(None) {
+            on_file_impact(impact)?;
         }
         log_phase("context.assemble_no_cross", "end", t.elapsed().as_millis());
         return Ok(ReviewImpactEvidence::default());
@@ -577,13 +590,12 @@ where
         rejected_calls,
         narrowed_uses,
     } = pass2_maps;
-    let sections = diff::FileSections::split(diff_input);
-    let versions = removed::Versions::new(dir, &new_side_source, &diff_files, &sections);
-    let leftovers = if removed_uses.is_empty() {
+    let mut leftovers = if removed_uses.is_empty() {
         Vec::new()
     } else {
         removals.leftovers(removed_uses, &versions)
     };
+    leftovers.extend(field_leftovers);
     let mut removed_impacts = removed::Impacts::new(&removals, leftovers, &diff_files);
     let stale = stale_calls::Input {
         dir,

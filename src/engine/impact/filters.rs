@@ -35,6 +35,8 @@ pub(super) struct CrossFileFilterContext<'a> {
     pub(super) unchanged_callables: &'a HashSet<String>,
     pub(super) rust_private_method_owners: &'a HashMap<String, declaration::PrivateMethodOwner>,
     pub(super) rust_visible_inherent_methods: &'a HashSet<(usize, usize)>,
+    /// 見出しを旧新で比べられた型 (`declaration::LazyOldSide::type_changes`)。
+    pub(super) type_changes: &'a HashMap<tree_sitter::Point, bool>,
     /// 変更前は別のファイルから見えていた宣言 (`narrowed::hidden`)。
     pub(super) hidden: &'a HashSet<(usize, usize)>,
     /// 対象ファイルの diff 区間 (`diff::FileSections`。シンボル名が変更行に出現するかの
@@ -119,7 +121,13 @@ impl CrossFileFilterContext<'_> {
         {
             return false;
         }
-        // 3b. 宣言ヘッダ行が変更されていない型シンボルをスキップ。
+        // 3b. 見出しを比べられた型は、使う側に響く変更だけを探す。
+        let start = tree_sitter::Point::new(original.range.start.line, original.range.start.column);
+        let header_change = self.type_changes.get(&start).copied();
+        if header_change == Some(false) {
+            return false;
+        }
+        // 比べられなければ、宣言ヘッダ行が変更されていない型シンボルをスキップ。
         // 型宣言ノードの開始行 (= シンボル range の開始行) が新側変更行に含まれない場合は、
         // body 内の変更や、名前を言及する docblock コメント (`* class Foo`) / 文字列の変更が
         // あっても他ファイルのクラス参照へ伝播しない。docblock コメントは AST 上の型宣言ノードに
@@ -131,6 +139,7 @@ impl CrossFileFilterContext<'_> {
             sym.kind.as_str(),
             "trait" | "struct" | "class" | "interface" | "enum" | "union"
         ) && let Some(s) = overlapping
+            && header_change.is_none()
             && !self.changed_new_lines.contains(&s.range.start.line)
         {
             return false;
@@ -178,6 +187,7 @@ impl CrossFileFilterContext<'_> {
         // (パターンや配列長などの値をコンパイル時に使う参照は blocking、関数の本体で読むだけの
         // 参照は情報提供。`rust_const_value`)。
         if !self.sig_changes.iter().any(|sc| sc.name == sym.name)
+            && header_change != Some(true)
             && !self.rust_alias_changes.contains(&sym.name)
             && !self.rust_value_only_constants.contains_key(&sym.name)
             && !added_members_only.is_some_and(|added_only| {
@@ -836,6 +846,7 @@ mod tests {
             rust_alias_changes: &rust_alias_changes,
             rust_value_only_constants: &HashMap::new(),
             unchanged_callables: &HashSet::new(),
+            type_changes: &HashMap::new(),
             rust_private_method_owners: &HashMap::new(),
             rust_visible_inherent_methods: &HashSet::new(),
             hidden: &HashSet::new(),
@@ -968,6 +979,7 @@ mod tests {
             rust_alias_changes: &HashSet::new(),
             rust_value_only_constants: &HashMap::new(),
             unchanged_callables: &HashSet::new(),
+            type_changes: &HashMap::new(),
             rust_private_method_owners: &HashMap::new(),
             rust_visible_inherent_methods: &HashSet::new(),
             hidden: &HashSet::new(),
@@ -1151,6 +1163,7 @@ mod tests {
                 rust_alias_changes: &HashSet::new(),
                 rust_value_only_constants: &HashMap::new(),
                 unchanged_callables: &HashSet::new(),
+                type_changes: &HashMap::new(),
                 rust_private_method_owners: &HashMap::new(),
                 rust_visible_inherent_methods: &HashSet::new(),
                 hidden: &HashSet::new(),
@@ -1202,6 +1215,7 @@ mod tests {
                 rust_alias_changes: &HashSet::new(),
                 rust_value_only_constants: value_only,
                 unchanged_callables: &HashSet::new(),
+                type_changes: &HashMap::new(),
                 rust_private_method_owners: &HashMap::new(),
                 rust_visible_inherent_methods: &HashSet::new(),
                 hidden: &HashSet::new(),

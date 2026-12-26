@@ -156,6 +156,39 @@ pub(super) fn standard_effect(
     }
 }
 
+/// 型の宣言に付けた注釈 1 つ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TypeAnnotation {
+    spelling: String,
+    /// 足しても外しても、型を使う側には見えない。
+    pub(crate) is_harmless: bool,
+    /// 足すだけなら、型を使う側を壊さない。
+    pub(crate) is_addable: bool,
+}
+
+/// 型の宣言に付けた注釈の、節と影響。関数の注釈と違って、宣言を別のものに差し替えることは無い。
+pub(crate) fn type_annotations<'t>(
+    lang: LangId,
+    node: Node<'t>,
+    source: &[u8],
+) -> Vec<(Node<'t>, TypeAnnotation)> {
+    let read = |item: Node<'t>| {
+        let effect = standard_effect(lang, item, source, false).map(|(_, effect)| effect);
+        let spelling = item.utf8_text(source).unwrap_or_default();
+        // Java の型の見出しは、注釈を含めずに比べてきた。
+        let is_harmless = lang == LangId::Java || effect == Some(Effect::Harmless);
+        // Swift の属性 (`@available`・`@MainActor`) は、足すと使える所が狭まる。
+        let is_generated = matches!(lang, LangId::CSharp | LangId::Kotlin | LangId::Php);
+        TypeAnnotation {
+            spelling: spelling.split_whitespace().collect(),
+            is_harmless,
+            is_addable: is_harmless || is_generated && effect != Some(Effect::Warns),
+        }
+    };
+    let items = items(node).into_iter();
+    items.map(|item| (item, read(item))).collect()
+}
+
 fn csharp_effect(annotation: &Annotation<'_>) -> Option<(&'static str, Effect)> {
     let name = annotation.name.strip_prefix("global::");
     let name = name.unwrap_or(&annotation.name);

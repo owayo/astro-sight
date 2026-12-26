@@ -443,7 +443,6 @@ fn generated(found: &[Declaration], index: usize) -> Option<Constructor> {
         spelling: String::new(),
         scope: Scope::Outside,
         rows: class.range.start.line..=class.range.end.line,
-        in_header: false,
     })
 }
 

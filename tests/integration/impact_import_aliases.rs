@@ -36,9 +36,9 @@ object Registry {
     edits: &[
         ("convert(amount: Int)", "convert(amount: Int, percent: Int)"),
         ("scale(percent: Int)", "scale(percent: Long)"),
-        ("Rates(val amount: Int)", "Rates(val amount: Long)"),
+        ("class Rates", "abstract class Rates"),
         ("of(amount: Int)", "of(amount: Int, percent: Int)"),
-        ("Entry(val amount: Int)", "Entry(val amount: Long)"),
+        ("class Entry", "abstract class Entry"),
         ("lookup(key: Int)", "lookup(key: Int, base: Int)"),
     ],
 };
@@ -78,7 +78,10 @@ trait Audit
     edits: &[
         ("(int $amount)", "(int $amount, int $percent)"),
         ("class Rates", "abstract class Rates"),
-        ("trait Audit\n{", "trait Audit {"),
+        (
+            "trait Audit\n{\n}",
+            "trait Audit { abstract public function log(): void; }",
+        ),
     ],
 };
 const ZIG: Producer = Producer {
@@ -362,6 +365,35 @@ fun <R> second(items: List<R>): R = items[1]
 ",
             ),
         ],
+    );
+}
+
+#[test]
+fn kotlin_primary_constructor_changes_only_affect_calls_through_aliases() {
+    let producer = Producer {
+        edits: &[
+            ("Rates(val amount: Int)", "Rates(val amount: String)"),
+            ("Entry(val amount: Int)", "Entry(val amount: String)"),
+        ],
+        ..KOTLIN
+    };
+    assert_uses(
+        &[producer],
+        &[(
+            "kotlin/web/Types.kt",
+            "package demo.web
+
+import demo.shop.Rates as R
+import demo.shop.Rates.Entry as Row
+
+typealias Handler = (R) -> Unit
+fun report(rates: List<R>): R {
+    val row: Row? = null
+    val other = Row(2) // use Entry
+    return R(1) // use Rates
+}
+",
+        )],
     );
 }
 

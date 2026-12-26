@@ -42,9 +42,32 @@ pub(super) fn changes(
     new: Node<'_>,
     after: &[u8],
 ) -> Vec<(String, Arity)> {
-    fn declarations<'a>(root: Node<'_>, source: &'a [u8]) -> Vec<(&'a str, &'a [u8], Arity)> {
+    fn declarations<'a>(root: Node<'_>, source: &'a [u8]) -> Vec<(&'a str, String, Arity)> {
+        let spelling = |range: std::ops::Range<usize>| {
+            let text = std::str::from_utf8(&source[range]).unwrap_or_default();
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
         let mut result = Vec::new();
         let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, _| {
+            // `record` の見出しの引数は、書かなくてもコンストラクターになる。成分の名前は、作る所に現れない。
+            if node.kind() == "record_declaration"
+                && let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok())
+                && let Some(parameters) = node.child_by_field_name("parameters")
+                && let Some(arity) = Arity::from_declaration(node)
+            {
+                let mut cursor = parameters.walk();
+                let types: Vec<String> = parameters
+                    .named_children(&mut cursor)
+                    .map(|one| {
+                        let ty = one.child_by_field_name("type");
+                        spelling(ty.unwrap_or(one).byte_range())
+                    })
+                    .collect();
+                let types = types.join(", ");
+                result.push((name, format!("{name}({types})"), arity));
+            }
             if node.kind() == "constructor_declaration"
                 && let Some(name) = node
                     .child_by_field_name("name")
@@ -57,11 +80,7 @@ pub(super) fn changes(
                             .any(|token| token.kind() == "private")
                 })
             {
-                result.push((
-                    name,
-                    source[node.start_byte()..body.start_byte()].trim_ascii(),
-                    arity,
-                ));
+                result.push((name, spelling(node.start_byte()..body.start_byte()), arity));
             }
             ControlFlow::Continue(Walk::Descend)
         });

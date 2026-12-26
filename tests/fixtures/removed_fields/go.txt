@@ -1,0 +1,164 @@
+=== fields of a struct
+--- before shop/rate.go
+package shop
+
+type Rate struct {
+	Percent int `json:"percent"`
+	count   int
+}
+--- after shop/rate.go
+package shop
+
+type Rate struct {
+	Ratio int `json:"ratio"`
+	total int
+}
+--- same shop/report.go
+package shop
+
+type Tax struct {
+	Rate
+}
+
+type Own struct {
+	Rate
+	Percent int
+}
+
+func Show(rate *Rate, tax Tax, own Own) int {
+	rate.Percent = 1 // hit
+	one := Rate{Percent: 1} // hit
+	two := &Rate{count: 1} // hit
+	return one.Percent + tax.Percent // hit
+}
+
+func (rate Rate) Sum() int {
+	return rate.count // hit
+}
+
+func Other(own Own) int {
+	return own.Percent + list()[0].Percent // low
+}
+--- same app/main.go
+package main
+
+import "example.com/x/shop"
+
+func Show(rate shop.Rate) int {
+	return rate.Percent // hit
+}
+--- same app/rate.go
+package main
+
+type Local struct {
+	count int
+}
+
+func Count(local Local) int {
+	return local.count
+}
+=== tags, methods and types
+--- before shop/rate.go
+package shop
+
+type Rate struct {
+	Percent int `json:"percent"`
+	Handle  func(int) int
+	Count   int
+}
+--- after shop/rate.go
+package shop
+
+type Rate struct {
+	Percent int `json:"p"`
+	Count   string
+}
+
+func (rate Rate) Handle(value int) int { return value }
+--- same shop/report.go
+package shop
+
+func Show(rate Rate) int {
+	rate.Handle(1)
+	return rate.Percent + rate.Count // hit
+}
+=== followed through other declarations
+--- before shop/rate.go
+package shop
+
+type Rate struct {
+	Percent int
+}
+--- after shop/rate.go
+package shop
+
+type Rate struct {
+	Ratio int
+}
+--- same shop/order.go
+package shop
+
+type Other struct {
+	Percent int
+}
+
+type Order struct {
+	Rate  Rate
+	Other *Other
+	Inner struct {
+		Last *Rate
+		Percent int
+	}
+}
+--- same shop/find.go
+package shop
+
+func (order *Order) Find() (*Rate, error) { return nil, nil }
+func (order *Order) First() *Rate         { return nil }
+func Load() *Rate                         { return nil }
+--- same app/main.go
+package main
+
+import "example.com/x/shop"
+
+type server struct {
+	order *shop.Order
+}
+
+func (s *server) Show(order *shop.Order, orders []shop.Order) int {
+	rate, err := order.Find()
+	loaded := shop.Load()
+	use(err, rate.Percent) // hit
+	use(loaded.Percent) // hit
+	use(s.order.Rate.Percent) // hit
+	use(order.First().Percent) // hit
+	use(order.Inner.Last.Percent) // hit
+	use(orders[0].Rate.Percent) // low
+	return order.Other.Percent + order.Inner.Percent
+}
+=== field of a nested struct
+--- before shop/config.go
+package shop
+
+type Config struct {
+	Server struct {
+		Port int
+		Host string
+	}
+}
+--- after shop/config.go
+package shop
+
+type Config struct {
+	Server struct {
+		Number int
+		Host   string
+	}
+}
+--- same shop/main.go
+package shop
+
+func Run(config *Config) (string, int) {
+	host := config.Server.Host
+	return host, config.Server.Port // hit
+}

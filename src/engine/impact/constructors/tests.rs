@@ -250,20 +250,19 @@ fn kotlin_arguments_include_trailing_lambdas_and_varargs() {
             },
         ],
     );
-    // 主コンストラクターに移した引数も受け付ける。見出しに書いたものの変更は、クラスの参照として探す。
+    // 副から主への移動だけなら呼び出しは変わらない。どちらに書いても型の変更は検出する。
     let rows = |before: &str, after: &str| {
         broken_rows(LangId::Kotlin, before, after, "val rates = Rates(1)\n")
     };
     let secondary = "class Rates {\n    constructor(amount: Int) {\n    }\n}\n";
     assert!(rows(secondary, "class Rates(amount: Int)\n").is_empty());
     assert_eq!(rows(secondary, "class Rates(amount: String)\n").len(), 1);
-    assert!(
-        rows(
-            "class Rates(amount: Int)\n",
-            "class Rates(amount: String)\n"
-        )
-        .is_empty()
+    let primary = "class Rates(amount: Int)\n";
+    assert_eq!(
+        rows(primary, "class Rates(amount: String)\n"),
+        BTreeSet::from([0])
     );
+    assert!(rows(primary, "class Rates(\n    amount: Int,\n)\n").is_empty());
     let private = "class Rates {\n    private constructor(amount: Int) {\n    }\n}\n";
     assert_eq!(rows(secondary, private).len(), 1);
     assert!(rows(private, "class Rates {\n}\n").is_empty());

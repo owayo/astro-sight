@@ -471,7 +471,10 @@ const PHP: Language = Language {
     producer: "Rates.php",
     before: "<?php\nnamespace Demo;\n\ntrait Audit {}\n\nfunction convert(string $amount): string\n{\n    return $amount;\n}\n",
     edits: &[
-        ("trait Audit {}", "trait Audit { }"),
+        (
+            "trait Audit {}",
+            "trait Audit { abstract public function log(): void; }",
+        ),
         ("(string $amount)", "(string $amount, int $percent)"),
     ],
     consumer: "Report.php",

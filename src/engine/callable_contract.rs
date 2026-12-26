@@ -30,7 +30,9 @@ mod rules;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use annotations::{TypeAnnotation, type_annotations};
 use bindings::Bindings;
+pub(crate) use header::is_literal as is_literal_node;
 use header::{Header, Token, as_name, declared_name, infers_return_type, is_comment};
 use rules::{Rules, callable_body, is_ruby_visibility, owner_kinds};
 pub(crate) use rules::{bound_function, declaration_body, is_annotation};

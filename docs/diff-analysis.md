@@ -299,7 +299,33 @@ The following uses cannot be tied to the removed declaration for certain, so the
 - The file with the use, or the changed file, has a syntax error.
 - The CommonJS module may have other export names, as with `module.exports[name] = …` or `module.exports = createApp()`.
 
-Fields, enum cases, macros, uppercase constants and variables in Go, and PHP constants are not covered.
+Fields and enumerators are covered in [the next section](#leftover-uses-of-type-members). Macros, uppercase constants and variables in Go, and PHP constants outside classes are not covered.
+
+### Leftover uses of type members
+
+When a field, property, constant, or enumerator inside a type is removed or renamed and another file still uses the old name, that line is reported as an unresolved impact in `impact` and under `impacts` in `review`. Lines that use a member are also reported when its type changes or when `static` is added or removed. Every member that another file can use is covered, whether or not it is public.
+
+When no uses are left, nothing is reported, and `api.mod` and `api.rm` in `review` do not list the change either. Public members in Rust and TypeScript are still reported as `api.mod`.
+
+A use is reported only when its receiver is known to be the type that declared the member or one of its subtypes. The type is read from these receivers:
+
+| Language | Receivers whose type is read |
+| --- | --- |
+| Java, Kotlin, C#, PHP, Go | Variables, parameters, and fields declared with a type, values created on the spot (`new Rate()`), `this`, and type names. Fields and methods are followed from there (`order.rate.percent`, `order.find()?.percent`), including through a variable that holds the result (`val rate = order.rate`) |
+| C, C++, Zig | Variables, parameters, and fields declared with a type, and fields followed from there (`self->lexer.data`). C and C++ also read function return types, `auto`, and values initialized with `{ .percent = 1 }` |
+| Swift, Python, Ruby, JavaScript | Variables and parameters declared with a type, values created on the spot, `self` or `this`, and type names. Swift's `.blue` takes the type its context gives |
+
+When the receiver type is unknown, a use goes to `low_confidence_callers` if the type's name also appears in the file, and does not block. The types of array and `List` elements, loop variables, and `it` in lambdas are not read.
+
+These changes are not reported:
+
+- A member of the same name remains in the type or in a base type. This covers moving it to a base, a trait, or a `partial` declaration in another file, and turning a field into a property.
+- The whole type was removed. Only the lines that use the type name are reported.
+- Only the default value, or the code inside a property, changed.
+
+When an enumerator is added, the lines to update are the exhaustive branches that do not handle it, in languages where a missing enumerator is a compile error. These are `when` in Kotlin, `switch` in Swift and Zig, and `switch` expressions in Java that list all the previous enumerators. Branches with `else` or `default` are not reported.
+
+Uses inside a function with a syntax error get low confidence. In C and C++, where unexpanded macros often look like errors, this applies only when the receiver variable appears inside the error. A type written in a `.c` or `.cpp` file is taken to be used only in that file.
 
 ### Leftover uses of declarations with narrowed visibility
 
@@ -352,7 +378,7 @@ PHP namespaces, functions, and types are compared without regard to case. An ali
 
 For Zig, files that pass the value on, such as `pub const convert = @import("rates.zig").convert;`, are followed. A module name such as `@import("shop")` is resolved through the `.zig` files named in a `build.zig` in the same folder or an outer one. Without a `build.zig`, the lines stay in the result.
 
-PHP constants and Kotlin properties are not part of change detection, with or without an alias.
+PHP constants outside classes and top-level Kotlin properties are not part of change detection, with or without an alias.
 
 Uses in the following forms are not reported, because these imports are not followed.
 
@@ -603,7 +629,7 @@ Names such as `__init__` and `constructor` do not appear at the call site. When 
 | Ruby | `initialize` | `Rates.new(1)`, `new(1)` in a class method, `super(1)`, `super` without arguments |
 | Kotlin | Secondary constructors (`constructor(...)`) | `Rates(1)`, `::Rates`, `this(1)`, `super(1)` |
 
-Changes to C++ constructors, and to primary constructors in Kotlin and C# class headers, do not follow this table: impact lists every reference to the class.
+Changes to C++ constructors do not follow this table: impact lists every reference to the class. Primary constructors in Kotlin and C# class headers, and the components of a Java `record`, are covered in [Rewriting a type header](#rewriting-a-type-header).
 
 #### Languages other than Java
 
@@ -774,6 +800,21 @@ A change is also reported when the contracts cannot be shown to match:
 - A declaration with the same name was added or removed. Methods that share a name are paired by their enclosing type and order.
 - The import, alias or declaration of a type named in the header changed at the same time. An import that lists no names, such as `#include` or `import a.*`, can change what a name refers to even when it is only added, so the change is reported if the header names a type.
 - A parameter was renamed in a function that has an annotation not listed above, because annotations such as `@RequestParam` can use the name.
+
+### Rewriting a type header
+
+Declarations of classes, structs, enums, interfaces, and other types are also compared by their parts rather than as text. The parts are the kind and name, modifiers, annotations, type parameters, primary constructor parameters, bases, and constraints such as `where`. Changes that only affect wrapping, whitespace, comments, trailing commas, or the position of `{` produce neither an unresolved impact in `impact` nor `api.mod` in `review`. A change to a parameter or base on the second line or later is reported just as if it were on one line. `old_signature` and `new_signature` in `review` show the whole header on one line.
+
+| Change | Result |
+| --- | --- |
+| Default values of primary constructor parameters, expressions passed to a base, names of type parameters. Annotations added to a type, except those that raise warnings in its users, such as `[Obsolete]` in C# | Not reported |
+| Adding a base or an interface, removing `final` or `abstract`, adding `open` or `public`, adding optional parameters at the end of the primary constructor | `api.mod_compat`, with no impacts |
+| Changing primary constructor parameters (Kotlin, C#, and the components of a Java `record`) | Only the `Rate(1)` or `new Rate(1)` calls that no longer fit are reported as impacts. If none are left, `api.mod_closed`. Lines that only name the type are not reported |
+| Removing or changing a base, changing type parameters, the kind, or constraints, narrowing the visibility | `api.mod`, with every line that uses the type as an impact |
+
+For Rust and TypeScript, this comparison only tells whether the change is limited to formatting. Other changes are compared by the public shape of the type.
+
+When it cannot be decided whether a change breaks anything, it is reported only if the first line of the declaration changed. Examples are adding a base to an interface, removing an annotation from a type, and a header that cannot be read because of an unexpanded macro.
 
 ### Adding Optional Parameters at the End
 
@@ -1612,6 +1653,7 @@ This does not prove that no test change is needed (you can update only the expec
 - Removing optional properties from the object type of the only parameter of an exported top-level TS/TSX function, written inline or as a private same-file alias used only for those props, when no JSX element or direct call in the analyzed repository passes a removed key (`optional_object_props_removed`). The classification rests on evidence inside the repository, so the change can still break consumers outside it
 - Adding keyword-only parameters with defaults or positional parameters with defaults at the end of a top-level Python function or of a method of a class directly under the module (`trailing_optional_params`). When decorators differ or there are several definitions with the same name, the change stays blocking to be safe
 - Adding optional parameters at the end of a function or method in JavaScript, Ruby, Kotlin, Swift, C#, or C++ (`trailing_optional_params`), when every use in the repository is a direct call that does not reach them. See [Adding Optional Parameters at the End](#adding-optional-parameters-at-the-end) for the conditions
+- Changing a type header in a way that does not break its users (`type_header_compatible`), such as adding a base, allowing inheritance, or widening the visibility. See [Rewriting a type header](#rewriting-a-type-header)
 - Adding `const` to a Rust function or inherent method (`rust_const_fn_added`). Calls from outside a const context behave the same, so the callers stay in `impact_info`. Only the `const` keyword may differ: the rest of the declaration, its attributes, the enclosing module or `impl` header, the file's imports, and the declarations in the same file of the names the declaration uses (such as a type alias, a `use` alias, or an array length constant, followed through the names they use) must stay the same. When the function returns `impl Trait`, its body and the same-file declarations the body uses must stay the same too, because they decide the hidden type and the auto traits it leaks. Macro token trees retain their original text, and impl headers (including empty impls), nested `impl` blocks, and macro invocations are compared with their enclosing declaration and attributes. Names referenced by those opaque declarations also enter the dependency check. A unique referenced function may also gain `const` while keeping its body tokens and the rest of its normalized header contract unchanged. The enclosing function's own `const` token is omitted, so an unchanged `assert!` in the function does not prevent the proof. Location-sensitive or unproven macro invocations must keep their line and Unicode column; aliases and nested macro tokens stay unproven. Only simple assertions and unique preceding root macro definitions without nested macros, attributes, or calls may omit this position check, and uncertain same-file macro bindings prevent that exception. Header macros remain unsupported. Removing `const`, or changing parameters, the return type, generics, `unsafe`, `async`, `extern`, or the visibility at the same time, stays blocking. When the file has another declaration with the same name (a method of another `impl`, a function split by `cfg`), the callers cannot be told apart and the `impacts` stay
 
 Moving a Rust root free function or constant while making a compatible declaration change can report both `moved` and `const_value_changes` (initializer change) or `compatible_modified` (transparent type alias or a const addition to a free function). Const additions require the full declaration-dependency proof from #113 plus cross-file type-name resolution. Opaque `impl Trait` returns and const additions in rename diffs remain unproven. Names, kinds, declarations and destinations must be unique. This additional proof follows ordinary Cargo modules with an explicit edition and direct non-optional path dependencies, including renamed dependency keys. Every reference must use a proven direct destination path or a bare name in the destination file. Old-path references, import/re-export aliases, ambiguous ownership, narrowed visibility and incompatible changes retain the existing removal classification. The initializer's value is not evaluated; `const_value` means its declared type is unchanged.

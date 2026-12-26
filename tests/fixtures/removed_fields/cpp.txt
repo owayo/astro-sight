@@ -1,0 +1,141 @@
+=== members of a class
+--- before rate.hpp
+#pragma once
+
+#include <memory>
+
+class Rate {
+public:
+    int show() const;
+    int percent = 10;
+    static constexpr int max = 3;
+
+protected:
+    int base = 1;
+
+private:
+    int hidden = 2;
+};
+--- after rate.hpp
+#pragma once
+
+#include <memory>
+
+class Rate {
+public:
+    int show() const;
+    int ratio = 10;
+    static constexpr int limit = 3;
+
+protected:
+    int first = 1;
+
+private:
+    int secret = 2;
+};
+--- same rate.cpp
+#include "rate.hpp"
+
+int Rate::show() const {
+    return hidden + this->percent; // hit
+}
+
+class Tax : public Rate {
+    int own() { return base; } // hit
+    int argument(int percent) { return percent; }
+};
+
+class Other {
+public:
+    int percent = 1;
+};
+
+int run(const Rate &rate, const Tax &tax, const Other &other) {
+    auto made = std::make_unique<Rate>();
+    std::unique_ptr<Rate> held;
+    auto pointer = &Rate::percent; // hit
+    made->percent = held->percent; // hit
+    get().percent = other.percent; // low
+    for (const Rate &one : rates) {
+        use(one.percent); // hit
+    }
+    return tax.percent + shop::Rate::max; // hit
+}
+=== enumerators with and without a scope
+--- before color.hpp
+#pragma once
+
+enum class Color {
+    Red,
+    Blue
+};
+--- after color.hpp
+#pragma once
+
+enum class Color {
+    Red
+};
+--- same main.cpp
+#include "color.hpp"
+
+int Blue = 1;
+
+int run(Color color) {
+    switch (color) {
+    case Color::Blue: // hit
+        return Blue;
+    default:
+        return 0;
+    }
+}
+=== followed through other declarations
+--- before rate.h
+#pragma once
+
+namespace shop {
+
+class Rate {
+public:
+    int percent = 1;
+};
+
+}
+--- after rate.h
+#pragma once
+
+namespace shop {
+
+class Rate {
+public:
+    int ratio = 1;
+};
+
+}
+--- same order.h
+#pragma once
+
+#include "rate.h"
+
+struct Other {
+    int percent;
+};
+
+class Order {
+public:
+    shop::Rate rate = {};
+    Other &other;
+};
+--- same main.cpp
+#include "order.h"
+
+int show(const Order &order) {
+    const auto &rate = order.rate;
+    use(order.rate.percent + rate.percent); // hit
+    return order.other.percent;
+}
+
+class Big : public Order {
+    int own() {
+        return rate.percent + this->rate.percent; // hit
+    }
+};

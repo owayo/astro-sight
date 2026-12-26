@@ -1,7 +1,7 @@
 //! Python: モジュールの直下の名前は、`from rates import _convert` か `rates._convert` で指す。
 //!
 //! 先頭の `_` は、名前を書いた import を妨げない。import の先が変えたファイルかは、経路の末尾で確かめる。
-//! メソッドは、`self`・`super()`・`_Loader()` の値のように、受け手のクラスが分かるときだけ決める。
+//! メソッドと属性は、`self`・`super()`・`_Loader()` の値のように、受け手のクラスが分かるときだけ決める。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -10,17 +10,18 @@ use std::path::Path;
 use tree_sitter::Node;
 
 use super::{
-    Declaration, Found, Inheritance, Kinship, LocalTypes, Read, Removals, SeenNames, Side, Site,
-    SourceFile, Tracked, Versions, children, directory,
+    Category, Declaration, Found, Inheritance, Kinship, LocalTypes, Read, Removals, SeenNames,
+    Side, Site, SourceFile, Tracked, Versions, children, directory,
 };
 use crate::engine::impact::python_module_names::{assigned_names, bound_names, visit_statements};
 use crate::engine::parser;
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 use crate::language::LangId;
 
-/// モジュールの直下で宣言する名前と、クラスのメソッド。
+/// モジュールの直下で宣言する名前と、クラスのメソッドと属性。
 pub(super) fn declarations(root: Node<'_>, source: &[u8]) -> Vec<Declaration> {
     let mut found = Vec::new();
+    let mut attributes = Vec::new();
     let mut add = |name: Option<Node<'_>>, kind, owner: Option<String>, node: Node<'_>| {
         let declaration =
             name.and_then(|name| Declaration::new(name, source, LangId::Python, kind));
@@ -45,6 +46,11 @@ pub(super) fn declarations(root: Node<'_>, source: &[u8]) -> Vec<Declaration> {
                             add(name, "function", Some(owner.to_owned()), member);
                         }
                     });
+                    attributes.extend(
+                        self::attributes(body, source)
+                            .into_iter()
+                            .map(|(name, member)| (name, owner.to_owned(), member)),
+                    );
                 }
             }
             "expression_statement" => {
@@ -54,6 +60,68 @@ pub(super) fn declarations(root: Node<'_>, source: &[u8]) -> Vec<Declaration> {
             }
             _ => {}
         }
+    });
+    let mut seen = HashSet::new();
+    for (name, owner, node) in attributes {
+        let declared = Declaration::new(name, source, LangId::Python, "field");
+        if let Some(declared) = declared.filter(|one| !one.name.starts_with("__"))
+            && seen.insert((owner.clone(), declared.name.clone()))
+        {
+            found.push(declared.owned_by(Some(owner)).within(node));
+        }
+    }
+    found
+}
+
+/// クラスの本体 `body` で値を入れる属性の、名前と文。`self` に入れるものも含む。
+fn attributes<'tree>(body: Node<'tree>, source: &[u8]) -> Vec<(Node<'tree>, Node<'tree>)> {
+    let mut found = Vec::new();
+    // 書いていない属性も返すクラスでは、消えたか分からない。
+    let mut is_open = false;
+    visit_statements(body, |member| match member.kind() {
+        "expression_statement" => {
+            let names = assigned_names(member).into_iter();
+            found.extend(names.map(|name| (name, member)));
+        }
+        "function_definition" => {
+            let name = member.child_by_field_name("name");
+            let name = name.and_then(|name| name.utf8_text(source).ok());
+            is_open |= matches!(name, Some("__getattr__" | "__getattribute__"));
+            found.extend(own_attributes(member, source));
+        }
+        _ => {}
+    });
+    if is_open {
+        found.clear();
+    }
+    found
+}
+
+/// メソッドの中で `self.name = …` と値を入れる名前。
+fn own_attributes<'tree>(method: Node<'tree>, source: &[u8]) -> Vec<(Node<'tree>, Node<'tree>)> {
+    let mut found = Vec::new();
+    let _: ControlFlow<()> = walk_preorder(method, Children::Named, |node, _| {
+        if !matches!(node.kind(), "assignment" | "augmented_assignment") {
+            return ControlFlow::Continue(Walk::Descend);
+        }
+        let mut targets: Vec<Node<'tree>> = node.child_by_field_name("left").into_iter().collect();
+        while let Some(target) = targets.pop() {
+            match target.kind() {
+                "attribute" => {
+                    let object = target.child_by_field_name("object");
+                    let is_own = object.is_some_and(|object| {
+                        matches!(object.utf8_text(source), Ok("cls" | "self"))
+                    });
+                    let name = target.child_by_field_name("attribute");
+                    found.extend(name.filter(|_| is_own).map(|name| (name, node)));
+                }
+                "list_pattern" | "pattern_list" | "tuple_pattern" => {
+                    targets.extend(children(target));
+                }
+                _ => {}
+            }
+        }
+        ControlFlow::Continue(Walk::Descend)
     });
     found
 }
@@ -75,6 +143,8 @@ struct Use {
     site: Site,
     target: Target,
     is_certain: bool,
+    /// `rate.percent = 1` のように、外から値を入れるところ。
+    is_write: bool,
 }
 
 enum Target {
@@ -133,9 +203,19 @@ pub(super) fn read(
         }
         if node.kind() == "identifier" && is_wanted(file.text(node)) {
             let name = file.text(node).to_owned();
-            if reader.is_assigned_attribute(node) {
-                found.members.push((None, name));
-            } else if !seen.bound.contains(&node.start_position())
+            let is_write = reader.is_assigned_attribute(node);
+            if is_write {
+                let owner = reader
+                    .enclosing_class()
+                    .filter(|_| reader.is_own_attribute());
+                let is_own = owner.is_some();
+                found.members.push((owner, name.clone()));
+                if is_own {
+                    reader.ancestors.push(node);
+                    return ControlFlow::Continue(Walk::Descend);
+                }
+            }
+            if !seen.bound.contains(&node.start_position())
                 && let Some((target, is_certain)) = reader.target(node)
             {
                 found.uses.push(Use {
@@ -143,6 +223,7 @@ pub(super) fn read(
                     site: Site::of(node),
                     target,
                     is_certain,
+                    is_write,
                 });
             }
         }
@@ -157,7 +238,7 @@ struct Reader<'a, 'tree> {
     ancestors: Vec<Node<'tree>>,
     /// import で束縛した名前から、出所へ。
     origins: HashMap<String, Vec<Origin>>,
-    /// 関数の節の番号から、その中の変数のクラスへ。
+    /// 関数かファイルの節の番号から、その中の変数のクラスへ。
     functions: HashMap<usize, LocalTypes>,
 }
 
@@ -236,6 +317,15 @@ impl<'tree> Reader<'_, 'tree> {
                 }
             });
         }
+    }
+
+    /// いま見ている名前が、`self` の属性か。
+    fn is_own_attribute(&self) -> bool {
+        let object = self
+            .ancestors
+            .last()
+            .and_then(|attribute| attribute.child_by_field_name("object"));
+        object.is_some_and(|object| matches!(self.file.text(object), "cls" | "self"))
     }
 
     /// `self._load = …` の `_load`。
@@ -363,15 +453,18 @@ impl<'tree> Reader<'_, 'tree> {
             if matches!(name, "self" | "cls") {
                 return self.enclosing_class();
             }
-            let function = *self
-                .ancestors
-                .iter()
-                .find(|node| node.kind() == "function_definition")?;
-            let types = self
-                .functions
-                .entry(function.id())
-                .or_insert_with(|| local_types(function, source));
-            return types.get(name).flatten().cloned();
+            let mut outers = self.ancestors.iter();
+            let function = outers.find(|node| node.kind() == "function_definition");
+            for scope in function.into_iter().chain([&self.file.root]) {
+                let types = self
+                    .functions
+                    .entry(scope.id())
+                    .or_insert_with(|| local_types(*scope, source));
+                if let Some(ty) = types.get(name) {
+                    return ty.cloned();
+                }
+            }
+            return None;
         }
         let class = constructed(value, source)?;
         if class == "super" {
@@ -408,8 +501,8 @@ fn constructed(value: Node<'_>, source: &[u8]) -> Option<String> {
     (is_class || name == "super").then(|| name.to_owned())
 }
 
-/// 関数の中で宣言した変数の、名前とクラス。
-fn local_types(function: Node<'_>, source: &[u8]) -> LocalTypes {
+/// 関数の中か、モジュールの直下で宣言した変数の、名前とクラス。
+fn local_types(scope: Node<'_>, source: &[u8]) -> LocalTypes {
     let mut types = LocalTypes::default();
     let text = |node: Node<'_>| node.utf8_text(source).unwrap_or_default();
     let class_name = |ty: Node<'_>| {
@@ -419,7 +512,11 @@ fn local_types(function: Node<'_>, source: &[u8]) -> LocalTypes {
             .all(|c| c.is_alphanumeric() || c == '_')
             .then(|| name.to_owned())
     };
-    let _: ControlFlow<()> = walk_preorder(function, Children::Named, |node, _| {
+    let is_module = scope.kind() == "module";
+    let _: ControlFlow<()> = walk_preorder(scope, Children::Named, |node, _| {
+        if is_module && matches!(node.kind(), "class_definition" | "function_definition") {
+            return ControlFlow::Continue(Walk::Skip);
+        }
         match node.kind() {
             "typed_parameter" | "typed_default_parameter" => {
                 let name = node
@@ -556,6 +653,12 @@ pub(super) fn judge(
         let path = file.path.as_str();
         for one in &file.content.uses {
             for (index, removal) in removals.named(Tracked::Python, &one.name) {
+                let is_attribute = removal.declaration.category() == Category::Value
+                    && removal.declaration.owner.is_some();
+                // 外から値を入れて、消したメソッドの代わりを作るところ。
+                if one.is_write && !is_attribute {
+                    continue;
+                }
                 let certainty = match (&removal.declaration.owner, &one.target) {
                     (None, Target::Imported(module)) => Some((std::slice::from_ref(module), path)),
                     (None, Target::Attribute(modules)) => Some((modules.as_slice(), path)),
@@ -588,11 +691,13 @@ pub(super) fn judge(
                     (Some(owner), Target::Member(Some(class))) => {
                         let ancestors = classes.ancestors(class);
                         let holders = members.get(one.name.as_str());
-                        let is_kept = holders
-                            .into_iter()
-                            .flatten()
-                            .any(|holder| holder.is_none_or(|holder| ancestors.contains(holder)));
+                        // メソッドは、外から入れた値に差し替わることがある。
+                        let is_kept = holders.into_iter().flatten().any(|holder| {
+                            holder.map_or(!is_attribute, |holder| ancestors.contains(holder))
+                        });
                         match classes.kinship(class, owner) {
+                            // 自分か上位のクラスが、同じ名前の属性を持つ。
+                            Kinship::Related if is_attribute && is_kept => None,
                             Kinship::Related => Some(!is_kept),
                             Kinship::Unknown if !is_kept => is_suspected(owner),
                             Kinship::Unknown | Kinship::Unrelated => None,

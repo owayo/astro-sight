@@ -1,0 +1,111 @@
+=== fields and an alias
+--- before rate.zig
+pub const Rate = struct {
+    percent: i32 = 10,
+    count: i32 = 1,
+};
+--- after rate.zig
+pub const Rate = struct {
+    ratio: i32 = 10,
+    count: i32 = 2,
+};
+--- same main.zig
+const mod = @import("rate.zig");
+const Price = @import("rate.zig").Rate;
+
+const Tax = struct { percent: i32 };
+
+pub const base = Price{ .percent = 1 }; // hit
+pub const typed: mod.Rate = .{ .percent = 1 }; // hit
+
+pub fn show(rate: *const mod.Rate, price: Price, tax: Tax) i32 {
+    const other = make();
+    _ = other.percent; // low
+    _ = tax.percent + price.count;
+    return rate.percent + price.percent; // hit
+}
+=== fields of an enum
+--- before color.zig
+pub const Color = enum {
+    red,
+    blue,
+};
+--- after color.zig
+pub const Color = enum {
+    red,
+};
+--- same main.zig
+const Color = @import("color.zig").Color;
+
+pub fn show(color: Color) i32 {
+    if (color == .blue) return 1; // hit
+    return switch (color) {
+        .blue => 2, // hit
+        Color.red => 3,
+    };
+}
+=== exhaustive switch after an added field
+--- before color.zig
+pub const Color = enum {
+    red,
+    blue,
+};
+--- after color.zig
+pub const Color = enum {
+    red,
+    blue,
+    black,
+};
+--- same main.zig
+const Color = @import("color.zig").Color;
+
+pub fn all(color: Color) i32 {
+    return switch (color) { // hit
+        .red => 1,
+        .blue => 2,
+    };
+}
+
+pub fn some(color: Color) i32 {
+    return switch (color) {
+        .red => 1,
+        else => 2,
+    };
+}
+=== followed through other declarations
+--- before rate.zig
+pub const Rate = struct {
+    percent: i32 = 1,
+};
+--- after rate.zig
+pub const Rate = struct {
+    ratio: i32 = 1,
+};
+--- same order.zig
+const Rate = @import("rate.zig").Rate;
+
+pub const Other = struct { percent: i32 };
+
+pub const Order = struct {
+    rate: ?*Rate = null,
+    other: Other,
+    inner: struct { last: Rate, percent: i32 },
+};
+--- same main.zig
+const Order = @import("order.zig").Order;
+
+pub fn show(order: *Order) i32 {
+    const rate = order.inner.last;
+    use(order.rate.?.percent); // hit
+    use(rate.percent); // hit
+    return order.other.percent + order.inner.percent;
+}
+
+pub const Big = struct {
+    const Self = @This();
+    order: Order,
+
+    pub fn own(self: *Self) i32 {
+        return self.order.inner.last.percent; // hit
+    }
+};

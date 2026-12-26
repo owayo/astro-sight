@@ -19,6 +19,7 @@ mod python_contracts;
 mod record;
 mod rust_modified;
 mod signature;
+mod type_headers;
 
 pub(crate) use availability::*;
 use contract::*;

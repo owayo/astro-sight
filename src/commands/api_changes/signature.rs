@@ -4,12 +4,12 @@ use super::signature_tokens::{SigTokens, destructured_pattern_text, signature_to
 use super::*;
 
 /// シンボルの種類に応じた API シグネチャを抽出する。
-/// 関数/メソッド → 宣言行、struct/enum/trait/interface/class → 宣言行のみ。
+/// 関数/メソッド → 宣言行、struct/enum/trait/interface/class → 1 行にした見出し (`type_contract`)。
 ///
-/// クラス/型は宣言行（`class Foo(Bar):` や `struct Foo {` など）のみをシグネチャとする。
 /// 本体（メソッド本体や private フィールド）の変更でクラス全体の API 変更として
-/// 再検出されるのを避けるため、メンバーの集約はしない。
-/// メンバー個々の変更は method シンボル単独で検出される。
+/// 再検出されるのを避けるため、メンバーの集約はしない。メソッドの変更は method シンボル単独で、値を持つ
+/// メンバーと列挙子の変更は、残った利用の影響 (`impact::removed::fields`) として検出される。
+/// Rust と TypeScript は、公開のメンバーもシグネチャに並べる。
 ///
 /// function / method の場合は tree-sitter ノードで「宣言開始から body 直前まで」を
 /// 抽出し、whitespace を正規化して signature とする。これにより `where` 句や複数行
@@ -271,48 +271,17 @@ pub(crate) fn extract_api_signature_with_original(
         return sig;
     }
 
-    // Python の class は宣言ヘッダ全体 (`class X(` 〜 body 直前) を signature にする。
-    //
-    // 先頭行 fallback だと、black / ruff が折り返した
-    // `class Payload(\n    TypedDict,\n    total=False,\n):` のヘッダが `class Payload(` に
-    // なり、2 行目以降のキーワード引数が signature に現れない。`python_contract.rs` は
-    // `old_sig` / `new_sig` に `total` の字面があるかで安価に前段フィルタしているため、
-    // 折り返しヘッダでは `total=` の反転を分類できず contract ラベルが失われていた。
-    //
-    // 「丸括弧が閉じていない signature は TypedDict 候補扱いにする」という回避は採らない。
-    // 3 値判定 (`PythonContractDetection`) では解析に失敗すると `PotentialBreakingChange` へ
-    // 倒れるため、無関係な複数行 Python class が広く blocking 化する。signature 抽出側を
-    // 正しくするのが本筋。
-    //
-    // 適用は **Python の class だけ**に閉じる (他言語の class signature 出力は不変)。
-    if lang_id == crate::language::LangId::Python && sym.kind == SymbolKind::Class {
-        let start = tree_sitter::Point {
-            row: sym.range.start.line,
-            column: sym.range.start.column,
-        };
-        let end = tree_sitter::Point {
-            row: sym.range.end.line,
-            column: sym.range.end.column,
-        };
-        if let Some(node) = root.descendant_for_point_range(start, end) {
-            let mut cur = node;
-            loop {
-                if cur.kind() == "class_definition" {
-                    let s = cur.start_byte();
-                    let e = cur
-                        .child_by_field_name("body")
-                        .map(|b| b.start_byte())
-                        .unwrap_or_else(|| cur.end_byte());
-                    if let Some(bytes) = source.get(s..e) {
-                        return normalize_signature_whitespace(bytes);
-                    }
-                    break;
-                }
-                match cur.parent() {
-                    Some(p) => cur = p,
-                    None => break,
-                }
-            }
+    // 型は、折り返しとコメントを除いて 1 行にした見出しを signature にする。先頭行だけだと、2 行目より後ろの
+    // 引数や基底の変更を見落とし、折り返しただけの変更を別の宣言とみなす。値を持つメンバーと列挙子の変更は、
+    // `impact` が残った利用で判定する。Python の `total=` の判定 (`python_contract.rs`) も、この字面を読む。
+    if is_type_symbol(sym.kind, lang_id) {
+        let (start, end) = (&sym.range.start, &sym.range.end);
+        let range = (
+            tree_sitter::Point::new(start.line, start.column),
+            tree_sitter::Point::new(end.line, end.column),
+        );
+        if let Some(header) = crate::engine::type_contract::header(lang_id, root, source, range) {
+            return header.display();
         }
     }
 
@@ -322,6 +291,27 @@ pub(crate) fn extract_api_signature_with_original(
         .unwrap_or(&"")
         .trim()
         .to_string()
+}
+
+/// 見出しを signature にする型か。Rust と TypeScript は、公開の形を並べた専用の signature を持つ。Zig の型は
+/// 変数に入れる。
+pub(crate) fn is_type_symbol(
+    kind: crate::models::symbol::SymbolKind,
+    lang: crate::language::LangId,
+) -> bool {
+    use crate::language::LangId;
+    use crate::models::symbol::SymbolKind;
+    match kind {
+        SymbolKind::Class
+        | SymbolKind::Enum
+        | SymbolKind::Interface
+        | SymbolKind::Struct
+        | SymbolKind::Trait
+        | SymbolKind::Union => !matches!(lang, LangId::Rust | LangId::Tsx | LangId::Typescript),
+        SymbolKind::Constant | SymbolKind::Variable => lang == LangId::Zig,
+        SymbolKind::Type => lang == LangId::Go,
+        _ => false,
+    }
 }
 
 /// Python の関数 signature (`def` 〜 body 直前) の前に、呼び出し方 (束縛) を変える

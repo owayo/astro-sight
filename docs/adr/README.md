@@ -11,3 +11,4 @@
 | [0005](0005-optional-parameters-by-uses.md) | 末尾に省略できる引数を足した変更は、宣言と使い方の両方で互換を決める | 採用 |
 | [0006](0006-stale-imports-by-both-versions.md) | 移動と改名の直し忘れは、変更前と変更後の両方で名前を解いて見つける | 採用 |
 | [0007](0007-same-name-members-by-written-types.md) | 同じ名前のメソッドは、書いた型と、名前でたどった継承だけで見分ける | 採用 |
+| [0008](0008-type-headers-and-members.md) | 型の変更は、見出しは部品で比べ、メンバーは残った利用だけで決める | 採用 |

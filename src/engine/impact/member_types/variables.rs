@@ -42,6 +42,8 @@ struct Binding {
     /// 名前がこの宣言を指しうる範囲。
     seen: Range<usize>,
     value: Option<Value>,
+    /// 型を書かず、値からも読み取れない宣言の、値の範囲 (`val log = order.log`)。
+    source: Option<Range<usize>>,
 }
 
 const EVERYWHERE: Range<usize> = 0..usize::MAX;
@@ -66,13 +68,19 @@ impl Variables {
                 return ControlFlow::Continue(Walk::Skip);
             }
             found.is_opaque |= is_opaque(lang, node, source);
-            for (name, value) in declared(lang, node, parent, extent, source) {
+            for (name, value, from) in declared(lang, node, parent, extent, source) {
                 known.insert(name.id());
                 let seen = match extent {
                     Extent::Members => EVERYWHERE,
                     Extent::Function | Extent::File => seen_from(lang, node, &ancestors),
                 };
-                found.add(spelling(lang, name, source), Binding { seen, value });
+                let from = from.filter(|_| value.is_none());
+                let binding = Binding {
+                    seen,
+                    value,
+                    source: from.map(|from| from.byte_range()),
+                };
+                found.add(spelling(lang, name, source), binding);
             }
             // 読み取れない書き方の宣言と代入は、どこまで効くかも分からない。
             if is_variable(lang, node)
@@ -82,6 +90,7 @@ impl Variables {
                 let binding = Binding {
                     seen: EVERYWHERE,
                     value: None,
+                    source: None,
                 };
                 found.add(spelling(lang, node, source), binding);
             }
@@ -94,7 +103,9 @@ impl Variables {
     fn add(&mut self, name: &str, binding: Binding) {
         let bindings = self.bindings.entry(name.to_owned()).or_default();
         // どこでも分からない名前は、もう変わらない。
-        let is_lost = |known: &Binding| known.value.is_none() && known.seen == EVERYWHERE;
+        let is_lost = |known: &Binding| {
+            known.value.is_none() && known.source.is_none() && known.seen == EVERYWHERE
+        };
         if bindings.last().is_none_or(|last| !is_lost(last)) {
             bindings.push(binding);
         }
@@ -120,6 +131,16 @@ impl Variables {
             };
         }
         Some(same)
+    }
+}
+
+impl Variables {
+    /// 位置 `at` に書いた `name` に入れた値の範囲。指しうる宣言が 1 つだけで、型を読み取れないとき。
+    pub(super) fn source(&self, name: &str, at: usize) -> Option<Range<usize>> {
+        let bindings = self.bindings.get(name)?.iter();
+        let mut seen = bindings.filter(|binding| binding.seen.contains(&at));
+        let only = seen.next().filter(|_| !self.is_opaque)?;
+        seen.next().is_none().then(|| only.source.clone())?
     }
 }
 
@@ -394,6 +415,9 @@ fn is_variable(lang: LangId, node: Node<'_>) -> bool {
     }
 }
 
+/// 宣言した名前と、値の型と、型を書かずに入れた値。
+type Declared<'t> = (Node<'t>, Option<Value>, Option<Node<'t>>);
+
 /// 節 `node` が宣言する名前のうち、型を読み取れるもの。
 fn declared<'t>(
     lang: LangId,
@@ -401,7 +425,7 @@ fn declared<'t>(
     parent: Option<Node<'t>>,
     extent: Extent,
     source: &[u8],
-) -> Vec<(Node<'t>, Option<Value>)> {
+) -> Vec<Declared<'t>> {
     let field = |name| node.child_by_field_name(name);
     let written = |ty: Option<Node<'_>>| {
         let ty = ty.and_then(|ty| type_name(lang, ty, source));
@@ -409,15 +433,16 @@ fn declared<'t>(
     };
     // 書いた型が無ければ、値の型。
     let typed = |name: Option<Node<'t>>, ty: Option<Node<'t>>, value: Option<Node<'t>>| {
+        let from = value.filter(|_| ty.is_none());
         let value = match ty {
             Some(ty) => written(Some(ty)),
             None => value.and_then(|value| value_of(lang, value, source)),
         };
-        name.map(|name| (name, value)).into_iter().collect()
+        name.map(|name| (name, value, from)).into_iter().collect()
     };
-    let untyped = |name: Option<Node<'t>>| -> Vec<(Node<'t>, Option<Value>)> {
+    let untyped = |name: Option<Node<'t>>| -> Vec<Declared<'t>> {
         let name = name.filter(|name| is_variable(lang, *name));
-        name.map(|name| (name, None)).into_iter().collect()
+        name.map(|name| (name, None, None)).into_iter().collect()
     };
     match (lang, node.kind()) {
         (LangId::Javascript | LangId::Typescript | LangId::Tsx, "variable_declarator") => {
@@ -506,7 +531,7 @@ fn declared<'t>(
             typed(name, field("type"), None)
         }
         // `log => log.Put(1)` の引数は、識別子ではない節になる。
-        (LangId::CSharp, "implicit_parameter") => vec![(node, None)],
+        (LangId::CSharp, "implicit_parameter") => vec![(node, None, None)],
         (LangId::Java, "lambda_expression") => untyped(field("parameters")),
         (LangId::Java, "inferred_parameters") => children(node)
             .into_iter()
@@ -519,7 +544,7 @@ fn declared<'t>(
                 .flat_map(|declarator| {
                     let name = declarator.child_by_field_name("name");
                     if declarator.child_by_field_name("dimensions").is_some() {
-                        return name.map(|name| (name, None)).into_iter().collect();
+                        return name.map(|name| (name, None, None)).into_iter().collect();
                     }
                     typed(name, ty, declarator.child_by_field_name("value"))
                 })
@@ -590,9 +615,9 @@ fn declared<'t>(
         (LangId::Go, "short_var_declaration") => {
             let names = field("left").map_or_else(Vec::new, children);
             let values = field("right").map_or_else(Vec::new, children);
-            // `log, ok := value.(*Log)`
+            // `log, ok := value.(*Log)` と `log, err := open()` の、最初の名前。
             let is_paired = values.len() == names.len()
-                || matches!(values[..], [only] if only.kind() == "type_assertion_expression");
+                || matches!(values[..], [only] if matches!(only.kind(), "call_expression" | "type_assertion_expression"));
             let value = |index: usize| values.get(index).copied().filter(|_| is_paired);
             names
                 .iter()
@@ -613,6 +638,10 @@ fn declared<'t>(
         }
         (LangId::Php, "assignment_expression") if extent != Extent::File => {
             let name = field("left").filter(|left| left.kind() == "variable_name");
+            typed(name, None, field("right"))
+        }
+        (LangId::Ruby, "assignment") => {
+            let name = field("left").filter(|left| left.kind() == "identifier");
             typed(name, None, field("right"))
         }
         (LangId::Php, "catch_clause") => {
@@ -720,6 +749,14 @@ pub(super) fn value_of(lang: LangId, value: Node<'_>, source: &[u8]) -> Option<V
                     _ => return None,
                 };
                 return Value::of(text(name, source).to_owned(), true);
+            }
+            // `Rate.new`
+            "call" if lang == LangId::Ruby => {
+                let class = field("receiver")?;
+                let class = class.child_by_field_name("name").unwrap_or(class);
+                let is_new = field("method").is_some_and(|name| text(name, source) == "new");
+                let is_class = is_new && class.kind() == "constant";
+                return Value::of(is_class.then(|| text(class, source).to_owned())?, true);
             }
             "object_creation_expression" if lang == LangId::Php => {
                 let class = *children(value).first()?;
@@ -1054,8 +1091,27 @@ fn readers(lang: LangId) -> &'static [&'static str] {
             "variadic_unpacking",
             "yield_expression",
         ],
+        LangId::Ruby => &[
+            "argument_list",
+            "array",
+            "binary",
+            "body_statement",
+            "call",
+            "conditional",
+            "element_reference",
+            "hash_splat_argument",
+            "if_modifier",
+            "interpolation",
+            "pair",
+            "parenthesized_statements",
+            "range",
+            "return",
+            "splat_argument",
+            "then",
+            "unary",
+            "unless_modifier",
+        ],
         LangId::Python
-        | LangId::Ruby
         | LangId::Rust
         | LangId::C
         | LangId::Cpp
@@ -1066,7 +1122,7 @@ fn readers(lang: LangId) -> &'static [&'static str] {
 }
 
 /// 名前 `node` を読むだけの場所か。
-fn is_read(lang: LangId, node: Node<'_>, ancestors: &[Node<'_>]) -> bool {
+pub(super) fn is_read(lang: LangId, node: Node<'_>, ancestors: &[Node<'_>]) -> bool {
     let Some(parent) = ancestors.last().copied() else {
         return false;
     };
@@ -1107,6 +1163,8 @@ fn is_read(lang: LangId, node: Node<'_>, ancestors: &[Node<'_>]) -> bool {
             is(&["right"])
         }
         (LangId::Php, "arrow_function") => is(&["body"]),
+        (LangId::Ruby, "assignment" | "operator_assignment") => is(&["right"]),
+        (LangId::Ruby, "if" | "unless" | "while" | "until") => is(&["condition"]),
         _ => false,
     }
 }

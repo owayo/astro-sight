@@ -59,13 +59,13 @@ fn java_type_change_after_annotation_reaches_clients() {
         ),
         (
             "Size",
-            "public enum Size",
             "public enum Size\n    implements java.io.Serializable",
+            "public enum Size",
         ),
         (
             "Item",
+            "public record Item(int id)\n    implements java.io.Serializable",
             "public record Item(int id)",
-            "public record Item(long id)",
         ),
     ];
     let write = |name: &str, header: &str| {
@@ -178,6 +178,10 @@ fn java_type_impact_resolves_each_use_against_its_package() {
         );
         repo.write(format!("{app}/Star.java"), format!("package {app}.ui;\nimport {app}.model.*;\nclass Star {{\n    Object card = new Card();\n}}\n"));
     }
+    repo.write(
+        "shop/Card.java",
+        "package shop.model;\npublic class Card implements java.io.Serializable {}\n",
+    );
     repo.write("blog/Cross.java", "package blog.ui;\nimport shop.model.Card;\nclass Cross {\n    Object card = new Card();\n}\n");
     repo.write("Mixed.java", "package ui;\nimport blog.model.Card;\nclass Mixed {\n    Object a = new Card();\n    Object b = new shop.model.Card();\n    Object c = new blog.model.Card();\n}\n");
     repo.write(
@@ -187,7 +191,7 @@ fn java_type_impact_resolves_each_use_against_its_package() {
     repo.commit_all("base");
     repo.write(
         "shop/Card.java",
-        "package shop.model;\npublic class Card implements java.io.Serializable {}\n",
+        "package shop.model;\npublic class Card {}\n",
     );
     let result = hook(&repo, 1);
     let sites = |key: &str| {

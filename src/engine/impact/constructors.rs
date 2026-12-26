@@ -2,7 +2,7 @@
 //!
 //! `__init__` や `constructor` のような名前は、呼び出す側に現れない。クラスの名前が現れるファイルで
 //! 生成の呼び出しを集め、書いた引数を、変える前と変えた後のコンストラクターに当てはめる。
-//! Java は `java_constructors` が扱う。C++ と、Kotlin の主コンストラクターは、クラスの参照として探す。
+//! Java は `java_constructors` が扱う。C++ は、クラスの参照として探す。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -60,8 +60,6 @@ struct Constructor {
     scope: Scope,
     /// 宣言の始まりから、引数の並びの終わりまでの行。
     rows: std::ops::RangeInclusive<usize>,
-    /// クラスの見出しに書いたもの (C# と Kotlin)。変えると、クラスの参照がすべて影響に出る。
-    in_header: bool,
 }
 
 impl Constructor {
@@ -71,7 +69,6 @@ impl Constructor {
             spelling: compact(parameters, source),
             scope: Scope::Outside,
             rows: declaration.start_position().row..=parameters.end_position().row,
-            in_header: false,
         }
     }
 
@@ -82,7 +79,6 @@ impl Constructor {
             spelling: String::new(),
             scope: Scope::Outside,
             rows: 0..=0,
-            in_header: false,
         }
     }
 
@@ -349,14 +345,8 @@ fn changed_classes(lang: LangId, file: &str, old: &[Class], current: &[Class]) -
             continue;
         };
         let available = usable_constructors(current, present).map(|(_, constructors)| constructors);
-        let is_written = declared(old, &class.path).next().is_some();
         if class.is_generated && available.is_none() {
             // 書いていないコンストラクターは、変えた後のものを読み取れたときだけ比べる。
-            continue;
-        }
-        // 見出しに書き足した引数は、クラスの参照として探す。
-        let headers = available.iter().flatten();
-        if !is_written && headers.into_iter().any(|constructor| constructor.in_header) {
             continue;
         }
         let is_changed = |constructor: &Constructor| {
@@ -370,7 +360,7 @@ fn changed_classes(lang: LangId, file: &str, old: &[Class], current: &[Class]) -
         };
         let previous: Vec<_> = before
             .into_iter()
-            .filter(|constructor| !constructor.in_header && is_changed(constructor))
+            .filter(|constructor| is_changed(constructor))
             .collect();
         if previous.is_empty() {
             continue;
@@ -588,9 +578,16 @@ impl Index {
 
     /// `file` にある、引数の合わなくなった生成の呼び出し。
     pub(super) fn sites(&self, file: &CallerFile<'_>, modules: &mut Modules<'_>) -> Vec<Site> {
+        self.broken_calls(file, Some(modules))
+    }
+
+    /// `modules` が無ければ、JavaScript と TypeScript の呼び出しは読まない。
+    fn broken_calls(&self, file: &CallerFile<'_>, modules: Option<&mut Modules<'_>>) -> Vec<Site> {
         let calls = match file.lang {
             LangId::Python => python::calls(self, file),
-            LangId::Javascript | LangId::Typescript | LangId::Tsx => js::calls(self, file, modules),
+            LangId::Javascript | LangId::Typescript | LangId::Tsx => {
+                modules.map_or_else(Vec::new, |modules| js::calls(self, file, modules))
+            }
             LangId::Php => php::calls(self, file),
             LangId::CSharp => csharp::calls(self, file),
             LangId::Swift => swift::calls(self, file),
@@ -625,6 +622,50 @@ impl Index {
                     end_row: call.end_row,
                 })
             })
+            .collect()
+    }
+}
+
+/// 作り方の変わった型 1 つの、生成の呼び出しの確かめ方。API の差分が使う。
+pub(crate) struct ConstructorCheck {
+    index: Index,
+}
+
+impl ConstructorCheck {
+    /// `file` の型 `name` の作り方が、旧新の構文木で変わったか。変わっていないか、比べられなければ `None`。
+    /// `callers` は、`name` の現れるファイル。
+    pub(crate) fn new(
+        dir: &Path,
+        (lang, file, name): (LangId, &str, &str),
+        old: (Node<'_>, &[u8]),
+        new: (Node<'_>, &[u8]),
+        callers: &[PathBuf],
+    ) -> Option<Self> {
+        let read = class_reader(lang)?;
+        let mut changes = changed_classes(lang, file, &read(old.0, old.1), &read(new.0, new.1));
+        changes.retain(|change| change.name() == name);
+        (!changes.is_empty()).then(|| Self {
+            index: Index::build(dir, callers, changes, [file]),
+        })
+    }
+
+    /// 引数の合わなくなった呼び出しの、始まりと終わりの行と、変えた後のどのコンストラクターも受け付けないか。
+    pub(crate) fn broken_calls(
+        &self,
+        root: Node<'_>,
+        source: &[u8],
+        lang: LangId,
+        path: &str,
+    ) -> Vec<(usize, usize, bool)> {
+        let file = CallerFile {
+            root,
+            source,
+            lang,
+            path,
+        };
+        let sites = self.index.broken_calls(&file, None).into_iter();
+        sites
+            .map(|site| (site.row, site.end_row, site.is_rejected))
             .collect()
     }
 }
