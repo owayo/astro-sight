@@ -1727,6 +1727,34 @@ impl ImpactCollector<'_> {
             None
         };
         let rust_owner = rust_owner.or_else(|| {
+            if self.rust_path_owner_enabled
+                || self.ref_lang != Some(LangId::Rust)
+                || !changed_free_function()
+            {
+                return None;
+            }
+            let node = node?;
+            let callee = node.parent()?;
+            if callee.kind() != "scoped_identifier"
+                || callee.child_by_field_name("name") != Some(node)
+                || !rust_expression_is_called(callee)
+            {
+                return None;
+            }
+            // 作業ツリーで見つけた呼び出しは、ファイル全体が index と一致したときだけ使う。
+            self.binding_view(source)?;
+            self.rust_path_owner
+                .get_or_init(|| super::rust_path_owner::RustPathOwnerIndex::build(node, source))
+                .free_function_owner(
+                    node,
+                    source,
+                    Path::new(self.dir),
+                    self.path_str,
+                    self.rust_path_owner_project,
+                )
+                .map(|path| (path, true))
+        });
+        let rust_owner = rust_owner.or_else(|| {
             if self.ref_lang != Some(LangId::Rust)
                 || !self
                     .rust_nominal_names

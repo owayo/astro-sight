@@ -138,7 +138,7 @@ pub(super) struct RustPathOwnerIndex {
     registry_qualifiers: RefCell<HashMap<String, bool>>,
     source_hash: blake3::Hash,
     direct_imports: HashMap<String, Vec<String>>,
-    crate_root_imports: HashSet<String>,
+    crate_root_imports: HashMap<String, String>,
     qualified_call_owners: RefCell<HashMap<Vec<String>, Option<QualifiedCallOwner>>>,
     field_types: std::cell::OnceCell<HashSet<String>>,
     macro_paths: std::cell::OnceCell<HashMap<usize, RuleName>>,
@@ -291,7 +291,7 @@ pub(super) struct RustPathOwnerProjectProof {
     layout_cargo_settings: OnceLock<bool>,
     pub(super) canonical_root: Option<PathBuf>,
     ordinary_sources: OnceLock<bool>,
-    nested_checkout_sources: OnceLock<bool>,
+    imported_module_sources: OnceLock<bool>,
     private_scope_sources: OnceLock<bool>,
     reexport_sources: OnceLock<bool>,
     safe_private_import_environment: OnceLock<bool>,
@@ -414,7 +414,7 @@ impl RustPathOwnerProjectProof {
             layout_cargo_settings: OnceLock::new(),
             canonical_root: root.canonicalize().ok(),
             ordinary_sources: OnceLock::new(),
-            nested_checkout_sources: OnceLock::new(),
+            imported_module_sources: OnceLock::new(),
             private_scope_sources: OnceLock::new(),
             reexport_sources: OnceLock::new(),
             safe_private_import_environment: OnceLock::new(),
@@ -541,27 +541,54 @@ impl RustPathOwnerProjectProof {
 
     /// 別のリポジトリ内の独立した checkout では、明示した import と定義を照合する場合に限り、
     /// 内側の Cargo の配置を使う。祖先に Cargo.toml があれば外からの取り込みを否定できない。
-    fn allows_imported_module_paths(&self) -> bool {
-        self.allows_module_paths()
-            || self.module_wiring_unchanged
-                && self.layout_cargo_settings_known()
-                && *self.nested_checkout_sources.get_or_init(|| {
-                    let Some(root) = self.canonical_root.as_ref() else {
-                        return false;
-                    };
-                    let mut nested = false;
-                    for ancestor in root.ancestors().skip(1) {
-                        if !matches!(ancestor.join("Cargo.toml").try_exists(), Ok(false)) {
-                            return false;
-                        }
-                        nested |= ancestor.join(".git").exists();
-                    }
-                    let git = root.join(".git");
-                    nested
-                        && git.symlink_metadata().is_ok_and(|meta| meta.is_dir())
-                        && git_directory_shape(&git)
-                        && scan_package_sources(root, source_can_retarget_modules)
-                })
+    fn imported_module_project(&self) -> Option<&Self> {
+        if self.allows_module_paths() {
+            return Some(self);
+        }
+        // index の場合、配置と宣言は同じ写しで照合し、祖先だけは元の checkout で調べる。
+        let view = if self.staged_binding_diff.is_some() {
+            self.private_call_project()?
+        } else {
+            self.module_wiring_unchanged.then_some(self)?
+        };
+        let valid = self.imported_module_sources.get_or_init(|| {
+            if !view.layout_cargo_settings_known() {
+                return false;
+            }
+            if let Some(input) = self.staged_binding_diff.as_deref() {
+                let files = crate::engine::diff::parse_unified_diff(input);
+                if !module_wiring_unchanged(&view.root, &files, input) {
+                    return false;
+                }
+            }
+            let (Ok(checkout), Some(root)) =
+                (self.layout_checkout.canonicalize(), &view.canonical_root)
+            else {
+                return false;
+            };
+            let mut nested = false;
+            for ancestor in checkout.ancestors().skip(1) {
+                if !matches!(ancestor.join("Cargo.toml").try_exists(), Ok(false)) {
+                    return false;
+                }
+                let Ok(has_git) = ancestor.join(".git").try_exists() else {
+                    return false;
+                };
+                nested |= has_git;
+            }
+            if nested {
+                let git = checkout.join(".git");
+                if !git.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+                    || !git_directory_shape(&git)
+                {
+                    return false;
+                }
+            } else if self.staged_binding_diff.is_none() {
+                return false;
+            }
+            scan_package_sources(root, source_can_retarget_modules)
+        });
+        valid.then_some(view)
     }
 
     /// 変更元と参照元を、manifest と mod の宣言だけで通常の Cargo ソースのモジュールに結び付ける。
@@ -2574,6 +2601,7 @@ impl RustPathOwnerIndex {
             node = parent;
         }
         let mut direct_imports = HashMap::new();
+        let mut crate_root_imports = HashMap::new();
         let mut ambiguous_imports = HashSet::new();
         let mut inline_child_functions = HashMap::new();
         let mut type_counts = HashMap::<String, usize>::new();
@@ -2634,13 +2662,19 @@ impl RustPathOwnerIndex {
                 use_names(child, source, true)
             });
             import_names = import_names.zip(bound).map(|(mut names, found)| {
-                names.extend(found);
+                for name in found {
+                    if !names.insert(name.clone()) {
+                        ambiguous_imports.insert(name);
+                    }
+                }
                 names
             });
+            collect_crate_module_imports(child, source, &mut crate_root_imports);
             let Some(path) = child
                 .utf8_text(source)
                 .ok()
                 .and_then(plain_crate_import_path)
+                .filter(|path| path.len() > 2)
             else {
                 continue;
             };
@@ -2655,6 +2689,10 @@ impl RustPathOwnerIndex {
         }
         for name in ambiguous_imports {
             direct_imports.remove(&name);
+            crate_root_imports.remove(&name);
+        }
+        if root_uncertain || glob_import || import_names.is_none() {
+            crate_root_imports.clear();
         }
         direct_imports.retain(|name, _| {
             root_imports
@@ -2663,10 +2701,6 @@ impl RustPathOwnerIndex {
                 .count()
                 == 1
         });
-        let crate_root_imports = direct_imports
-            .extract_if(|_, path| path.len() == 2)
-            .map(|(name, _)| name)
-            .collect();
         let safe_name = |name: &str| {
             !root_uncertain
                 && import_names
@@ -2873,16 +2907,24 @@ impl RustPathOwnerIndex {
             }
             let ordinary = project.allows_module_paths();
             let mut segments = path_segments(parent, source)?;
-            if let [child, function] = segments.as_slice()
-                && self.unshadowed_qualified_paths.contains(&parent.id())
-                && parent.parent().is_some_and(|call| {
-                    call.kind() == "call_expression"
-                        && call.child_by_field_name("function") == Some(parent)
-                })
-                && !project.reexport_old_sources.contains_key(ref_file)
+            let direct_call = parent.parent().is_some_and(|call| {
+                call.kind() == "call_expression"
+                    && call.child_by_field_name("function") == Some(parent)
+            }) && !project.reexport_old_sources.contains_key(ref_file);
+            if direct_call
+                && !ordinary
+                && let [anchor, child, function] = segments.as_slice()
+                && anchor == "crate"
             {
-                if self.crate_root_imports.contains(child) {
-                    return self.declared_module_function(dir, ref_file, child, function, project);
+                return self.declared_module_function(ref_file, child, function, true, project);
+            }
+            if direct_call
+                && let [child, function] = segments.as_slice()
+                && self.unshadowed_qualified_paths.contains(&parent.id())
+            {
+                if let Some(module) = self.crate_root_imports.get(child) {
+                    return self
+                        .declared_module_function(ref_file, module, function, true, project);
                 }
                 if self
                     .inline_child_functions
@@ -2900,7 +2942,7 @@ impl RustPathOwnerIndex {
                 {
                     if !ordinary {
                         return self
-                            .declared_module_function(dir, ref_file, child, function, project);
+                            .declared_module_function(ref_file, child, function, false, project);
                     }
                     segments.insert(0, "self".to_owned());
                 }
@@ -2922,20 +2964,19 @@ impl RustPathOwnerIndex {
 
     fn declared_module_function(
         &self,
-        dir: &Path,
         ref_file: &Path,
         child: &str,
         function: &str,
+        imported: bool,
         project: &RustPathOwnerProjectProof,
     ) -> Option<PathBuf> {
-        let imported = self.crate_root_imports.contains(child);
-        if imported {
-            if !project.allows_imported_module_paths() {
-                return None;
-            }
-        } else if !project.allows_reexport_paths() {
-            return None;
-        }
+        let staged = project.staged_binding_diff.is_some();
+        let project = if imported {
+            project.imported_module_project()?
+        } else {
+            project.allows_reexport_paths().then_some(project)?
+        };
+        let dir = &project.root;
         let (_, src, modules) = self
             .module_context
             .get_or_init(|| source_module_path(dir, ref_file))
@@ -2960,7 +3001,7 @@ impl RustPathOwnerIndex {
         }
         // 別ファイルで use が変わっても、呼び出し元から子の直接定義までの配置を
         // 旧新で確かめられる。呼び出し元と子自身はどちらも差分に含まれない。
-        if !project.private_scope_wiring_unchanged {
+        if !staged && !project.private_scope_wiring_unchanged {
             if !project.callable_layout_stable()
                 || !project.unrelocated(ref_file)
                 || !project.unrelocated(&owner)
@@ -5302,6 +5343,50 @@ pub(super) fn path_segments(node: Node<'_>, source: &[u8]) -> Option<Vec<String>
     }
     reversed.reverse();
     Some(reversed)
+}
+
+/// ファイル直下の use crate::... で束縛した名前から、ルート直下の宣言名を引く。
+fn collect_crate_module_imports(
+    declaration: Node<'_>,
+    source: &[u8],
+    imports: &mut HashMap<String, String>,
+) {
+    use crate::engine::rust_use_tree::{RustPubUseEdge, expand_rust_use_tree_edges_ast};
+
+    let Some(argument) = declaration.child_by_field_name("argument") else {
+        return;
+    };
+    let path = if argument.kind() == "use_as_clause" {
+        argument.child_by_field_name("path")
+    } else {
+        Some(argument)
+    };
+    if path
+        .and_then(|path| path.child_by_field_name("path"))
+        .is_none_or(|root| root.kind() != "crate")
+        || declaration.named_child(0) != Some(argument)
+        || has_attribute_prefix(declaration)
+    {
+        return;
+    }
+    let mut edges = Vec::new();
+    if expand_rust_use_tree_edges_ast(argument, source, &[], &[], &[], None, &mut edges).is_none() {
+        return;
+    }
+    for edge in edges {
+        if let RustPubUseEdge::Named {
+            exported_name,
+            target_module,
+            target_item,
+            ..
+        } = edge
+            && target_module.is_empty()
+            && exported_name.is_ascii()
+            && target_item.is_ascii()
+        {
+            imports.insert(exported_name, target_item);
+        }
+    }
 }
 
 fn plain_crate_import_path(text: &str) -> Option<Vec<String>> {
