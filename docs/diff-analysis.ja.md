@@ -1194,6 +1194,8 @@ Python、JavaScript、TypeScript、Ruby、Go、Java、Kotlin、C#、PHP、C、Ru
 
 `--hook` では `trunc: [{"f": "generated.rs", "r": "untracked_file_too_large"}]` として出力する（検出ではなく解析範囲の申告なので exit 1 にはしない）。`impact` は構造化 JSON を持たないため stderr の `note:` 行で出す。`--staged` / `--diff` / `--diff-file` は明示された範囲を尊重するため未追跡の取り込み自体を行わない。
 
+未追跡ファイルを 1 件加えると差分全体が 100 MiB を超える場合、そこで追加を止める。そのファイル以降の追加対象について、拡張子ごとの件数と代表パス（各 3 件まで）を `truncations` の `untracked_diff_size_limit` に記録する。フックの `trunc` にも同じ内訳を出す。すでにリネームとして処理したファイルと個別上限で申告したファイルは重複して数えない。
+
 ### staged review の書き出しの上限
 
 `review --git --staged` は通常、index 全体を一時ディレクトリに書き出す。通常ファイルが 50,000 件または合計 512 MiB を超えると、`truncations` に `staged_snapshot_unavailable` が出る。API 判定に使う変更ファイルと関連するソース・設定は、作業ツリーと index の一致にかかわらず index から読む。たとえば、関数の削除をステージした後に作業ツリーの宣言を元に戻しても、ステージした削除が報告される。この書き出しにも同じ件数・容量の上限を適用し、収まらなければエラーを返す。

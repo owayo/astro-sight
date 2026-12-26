@@ -1074,19 +1074,53 @@ fn append_untracked_added_diffs(
         }
     }
 
-    // 未 pair の未追跡は従来通り「全行追加の新規ファイル」として合成する。
-    // 取り込み上限超過は合成しない (truncations に記録済み)。
-    let mut total = diff.len();
-    for u in &untracked {
-        if paired_untracked.contains(u.rel_path.as_str()) || u.oversized {
+    append_unpaired_untracked_diffs(
+        diff,
+        &untracked,
+        &paired_untracked,
+        MAX_INPUT_SIZE,
+        truncations,
+    );
+}
+
+fn append_unpaired_untracked_diffs(
+    diff: &mut String,
+    untracked: &[UntrackedSourceFile],
+    paired_untracked: &std::collections::HashSet<&str>,
+    limit: usize,
+    truncations: &mut Vec<TruncationInfo>,
+) {
+    // rename 済みと個別上限で申告済みのファイルは、残りの件数にも含めない。
+    let mut additions = untracked
+        .iter()
+        .filter(|u| !u.oversized && !paired_untracked.contains(u.rel_path.as_str()));
+    while let Some(u) = additions.next() {
+        let synth = synthesize_added_file_diff(&u.rel_path, &u.content);
+        let total = diff.len().saturating_add(synth.len());
+        if total <= limit {
+            diff.push_str(&synth);
             continue;
         }
-        let synth = synthesize_added_file_diff(&u.rel_path, &u.content);
-        total = total.saturating_add(synth.len());
-        if total > MAX_INPUT_SIZE {
-            return;
+
+        // 上限を超えたファイル以降は合成せず、拡張子ごとに件数と先頭 3 件を残す。
+        let mut omitted = std::collections::BTreeMap::<String, (usize, Vec<String>)>::new();
+        for file in std::iter::once(u).chain(additions) {
+            let ext = camino::Utf8Path::new(&file.rel_path)
+                .extension()
+                .unwrap_or_default()
+                .to_lowercase();
+            let (count, examples) = omitted.entry(ext).or_default();
+            *count += 1;
+            if examples.len() < 3 {
+                examples.push(file.rel_path.clone());
+            }
         }
-        diff.push_str(&synth);
+        for (extension, (count, examples)) in omitted {
+            truncations.push(TruncationInfo::untracked_diff_size_limit(
+                extension, count, examples, total, limit,
+            ));
+        }
+        break;
     }
 }
 
@@ -1527,6 +1561,109 @@ fn synthesize_added_file_diff(rel_path: &str, content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpaired_untracked_files_report_diff_size_limit() {
+        let source = |path: &str, content: &str| UntrackedSourceFile {
+            rel_path: path.to_owned(),
+            content: content.to_owned(),
+            oversized: false,
+        };
+        let untracked = [
+            source("early.rs", "fn early() {}"),
+            source("overflow.rs", "pub fn overflow() -> u32 { 1 }"),
+            source("paired.rs", "fn moved() {}"),
+            UntrackedSourceFile {
+                oversized: true,
+                ..source("huge.rs", "")
+            },
+            source("z.rs", "fn z() {}"),
+        ];
+        let paired = std::collections::HashSet::from(["paired.rs"]);
+        let individual = TruncationInfo::untracked_file_too_large("huge.rs", "lines", 5001, 5000);
+        let tracked = "diff --git a/base.rs b/base.rs\n";
+        let added = |i: usize| {
+            let file = &untracked[i];
+            synthesize_added_file_diff(&file.rel_path, &file.content)
+        };
+        let first = format!("{tracked}{}", added(0));
+        let second = format!("{first}{}", added(1));
+        let full = format!("{second}{}", added(4));
+        for limit in [full.len(), full.len() + 1] {
+            let mut diff = tracked.to_owned();
+            let mut truncations = vec![individual.clone()];
+            append_unpaired_untracked_diffs(
+                &mut diff,
+                &untracked,
+                &paired,
+                limit,
+                &mut truncations,
+            );
+            assert_eq!(diff, full);
+            assert_eq!(truncations.as_slice(), std::slice::from_ref(&individual));
+        }
+
+        let mut diff = tracked.to_owned();
+        let mut truncations = Vec::new();
+        append_unpaired_untracked_diffs(
+            &mut diff,
+            &untracked,
+            &paired,
+            full.len() - 1,
+            &mut truncations,
+        );
+        assert_eq!(diff, second);
+        assert_eq!(truncations.len(), 1, "{truncations:?}");
+        let detail = truncations[0].detail.as_ref().unwrap();
+        assert_eq!(detail.count, 1);
+        assert_eq!(detail.examples, ["z.rs"]);
+
+        let mut diff = tracked.to_owned();
+        let mut truncations = vec![individual.clone()];
+        let limit = second.len() - 1;
+        append_unpaired_untracked_diffs(&mut diff, &untracked, &paired, limit, &mut truncations);
+        assert_eq!(diff, first);
+        assert_eq!(truncations.len(), 2, "{truncations:?}");
+        assert_eq!(truncations[0], individual);
+        let report = serde_json::to_value(&truncations[1]).unwrap();
+        assert_eq!(report["reason"], "untracked_diff_size_limit");
+        assert!(truncations[1].message.contains(&second.len().to_string()));
+        assert!(truncations[1].message.contains(&limit.to_string()));
+        assert_eq!(report["detail"]["count"], 2);
+        assert_eq!(
+            report["detail"]["examples"],
+            serde_json::json!(["overflow.rs", "z.rs"])
+        );
+    }
+
+    #[test]
+    fn untracked_diff_size_limit_groups_extensions() {
+        let untracked = ["a.rs", "b.py", "c.RS", "d.rs", "e.rs"].map(|path| UntrackedSourceFile {
+            rel_path: path.to_owned(),
+            content: "x\n".to_owned(),
+            oversized: false,
+        });
+        let mut diff = String::new();
+        let mut truncations = Vec::new();
+        append_unpaired_untracked_diffs(
+            &mut diff,
+            &untracked,
+            &Default::default(),
+            1,
+            &mut truncations,
+        );
+        assert!(diff.is_empty());
+        let reports = serde_json::to_value(&truncations).unwrap();
+        assert_eq!(reports.as_array().unwrap().len(), 2);
+        assert_eq!(
+            reports[0]["detail"],
+            serde_json::json!({"extension":"py", "count":1, "examples":["b.py"]})
+        );
+        assert_eq!(
+            reports[1]["detail"],
+            serde_json::json!({"extension":"rs", "count":4, "examples":["a.rs","c.RS","d.rs"]})
+        );
+    }
 
     #[test]
     fn split_into_file_blocks_splits_by_diff_git_header() {

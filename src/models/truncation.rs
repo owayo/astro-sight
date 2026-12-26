@@ -86,6 +86,8 @@ pub enum TruncationReason {
     /// 公開名を消したか移したファイルを指すように見える import の先を決められず (設定に無い別名・
     /// リポジトリの中のパッケージの名前)、直し忘れかを確かめられなかった。
     UnresolvedImports,
+    /// 未追跡ファイルの追加で --git の合成差分全体が入力上限を超えるため、以降の追加を省いた。
+    UntrackedDiffSizeLimit,
 }
 
 impl TruncationInfo {
@@ -219,10 +221,37 @@ impl TruncationInfo {
         }
     }
 
+    /// 合計上限で省いた未追跡ファイルの拡張子別の内訳。
+    pub(crate) fn untracked_diff_size_limit(
+        extension: String,
+        count: usize,
+        examples: Vec<String>,
+        total: usize,
+        limit: usize,
+    ) -> Self {
+        Self {
+            path: None,
+            reason: TruncationReason::UntrackedDiffSizeLimit,
+            message: format!(
+                "Adding the next file would bring the --git diff to {total} bytes (limit {limit}). \
+                 Omitted {count} untracked .{extension} file(s)."
+            ),
+            detail: Some(UnanalyzableSourceSummary {
+                extension,
+                count,
+                examples,
+                examples_limited_by: None,
+            }),
+        }
+    }
+
     /// 代表パス (未解析ソースの `detail.examples`) の件数。代表パスを持たない申告は 0。
     pub fn example_count(&self) -> usize {
         match (&self.reason, &self.detail) {
-            (TruncationReason::UnanalyzableSource, Some(detail)) => detail.examples.len(),
+            (
+                TruncationReason::UnanalyzableSource | TruncationReason::UntrackedDiffSizeLimit,
+                Some(detail),
+            ) => detail.examples.len(),
             _ => 0,
         }
     }
@@ -245,6 +274,16 @@ impl TruncationInfo {
                 }
                 capped
             }
+            (TruncationReason::UntrackedDiffSizeLimit, Some(detail))
+                if cap < detail.examples.len() =>
+            {
+                let mut capped = self.clone();
+                if let Some(summary) = &mut capped.detail {
+                    summary.examples.truncate(cap);
+                    summary.examples_limited_by = Some(limited_by);
+                }
+                capped
+            }
             _ => self.clone(),
         }
     }
@@ -253,6 +292,28 @@ impl TruncationInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untracked_diff_size_limit_keeps_totals_when_examples_shrink() {
+        let info = TruncationInfo::untracked_diff_size_limit(
+            "rs".into(),
+            8,
+            vec!["a.rs".into(), "b.rs".into()],
+            101,
+            100,
+        );
+        assert_eq!(info.example_count(), 2);
+        let capped = info.with_example_cap(1, ResultLimitKind::TokenBudget);
+        assert_eq!(capped.reason, TruncationReason::UntrackedDiffSizeLimit);
+        assert_eq!(capped.message, info.message);
+        let detail = capped.detail.unwrap();
+        assert_eq!(detail.count, 8);
+        assert_eq!(detail.examples, ["a.rs"]);
+        assert_eq!(
+            detail.examples_limited_by,
+            Some(ResultLimitKind::TokenBudget)
+        );
+    }
 
     #[test]
     fn unanalyzable_source_has_structured_detail_and_preserves_message() {

@@ -68,7 +68,8 @@ impl HookBlockingCategory {
             | TruncationReason::TsExtensionProofUnavailable
             | TruncationReason::GeneratedDetectionUnavailable
             | TruncationReason::TsStripInternalUnavailable
-            | TruncationReason::UnresolvedImports => None,
+            | TruncationReason::UnresolvedImports
+            | TruncationReason::UntrackedDiffSizeLimit => None,
         }
     }
 }
@@ -1200,7 +1201,10 @@ fn add_truncations(report: &mut HookReport, result: &ReviewResult) {
         .map(|t| HookTruncation {
             f: t.path.as_deref(),
             r: t.reason,
-            d: if t.reason == TruncationReason::UnanalyzableSource {
+            d: if matches!(
+                t.reason,
+                TruncationReason::UnanalyzableSource | TruncationReason::UntrackedDiffSizeLimit
+            ) {
                 t.detail
                     .as_ref()
                     .map(|detail| HookUnanalyzableSourceSummary {
