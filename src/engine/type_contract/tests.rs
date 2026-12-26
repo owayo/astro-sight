@@ -220,6 +220,46 @@ fn constructor_parameters_are_told_apart_from_the_rest() {
 }
 
 #[test]
+fn record_method_additions_keep_existing_contracts() {
+    let record = "public record Rate(int X, int Y);";
+    let method = "public record Rate(int X, int Y) { public int Sum() => X + Y; }";
+    assert_all(&[
+        (LangId::CSharp, Same, record, method),
+        (
+            LangId::CSharp,
+            Same,
+            method,
+            "public record Rate(int X, int Y) { public int First() { return X; }\n public int Sum() => X+Y; }",
+        ),
+        (
+            LangId::CSharp,
+            Constructor,
+            record,
+            "public record Rate(int X, int Y, int Z) { public void Deconstruct(out int x, out int y) => (x, y) = (X, Y); }",
+        ),
+        (LangId::CSharp, Unknown, method, record),
+        (
+            LangId::CSharp,
+            Unknown,
+            method,
+            "public record Rate(int X, int Y) { public int Sum(int n) => X + Y + n; }",
+        ),
+        (
+            LangId::CSharp,
+            Unknown,
+            "public abstract record Rate(int X, int Y);",
+            "public abstract record Rate(int X, int Y) { public abstract int Sum(); }",
+        ),
+        (
+            LangId::CSharp,
+            Breaking,
+            record,
+            "internal record Rate(int X, int Y) { public int Sum() => X + Y; }",
+        ),
+    ]);
+}
+
+#[test]
 fn narrower_types_are_breaking() {
     assert_all(&[
         (
