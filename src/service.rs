@@ -701,8 +701,8 @@ impl AppService {
         }
 
         // 入力順を保ったまま `Vec<RefsResult>` に変換し、パスも相対化する。
-        // 読み込み失敗件数は出力に現れない内部情報なので、全名前に付ける
-        // (どの名前の参照が欠けたかは分からないため)。
+        // どの名前の参照が欠けたか分からないため、内部判定用に全名前に失敗件数を持たせる。
+        // 出力時に apply_refs_batch_limits が先頭の結果にまとめる。
         let mut results: Vec<RefsResult> = names
             .iter()
             .map(|name| {

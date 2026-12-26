@@ -344,6 +344,8 @@ A frequent identifier returns thousands of results in one call, and the token co
 
 `complete_input` tells whether `total` counts every input in the search scope. It is false when files were excluded from the scan as generated, failed to read or parse, or are sources in a language astro-sight cannot parse (`truncations`), which means `total` is not the true total for the whole repository. Files with an extension that is not recognized as a source (see above) are not counted against it.
 
+If any files fail to load or parse, the result includes a top-level `failed_files` count and `complete_input: false`, even when no references were omitted. For `--names`, only the first result carries the shared count and flag. Each `result_summary` emitted because of an output limit also reports `complete_input: false`.
+
 Both single and multi-symbol searches merge results directly with a fold/reduce per worker, without keeping an intermediate `Vec` per file for all files. For a symbol with a very large number of references the output itself is large, so narrow the languages with `--glob`, or lower the number of parallel workers with `ASTRO_SIGHT_BATCH_WORKERS` when needed (the default is the number of available CPUs).
 
 A multi-symbol search (`refs --names`) runs the directory walk, the Aho-Corasick (AC) scan, and parsing once per file, regardless of the number of names. The patterns normally go into a single AC automaton (its size is nearly linear in the number of patterns; measured: 50,000 patterns ≈ 8MB). Only large inputs above `ASTRO_SIGHT_REFS_BATCH_CHUNK` (default 100,000) split the AC, and even then the file walk and parsing happen once and the results are the same regardless of the chunk size.

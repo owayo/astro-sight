@@ -204,6 +204,14 @@ pub fn apply_refs_batch_limits<F>(
 where
     F: FnMut(&[RefsResult]) -> Result<String>,
 {
+    // 同じ走査の失敗件数を名前ごとに持っている。採寸と出力では先頭に一度だけ載せる。
+    if let Some((first, rest)) = results.split_first_mut() {
+        for result in rest {
+            first.failed_files = first
+                .failed_files
+                .max(std::mem::take(&mut result.failed_files));
+        }
+    }
     let complete_input = results.iter().all(RefsResult::input_is_complete);
     fit_batch_declaration_samples(results, limits, complete_input, &mut render)?;
     let groups: Vec<&[SymbolReference]> = results.iter().map(|r| r.references.as_slice()).collect();
@@ -842,12 +850,46 @@ mod refs_tests {
         // バッチは 1 件でも不完全なら全体が不完全。
         let mut batch = vec![refs_result(50, 0), refs_result(50, 2)];
         apply_refs_batch_limits_json(&mut batch, count_limit()).expect("apply");
+        assert_eq!(batch[0].failed_files, 2);
+        assert_eq!(batch[1].failed_files, 0);
         for result in &batch {
             if let Some(summary) = &result.result_summary {
                 assert!(!summary.complete_input, "{summary:?}");
             }
         }
         assert!(batch.iter().any(|r| r.result_summary.is_some()));
+    }
+
+    #[test]
+    fn failed_files_count_toward_the_batch_budget_once() {
+        let expected = serde_json::to_string(&[refs_result(8, 2), refs_result(8, 0)]).unwrap();
+        let budget = estimated_tokens(&expected);
+        let limits = ResultLimits {
+            max_results: None,
+            token_budget: Some(budget),
+        };
+        let mut batch = [refs_result(8, 2), refs_result(8, 2)];
+        apply_refs_batch_limits_json(&mut batch, limits).unwrap();
+        assert_eq!(serde_json::to_string(&batch).unwrap(), expected);
+        let decoded: Vec<RefsResult> = serde_json::from_str(&expected).unwrap();
+        assert_eq!(decoded[0].failed_files, 2);
+        assert_eq!(decoded[1].failed_files, 0);
+
+        // 申告を含めると 1 トークンだけ足りず、参照を削る必要がある。
+        let mut batch = [refs_result(8, 2), refs_result(8, 2)];
+        let limit = budget - 1;
+        apply_refs_batch_limits_json(
+            &mut batch,
+            ResultLimits {
+                token_budget: Some(limit),
+                ..limits
+            },
+        )
+        .unwrap();
+        assert!(estimated_tokens(&serde_json::to_string(&batch).unwrap()) <= limit);
+        let summary = batch[1].result_summary.as_ref().unwrap();
+        assert_eq!(summary.limited_by, [ResultLimitKind::TokenBudget]);
+        assert!(!summary.complete_input);
     }
 
     /// 対応言語でないソースの申告 (`truncations`) があれば `complete_input` を false にし、
