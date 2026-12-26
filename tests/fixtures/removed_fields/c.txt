@@ -1,0 +1,186 @@
+=== members of a struct
+--- before rate.h
+#pragma once
+
+struct rate {
+    int percent;
+    int count;
+};
+
+typedef struct rate rate_t;
+--- after rate.h
+#pragma once
+
+struct rate {
+    int ratio;
+    int count;
+};
+
+typedef struct rate rate_t;
+--- same types.h
+#pragma once
+
+#include "rate.h"
+
+typedef rate_t price_t;
+--- same main.c
+#include <stddef.h>
+#include "types.h"
+
+static struct rate base = { .percent = 1 }; // hit
+
+struct tax {
+    int percent;
+};
+
+int show(rate_t *rate, struct tax *tax) {
+    struct rate rates[3];
+    int percent = rate->count;
+    rates[0].percent = 1; // hit
+    use((rate_t){ .percent = 1 }); // hit
+    get()->percent = 2; // low
+    return rate->percent + base.percent + tax->percent + percent; // hit
+}
+
+unsigned long offset(void) {
+    return offsetof(struct rate, percent); // hit
+}
+--- same other.c
+#include "types.h"
+
+int show_price(const price_t *one) {
+    return one->percent; // hit
+}
+=== names of an enum
+--- before color.h
+#pragma once
+
+enum color {
+    COLOR_RED,
+    COLOR_BLUE,
+    COLOR_NONE
+};
+--- after color.h
+#pragma once
+
+enum color {
+    COLOR_RED
+};
+
+#define COLOR_NONE 1
+--- same main.c
+#include "color.h"
+
+int show(enum color color) {
+    switch (color) {
+    case COLOR_BLUE: // hit
+        return COLOR_NONE;
+    default:
+        return COLOR_RED;
+    }
+}
+--- same local.c
+int show_local(void) {
+    int COLOR_BLUE = 1;
+    return COLOR_BLUE;
+}
+=== followed through other declarations
+--- before fee.h
+#pragma once
+
+struct fee {
+    int amount;
+};
+--- after fee.h
+#pragma once
+
+struct fee {
+    int cost;
+};
+--- same order.h
+#pragma once
+
+#include "fee.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct other {
+    int amount;
+};
+
+typedef struct {
+    struct fee fee;
+    struct other *other;
+    struct {
+        struct fee *last;
+        int amount;
+    } inner, more[2];
+    struct fee all[4];
+} order_t;
+
+EXPORT struct fee *load_fee(void);
+order_t *load_order(int id);
+
+#ifdef __cplusplus
+}
+#endif
+--- same main.c
+#include "order.h"
+
+static struct fee fees[] = {
+    { .amount = 1 }, // hit
+    [2] = { .amount = 2 }, // hit
+};
+static order_t base = { .fee = { .amount = 1 } }; // hit
+static order_t plain = { { .amount = 1 } }; // low
+
+int show(order_t *order, int index) {
+    int size = 16 KB;
+    use(order->fee.amount + size); // hit
+    use(order->inner.last->amount); // hit
+    use(order->all[index].amount); // hit
+    use(load_fee()->amount); // hit
+    use(load_order(1)->fee.amount); // hit
+    return order->other->amount + order->inner.amount + order->more[0].amount;
+}
+
+int hidden(struct fee *fee) {
+    EACH struct other fee, list) use(1);
+    return fee->amount; // low
+}
+--- same legacy.c
+struct fee {
+    int amount;
+};
+
+int show_old(struct fee *fee) {
+    return fee->amount;
+}
+=== field of a nested struct
+--- before language.h
+#pragma once
+
+struct language {
+    struct {
+        const int *symbols;
+        const int *states;
+    } scanner;
+};
+--- after language.h
+#pragma once
+
+struct language {
+    struct {
+        const int *names;
+        const int *states;
+    } scanner;
+};
+--- same main.c
+#include "language.h"
+
+int first(const struct language *language) {
+    return language->scanner.states[0]
+        + language->scanner.symbols[0]; // hit
+}

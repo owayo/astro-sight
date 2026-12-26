@@ -1,0 +1,141 @@
+=== property of a public class
+--- before Rate.swift
+public class Rate {
+    public var percent = 10
+    var count: Int = 1
+
+    public init() {}
+}
+--- after Rate.swift
+public class Rate {
+    public var ratio = 10
+    var count: Int = 1
+
+    public init() {}
+}
+--- same main.swift
+func show(_ rate: Rate?, _ other: Rate) -> Int {
+    rate?.percent = 1 // hit
+    let percent = other.count
+    print(percent, make().percent) // low
+    return other.percent // hit
+}
+
+class Tax: Rate {
+    func own() -> Int { percent + self.percent } // hit
+}
+
+extension Rate {
+    func extended() -> Int { percent } // hit
+}
+=== cases of an enum
+--- before Color.swift
+public enum Color {
+    case red
+    case blue
+    case tax(Int)
+}
+--- after Color.swift
+public enum Color {
+    case red
+    case tax(String)
+}
+--- same main.swift
+func show(_ color: Color = .blue) -> Int { // hit
+    if color == .blue { return 1 } // hit
+    if case .blue = color { return 2 } // hit
+    let typed: Color = .blue // hit
+    switch typed {
+    case .blue: return 3 // hit
+    case .tax: return 4 // hit
+    default: return Color.blue == color ? 5 : 6 // hit
+    }
+}
+
+func paint(_ view: View, _ color: Color) {
+    view.foregroundColor(.blue) // low
+}
+
+enum Other { case blue }
+let other: Other = .blue
+=== property moved to an extension
+--- before Rate.swift
+public class Rate {
+    public var percent: Int { 10 }
+}
+--- after Rate.swift
+public class Rate {
+}
+--- before Rate+Percent.swift
+extension Rate {
+}
+--- after Rate+Percent.swift
+extension Rate {
+    public var percent: Int { 10 }
+}
+--- same main.swift
+func show(_ rate: Rate) -> Int { rate.percent }
+=== setter and initial value
+--- before Rate.swift
+public class Rate {
+    public var percent = 10
+}
+--- after Rate.swift
+public class Rate {
+    public private(set) var percent = 20
+}
+--- same main.swift
+func show(_ rate: Rate) -> Int { rate.percent }
+=== exhaustive switch after an added case
+--- before Color.swift
+enum Color {
+    case red
+    case tax(Int)
+}
+--- after Color.swift
+enum Color {
+    case red
+    case tax(Int)
+    case none
+}
+--- same main.swift
+struct Item {
+    let color: Color
+
+    func code() -> Int {
+        switch self.color { // hit
+        case .red: return 1
+        case .tax(let value): return value
+        }
+    }
+
+    func some() -> Int {
+        switch color {
+        case .red: return 1
+        case .tax(1): return 2
+        default: return 3
+        }
+    }
+}
+
+extension Color {
+    var code: Int {
+        switch self { // hit
+        case .red: return 1
+        case .tax: return 2
+        }
+    }
+}
+=== whole type
+--- before Rate.swift
+class Rate {
+    var percent = 10
+}
+
+class Kept {}
+--- after Rate.swift
+class Kept {}
+--- same main.swift
+func show(_ rate: Rate) -> Int { // hit
+    rate.percent
+}

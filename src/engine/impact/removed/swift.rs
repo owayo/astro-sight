@@ -13,8 +13,8 @@ use super::constructors::{
     Arguments, Contract as Parameters, swift_call_arguments, swift_parameters,
 };
 use super::{
-    Declaration, Found, Inheritance, Kinship, LocalTypes, Read, Relation, Removal, Removals, Site,
-    SourceFile, Targets, Tracked, Versions, children, ci_key, compact,
+    Change, Declaration, Found, Inheritance, Kinship, LocalTypes, Read, Relation, Removal,
+    Removals, Site, SourceFile, Targets, Tracked, Versions, children, ci_key, compact,
 };
 use crate::engine::swift_scope::non_function_names;
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
@@ -356,7 +356,7 @@ pub(in super::super) fn names_inside_the_module(root: Node<'_>, source: &[u8]) -
     inside.filter(|name| !outside.contains(name)).collect()
 }
 
-/// モジュールの中から見える宣言。値ごとのプロパティと enum の case は追わない。
+/// モジュールの中から見える宣言と、公開範囲によらず、型のプロパティと enum の case。
 pub(super) fn declarations(root: Node<'_>, source: &[u8]) -> Vec<Declaration> {
     items(root, source)
         .into_iter()
@@ -365,13 +365,25 @@ pub(super) fn declarations(root: Node<'_>, source: &[u8]) -> Vec<Declaration> {
             let kind = match item.kind {
                 Kind::Function => "function",
                 Kind::Type(kind) | Kind::Value(kind) => kind,
-                Kind::Field => return None,
+                Kind::Field if item.node.kind() == "enum_entry" => "enumerator",
+                Kind::Field => "field",
             };
+            // `override` を付けたプロパティは、消しても継承元のものが残る。
+            let is_value = !matches!(item.kind, Kind::Function | Kind::Type(_));
+            if is_value && modifiers(item.node, source, "member_modifier").contains(&"override") {
+                return None;
+            }
+            let is_member = is_value && item.owner.is_some();
             let mut found = Declaration::new(item.name, source, LangId::Swift, kind)?;
             found.name = found.name.trim_matches('`').to_owned();
             found = found.owned_by(item.owner);
-            found.is_public = item.access == Access::Public;
-            found.crosses_modules = item.access == Access::Package;
+            // 型のプロパティと case は、公開していても `api.rm` に出ない。
+            found.is_public = item.access == Access::Public && !is_member;
+            found.crosses_modules =
+                item.access == Access::Package || item.access == Access::Public && is_member;
+            if is_member {
+                found.ty = value_type_of(item.node, item.name, source);
+            }
             if item.kind == Kind::Function {
                 let tokens = call_contract(item.node, source);
                 found = found.with_contract(item.node, source, LangId::Swift, tokens);
@@ -382,6 +394,27 @@ pub(super) fn declarations(root: Node<'_>, source: &[u8]) -> Vec<Declaration> {
             Some(found)
         })
         .collect()
+}
+
+/// プロパティに書いた型か、case の関連値。書いていなければ `None`。
+fn value_type_of(node: Node<'_>, name: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut written = None;
+    for part in children(node) {
+        if part.start_byte() < name.end_byte() {
+            continue;
+        }
+        match part.kind() {
+            "enum_type_parameters" | "type_annotation" => {
+                written = Some(compact(part, source));
+                break;
+            }
+            // `let a: A, b: B` と `case a(Int), b` の、次の名前。
+            "pattern" | "simple_identifier" => break,
+            _ => {}
+        }
+    }
+    let is_case = node.kind() == "enum_entry";
+    written.or_else(|| is_case.then(String::new))
 }
 
 /// ラベル・型・既定値と、戻り値。引数の内側の名前は、呼び出し側に見えない。
@@ -440,6 +473,8 @@ struct Use {
     target: Target,
     /// 呼び出しに書いた引数。呼び出しでなければ `None`。
     arguments: Option<Arguments>,
+    /// 関数は指さないところ (`case .blue:`)。
+    is_value: bool,
 }
 
 enum Target {
@@ -447,8 +482,8 @@ enum Target {
     Bare(Option<String>),
     /// `x.name` と、`x` の型。
     Member(Receiver),
-    /// 型を文脈から補う `.name`。
-    Implicit,
+    /// 型を文脈から補う `.name` と、分かれば補う型。
+    Implicit(Receiver),
     /// 型の位置の名前。`true` なら `Outer.name` の形。
     Type(bool),
 }
@@ -517,9 +552,12 @@ pub(super) fn read(file: &SourceFile<'_, '_>, is_wanted: &dyn Fn(&str) -> bool) 
         if matches!(node.kind(), "simple_identifier" | "type_identifier") {
             let name = file.text(node).trim_matches('`');
             let at = node.start_position();
+            let before = node.start_byte().checked_sub(1);
+            let follows_dot = before.and_then(|before| source.get(before)) == Some(&b'.');
+            let is_value = excluded.contains(&at);
             if is_wanted(name)
                 && !own.contains(&at)
-                && !excluded.contains(&at)
+                && (!is_value || follows_dot)
                 && let Some(target) = reader.target(node)
             {
                 found.uses.push(Use {
@@ -527,6 +565,7 @@ pub(super) fn read(file: &SourceFile<'_, '_>, is_wanted: &dyn Fn(&str) -> bool) 
                     site: Site::of(node),
                     arguments: reader.arguments(node),
                     target,
+                    is_value,
                 });
             }
         }
@@ -618,7 +657,14 @@ impl<'tree> Reader<'_, 'tree> {
                 Some(Target::Member(self.type_of(receiver)))
             }
             "prefix_expression" if self.file.source.get(parent.start_byte()) == Some(&b'.') => {
-                Some(Target::Implicit)
+                Some(Target::Implicit(self.expected_type(parent, 1)))
+            }
+            // `case .name:` と `if case .name = value`。
+            "guard_statement" | "if_statement" | "pattern" | "while_statement"
+                if node.start_byte() > 0
+                    && self.file.source.get(node.start_byte() - 1) == Some(&b'.') =>
+            {
+                Some(Target::Implicit(self.expected_type(node, 0)))
             }
             "user_type" => {
                 let names: Vec<_> = children(parent)
@@ -632,6 +678,57 @@ impl<'tree> Reader<'_, 'tree> {
             _ if node.kind() == "type_identifier" => Some(Target::Type(false)),
             _ => Some(Target::Bare(self.enclosing_type())),
         }
+    }
+
+    /// `.name` と書いた `value` に、文脈から決まる型。`skipped` は、`value` より内側の祖先の数。
+    fn expected_type(&mut self, value: Node<'tree>, skipped: usize) -> Receiver {
+        let source = self.file.source;
+        let outers: Vec<_> = self.ancestors.iter().rev().skip(skipped).copied().collect();
+        let Some(&outer) = outers.first() else {
+            return Receiver::Unknown;
+        };
+        let written = |ty: Option<Node<'_>>| {
+            let ty = ty.and_then(|ty| type_name(ty, source));
+            ty.map_or(Receiver::Unknown, Receiver::Type)
+        };
+        let after = |parts: &[Node<'tree>]| {
+            let mut later = parts
+                .iter()
+                .filter(|part| part.start_byte() > value.end_byte());
+            later.find(|part| part.kind() != "pattern").copied()
+        };
+        let other = match outer.kind() {
+            "pattern" => {
+                let mut outers = outers.into_iter();
+                let switch = outers.find(|outer| outer.kind() == "switch_statement");
+                switch.and_then(|switch| switch.child_by_field_name("expr"))
+            }
+            "guard_statement" | "if_statement" | "while_statement" => after(&children(outer)),
+            "equality_expression" => {
+                let mut sides = children(outer).into_iter();
+                sides.find(|side| *side != value)
+            }
+            "assignment" => {
+                let target = outer.child_by_field_name("target");
+                target.and_then(|target| children(target).first().copied())
+            }
+            "property_declaration" => {
+                let mut parts = children(outer).into_iter();
+                return written(parts.rfind(|part| {
+                    part.kind() == "type_annotation" && part.end_byte() <= value.start_byte()
+                }));
+            }
+            // 引数の既定値は、引数の次に並ぶ。
+            "function_declaration" | "init_declaration" => {
+                let mut parts = children(outer).into_iter();
+                let parameter = parts.rfind(|part| {
+                    part.kind() == "parameter" && part.end_byte() <= value.start_byte()
+                });
+                return written(parameter.and_then(|one| children(one).last().copied()));
+            }
+            _ => None,
+        };
+        other.map_or(Receiver::Unknown, |other| self.type_of(other))
     }
 
     /// 名前 `node` を呼び出していれば、書いた引数。
@@ -935,6 +1032,9 @@ impl Project<'_> {
         let declaration = &removal.declaration;
         let name = declaration.name.as_str();
         let owner = declaration.owner.as_deref();
+        if one.is_value && declaration.contract.is_some() {
+            return None;
+        }
         // このファイルから見える、同じ名前の宣言。
         let visible: Vec<&Rival> = self
             .rivals
@@ -997,10 +1097,12 @@ impl Project<'_> {
                     };
                     Some(!rivals.iter().any(hides) && !STANDARD_FUNCTIONS.contains(&name))
                 }
-                Target::Member(_) | Target::Implicit | Target::Type(_) => None,
+                Target::Member(_) | Target::Implicit(_) | Target::Type(_) => None,
             };
         };
-        let is_static = declaration.contract.is_none();
+        let is_field = matches!(declaration.kind, "enumerator" | "field");
+        let is_static = declaration.contract.is_none() && !is_field;
+        let is_retyped = removal.change == Change::Modified;
         let is_mentioned = file.mentions(owner);
         let is_common = COMMON_METHODS.contains(&name);
         // 型 `ty` の値から選ばれうる、同じ名前の別の宣言。
@@ -1014,6 +1116,7 @@ impl Project<'_> {
         let of_type = |ty: &str, falls_to_global: bool| {
             let kept = kept(ty);
             match self.types.kinship(ty, owner) {
+                Kinship::Related if is_retyped => Some(true),
                 Kinship::Related if kept.iter().copied().any(|rival| is_value(&rival)) => None,
                 Kinship::Related => {
                     let has_global = rivals.iter().any(|rival| rival.owner.is_none());
@@ -1021,20 +1124,27 @@ impl Project<'_> {
                 }
                 Kinship::Unrelated => None,
                 Kinship::Unknown => {
-                    (kept.is_empty() && (is_mentioned || !is_common)).then_some(false)
+                    let is_suspected = is_mentioned || !is_common && !is_field;
+                    (kept.is_empty() && is_suspected).then_some(false)
                 }
             }
         };
         match &one.target {
+            // case は、型の中でも裸の名前では指せない。
+            Target::Bare(Some(_)) if declaration.kind == "enumerator" => None,
             Target::Bare(Some(within)) => of_type(within, true),
             Target::Member(receiver) => match self.type_name(receiver) {
                 Some(ty) => of_type(&ty, false),
                 // 静的なメンバーは、型の名前から指す。
                 None if is_static => None,
+                None if is_field => (is_mentioned && !is_retyped).then_some(false),
                 None if is_mentioned => Some(rivals.is_empty() && !is_common),
                 None => (!is_common).then_some(false),
             },
-            Target::Implicit => is_mentioned.then_some(false),
+            Target::Implicit(receiver) => match self.type_name(receiver) {
+                Some(ty) => of_type(&ty, false),
+                None => (is_mentioned && !is_retyped).then_some(false),
+            },
             Target::Type(true) if declaration.is_member_type() => Some(false),
             Target::Bare(None) | Target::Type(_) => None,
         }

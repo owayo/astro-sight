@@ -128,16 +128,11 @@ fn constructors(declaration: Node<'_>, source: &[u8]) -> Vec<Constructor> {
     let header = header_parameters(declaration);
     found.extend(header.map(|parameters| {
         let contract = contract(parameters, source);
-        let mut constructor =
-            Constructor::new(declaration, parameters, source).with_contract(parameters, contract);
-        constructor.in_header = true;
-        constructor
+        Constructor::new(declaration, parameters, source).with_contract(parameters, contract)
     }));
     // 構造体は、いつも引数なしで作れる。
     if declaration.kind() == "struct_declaration" || has_token(declaration, "struct") {
-        let mut provided = Constructor::provided(Contract::empty(Rules::STRICT));
-        provided.in_header = true;
-        found.push(provided);
+        found.push(Constructor::provided(Contract::empty(Rules::STRICT)));
     }
     found
 }

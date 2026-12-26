@@ -1,0 +1,173 @@
+=== properties and constants
+--- before Rate.php
+<?php
+
+class Rate
+{
+    const MAX = 3;
+    public static $total = 0;
+    public int $percent = 10;
+    protected int $base = 1;
+    private int $hidden = 1;
+}
+--- after Rate.php
+<?php
+
+class Rate
+{
+    const TOP = 3;
+    public static $sum = 0;
+    public int $ratio = 10;
+    protected int $first = 1;
+    private int $secret = 1;
+}
+--- same report.php
+<?php
+
+function show(?Rate $rate) {
+    echo "{$rate->percent}"; // hit
+    $rate?->percent; // hit
+    (new Rate())->percent = 1; // hit
+    make()->percent; // low
+    $rate->percent();
+    $rate->MAX;
+    return Rate::MAX + Rate::$total; // hit
+}
+
+class Tax extends Rate
+{
+    function own() {
+        return $this->base + $this->percent; // hit
+    }
+
+    function constant() {
+        return static::MAX + parent::MAX; // hit
+    }
+}
+
+class Other extends Rate
+{
+    public int $percent = 1;
+
+    function own() {
+        return $this->percent;
+    }
+}
+=== cases of an enum
+--- before Color.php
+<?php
+
+enum Color: string
+{
+    case Red = 'r';
+    case Blue = 'b';
+}
+--- after Color.php
+<?php
+
+enum Color: string
+{
+    case Red = 'R';
+}
+--- same report.php
+<?php
+
+function show(Color $color) {
+    return match ($color) {
+        Color::Blue => 1, // hit
+        Color::Red => 2,
+    };
+}
+=== moved to a promoted parameter and a trait
+--- before Rate.php
+<?php
+
+class Rate
+{
+    public int $percent = 10;
+    public int $count = 1;
+}
+--- after Rate.php
+<?php
+
+class Rate
+{
+    use Counts;
+
+    public function __construct(public int $percent = 10) {}
+}
+--- before Counts.php
+<?php
+
+trait Counts
+{
+}
+--- after Counts.php
+<?php
+
+trait Counts
+{
+    public int $count = 1;
+}
+--- same report.php
+<?php
+
+function show(Rate $rate) {
+    return $rate->percent + $rate->count;
+}
+=== followed through other declarations
+--- before Rate.php
+<?php
+
+class Rate
+{
+    public int $percent = 10;
+}
+--- after Rate.php
+<?php
+
+class Rate
+{
+    public int $ratio = 10;
+}
+--- same Order.php
+<?php
+
+class Other
+{
+    public int $percent = 1;
+}
+
+class Order
+{
+    public Rate $rate;
+    public ?Other $other;
+    public static Rate $main;
+
+    public function getRate(): ?Rate { return $this->rate; }
+    public static function make(): Order { return new Order(); }
+}
+
+function load_rate(): Rate { return new Rate(); }
+--- same report.php
+<?php
+
+function show(Order $order, $value) {
+    $rate = $order->getRate();
+    $changed = $order->getRate();
+    $changed = $value;
+    use_all($order->rate->percent, $rate->percent); // hit
+    use_all($order->getRate()?->percent); // hit
+    use_all(Order::make()->rate->percent); // hit
+    use_all(Order::$main->percent); // hit
+    use_all(load_rate()->percent); // hit
+    use_all($changed->percent);
+    return $order->other->percent;
+}
+
+class Big extends Order
+{
+    function own() {
+        return $this->rate->percent; // hit
+    }
+}

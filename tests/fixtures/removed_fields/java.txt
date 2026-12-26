@@ -1,0 +1,428 @@
+=== field read, written and inherited
+--- before shop/Rate.java
+package shop;
+
+public class Rate {
+    public int percent = 10;
+    public int count = 1;
+}
+--- after shop/Rate.java
+package shop;
+
+public class Rate {
+    public int ratio = 10;
+    public int count = 1;
+}
+--- same shop/Tax.java
+package shop;
+
+public class Tax extends Rate {
+    int own() {
+        return percent + this.percent; // hit
+    }
+
+    int argument(int percent) {
+        return percent;
+    }
+
+    int local() {
+        int percent = 1;
+        return percent;
+    }
+}
+--- same app/Report.java
+package app;
+
+import shop.*;
+
+class Report {
+    private final Rate rate = new Rate();
+
+    void run(Rate rate, Tax tax) {
+        rate.percent = 2; // hit
+        int inherited = tax.percent; // hit
+        int created = new Rate().percent; // hit
+        int kept = rate.count;
+    }
+
+    int field() {
+        return this.rate.percent; // hit
+    }
+
+    int unknown() {
+        return make().percent; // hit
+    }
+
+    Rate make() {
+        return rate;
+    }
+}
+=== constant and its static import
+--- before shop/Rate.java
+package shop;
+
+public class Rate {
+    public static final int MAX = 1;
+}
+--- after shop/Rate.java
+package shop;
+
+public class Rate {
+    public static final int TOP = 1;
+}
+--- same app/Report.java
+package app;
+
+import static shop.Rate.MAX; // hit
+import shop.Rate;
+
+class Report extends Base {
+    int run() {
+        return Rate.MAX; // hit
+    }
+
+    int qualified() {
+        return shop.Rate.MAX; // hit
+    }
+}
+=== constants of an enum
+--- before shop/Color.java
+package shop;
+
+public enum Color {
+    RED,
+    GREEN,
+    BLUE
+}
+--- after shop/Color.java
+package shop;
+
+public enum Color {
+    RED,
+    GREEN
+}
+--- same app/Report.java
+package app;
+
+import shop.Color;
+
+class Report {
+    int run(Color color) {
+        switch (color) {
+            case BLUE: // hit
+                return 1;
+            case RED:
+                return 2;
+            default:
+                return color == Color.BLUE ? 3 : 4; // hit
+        }
+    }
+}
+=== component of a record
+--- before shop/Rate.java
+package shop;
+
+public record Rate(String name, int percent) {
+}
+--- after shop/Rate.java
+package shop;
+
+public record Rate(String name, int ratio) {
+}
+--- same app/Report.java
+package app;
+
+import shop.Rate;
+
+class Report {
+    int run(Rate rate) {
+        return rate.percent(); // hit
+    }
+
+    Rate make() {
+        return new Rate("a", 1);
+    }
+}
+=== type of a field
+--- before shop/Rate.java
+package shop;
+
+public class Rate {
+    public int percent = 10;
+}
+--- after shop/Rate.java
+package shop;
+
+public class Rate {
+    public String percent = "10";
+}
+--- same app/Report.java
+package app;
+
+import shop.Rate;
+
+class Report {
+    int run(Rate rate) {
+        return rate.percent; // hit
+    }
+}
+=== field made private
+--- before shop/Rate.java
+package shop;
+
+public class Rate {
+    public int percent = 10;
+}
+--- after shop/Rate.java
+package shop;
+
+public class Rate {
+    private int percent = 10;
+}
+--- same app/Report.java
+package app;
+
+import shop.Rate;
+
+class Report {
+    int run(Rate rate) {
+        return rate.percent; // hit
+    }
+}
+=== field moved to the base in another file
+--- before shop/Rate.java
+package shop;
+
+public class Rate extends Base {
+    public int percent = 10;
+}
+--- after shop/Rate.java
+package shop;
+
+public class Rate extends Base {
+}
+--- before shop/Base.java
+package shop;
+
+public class Base {
+}
+--- after shop/Base.java
+package shop;
+
+public class Base {
+    public int percent = 10;
+}
+--- same app/Report.java
+package app;
+
+import shop.Rate;
+
+class Report {
+    int run(Rate rate) {
+        return rate.percent + make().percent;
+    }
+}
+=== same name in other types
+--- before shop/Rate.java
+package shop;
+
+public class Rate {
+    public int percent = 10;
+}
+--- after shop/Rate.java
+package shop;
+
+public class Rate {
+    public int ratio = 10;
+}
+--- same shop/Tax.java
+package shop;
+
+public class Tax extends Rate {
+    public int percent = 1;
+}
+--- same app/Report.java
+package app;
+
+import shop.*;
+
+class Other {
+    int percent;
+}
+
+class Report {
+    int run(Tax tax, Other other) {
+        return tax.percent + other.percent;
+    }
+}
+=== private, initial value and added fields
+--- before shop/Rate.java
+package shop;
+
+public class Rate {
+    public int percent = 10;
+    private int hidden = 1;
+}
+--- after shop/Rate.java
+package shop;
+
+public class Rate {
+    public int percent = 20;
+    public int added = 2;
+    private int secret = 1;
+}
+--- same app/Report.java
+package app;
+
+import shop.Rate;
+
+class Report {
+    int run(Rate rate) {
+        return rate.percent + rate.hidden;
+    }
+}
+=== exhaustive switch after an added constant
+--- before shop/Color.java
+package shop;
+
+public enum Color {
+    RED,
+    BLUE
+}
+--- after shop/Color.java
+package shop;
+
+public enum Color {
+    RED,
+    BLUE,
+    BLACK
+}
+--- same app/Report.java
+package app;
+
+import shop.Color;
+
+class Report {
+    int all(Color color) {
+        return switch (color) { // hit
+            case RED -> 1;
+            case BLUE -> 2;
+        };
+    }
+
+    int some(Color color) {
+        return switch (color) {
+            case RED -> 1;
+            default -> 2;
+        };
+    }
+
+    void statement(Color color) {
+        switch (color) {
+            case RED -> run();
+            case BLUE -> run();
+        }
+    }
+}
+=== followed through other declarations
+--- before shop/Rate.java
+package shop;
+
+public class Rate {
+    public int percent = 10;
+}
+--- after shop/Rate.java
+package shop;
+
+public class Rate {
+    public int ratio = 10;
+}
+--- same shop/Order.java
+package shop;
+
+public class Order {
+    public Rate rate;
+    public Other other;
+
+    public Rate getRate() { return rate; }
+    public static Order make() { return new Order(); }
+    public Rate pick() { return null; }
+    public Other pick(int index) { return null; }
+}
+--- same shop/Other.java
+package shop;
+
+public class Other {
+    public int percent;
+}
+--- same shop/Pack.java
+package shop;
+
+public record Pack(Rate rate) {
+}
+--- same app/Report.java
+package app;
+
+import shop.*;
+
+class Report extends Order {
+    Holder holder;
+
+    int fields(Order order, Report report) {
+        var rate = order.rate;
+        return order.rate.percent // hit
+            + rate.percent // hit
+            + report.rate.percent // hit
+            + order.other.percent;
+    }
+
+    int methods(Order order, Pack pack) {
+        return order.getRate().percent // hit
+            + Order.make().rate.percent // hit
+            + find().percent // hit
+            + pack.rate().percent; // hit
+    }
+
+    int inherited() {
+        return rate.percent + this.rate.percent; // hit
+    }
+
+    int unknown(Order order, Order[] orders) {
+        var rate = order.rate;
+        rate = null;
+        return order.pick(1).percent // low
+            + orders[0].rate.percent // low
+            + holder.Rate.percent // low
+            + rate.percent; // hit
+    }
+
+    Rate find() { return null; }
+}
+=== syntax error in one method
+--- before shop/Rate.java
+package shop;
+
+public class Rate {
+    public int percent = 10;
+}
+--- after shop/Rate.java
+package shop;
+
+public class Rate {
+    public int ratio = 10;
+}
+--- same app/Report.java
+package app;
+
+import shop.Rate;
+
+class Report {
+    int fine(Rate rate) {
+        return rate.percent; // hit
+    }
+
+    int broken(Rate rate) {
+        int count = (1 + ;
+        return rate.percent; // low
+    }
+}

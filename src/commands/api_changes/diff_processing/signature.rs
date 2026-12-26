@@ -161,7 +161,7 @@ impl<'a> ChangedSignatureFiles<'a> {
     /// 規則は次の順に評価し、最初に決まったものを返す (順序は判定の一部なので入れ替えない):
     /// 契約が名指す名前の変化 → Rust の定数の値だけの変更 → bin-only crate・公開 API 面の外 →
     /// 中の利用を直しても外の利用者を直せない形の変更 (inherent impl の見出し・Rust の構造体・enum・
-    /// union・TypeScript のクラス・enum) → 移動と同時の const の追加 → TypeScript の型の依存の変化 →
+    /// union・TypeScript のクラス・enum) → 型の見出しの変更 → 移動と同時の const の追加 → TypeScript の型の依存の変化 →
     /// 同じファイルの中だけの利用 → const の追加・透過的な型別名 → 同じ名前の宣言・TypeScript の
     /// オーバーロード → 互換と呼び出し側の追随 ([`decide_signature_change`])。
     pub(super) fn decide(
@@ -197,6 +197,9 @@ impl<'a> ChangedSignatureFiles<'a> {
             return (change, decision);
         }
         if let Some(decision) = self.ts_shape_decision(inputs, state, &candidate) {
+            return (change, decision);
+        }
+        if let Some(decision) = self.type_header_decision(inputs, state, &candidate) {
             return (change, decision);
         }
         if self.lang_id == Some(crate::language::LangId::Swift)
@@ -384,7 +387,7 @@ impl<'a> ChangedSignatureFiles<'a> {
     }
 
     /// `candidate` の互換判定器の共通入力。参照を束ねるだけで、読み込みや解析は始めない。
-    fn compatible_site<'s>(
+    pub(super) fn compatible_site<'s>(
         &'s self,
         inputs: &'s DetectionInputs<'_>,
         candidate: &SignatureCandidate<'s>,

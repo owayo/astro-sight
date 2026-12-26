@@ -1,0 +1,68 @@
+=== fields of a class
+--- before rate.js
+export class Rate {
+  percent = 10;
+  static MAX = 3;
+  #hidden = 1;
+
+  constructor() {
+    this.name = 'a';
+  }
+}
+--- after rate.js
+export class Rate {
+  ratio = 10;
+  static TOP = 3;
+  #secret = 1;
+
+  constructor() {
+    this.label = 'a';
+  }
+}
+--- same report.js
+import { Rate } from './rate.js';
+import * as shop from './rate.js';
+
+const rate = new Rate();
+rate.percent = 1; // hit
+console.log(rate?.name, Rate.MAX); // hit
+console.log(shop.Rate.MAX); // hit
+const { percent } = new Rate(); // hit
+const other = { percent: 1 };
+console.log(percent, other.percent); // low
+
+export function show(value) {
+  return value.percent; // low
+}
+
+export class Tax extends Rate {
+  own() {
+    return this.percent; // hit
+  }
+}
+=== replaced by a method, a getter and an assignment
+--- before rate.js
+export class Rate {
+  percent = 10;
+  count = 1;
+  handle = (value) => value;
+}
+--- after rate.js
+export class Rate {
+  constructor() {
+    this.percent = 10;
+  }
+
+  get count() {
+    return 1;
+  }
+
+  handle(value) {
+    return value;
+  }
+}
+--- same report.js
+import { Rate } from './rate.js';
+
+const rate = new Rate();
+console.log(rate.percent, rate.count, rate.handle(1));

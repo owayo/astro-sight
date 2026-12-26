@@ -1,0 +1,211 @@
+=== property read, written and matched
+--- before Rate.cs
+namespace Shop;
+
+public partial class Rate
+{
+    public int Percent { get; set; } = 10;
+    public int Count;
+}
+--- after Rate.cs
+namespace Shop;
+
+public partial class Rate
+{
+    public int Ratio { get; set; } = 10;
+    public int Count;
+}
+--- same Report.cs
+using Shop;
+
+public class Report
+{
+    void Run(Rate rate, object value)
+    {
+        rate.Percent = 1; // hit
+        var optional = rate?.Percent; // hit
+        var created = new Rate { Percent = 1 }; // hit
+        var copied = rate with { Percent = 2 }; // hit
+        var matched = value is Rate { Percent: 1 }; // hit
+        var name = nameof(Rate.Percent); // hit
+        var other = new { Percent = rate.Count };
+        var unknown = Make().Percent; // low
+    }
+}
+
+public class Tax : Rate
+{
+    int Own() => Percent; // hit
+}
+=== constant, event and static from a class with a base
+--- before Rate.cs
+namespace Shop;
+
+public class Rate
+{
+    public const int Max = 3;
+    public static int Total;
+    public event System.Action Changed;
+    public int Percent;
+}
+--- after Rate.cs
+namespace Shop;
+
+public class Rate
+{
+    public const int Top = 3;
+    public static int Sum;
+    public event System.Action Updated;
+    public int Ratio;
+}
+--- same Report.cs
+using Shop;
+
+public class Report : Base
+{
+    int Run() => Rate.Max + Shop.Rate.Total; // hit
+    void Bind(Rate rate) => rate.Changed += Run; // hit
+    int Property() => Rate.Percent; // low
+}
+=== members of an enum
+--- before Color.cs
+namespace Shop;
+
+public enum Color
+{
+    Red,
+    Blue,
+}
+--- after Color.cs
+namespace Shop;
+
+public enum Color
+{
+    Red,
+}
+--- same Report.cs
+using Shop;
+
+public static class Report
+{
+    static int Run(Color color)
+    {
+        switch (color)
+        {
+            case Color.Blue: // hit
+                return 1;
+            case Color.Red:
+                return 2;
+        }
+        return color switch { Color.Blue => 3, _ => 4 }; // hit
+    }
+}
+=== moved to another part and changed to a property
+--- before Rate.cs
+namespace Shop;
+
+public partial class Rate
+{
+    public int Percent = 10;
+    public int Count;
+}
+--- after Rate.cs
+namespace Shop;
+
+public partial class Rate
+{
+    public int Count { get; set; }
+}
+--- before Rate.Part.cs
+namespace Shop;
+
+public partial class Rate
+{
+}
+--- after Rate.Part.cs
+namespace Shop;
+
+public partial class Rate
+{
+    public int Percent = 10;
+}
+--- same Report.cs
+using Shop;
+
+public static class Report
+{
+    static int Run(Rate rate) => rate.Percent + rate.Count;
+}
+=== field made static
+--- before Rate.cs
+namespace Shop;
+
+public class Rate
+{
+    public int Count;
+}
+--- after Rate.cs
+namespace Shop;
+
+public class Rate
+{
+    public static int Count;
+}
+--- same Report.cs
+using Shop;
+
+public static class Report
+{
+    static int Run(Rate rate) => rate.Count; // hit
+}
+=== followed through other declarations
+--- before Rate.cs
+namespace Shop;
+
+public class Rate
+{
+    public int Percent { get; set; }
+}
+--- after Rate.cs
+namespace Shop;
+
+public class Rate
+{
+    public int Ratio { get; set; }
+}
+--- same Order.cs
+namespace Shop;
+
+public class Order
+{
+    public Rate Rate { get; set; }
+    public Other Other;
+    public Rate GetRate() => Rate;
+    public static Order Make() => new Order();
+}
+
+public class Other
+{
+    public int Percent;
+}
+--- same Report.cs
+using Shop;
+
+public class Report : Order
+{
+    int Show(Order order)
+    {
+        var rate = order.GetRate() ?? throw new System.Exception();
+        Use(order.Rate.Percent, rate.Percent); // hit
+        Use(order.GetRate().Percent, Order.Make().Rate.Percent); // hit
+        return order.Other.Percent;
+    }
+
+    int Own() => Rate.Percent; // hit
+
+    async void Wait(Order order)
+    {
+        var rate = await order.Load();
+        Use(rate.Percent); // low
+    }
+}

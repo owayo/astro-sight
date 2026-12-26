@@ -1,4 +1,4 @@
-//! Kotlin の副コンストラクターと、クラスを呼び出す式・`super(...)` の呼び出し。
+//! Kotlin のコンストラクターと、クラスを呼び出す式・`super(...)` の呼び出し。
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -87,9 +87,8 @@ fn constructors(declaration: Node<'_>, source: &[u8]) -> Vec<Constructor> {
     });
     let header = child_of(declaration, "primary_constructor").map(|header| (header, header));
     written
-        .map(|found| (found, false))
-        .chain(header.map(|found| (found, true)))
-        .map(|((member, parameters), in_header)| {
+        .chain(header)
+        .map(|(member, parameters)| {
             let contract = contract(parameters, source);
             let mut constructor = Constructor::new(member, parameters, source)
                 .with_contract(parameters, Some(contract));
@@ -101,7 +100,6 @@ fn constructors(declaration: Node<'_>, source: &[u8]) -> Vec<Constructor> {
             } else {
                 Scope::Outside
             };
-            constructor.in_header = in_header;
             constructor
         })
         .collect()

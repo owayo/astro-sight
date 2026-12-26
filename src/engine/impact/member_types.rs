@@ -15,16 +15,21 @@ use super::stale_calls::syntax;
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 use crate::language::{LangId, normalize_identifier};
 
+mod accesses;
 mod family;
 mod links;
 mod ruby;
+mod steps;
 #[cfg(test)]
 mod tests;
 mod variables;
 
-pub(crate) use family::{Group, TypeIndex, Use};
+use accesses::{Object, accesses};
+pub(crate) use family::{Group, TypeIndex, Use, may_declare};
 use links::Aliases;
 pub(crate) use links::links;
+use steps::has_written_types;
+pub(crate) use steps::{MAX_STEPS, Step, step_types};
 pub(crate) use variables::Value;
 use variables::{Extent, Variables, child_of, children, spelling, type_name, value_of};
 
@@ -46,6 +51,21 @@ pub(crate) enum Receiver {
     Value(Value),
     /// 変数として宣言していない名前。型の名前なら、その型のメンバーを指す。
     Named(String),
+    /// 型の名前の書き方をした、このファイルに宣言の無い名前か経路 (`shop.Color`)。継承したメンバーの名前かも
+    /// しれない。[`members_and_values`] だけが使う。
+    Likely(String),
+    /// ほかの宣言を読むまで、型が分からない値。[`members_and_values`] だけが使う。
+    Path(Path),
+}
+
+/// 型 `ty` の値か名前から、フィールドかメソッドをたどった値 (`order.rate`)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Path {
+    pub(crate) ty: String,
+    /// たどる名前。先にたどるものを、後ろに置く。
+    pub(crate) steps: Vec<String>,
+    /// 最初にたどる名前が、`ty` の継承したフィールドではなく、型の名前かもしれないか。
+    pub(crate) is_bare: bool,
 }
 
 impl Receiver {
@@ -54,8 +74,8 @@ impl Receiver {
         match self {
             Self::Value(value) if value.is_exact => Some((&value.ty, Use::Creates)),
             Self::Value(value) => Some((&value.ty, Use::Holds)),
-            Self::Named(name) => Some((name, Use::Names)),
-            Self::None => None,
+            Self::Named(name) | Self::Likely(name) => Some((name, Use::Names)),
+            Self::None | Self::Path(_) => None,
         }
     }
 }
@@ -97,11 +117,23 @@ impl Declared {
     }
 }
 
+/// メンバーを値として使う所。
+#[derive(Clone)]
+pub(crate) struct Accessed {
+    pub(crate) name: String,
+    /// 分からなければ `None`。
+    pub(crate) receiver: Option<Receiver>,
+    /// 定数として指すか (PHP の `Rate::MAX`)。
+    pub(crate) is_constant: bool,
+}
+
 /// ファイル 1 つの、探す名前の宣言と呼び出し。名前の位置から引く。
 #[derive(Default)]
 pub(crate) struct Members {
     pub(crate) declared: HashMap<Point, Declared>,
     pub(crate) called: HashMap<Point, Called>,
+    /// [`members_and_values`] だけが読む。
+    pub(crate) accessed: HashMap<Point, Accessed>,
 }
 
 /// 型の名前を比べるための綴り。PHP のクラス名は、大文字と小文字を区別しない。
@@ -136,6 +168,50 @@ pub(crate) fn is_supported(lang: LangId) -> bool {
     }
 }
 
+/// ファイル全体の、変数・引数・フィールドに書いた型。
+pub(crate) struct WrittenTypes {
+    lang: LangId,
+    variables: Variables,
+    /// 型の節の範囲と名前。
+    types: Vec<(std::ops::Range<usize>, String)>,
+}
+
+impl WrittenTypes {
+    pub(crate) fn read(root: Node<'_>, source: &[u8], lang: LangId) -> Self {
+        let mut types = Vec::new();
+        let mut parents: Vec<Node<'_>> = Vec::new();
+        let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, depth| {
+            parents.truncate(depth);
+            let parent = parents.last().copied();
+            parents.push(node);
+            let name = syntax::type_name(lang, node, parent, source).and_then(|ty| ty.names);
+            if let Some(name) = name.and_then(|names| names.last().cloned()) {
+                types.push((node.byte_range(), name));
+            }
+            ControlFlow::Continue(Walk::Descend)
+        });
+        Self {
+            lang,
+            variables: Variables::read(root, lang, source, Extent::Function),
+            types,
+        }
+    }
+
+    /// `color`・`self`・`item.color` の型。`item` の型は見ず、`color` と書いた宣言の型がそろうかだけを見る。
+    pub(crate) fn of(&self, value: Node<'_>, source: &[u8]) -> Option<String> {
+        let spelling = value.utf8_text(source).ok()?;
+        let spelling = spelling.trim_matches(['(', ')']).trim();
+        if matches!(spelling, "self" | "this") {
+            let mut around = self.types.iter().rev();
+            let own = around.find(|(range, _)| range.contains(&value.start_byte()));
+            return own.map(|(_, name)| type_key(self.lang, name));
+        }
+        let name = spelling.rsplit('.').next()?;
+        let value = self.variables.get(name, value.start_byte())??;
+        Some(type_key(self.lang, &value.ty))
+    }
+}
+
 /// ファイルを読む。構文エラーのあるファイルでは、名前の役割を読み違えうるので `None`。
 pub(crate) fn members(
     root: Node<'_>,
@@ -143,25 +219,33 @@ pub(crate) fn members(
     lang: LangId,
     is_wanted: &dyn Fn(&str) -> bool,
 ) -> Option<Members> {
-    if root.has_error() || !is_supported(lang) {
+    if root.has_error() {
         return None;
     }
-    let mut reader = Reader {
-        root,
-        source,
-        lang,
-        is_wanted,
-        aliases: Aliases::read(root, source, lang),
-        parameters: type_parameters(root, source, lang),
-        frames: Vec::new(),
-        tables: HashMap::new(),
-        file: None,
-        structs: None,
-        replaced: None,
-        found: Members::default(),
-        own: HashSet::new(),
-        bare: Vec::new(),
-    };
+    read(root, source, lang, is_wanted, false)
+}
+
+/// [`members`] に、値としての利用を足したもの。構文エラーのあるファイルも読む。
+pub(crate) fn members_and_values(
+    root: Node<'_>,
+    source: &[u8],
+    lang: LangId,
+    is_wanted: &dyn Fn(&str) -> bool,
+) -> Option<Members> {
+    read(root, source, lang, is_wanted, true)
+}
+
+fn read(
+    root: Node<'_>,
+    source: &[u8],
+    lang: LangId,
+    is_wanted: &dyn Fn(&str) -> bool,
+    reads_values: bool,
+) -> Option<Members> {
+    if !is_supported(lang) {
+        return None;
+    }
+    let mut reader = Reader::new(root, source, lang, is_wanted, reads_values);
     let mut ancestors: Vec<Node<'_>> = Vec::new();
     let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, depth| {
         ancestors.truncate(depth);
@@ -239,6 +323,7 @@ struct Reader<'a, 't> {
     source: &'a [u8],
     lang: LangId,
     is_wanted: &'a dyn Fn(&str) -> bool,
+    reads_values: bool,
     aliases: Aliases,
     parameters: HashSet<String>,
     /// (根からの深さ, 範囲)
@@ -266,6 +351,53 @@ fn has_implicit_receiver(lang: LangId) -> bool {
         lang,
         LangId::Java | LangId::Kotlin | LangId::CSharp | LangId::Swift | LangId::Ruby
     )
+}
+
+/// `log!!`・`log!`・`(log)` の `log`。
+fn unwrapped(object: Node<'_>) -> Option<Node<'_>> {
+    let mut object = object;
+    while matches!(
+        object.kind(),
+        "non_null_expression"
+            | "parenthesized_expression"
+            | "postfix_expression"
+            | "postfix_unary_expression"
+            | "tuple_expression"
+    ) {
+        let [inner] = children(object)[..] else {
+            return None;
+        };
+        object = inner;
+    }
+    Some(object)
+}
+
+impl<'a, 't> Reader<'a, 't> {
+    fn new(
+        root: Node<'t>,
+        source: &'a [u8],
+        lang: LangId,
+        is_wanted: &'a dyn Fn(&str) -> bool,
+        reads_values: bool,
+    ) -> Self {
+        Self {
+            root,
+            source,
+            lang,
+            is_wanted,
+            reads_values,
+            aliases: Aliases::read(root, source, lang),
+            parameters: type_parameters(root, source, lang),
+            frames: Vec::new(),
+            tables: HashMap::new(),
+            file: None,
+            structs: None,
+            replaced: None,
+            found: Members::default(),
+            own: HashSet::new(),
+            bare: Vec::new(),
+        }
+    }
 }
 
 impl<'t> Reader<'_, 't> {
@@ -311,6 +443,78 @@ impl<'t> Reader<'_, 't> {
         {
             self.call(node, &callee, name, ancestors);
         }
+        if self.reads_values {
+            for (name, object) in accesses(self.lang, node, ancestors, self.source) {
+                if let Some(wanted) = self.wanted_value(name) {
+                    let is_constant = node.kind() == "class_constant_access_expression";
+                    self.access(name, (wanted, is_constant), object);
+                }
+            }
+        }
+    }
+
+    /// 探す名前の、値としての利用か。
+    fn wanted_value(&self, name: Node<'_>) -> Option<String> {
+        let name = normalize_identifier(self.lang, spelling(self.lang, name, self.source));
+        (self.is_wanted)(&name).then(|| name.into_owned())
+    }
+
+    fn access(&mut self, at: Node<'t>, (name, is_constant): (String, bool), object: Object<'t>) {
+        let outers = self.outers();
+        let receiver = match object {
+            Object::Value(object) => self.receiver(object, &outers),
+            Object::Type { name, is_static } => self.resolve(&name).map(|ty| match is_static {
+                true => Receiver::Named(ty),
+                false => Receiver::Value(Value {
+                    ty,
+                    is_exact: false,
+                }),
+            }),
+            Object::Bare => match self.inherited(at, &outers) {
+                Some(receiver) => receiver,
+                None => return,
+            },
+            Object::Unknown => None,
+        };
+        let accessed = Accessed {
+            name,
+            receiver,
+            is_constant,
+        };
+        self.found.accessed.insert(at.start_position(), accessed);
+    }
+
+    /// 受け手を書かない名前 `at` が、囲む型の継承したメンバーを指すなら、その型。外側の `None` は、
+    /// このファイルに宣言のある名前。
+    fn inherited(&mut self, at: Node<'t>, outers: &[Outer<'t>]) -> Option<Option<Receiver>> {
+        let name = spelling(self.lang, at, self.source).to_owned();
+        for outer in outers {
+            if let Some(function) = outer.function {
+                let table = self.table(function, Extent::Function);
+                if table.get(&name, at.start_byte()).is_some() {
+                    return None;
+                }
+            }
+            if outer.node == self.root {
+                let table = self.table(self.root, Extent::File);
+                return table.get(&name, at.start_byte()).is_none().then_some(None);
+            }
+            let table = self.table(outer.node, Extent::Members);
+            if table.get(&name, at.start_byte()).is_some() {
+                return None;
+            }
+            if outer.is_open {
+                let ty = outer.name.as_ref().filter(|_| !self.is_rebound());
+                let ty = ty.map(|ty| type_key(self.lang, ty));
+                return Some(ty.map(|ty| {
+                    Receiver::Value(Value {
+                        ty,
+                        is_exact: false,
+                    })
+                }));
+            }
+        }
+        None
     }
 
     fn declare(
@@ -512,23 +716,60 @@ impl<'t> Reader<'_, 't> {
     }
 
     fn receiver(&mut self, object: Node<'t>, outers: &[Outer<'t>]) -> Option<Receiver> {
-        let mut object = object;
-        // `log!!`・`log!`・`(log)`
-        while matches!(
-            object.kind(),
-            "non_null_expression"
-                | "parenthesized_expression"
-                | "postfix_expression"
-                | "postfix_unary_expression"
-                | "tuple_expression"
-        ) {
-            let [inner] = children(object)[..] else {
-                return None;
-            };
-            object = inner;
+        let found = self.known_receiver(object, outers);
+        if found.is_some() || !self.reads_values {
+            return found;
         }
+        self.likely_type(object, outers)
+            .or_else(|| self.path(object, outers))
+    }
+
+    /// `Color` か `shop.Color` のように、型の名前の書き方をした受け手。
+    fn likely_type(&mut self, object: Node<'t>, outers: &[Outer<'t>]) -> Option<Receiver> {
+        let mut parts = vec![];
+        let mut open = vec![object];
+        while let Some(node) = open.pop() {
+            match node.kind() {
+                "constant" | "identifier" | "simple_identifier" | "property_identifier" => {
+                    parts.push(node);
+                }
+                "field_access"
+                | "member_access_expression"
+                | "member_expression"
+                | "navigation_expression"
+                | "navigation_suffix" => {
+                    open.extend(children(node).into_iter().rev());
+                }
+                _ => return None,
+            }
+        }
+        let (first, last) = (*parts.first()?, *parts.last()?);
+        let name = self.text(last).to_owned();
+        // 最初の名前がこのファイルの変数なら、値の経路。
+        let own = self.inherited(first, outers)?;
+        if !name.starts_with(char::is_uppercase) {
+            return None;
+        }
+        // `Rate.percent` の `Rate` は、継承したプロパティかもしれない。
+        if parts.len() == 1
+            && has_written_types(self.lang)
+            && let Some(Receiver::Value(own)) = own
+        {
+            return Some(Receiver::Path(Path {
+                ty: own.ty,
+                steps: vec![name],
+                is_bare: true,
+            }));
+        }
+        self.resolve(&name).map(Receiver::Likely)
+    }
+
+    fn known_receiver(&mut self, object: Node<'t>, outers: &[Outer<'t>]) -> Option<Receiver> {
+        let object = unwrapped(object)?;
         if let Some(value) = value_of(self.lang, object, self.source) {
-            if value.is_exact && self.is_variable(&value.ty, object, outers) {
+            // PHP の変数は `$` で始まるので、型の名前と重ならない。
+            let may_be_variable = value.is_exact && self.lang != LangId::Php;
+            if may_be_variable && self.is_variable(&value.ty, object, outers) {
                 return None;
             }
             return self.value(value, outers);
@@ -544,8 +785,25 @@ impl<'t> Reader<'_, 't> {
             );
         }
         match object.kind() {
-            "identifier" | "name" | "simple_identifier" | "type_identifier" | "variable_name" => {
-                self.named(object, outers)
+            "constant" | "identifier" | "name" | "simple_identifier" | "type_identifier"
+            | "variable_name" => self.named(object, outers),
+            // `Shop::Rate`・`\\Shop\\Rate`
+            "qualified_name" | "scope_resolution" => {
+                let name = object
+                    .child_by_field_name("name")
+                    .or_else(|| child_of(object, &["name"]))?;
+                self.resolve(self.text(name)).map(Receiver::Named)
+            }
+            // `parent::MAX`
+            "relative_scope" | "super" if self.reads_values => {
+                let ty = self.own_type(outers)?;
+                self.value(
+                    Value {
+                        ty,
+                        is_exact: false,
+                    },
+                    outers,
+                )
             }
             "field_access"
             | "member_access_expression"
@@ -725,32 +983,51 @@ impl<'t> Reader<'_, 't> {
 
     fn read_structs(&self) -> HashMap<String, HashMap<String, Option<Value>>> {
         let mut found: HashMap<String, HashMap<String, Option<Value>>> = HashMap::new();
+        let list_of = |ty: Node<'t>| child_of(ty, &["field_declaration_list"]);
+        let mut open: Vec<(String, Node<'t>)> = Vec::new();
         let _: ControlFlow<()> = walk_preorder(self.root, Children::Named, |node, _| {
             if node.kind() != "type_spec" {
                 return ControlFlow::Continue(Walk::Descend);
             }
             let name = node.child_by_field_name("name");
-            let list = node
-                .child_by_field_name("type")
-                .and_then(|ty| child_of(ty, &["field_declaration_list"]));
+            let list = node.child_by_field_name("type").and_then(list_of);
             if let Some((name, list)) = name.zip(list) {
-                let mut fields = HashMap::new();
-                for field in children(list) {
-                    let ty = field.child_by_field_name("type");
-                    let ty = ty.and_then(|ty| type_name(self.lang, ty, self.source));
-                    let value = ty.map(|ty| Value {
-                        ty,
-                        is_exact: false,
-                    });
-                    let mut cursor = field.walk();
-                    for name in field.children_by_field_name("name", &mut cursor) {
-                        fields.insert(self.text(name).to_owned(), value.clone());
-                    }
-                }
-                found.insert(self.text(name).to_owned(), fields);
+                open.push((self.text(name).to_owned(), list));
             }
             ControlFlow::Continue(Walk::Skip)
         });
+        while let Some((owner, list)) = open.pop() {
+            let mut fields = HashMap::new();
+            for field in children(list) {
+                let ty = field.child_by_field_name("type");
+                let mut cursor = field.walk();
+                let names = field.children_by_field_name("name", &mut cursor);
+                let mut names: Vec<_> = names.map(|name| self.text(name).to_owned()).collect();
+                // 名前の無い構造体は、最初のフィールドの名前で呼ぶ。
+                let inline = ty
+                    .filter(|ty| ty.kind() == "struct_type")
+                    .and_then(list_of)
+                    .zip(names.first());
+                let ty = match inline {
+                    Some((list, name)) => {
+                        let ty = format!("{owner}.{name}");
+                        open.push((ty.clone(), list));
+                        Some(ty)
+                    }
+                    None => ty.and_then(|ty| type_name(self.lang, ty, self.source)),
+                };
+                // 埋め込んだ型は、型の名前がフィールドの名前になる。
+                if names.is_empty() {
+                    names.extend(ty.clone());
+                }
+                let value = ty.map(|ty| Value {
+                    ty,
+                    is_exact: false,
+                });
+                fields.extend(names.into_iter().map(|name| (name, value.clone())));
+            }
+            found.insert(owner, fields);
+        }
         found
     }
 

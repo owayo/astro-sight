@@ -79,6 +79,14 @@ class Board {
     );
 
     repo.write("Board.kt", after.replace("unused", "DEPRECATION"));
+    let quiet = repo.run_json("review", &["--git"]);
+    assert_eq!(
+        quiet["api_changes"]["modified"],
+        serde_json::json!([]),
+        "{quiet}"
+    );
+
+    repo.write("Board.kt", after.replace("@Suppress", "@Deprecated"));
     let changed = repo.run_json("review", &["--git"]);
     assert_eq!(
         changed["api_changes"]["modified"][0]["name"], "Board",

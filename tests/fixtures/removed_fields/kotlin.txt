@@ -1,0 +1,267 @@
+=== property read in every way
+--- before Rate.kt
+package shop
+
+open class Rate {
+    val percent: Int = 10
+    var count = 1
+}
+--- after Rate.kt
+package shop
+
+open class Rate {
+    val ratio: Int = 10
+    var count = 1
+}
+--- same Report.kt
+package app
+
+import shop.*
+
+fun show(rate: Rate?) {
+    println(rate?.percent) // hit
+    println(rate!!.percent) // hit
+    println("${rate.percent}") // hit
+    val percent = rate.count
+    println(percent)
+    println(make().percent) // low
+}
+
+class Tax : Rate() {
+    fun own(): String = "$percent" // hit
+    fun bare(): Int = percent // hit
+}
+=== property of the primary constructor
+--- before Rate.kt
+package shop
+
+data class Rate(
+    val name: String,
+    val percent: Int,
+)
+--- after Rate.kt
+package shop
+
+data class Rate(
+    val name: String,
+    val ratio: Int,
+)
+--- same Report.kt
+package app
+
+import shop.Rate
+
+fun show(): Int {
+    val rate = Rate("a", 1)
+    return rate.percent // hit
+}
+=== constants of a companion and an object
+--- before Rate.kt
+package shop
+
+class Rate {
+    companion object {
+        const val MAX = 3
+    }
+}
+
+object Limits {
+    val top = 1
+}
+--- after Rate.kt
+package shop
+
+class Rate {
+    companion object {
+        const val TOP = 3
+    }
+}
+
+object Limits {
+    val high = 1
+}
+--- same Report.kt
+package app
+
+import shop.*
+
+class Report : Base() {
+    fun run() = Rate.MAX // hit
+    fun other() = Limits.top // hit
+}
+=== entries of an enum
+--- before Color.kt
+package shop
+
+enum class Color {
+    RED,
+    BLUE,
+}
+--- after Color.kt
+package shop
+
+enum class Color {
+    RED,
+}
+--- same Report.kt
+package app
+
+import shop.Color
+import shop.Color.BLUE // hit
+
+fun show(color: Color) = when (color) {
+    Color.BLUE -> 1 // hit
+    else -> 2
+}
+--- same Use.java
+package app;
+
+import shop.Color;
+
+class Use {
+    Object run() {
+        return Color.BLUE; // hit
+    }
+}
+=== property moved to the constructor and an extension
+--- before Rate.kt
+package shop
+
+class Rate {
+    val percent: Int = 10
+    val count: Int = 1
+}
+--- after Rate.kt
+package shop
+
+class Rate(val percent: Int = 10)
+
+val Rate.count: Int get() = 1
+--- same Report.kt
+package app
+
+import shop.*
+
+fun show(rate: Rate): Int = rate.percent + rate.count
+=== property of a function type
+--- before Rate.kt
+package shop
+
+class Rate {
+    val handle: (Int) -> Int = { it }
+    val convert: (Int) -> Int = { it }
+}
+--- after Rate.kt
+package shop
+
+class Rate {
+    fun handle(value: Int): Int = value
+}
+--- same Report.kt
+package app
+
+import shop.Rate
+
+fun show(rate: Rate): Int {
+    rate.handle(1)
+    return rate.convert(1) // hit
+}
+=== exhaustive when after an added entry
+--- before Color.kt
+package shop
+
+enum class Color { RED, BLUE }
+--- after Color.kt
+package shop
+
+enum class Color { RED, BLUE, BLACK }
+--- same Report.kt
+package app
+
+import shop.Color
+
+fun all(color: Color): Int = when (color) { // hit
+    Color.RED, Color.BLUE -> 1
+}
+
+fun some(color: Color): Int = when (color) {
+    Color.RED -> 1
+    else -> 2
+}
+=== getter and private properties
+--- before Rate.kt
+package shop
+
+class Rate {
+    val total: Int
+        get() = 1
+    private val hidden = 1
+}
+--- after Rate.kt
+package shop
+
+class Rate {
+    val total: Int
+        get() = 2
+    private val secret = 1
+}
+--- same Report.kt
+package app
+
+import shop.Rate
+
+fun show(rate: Rate): Int = rate.total + rate.hidden
+=== followed through other declarations
+--- before Rate.kt
+package shop
+
+class Rate {
+    val percent: Int = 10
+}
+--- after Rate.kt
+package shop
+
+class Rate {
+    val ratio: Int = 10
+}
+--- same Order.kt
+package shop
+
+class Other {
+    val percent = 1
+}
+
+open class Order(val rate: Rate, val other: Other) {
+    val made = Rate()
+
+    fun find(): Rate? = rate
+
+    companion object {
+        fun make(): Order = Order(Rate(), Other())
+    }
+}
+
+object Config {
+    val rate: Rate = Rate()
+}
+
+fun loadRate(): Rate = Rate()
+--- same Report.kt
+package app
+
+import shop.*
+
+fun show(order: Order): Int {
+    val rate = order.find() ?: return 0
+    println(order.rate.percent + rate.percent) // hit
+    println(order.made.percent) // hit
+    println(order.find()?.percent) // hit
+    println(Config.rate.percent + Order.make().rate.percent) // hit
+    println(loadRate().percent) // hit
+    println(order.rate.let { it.percent }) // low
+    return order.other.percent
+}
+
+class Big(rate: Rate, other: Other) : Order(rate, other) {
+    fun own(): Int = made.percent // hit
+}

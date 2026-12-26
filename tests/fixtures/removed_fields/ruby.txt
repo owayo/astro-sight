@@ -1,0 +1,69 @@
+=== attribute readers and writers
+--- before rate.rb
+class Rate
+  attr_accessor :percent
+  attr_reader :count
+
+  private
+
+  attr_reader :hidden
+end
+--- after rate.rb
+class Rate
+  attr_accessor :ratio
+  attr_reader :count
+
+  private
+
+  attr_reader :secret
+end
+--- same report.rb
+require_relative 'rate'
+
+rate = Rate.new
+rate.percent = 2 # hit
+puts "#{rate.percent}" # hit
+puts Rate.new.percent # hit
+
+def show(value)
+  value.percent # low
+end
+
+class Tax < Rate
+  def own
+    percent + self.percent # hit
+  end
+
+  def local
+    percent = 1
+    percent
+  end
+end
+
+class Other
+  attr_reader :percent
+end
+
+puts Other.new.percent
+=== replaced by a method and a reopened class
+--- before rate.rb
+class Rate
+  attr_reader :percent, :count
+end
+--- after rate.rb
+class Rate
+  def percent
+    10
+  end
+end
+--- before rate_count.rb
+class Rate
+end
+--- after rate_count.rb
+class Rate
+  attr_reader :count
+end
+--- same report.rb
+require_relative 'rate'
+
+puts Rate.new.percent + Rate.new.count

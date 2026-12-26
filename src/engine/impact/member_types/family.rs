@@ -124,12 +124,27 @@ pub(crate) enum Use {
 #[derive(Default)]
 pub(crate) struct TypeIndex {
     /// 解析の対象のファイル。一覧を作れなければ、内側が `None`。
-    files: Option<Option<Vec<(PathBuf, LangId)>>>,
+    files: Option<Option<Files>>,
     groups: HashMap<Group, Links>,
     families: HashMap<(Group, String), Option<Rc<Family>>>,
 }
 
+type Files = Vec<(PathBuf, LangId)>;
+
+fn list_files(dir: &str) -> Option<Files> {
+    let files = refs::collect_files(Path::new(dir), None).ok()?;
+    let with_lang = files.into_iter().filter_map(|path| {
+        let lang = refs::detect_source_lang(&path)?;
+        Some((path, lang))
+    });
+    Some(with_lang.collect())
+}
+
 impl TypeIndex {
+    fn files(&mut self, dir: &str) -> Option<&Files> {
+        self.files.get_or_insert_with(|| list_files(dir)).as_ref()
+    }
+
     /// `names` の宣言を読む。`is_extended` なら、`names` を継承する型の宣言も読む。
     fn search(
         &mut self,
@@ -151,14 +166,7 @@ impl TypeIndex {
             .ascii_case_insensitive(ignores_case)
             .build(&wanted)
             .ok()?;
-        let files = self.files.get_or_insert_with(|| {
-            let files = refs::collect_files(Path::new(dir), None).ok()?;
-            let with_lang = files.into_iter().filter_map(|path| {
-                let lang = refs::detect_source_lang(&path)?;
-                Some((path, lang))
-            });
-            Some(with_lang.collect())
-        });
+        let files = self.files.get_or_insert_with(|| list_files(dir));
         let files: Vec<(usize, &PathBuf, LangId)> = files
             .as_ref()?
             .iter()
@@ -307,6 +315,73 @@ impl TypeIndex {
         }
     }
 
+    /// 型 `name` と、その上位の型の名前。先に [`Self::read`] で宣言を読んでおく。
+    pub(crate) fn ancestors(&self, group: Group, name: &str) -> HashSet<String> {
+        let mut known: HashSet<String> = HashSet::from([name.to_owned()]);
+        let mut pending = vec![name.to_owned()];
+        while let Some(one) = pending.pop() {
+            let links = self.groups.get(&group);
+            for link in links.into_iter().flat_map(|links| links.named(&one)) {
+                let supers = link.supers.iter().filter(|name| !known.contains(*name));
+                pending.extend(supers.cloned());
+            }
+            known.extend(pending.iter().cloned());
+        }
+        known
+    }
+
+    /// 型 `name` の宣言があるか。先に [`Self::read`] で宣言を読んでおく。
+    pub(crate) fn declares(&self, group: Group, name: &str) -> bool {
+        let links = self.groups.get(&group);
+        links.is_some_and(|links| links.named(name).next().is_some())
+    }
+
+    /// 型 `owners` と、それらの下位の型の名前。読むファイルが多すぎれば `None`。
+    ///
+    /// 型ごとに呼ぶ前に、全部をまとめて 1 度呼んでおくと、ファイルを何度も読まずに済む。
+    pub(crate) fn descendants(
+        &mut self,
+        dir: &str,
+        group: Group,
+        owners: &[String],
+    ) -> Option<HashSet<String>> {
+        let mut names: HashSet<String> = owners.iter().cloned().collect();
+        let mut pending: Vec<String> = names.iter().cloned().collect();
+        while !pending.is_empty() {
+            self.search(dir, group, &pending, true)?;
+            let links = self.groups.get(&group)?;
+            let below = pending.iter().flat_map(|name| links.below(name));
+            let below = below.filter(|link| !link.name.is_empty());
+            pending = below
+                .map(|link| link.name.clone())
+                .filter(|name| names.insert(name.clone()))
+                .collect();
+        }
+        Some(names)
+    }
+
+    /// `group` の言語のファイルを、並べて `read` で読む。一覧を作れなければ `None`。
+    pub(crate) fn visit<R: Send + Sync>(
+        &mut self,
+        dir: &str,
+        group: Group,
+        read: impl Fn(&Path, LangId) -> Option<R> + Sync,
+    ) -> Option<Vec<R>> {
+        let files: Vec<(&PathBuf, LangId)> = self
+            .files(dir)?
+            .iter()
+            .filter(|(_, lang)| Group::of(*lang) == group)
+            .map(|(path, lang)| (path, *lang))
+            .collect();
+        let size = |(path, _): &(&PathBuf, LangId)| {
+            std::fs::metadata(path).map_or(0, |metadata| metadata.len())
+        };
+        let pool = refs::build_bounded_pool().ok()?;
+        let read = |(path, lang): &(&PathBuf, LangId)| read(path, *lang);
+        let found = pool.install(|| map_with_budget(&files, ParseBudget::default(), size, read));
+        Some(found.ok()?.into_iter().flatten().collect())
+    }
+
     /// 型 `name` が、型 `ancestor` か、その下位の型か。先に [`Self::read`] で宣言を読んでおく。
     pub(crate) fn inherits(&self, group: Group, name: &str, ancestor: &str) -> bool {
         let Some(links) = self.groups.get(&group) else {
@@ -380,7 +455,7 @@ fn is_word(source: &[u8], start: usize, end: usize) -> bool {
 }
 
 /// `start..end` の名前が、宣言か別名の名前かもしれないか。使うだけの所は、前後の字句で分かる。
-fn may_declare(source: &[u8], start: usize, end: usize) -> bool {
+pub(crate) fn may_declare(source: &[u8], start: usize, end: usize) -> bool {
     let is_space = |byte: &u8| byte.is_ascii_whitespace();
     // `class Shop::Log`・`extension Shop.Log` の修飾と、文字列の中の `App\\Log`。
     let is_path =

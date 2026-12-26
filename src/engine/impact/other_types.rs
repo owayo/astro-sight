@@ -227,6 +227,13 @@ impl<'a> OtherTypes<'a> {
         if self.types.read(dir, group, &names).is_none() {
             return found;
         }
+        // 下位の型を、変えたメソッドの型の全部について、まとめて読んでおく。
+        let owners: BTreeSet<&String> = lines
+            .iter()
+            .flat_map(|line| &methods.owners[&line.name])
+            .collect();
+        let owners: Vec<String> = owners.into_iter().cloned().collect();
+        let _ = self.types.descendants(dir, group, &owners);
         for line in lines {
             let mut owners = methods.owners[&line.name].iter();
             let is_unrelated = owners.all(|owner| {

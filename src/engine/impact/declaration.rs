@@ -25,6 +25,7 @@ use crate::engine::callable_contract::{
     Side, UnchangedContracts, bound_function, declaration_body, is_annotation,
 };
 use crate::engine::rust_signature::RustFileItems;
+use crate::engine::type_contract::{self, HeaderChange, TypeHeader};
 use crate::engine::{diff, parser, symbols};
 use crate::language::LangId;
 use crate::models::impact::{AffectedSymbol, HunkInfo, SignatureChange};
@@ -402,6 +403,49 @@ struct OldSide {
     removed_lines: HashSet<usize>,
 }
 
+/// 型を宣言するシンボルか。Zig の型は、変数に入れる。
+fn is_type(lang: LangId, symbol: &Symbol) -> bool {
+    match symbol.kind {
+        SymbolKind::Class
+        | SymbolKind::Enum
+        | SymbolKind::Interface
+        | SymbolKind::Struct
+        | SymbolKind::Trait
+        | SymbolKind::Union => true,
+        SymbolKind::Constant | SymbolKind::Variable => lang == LangId::Zig,
+        SymbolKind::Type => lang == LangId::Go,
+        _ => false,
+    }
+}
+
+/// 名前と囲む型 → 型の宣言。同じ名前のものがいくつかあれば `None`。
+type Types<'a> = HashMap<(&'a str, Option<&'a str>), Option<&'a Symbol>>;
+
+fn unique_types(lang: LangId, symbols: &[Symbol]) -> Types<'_> {
+    let mut index = HashMap::new();
+    for symbol in symbols.iter().filter(|symbol| is_type(lang, symbol)) {
+        index
+            .entry((symbol.name.as_str(), symbol.container.as_deref()))
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(symbol));
+    }
+    index
+}
+
+fn type_header<'t>(
+    lang: LangId,
+    root: Node<'t>,
+    source: &'t [u8],
+    symbol: &Symbol,
+) -> Option<TypeHeader<'t>> {
+    let (start, end) = (&symbol.range.start, &symbol.range.end);
+    let range = (
+        tree_sitter::Point::new(start.line, start.column),
+        tree_sitter::Point::new(end.line, end.column),
+    );
+    type_contract::header(lang, root, source, range)
+}
+
 /// 変更前ソースは必要になったときだけ 1 度復元する (多くのファイルでは使わない)。
 #[derive(Default)]
 pub(super) struct LazyOldSide(std::cell::OnceCell<Option<OldSide>>);
@@ -492,6 +536,52 @@ impl LazyOldSide {
             && self.get(input).is_some()
     }
 
+    /// 見出しを旧新で比べられた型の、宣言の始まり → 使う側に響く変更か。主コンストラクターの引数だけの変更は、
+    /// `constructors` が作る所を確かめるので、響かないものに数える。
+    pub(super) fn type_changes(
+        &self,
+        input: &DeclarationChangeInput<'_>,
+    ) -> HashMap<tree_sitter::Point, bool> {
+        let mut changes = HashMap::new();
+        // Java は、公開範囲と合わせて `java_type_changes` が決める。
+        if input.lang_id == LangId::Java || input.old_file_path != input.file_path {
+            return changes;
+        }
+        if !input
+            .syms
+            .iter()
+            .any(|symbol| is_type(input.lang_id, symbol))
+        {
+            return changes;
+        }
+        let Some(old) = self.get(input) else {
+            return changes;
+        };
+        let old_root = old.tree.root_node();
+        let previous = unique_types(input.lang_id, &old.symbols);
+        for (key, new) in unique_types(input.lang_id, input.syms) {
+            let (Some(new), Some(Some(before))) = (new, previous.get(&key)) else {
+                continue;
+            };
+            let old = type_header(input.lang_id, old_root, &old.source, before);
+            let current = type_header(input.lang_id, input.root, input.source, new);
+            let Some((old, current)) = old.zip(current) else {
+                continue;
+            };
+            let start = tree_sitter::Point::new(new.range.start.line, new.range.start.column);
+            match old.compare(&current) {
+                HeaderChange::Same | HeaderChange::Compatible | HeaderChange::Constructor => {
+                    changes.insert(start, false);
+                }
+                HeaderChange::Breaking => {
+                    changes.insert(start, true);
+                }
+                HeaderChange::Unknown => {}
+            }
+        }
+        changes
+    }
+
     /// 型名が変更行に現れない場合も、旧新の宣言が一意ならヘッダ全体で伝播を判定する。
     pub(super) fn java_type_changes(
         &self,
@@ -507,22 +597,9 @@ impl LazyOldSide {
         else {
             return changes;
         };
-        type Types<'a> = HashMap<(&'a str, Option<&'a str>), Option<&'a Symbol>>;
-        fn types(symbols: &[Symbol]) -> Types<'_> {
-            let mut index = HashMap::new();
-            for s in symbols {
-                if symbols::is_java_type(s.kind) {
-                    index
-                        .entry((s.name.as_str(), s.container.as_deref()))
-                        .and_modify(|slot| *slot = None)
-                        .or_insert(Some(s));
-                }
-            }
-            index
-        }
-        let previous = types(&old.symbols);
+        let previous = unique_types(LangId::Java, &old.symbols);
         let old_root = old.tree.root_node();
-        for (key, current) in types(input.syms) {
+        for (key, current) in unique_types(LangId::Java, input.syms) {
             let (Some(new), Some(Some(before))) = (current, previous.get(&key)) else {
                 continue;
             };
@@ -533,9 +610,18 @@ impl LazyOldSide {
                 let exported = |root, source, s: &Symbol| {
                     symbols::is_symbol_exported(root, source, LangId::Java, s.identity_range())
                 };
+                let headers = type_header(LangId::Java, old_root, &old.source, before)
+                    .zip(type_header(LangId::Java, input.root, input.source, new));
+                let is_harmless = headers.is_some_and(|(old, new)| {
+                    !matches!(
+                        old.compare(&new),
+                        HeaderChange::Breaking | HeaderChange::Unknown
+                    )
+                });
                 changes.insert(
                     pos,
                     a != b
+                        && !is_harmless
                         && (exported(old_root, &old.source, before)
                             || exported(input.root, input.source, new)),
                 );

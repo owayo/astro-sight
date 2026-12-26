@@ -1,0 +1,137 @@
+=== attributes of a class and its instances
+--- before rate.py
+class Rate:
+    MAX = 3
+
+    def __init__(self):
+        self.percent = 10
+        self.count = 1
+--- after rate.py
+class Rate:
+    TOP = 3
+
+    def __init__(self):
+        self.ratio = 10
+        self.count = 1
+--- same report.py
+from rate import Rate
+from rate import Rate as Price
+
+rate = Rate()
+rate.percent = 2 # hit
+print(rate.percent, Rate.MAX) # hit
+print(Price.MAX) # hit
+
+
+def show(one: Rate, value):
+    percent = one.count
+    print(percent, value.percent) # low
+    return one.percent # hit
+
+
+class Tax(Rate):
+    def own(self):
+        return self.percent # hit
+
+
+class Own(Rate):
+    def __init__(self):
+        self.percent = 1
+
+    def own(self):
+        return self.percent
+
+
+class Other:
+    percent = 1
+
+
+print(Other().percent)
+=== members of an enum and fields of a dataclass
+--- before rate.py
+from dataclasses import dataclass
+from enum import Enum
+
+
+class Color(Enum):
+    RED = 1
+    BLUE = 2
+
+
+@dataclass
+class Rate:
+    name: str
+    percent: int
+--- after rate.py
+from dataclasses import dataclass
+from enum import Enum
+
+
+class Color(Enum):
+    RED = 1
+
+
+@dataclass
+class Rate:
+    name: str
+    ratio: int
+--- same report.py
+from rate import Color, Rate
+
+print(Color.BLUE, Color.RED) # hit
+print(Rate("a", 1).percent) # hit
+=== kept in another place
+--- before rate.py
+from base import Base
+
+
+class Rate(Base):
+    first = 1
+
+    def __init__(self):
+        self.percent = 10
+        self.count = 1
+        self.total = 2
+--- after rate.py
+from base import Base
+
+
+class Rate(Base):
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.percent = 10
+
+    @property
+    def count(self):
+        return 1
+--- before base.py
+class Base:
+    pass
+--- after base.py
+class Base:
+    first = 1
+    total = 2
+--- same report.py
+from rate import Rate
+
+rate = Rate()
+print(rate.percent, rate.count, rate.total, Rate.first)
+=== class with dynamic attributes
+--- before rate.py
+class Rate:
+    percent = 10
+
+    def __getattr__(self, name):
+        return 1
+--- after rate.py
+class Rate:
+    ratio = 10
+
+    def __getattr__(self, name):
+        return 1
+--- same report.py
+from rate import Rate
+
+print(Rate().percent)

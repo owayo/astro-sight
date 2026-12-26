@@ -178,7 +178,6 @@ fn constructor(init: Node<'_>, source: &[u8]) -> Constructor {
             Scope::Outside
         },
         rows: init.start_position().row..=last_row,
-        in_header: false,
     }
 }
 

@@ -58,7 +58,7 @@ pub(super) fn is_comment(node: Node<'_>) -> bool {
 }
 
 /// 中の空白まで意味を持つノードか。
-pub(super) fn is_literal(kind: &str) -> bool {
+pub(crate) fn is_literal(kind: &str) -> bool {
     ["string", "char", "heredoc", "symbol"]
         .iter()
         .any(|part| kind.contains(part))

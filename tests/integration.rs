@@ -115,6 +115,7 @@ mod integration {
     mod reference_evidence;
     mod refs;
     mod refs_declaration_budget;
+    mod removed_fields;
     mod rename_candidates;
     mod required_type_members;
     mod review;
@@ -150,5 +151,6 @@ mod integration {
     mod ts_namespace_collisions;
     mod ts_relative_directory_imports;
     mod type_annotations;
+    mod type_headers;
     mod typescript_grammar;
 }

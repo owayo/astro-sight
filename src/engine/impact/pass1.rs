@@ -39,6 +39,7 @@ pub(super) struct AffectedSymbolCollection {
     pub(super) narrowed: Vec<super::narrowed::Member>,
     /// 消した宣言。残った利用を、参照の走査と一緒に探す。
     pub(super) removals: Removals,
+    pub(super) fields: Vec<removed::fields::Delta>,
     pub(super) file_contexts: Vec<FileContext>,
     /// cross-file 参照検索で探す名前 (`ci_key` 正規化済み)。初出の順で、method の親型は
     /// その名前より先に並ぶ。
@@ -99,6 +100,8 @@ struct AnalyzedChangedFile {
     narrowed: Vec<super::narrowed::Member>,
     /// 別のファイルから見える宣言の増減。
     delta: Option<removed::Delta>,
+    /// 消えたか、型の変わったフィールドや列挙子。
+    fields: Option<removed::fields::Delta>,
     context: FileContext,
     /// 全体の検索名へ登録する (名前, ファイルの中で合意した method の親型)。affected の順。
     registrations: Vec<(String, Option<String>)>,
@@ -169,6 +172,7 @@ pub(super) fn collect<'a>(
     let mut registry = CrossFileSymbolRegistry::default();
     let mut const_exports = crate::commands::ts_const_rebinding::AddedExports::default();
     let mut deltas = Vec::new();
+    let mut fields = Vec::new();
     let mut is_opaque = false;
     for df in diff_files {
         let analyzed = analyze_changed_file(&inputs, df, &mut const_exports);
@@ -179,6 +183,7 @@ pub(super) fn collect<'a>(
             continue;
         };
         deltas.extend(analyzed.delta);
+        fields.extend(analyzed.fields);
         for (name, arity) in analyzed.constructors {
             registry.push_name(name.clone());
             java_constructors
@@ -249,6 +254,7 @@ pub(super) fn collect<'a>(
         callables,
         narrowed,
         removals,
+        fields,
         search_names: registry.names,
         included_count,
     }
@@ -869,6 +875,22 @@ fn analyze_changed_file(
     } else {
         HashSet::new()
     };
+    let type_changes = old_side.type_changes(&declaration_input);
+    // 見出しの最後の行だけを消した型は、残った宣言の範囲と差分が重ならない。
+    for symbol in &syms {
+        if type_changes.get(&start(symbol)) == Some(&true)
+            && !originals.iter().any(|known| std::ptr::eq(*known, symbol))
+        {
+            originals.push(symbol);
+            affected.push(AffectedSymbol {
+                qualified_name: None,
+                change_evidence: None,
+                name: symbol.name.clone(),
+                kind: symbol_kind_str(symbol.kind).to_owned(),
+                change_type: "modified".to_owned(),
+            });
+        }
+    }
     debug_assert_eq!(affected.len(), originals.len());
     // 他の型依存の変更が同じ TS 関数に波及する場合は、export 構文だけの変更とみなさない。
     let compatible_signature_keys: HashSet<String> = if lang_id == LangId::Rust {
@@ -1035,6 +1057,7 @@ fn analyze_changed_file(
     let published = symbol_reach::Published::default();
     let hidden = super::narrowed::hidden(&declaration_input, &old_side, &originals, &published);
     let cross_file_filter = filters::CrossFileFilterContext {
+        type_changes: &type_changes,
         published: &published,
         sig_changes: &sig_changes,
         rust_kind_changes: &declaration_proof.rust_kind_changes,
@@ -1238,6 +1261,7 @@ fn analyze_changed_file(
         callable_changes: old_side.callable_changes(&declaration_input, &affected, &hidden),
         narrowed: super::narrowed::members(&declaration_input, &old_side),
         delta: removed::Delta::compare(&declaration_input, &old_side),
+        fields: removed::fields::Delta::compare(&declaration_input, &old_side),
         context: FileContext {
             rebound_const_callers: HashMap::new(),
             new_path: df.new_path.clone(),

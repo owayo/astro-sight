@@ -909,7 +909,7 @@ pub(super) struct DiffFileLookup<'a> {
 }
 
 impl<'a> DiffFileLookup<'a> {
-    fn new(
+    pub(super) fn new(
         diff_files: &'a [crate::models::impact::DiffFile],
         dir: &'a str,
         caches: &ApiClosureCaches,

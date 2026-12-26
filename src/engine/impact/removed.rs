@@ -14,6 +14,8 @@
 //!
 //! 言語ごとの部分は、同じ形の 3 つの関数を持つ。`declarations` は別のファイルから見える宣言を、`read` は
 //! ファイルに残った利用を読み、`judge` が利用の行き先を決める。
+//!
+//! 型の、値を持つメンバーは、シンボルにならず API の差分にも出ないので、[`fields`] が別に追う。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -33,6 +35,7 @@ use super::swift_targets::{Targets, share_a_target};
 use super::test_context::{TestRegions, is_test_file_path};
 use super::{NewSideSource, ci_key, collector, constructors, is_safe_diff_path};
 
+pub(super) mod fields;
 mod go;
 mod js;
 mod php;
@@ -112,7 +115,7 @@ impl Category {
     fn of(kind: &str) -> Self {
         match kind {
             "function" | "method" => Self::Callable,
-            "constant" | "variable" => Self::Value,
+            "constant" | "enumerator" | "field" | "variable" => Self::Value,
             "module" => Self::Module,
             _ => Self::Type,
         }
@@ -139,6 +142,8 @@ struct Declaration {
     /// 関数とメソッドの、呼び出し側に見える部分。
     contract: Option<Contract>,
     rust: rust::Position,
+    /// 値を持つメンバーに書いた型 (Swift)。[`fields`] は、自分で比べる。
+    ty: Option<String>,
     /// 変更後のファイルに構文エラーがあり、名前の綴りも残っているので、消したと言い切れない。
     is_doubtful: bool,
 }
@@ -171,6 +176,7 @@ impl Declaration {
             crosses_modules: false,
             contract: None,
             rust: rust::Position::default(),
+            ty: None,
             is_doubtful: false,
         }
     }
@@ -290,6 +296,8 @@ pub(super) struct Delta {
     new_place: Place,
     /// 変更前だけにある宣言。
     removed: Vec<Declaration>,
+    /// 型の変わった、値を持つメンバー。
+    retyped: Vec<Declaration>,
     /// 変更後の版で足した宣言。移動の先になりうる。
     added: Vec<Declaration>,
 }
@@ -307,6 +315,7 @@ impl Delta {
         let mut old_place = new_place.clone();
         let mut is_elsewhere = false;
         let mut removed = Vec::new();
+        let mut retyped = Vec::new();
         if (is_moved || !input.facts.deletion_gaps.is_empty())
             && let Some((root, source, _)) = old_side.declarations(input)
         {
@@ -318,6 +327,9 @@ impl Delta {
                 Tracked::Swift => !share_a_target(input.old_file_path, input.file_path),
             };
             let old = tracked.declarations(root, source);
+            if !is_moved {
+                retyped = retyped_values(&old, &added);
+            }
             removed = missing_declarations(old, if is_elsewhere { &[] } else { &added });
             if tracked == Tracked::Python && !is_moved {
                 let bound = bound_names(input.root, input.source).names;
@@ -325,7 +337,9 @@ impl Delta {
             }
             discard_tests(&mut removed, input.old_file_path, root, source, lang);
             mark_public(&mut removed, root, source, tracked);
+            discard_tests(&mut retyped, input.old_file_path, root, source, lang);
             if input.root.has_error() {
+                retyped.clear();
                 // 構文エラーのあるファイルでは、残っている宣言を読み落としうる。
                 for declaration in &mut removed {
                     declaration.is_doubtful = has_word(input.source, &declaration.name);
@@ -337,13 +351,14 @@ impl Delta {
         });
         discard_tests(&mut added, input.file_path, input.root, input.source, lang);
         mark_public(&mut added, input.root, input.source, tracked);
-        (!removed.is_empty() || !added.is_empty()).then(|| Self {
+        (!removed.is_empty() || !added.is_empty() || !retyped.is_empty()).then(|| Self {
             tracked,
             path: input.file_path.to_owned(),
             old_path: input.old_file_path.to_owned(),
             old_place,
             new_place,
             removed,
+            retyped,
             added,
         })
     }
@@ -370,9 +385,26 @@ impl Delta {
             old_place: place.clone(),
             new_place: place,
             removed,
+            retyped: Vec::new(),
             added: Vec::new(),
         })
     }
+}
+
+/// 変更前の宣言 `old` のうち、書いた型が変更後の宣言 `new` と違うもの。同じ名前のものが 1 つずつのときだけ比べる。
+fn retyped_values(old: &[Declaration], new: &[Declaration]) -> Vec<Declaration> {
+    let only = |list: &'_ [Declaration], one: &Declaration| {
+        let mut same = list.iter().filter(|other| one.is_same_name(other));
+        let first = same.next().filter(|_| same.next().is_none());
+        first.and_then(|first| first.ty.clone())
+    };
+    let is_retyped = |one: &&Declaration| {
+        one.ty.is_some()
+            && only(old, one)
+                .zip(only(new, one))
+                .is_some_and(|(before, after)| before != after)
+    };
+    old.iter().filter(is_retyped).cloned().collect()
 }
 
 /// 変更前の宣言 `old` のうち、変更後の宣言 `new` に無いもの。
@@ -478,12 +510,24 @@ pub(super) struct Moved {
 }
 
 /// 消した宣言 1 つ。
-struct Removal {
+pub(super) struct Removal {
     declaration: Declaration,
-    tracked: Tracked,
+    /// [`fields`] が探す、値を持つメンバーなら `None`。
+    tracked: Option<Tracked>,
     path: String,
     old_path: String,
     place: Place,
+    change: Change,
+}
+
+/// 宣言をどう変えたか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Change {
+    Removed,
+    /// 名前は同じで、型を変えた。
+    Modified,
+    /// 列挙子を足した。
+    Added,
 }
 
 /// 残った利用を探す、消した宣言。
@@ -500,7 +544,10 @@ pub(super) struct Removals {
 pub(super) fn settle(deltas: Vec<Delta>, versions: &Versions<'_>) -> (Removals, Vec<Moved>) {
     let mut moves = Vec::new();
     let mut items = Vec::new();
-    if deltas.iter().all(|delta| delta.removed.is_empty()) {
+    if deltas
+        .iter()
+        .all(|delta| delta.removed.is_empty() && delta.retyped.is_empty())
+    {
         return (Removals::default(), moves);
     }
     let modules = rust::Resolver::new(versions);
@@ -559,15 +606,26 @@ pub(super) fn settle(deltas: Vec<Delta>, versions: &Versions<'_>) -> (Removals, 
             if !declaration.is_public {
                 items.push(Removal {
                     declaration: declaration.clone(),
-                    tracked: delta.tracked,
+                    tracked: Some(delta.tracked),
                     path: delta.path.clone(),
                     old_path: delta.old_path.clone(),
                     place: delta.old_place.clone(),
+                    change: Change::Removed,
                 });
             }
         }
     }
     discard_members_of_removed_types(&mut items, &deltas);
+    items.extend(deltas.iter().flat_map(|delta| {
+        delta.retyped.iter().map(|declaration| Removal {
+            declaration: declaration.clone(),
+            tracked: Some(delta.tracked),
+            path: delta.path.clone(),
+            old_path: delta.old_path.clone(),
+            place: delta.old_place.clone(),
+            change: Change::Modified,
+        })
+    }));
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for (index, item) in items.iter().enumerate() {
         by_name
@@ -585,14 +643,14 @@ pub(super) fn settle(deltas: Vec<Delta>, versions: &Versions<'_>) -> (Removals, 
 
 /// 型ごと消したメンバーは、型の利用だけを出す。
 fn discard_members_of_removed_types(items: &mut Vec<Removal>, deltas: &[Delta]) {
-    let is_kept = |tracked: Tracked, name: &str| {
+    let is_kept = |tracked: Option<Tracked>, name: &str| {
         let mut added = deltas
             .iter()
-            .filter(|delta| delta.tracked == tracked)
+            .filter(|delta| Some(delta.tracked) == tracked)
             .flat_map(|delta| &delta.added);
         added.any(|added| added.category() == Category::Type && added.name == name)
     };
-    let gone: HashSet<(Tracked, String, Option<String>)> = items
+    let gone: HashSet<(Option<Tracked>, String, Option<String>)> = items
         .iter()
         .filter(|item| item.declaration.category() == Category::Type)
         .filter(|item| !is_kept(item.tracked, &item.declaration.name))
@@ -604,15 +662,35 @@ fn discard_members_of_removed_types(items: &mut Vec<Removal>, deltas: &[Delta]) 
             )
         })
         .collect();
+    // 公開の型は `api.rm` に出る。
+    let public: HashSet<(Option<Tracked>, &str)> = deltas
+        .iter()
+        .flat_map(|delta| delta.removed.iter().map(|one| (Some(delta.tracked), one)))
+        .filter(|(tracked, one)| one.is_type() && !is_kept(*tracked, &one.name))
+        .map(|(tracked, one)| (tracked, one.name.as_str()))
+        .collect();
     items.retain(|item| {
-        let owner = item.declaration.owner.clone();
-        owner.is_none_or(|owner| !gone.contains(&(item.tracked, owner, item.package_directory())))
+        let Some(owner) = item.declaration.owner.clone() else {
+            return true;
+        };
+        let is_value = item.declaration.category() == Category::Value;
+        !(is_value && public.contains(&(item.tracked, owner.as_str())))
+            && !gone.contains(&(item.tracked, owner, item.package_directory()))
     });
 }
 
 impl Removals {
     pub(super) fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// 参照の走査とは別に探した、値を持つメンバーを足す。
+    pub(super) fn add_fields(&mut self, items: Vec<Removal>) {
+        self.items.extend(items);
     }
 
     /// 参照の走査で探す名前。`count` は、ほかの変更のために探す名前の数。
@@ -647,7 +725,7 @@ impl Removals {
         let mut checked = HashSet::new();
         for item in &self.items {
             let Declaration { name, owner, .. } = &item.declaration;
-            if item.tracked != tracked || !item.may_reach(path) {
+            if item.tracked != Some(tracked) || !item.may_reach(path) {
                 continue;
             }
             let has_name = is_present(name);
@@ -759,7 +837,7 @@ impl Removals {
         let found = self.by_name.get(name).into_iter().flatten();
         found
             .map(|&index| (index, &self.items[index]))
-            .filter(move |(_, item)| item.tracked == tracked)
+            .filter(move |(_, item)| item.tracked == Some(tracked))
     }
 }
 
@@ -777,9 +855,11 @@ impl Removal {
     /// `path` のファイルから、消した宣言を指しえたか。ファイルの中身を読まずに決める。
     fn may_reach(&self, path: &str) -> bool {
         match self.tracked {
-            Tracked::Go => self.package_directory().as_deref() == Some(directory(path)),
-            Tracked::Rust => self.declaration.rust.may_reach(&self.old_path, path),
-            Tracked::JavaScript | Tracked::Php | Tracked::Python | Tracked::Swift => true,
+            Some(Tracked::Go) => self.package_directory().as_deref() == Some(directory(path)),
+            Some(Tracked::Rust) => self.declaration.rust.may_reach(&self.old_path, path),
+            Some(Tracked::JavaScript | Tracked::Php | Tracked::Python | Tracked::Swift) | None => {
+                true
+            }
         }
     }
 }
@@ -978,7 +1058,8 @@ impl<'a> Impacts<'a> {
         };
         let mut added = BTreeSet::new();
         for leftover in &leftovers {
-            let declaration = &self.removals.items[leftover.removal].declaration;
+            let removal = &self.removals.items[leftover.removal];
+            let declaration = &removal.declaration;
             if added.insert(leftover.removal) {
                 let owner = declaration.owner.as_ref();
                 impact.affected_symbols.push(AffectedSymbol {
@@ -986,7 +1067,11 @@ impl<'a> Impacts<'a> {
                     change_evidence: None,
                     name: declaration.name.clone(),
                     kind: declaration.kind.to_owned(),
-                    change_type: "removed".to_owned(),
+                    change_type: match removal.change {
+                        Change::Added => "added".to_owned(),
+                        Change::Modified => "modified".to_owned(),
+                        Change::Removed => "removed".to_owned(),
+                    },
                 });
             }
         }
@@ -995,7 +1080,8 @@ impl<'a> Impacts<'a> {
                 .iter()
                 .filter(|left| left.is_certain == is_certain)
             {
-                let name = &self.removals.items[leftover.removal].declaration.name;
+                let removal = &self.removals.items[leftover.removal];
+                let name = &removal.declaration.name;
                 let is_same_line = |caller: &ImpactedCaller| {
                     caller.path == leftover.path && caller.line == leftover.line
                 };
@@ -1024,7 +1110,12 @@ impl<'a> Impacts<'a> {
                     callers.len() - 1
                 });
                 let caller = &mut callers[index];
-                for names in [&mut caller.symbols, &mut caller.removed_symbols] {
+                let unfixed = match removal.change {
+                    Change::Added => Some(&mut caller.stale_symbols),
+                    Change::Modified => None,
+                    Change::Removed => Some(&mut caller.removed_symbols),
+                };
+                for names in [Some(&mut caller.symbols), unfixed].into_iter().flatten() {
                     if !names.contains(name) {
                         names.push(name.clone());
                         names.sort_unstable();
