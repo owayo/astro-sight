@@ -12,8 +12,15 @@ fn js_signature_site_metadata_preserves_refs_and_counts() {
     let acs = vec![(0, ac.clone())];
     let path = camino::Utf8Path::from_path(&path).unwrap();
     let batch = find_refs_batch_in_file_indexed::<false>(&names, &acs, path).unwrap();
-    assert_eq!(single.len(), 2);
-    assert_eq!(ref_fingerprints(&single), ref_fingerprints(&batch[0]));
+    let public = find_refs_batch_in_file_indexed::<true>(&names, &acs, path).unwrap();
+    assert_eq!(single.len(), 3);
+    assert_eq!(ref_fingerprints(&single), ref_fingerprints(&public[0]));
+    assert_eq!(batch[0].len(), 2);
+    assert!(
+        single
+            .iter()
+            .any(|r| r.line == 2 && r.column == 23 && r.kind == Some(RefKind::Definition))
+    );
     assert_eq!(count_refs_in_file(&names, &acs, path).unwrap(), vec![2]);
     struct Recorder(Vec<(usize, usize, JsSignatureSite)>);
     impl RefVisitor for Recorder {
@@ -26,7 +33,7 @@ fn js_signature_site_metadata_preserves_refs_and_counts() {
     visit_refs_and_defs_in_file_cb(&names, &ac, path, &mut recorder).unwrap();
     assert_eq!(
         recorder.0,
-        single
+        batch[0]
             .iter()
             .zip([
                 JsSignatureSite::NonReference,
@@ -522,6 +529,14 @@ int run(int v) { return CLAMP(v) + MULTI(v); }
                 .collect();
             assert_eq!(a_key, b_key, "single vs batch: {name} in {fname}");
 
+            // 値付きキーそのものは公開の出現検索だけが返す。
+            if *fname == "equiv.rb" && name == "status" {
+                assert_eq!(batch[ix].len(), 1);
+                assert_eq!(batch[ix][0].kind, Some(RefKind::Reference));
+                assert!(rec.per_ix[ix].is_empty());
+                assert_eq!(counts[ix], 0);
+                continue;
+            }
             // B == C: (行, 列, is_def) 列が一致
             let b_events: Vec<_> = batch[ix]
                 .iter()

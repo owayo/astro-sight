@@ -1527,7 +1527,7 @@ fn impact_object_members_keep_aliased_module_consumers_blocking() {
             "import('./layout').then(({ recordLayout }) => { recordLayout.key = recordLayout.options.level; });\n",
             0,
             None,
-            6,
+            7,
         ),
     ] {
         let repo = TestRepo::new();

@@ -300,8 +300,7 @@ fn refs_and_dead_code_handle_deep_cpp_marked_header() {
     );
 }
 
-/// Rust: 検索名が closure の引数に束縛されているとき、ファイル内の宣言を調べる処理が
-/// 深い式で落ちない (F3-a)。closure の束縛は数えず、深い式の後ろの呼び出しは数える。
+/// Rust の深い式の前にあるクロージャの束縛と、式の後ろの呼び出しを両方返す。
 #[test]
 fn refs_handles_closure_binding_check_in_deep_rust_file() {
     let repo = TestRepo::new();
@@ -330,8 +329,12 @@ fn refs_handles_closure_binding_check_in_deep_rust_file() {
         .collect();
     assert_eq!(
         refs,
-        vec![(0, "def".to_string()), (3, "ref".to_string())],
-        "定義と深い式の後ろの呼び出しだけ (closure の束縛は数えない)"
+        vec![
+            (0, "def".to_string()),
+            (1, "def".to_string()),
+            (1, "ref".to_string()),
+            (3, "ref".to_string())
+        ]
     );
 }
 

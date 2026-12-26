@@ -465,7 +465,11 @@ fn multibyte_column_and_reference_contracts() {
         .collect();
     assert_eq!(
         positions,
-        [(0, 23, "ref".to_owned()), (1, 84, "ref".to_owned())]
+        [
+            (1, 28, "def".to_owned()),
+            (0, 23, "ref".to_owned()),
+            (1, 84, "ref".to_owned())
+        ]
     );
     let before_dead = repo.run_json("dead-code", &["--glob", "src/badge.ts"]);
     let (code, json) = hook(&repo);
