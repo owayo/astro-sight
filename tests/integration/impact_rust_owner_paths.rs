@@ -102,15 +102,54 @@ pub fn prepare() {
     assert!(stderr.contains("src/lib.rs:5 [slice]"), "{stderr}");
 }
 
+fn assert_weigh_calls(repo: &TestRepo, modules: &[&str], staged: bool, blocked: bool) {
+    let run = |args: &[&str]| {
+        cargo_bin()
+            .args(args)
+            .args(["--git", "--dir"])
+            .arg(repo.root())
+            .args(staged.then_some("--staged"))
+            .env("__CARGO_TEST_ROOT", repo.root().canonicalize().unwrap())
+            .output()
+            .unwrap()
+    };
+    let status = Some(i32::from(blocked));
+    let impact = run(&["impact"]);
+    let stderr = String::from_utf8(impact.stderr).unwrap();
+    assert_eq!(impact.status.code(), status, "{staged} {stderr}");
+    let hook = run(&["review", "--hook"]);
+    let json: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
+    assert_eq!(hook.status.code(), status, "{staged} {json}");
+    let refs = json["impacts"][0]["refs"].as_array().into_iter().flatten();
+    for module in modules {
+        let path = format!("src/{module}.rs");
+        assert_eq!(
+            stderr.contains(&format!("{path}:2 [weigh]")),
+            blocked,
+            "{staged} {path} {stderr}"
+        );
+        assert_eq!(
+            refs.clone()
+                .any(|site| site["p"] == path && site["ln"] == 1),
+            blocked,
+            "{staged} {path} {json}"
+        );
+    }
+}
+
 #[test]
 fn rust_module_import_requires_declarations_in_every_calling_crate() {
-    let alias = "mod units;\nuse crate::units as scale;\nmod bill;\n";
-    let direct = "mod scale;\nmod bill;\n";
+    let alias = "mod units;\nuse crate::units as scale;\nmod bill;\nmod renamed;\n";
+    let direct = "mod scale;\nmod bill;\nmod renamed;\n";
     for (lib, bin, blocked) in [
         (alias, "mod scale;\n", true),
         (alias, direct, true),
         (direct, alias, true),
-        ("mod units;\nmod scale;\nmod bill;\n", direct, false),
+        (
+            "mod units;\nmod scale;\nmod bill;\nmod renamed;\n",
+            direct,
+            false,
+        ),
     ] {
         let repo = TestRepo::new();
         repo.create_dir_all("src");
@@ -127,6 +166,10 @@ fn rust_module_import_requires_declarations_in_every_calling_crate() {
             "src/bill.rs",
             "use crate::scale;\npub fn cost() -> u32 { scale::weigh(4) }\n",
         );
+        repo.write(
+            "src/renamed.rs",
+            "use crate::{scale as s};\npub fn cost() -> u32 { s::weigh(4) }\n",
+        );
         repo.init_git();
         repo.commit_all("two crate roots");
         repo.write(
@@ -137,42 +180,87 @@ fn rust_module_import_requires_declarations_in_every_calling_crate() {
             if staged {
                 repo.stage_all();
             }
-            let run = |args: &[&str]| {
-                cargo_bin()
-                    .args(args)
-                    .args(["--git", "--dir"])
-                    .arg(repo.root())
-                    .args(staged.then_some("--staged"))
-                    .env("__CARGO_TEST_ROOT", repo.root().canonicalize().unwrap())
-                    .output()
-                    .unwrap()
-            };
-            let status = Some(i32::from(blocked));
-            // index で無関係な同名関数を除く判定は issue #946 で扱う。
-            if !staged || blocked {
-                let impact = run(&["impact"]);
-                let stderr = String::from_utf8(impact.stderr).unwrap();
-                assert_eq!(
-                    impact.status.code(),
-                    status,
-                    "{lib} {bin} {staged} {stderr}"
-                );
-                assert_eq!(
-                    stderr.contains("src/bill.rs:2 [weigh]"),
-                    blocked,
-                    "{stderr}"
-                );
-            }
-            let hook = run(&["review", "--hook"]);
-            let json: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
-            assert_eq!(hook.status.code(), status, "{lib} {bin} {staged} {json}");
-            assert_eq!(
-                json["impacts"][0]["refs"][0]["p"] == "src/bill.rs"
-                    && json["impacts"][0]["refs"][0]["ln"] == 1,
-                blocked,
-                "{json}"
-            );
+            assert_weigh_calls(&repo, &["bill", "renamed"], staged, blocked);
         }
+    }
+}
+
+#[test]
+fn rust_nested_checkout_resolves_imported_and_explicit_module_calls() {
+    let outer = TestRepo::new();
+    outer.init_git();
+    let repo = TestRepo::new_in(outer.root());
+    repo.create_dir_all("src");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname='market'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    let mut lib = String::from("mod units;\nmod scale;\n");
+    let mut modules = Vec::new();
+    for (module, import, qualifier) in [
+        ("bill", "use crate::scale as s;", "s"),
+        ("group", "use crate::{scale};", "scale"),
+        ("renamed", "use crate::{scale as s};", "s"),
+        ("space", "use crate :: scale ;", "scale"),
+        ("direct", "", "crate::scale"),
+    ] {
+        lib.push_str(&format!("mod {module};\n"));
+        let path = format!("src/{module}.rs");
+        repo.write(
+            &path,
+            format!("{import}\npub fn cost() -> u32 {{ {qualifier}::weigh(4) }}\n"),
+        );
+        modules.push(module);
+    }
+    repo.write("src/lib.rs", lib);
+    let scale = "pub(crate) fn weigh(k: u32) -> u32 { k * 2 }\n";
+    let units = "fn weigh(k: u32) -> u32 { k + 1 }\n";
+    repo.write("src/scale.rs", scale);
+    repo.write("src/units.rs", units);
+    repo.init_git();
+    repo.commit_all("two functions in a nested checkout");
+    for (path, source, blocked) in [
+        ("src/units.rs", units, false),
+        ("src/scale.rs", scale, true),
+    ] {
+        repo.write("src/units.rs", units);
+        repo.write(path, source.replace("k: u32", "k: u32, _: u32"));
+        for staged in [false, true] {
+            if staged {
+                repo.stage_all();
+            }
+            assert_weigh_calls(&repo, &modules, staged, blocked);
+        }
+    }
+}
+
+#[test]
+fn rust_module_alias_respects_local_and_staged_bindings() {
+    let outer = TestRepo::new();
+    outer.init_git();
+    let repo = TestRepo::new_in(outer.root());
+    repo.create_dir_all("src");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname='market'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    repo.write("src/lib.rs", "mod units;\nmod scale;\nmod bill;\n");
+    let source = "pub(crate) fn weigh(n: u32) -> u32 { n * 2 }\n";
+    repo.write("src/scale.rs", source);
+    repo.write("src/units.rs", source);
+    let caller =
+        "use crate::scale as s;\npub fn cost() -> u32 { use crate::units as s; s::weigh(4) }\n";
+    repo.write("src/bill.rs", caller);
+    repo.init_git();
+    repo.commit_all("local use shadows the module alias");
+    repo.write("src/units.rs", source.replace("n: u32", "n: u32, _: u32"));
+    for staged in [false, true] {
+        if staged {
+            repo.stage_all();
+            // 作業ツリーにだけ残る別の束縛で、index の本当の呼び出しを消さない。
+            repo.write("src/bill.rs", caller.replace("use crate::units as s; ", ""));
+        }
+        assert_weigh_calls(&repo, &["bill"], staged, true);
     }
 }
 
