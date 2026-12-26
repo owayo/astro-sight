@@ -1550,24 +1550,42 @@ pub(super) fn module_file(
     modules: &[String],
     allowed_cfg: Option<&str>,
 ) -> Option<PathBuf> {
-    find_module_file(dir, src, modules, allowed_cfg, false)
+    find_module_file(dir, src, modules, allowed_cfg, false).map(|module| module.file)
 }
 
-fn find_module_file(
+#[derive(Clone)]
+pub(super) struct DeclaredModule {
+    pub(super) file: PathBuf,
+    library: bool,
+    binary: bool,
+}
+
+impl DeclaredModule {
+    /// 呼び出し元を取り込むすべてのクレートで、このモジュールも宣言されているか。
+    pub(super) fn covers(&self, caller: &Self) -> bool {
+        (!caller.library || self.library) && (!caller.binary || self.binary)
+    }
+}
+
+pub(super) fn find_module_file(
     dir: &Path,
     src: &Path,
     modules: &[String],
     allowed_cfg: Option<&str>,
     binary_macro_root: bool,
-) -> Option<PathBuf> {
+) -> Option<DeclaredModule> {
     let mut found = None;
-    for root in [src.join("lib.rs"), src.join("main.rs")] {
+    let mut library = false;
+    let mut binary = false;
+    'roots: for (root, declared) in [
+        (src.join("lib.rs"), &mut library),
+        (src.join("main.rs"), &mut binary),
+    ] {
         if !ordinary_file(dir, &root)? {
             continue;
         }
         let mut file = root;
         let mut prefix = src.to_owned();
-        let mut reachable = true;
         for module in modules {
             let source = read_input_file(&dir.join(&file))?;
             let tree = parser::parse_source(&source, LangId::Rust).ok()?;
@@ -1591,8 +1609,7 @@ fn find_module_file(
                 })
                 .collect::<Vec<_>>();
             if declarations.is_empty() {
-                reachable = false;
-                break;
+                continue 'roots;
             }
             let [declaration] = declarations.as_slice() else {
                 return None;
@@ -1618,14 +1635,17 @@ fn find_module_file(
             };
             prefix.push(module);
         }
-        if reachable {
-            if found.as_ref().is_some_and(|previous| previous != &file) {
-                return None;
-            }
-            found = Some(file);
+        if found.as_ref().is_some_and(|previous| previous != &file) {
+            return None;
         }
+        *declared = true;
+        found = Some(file);
     }
-    found
+    Some(DeclaredModule {
+        file: found?,
+        library,
+        binary,
+    })
 }
 
 fn crate_anchored(mut node: Node<'_>) -> bool {
@@ -1792,6 +1812,7 @@ pub(super) fn ancestor_chain(
 ) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
     let ancestor = |modules: &[String]| {
         find_module_file(dir, src, modules, Some("#[cfg(test)]"), binary_macro_root)
+            .map(|module| module.file)
     };
     if ancestor(modules)? != Path::new(ref_path) {
         return None;

@@ -103,6 +103,80 @@ pub fn prepare() {
 }
 
 #[test]
+fn rust_module_import_requires_declarations_in_every_calling_crate() {
+    let alias = "mod units;\nuse crate::units as scale;\nmod bill;\n";
+    let direct = "mod scale;\nmod bill;\n";
+    for (lib, bin, blocked) in [
+        (alias, "mod scale;\n", true),
+        (alias, direct, true),
+        (direct, alias, true),
+        ("mod units;\nmod scale;\nmod bill;\n", direct, false),
+    ] {
+        let repo = TestRepo::new();
+        repo.create_dir_all("src");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname='market'\nversion='0.1.0'\nedition='2024'\n",
+        );
+        repo.write("src/lib.rs", lib);
+        repo.write("src/main.rs", format!("{bin}fn main() {{}}\n"));
+        for path in ["src/units.rs", "src/scale.rs"] {
+            repo.write(path, "pub(crate) fn weigh(n: u32) -> u32 { n * 2 }\n");
+        }
+        repo.write(
+            "src/bill.rs",
+            "use crate::scale;\npub fn cost() -> u32 { scale::weigh(4) }\n",
+        );
+        repo.init_git();
+        repo.commit_all("two crate roots");
+        repo.write(
+            "src/units.rs",
+            "pub(crate) fn weigh(n: u32, bias: u32) -> u32 { n * 2 + bias }\n",
+        );
+        for staged in [false, true] {
+            if staged {
+                repo.stage_all();
+            }
+            let run = |args: &[&str]| {
+                cargo_bin()
+                    .args(args)
+                    .args(["--git", "--dir"])
+                    .arg(repo.root())
+                    .args(staged.then_some("--staged"))
+                    .env("__CARGO_TEST_ROOT", repo.root().canonicalize().unwrap())
+                    .output()
+                    .unwrap()
+            };
+            let status = Some(i32::from(blocked));
+            // index で無関係な同名関数を除く判定は issue #946 で扱う。
+            if !staged || blocked {
+                let impact = run(&["impact"]);
+                let stderr = String::from_utf8(impact.stderr).unwrap();
+                assert_eq!(
+                    impact.status.code(),
+                    status,
+                    "{lib} {bin} {staged} {stderr}"
+                );
+                assert_eq!(
+                    stderr.contains("src/bill.rs:2 [weigh]"),
+                    blocked,
+                    "{stderr}"
+                );
+            }
+            let hook = run(&["review", "--hook"]);
+            let json: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
+            assert_eq!(hook.status.code(), status, "{lib} {bin} {staged} {json}");
+            assert_eq!(
+                json["impacts"][0]["refs"][0]["p"] == "src/bill.rs"
+                    && json["impacts"][0]["refs"][0]["ln"] == 1,
+                blocked,
+                "{json}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rust_free_function_distinguishes_direct_child_module_calls() {
     let lib = "mod canvas;\nmod sketch;\npub fn total() -> u32 {\n    sketch::render(2) + canvas::fill()\n}\n";
     let sketch = "pub fn render(scale: u32) -> u32 { scale * 10 }\n";
