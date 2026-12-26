@@ -1178,6 +1178,8 @@ With `--staged`, the index contents are written to a temporary directory, and im
 
 `--git` (without `--staged`) includes untracked source files in the analysis as new files (so that references to untracked files created in the same piece of work are not reported as unresolved impacts outside the diff). **Untracked files larger than 256KB or 5,000 lines are left out**, though. Pulling in generated output such as code generator results or huge fixtures would make every exported symbol in them a candidate for the API diff, `review` would take tens of minutes, and the Stop hook would time out. In a measurement, a `review` that finished in 1.75 seconds without untracked files did not finish within 10 minutes after adding an untracked file with 22,000 `pub fn` in total.
 
+If Git cannot list untracked files or a source file on that list cannot be read, the command exits with `IO_ERROR`. With `--staged`, untracked files are excluded from the diff.
+
 Tracked files are not limited. A file that has been committed or added can be seen as intentionally put up for review. An untracked file, on the other hand, has not been added yet; whether it will be committed is unknown, and a huge one is likely generated.
 
 Excluded files are not dropped silently; they are listed in `truncations` (so that they are not mistaken for reviewed files):
