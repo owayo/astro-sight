@@ -369,36 +369,51 @@ fn classify(
     }
 }
 
-fn go_method(node: Node<'_>, source: &[u8], name: &str) -> Usage {
-    let params = parameters(node);
+fn go_types(field: Option<Node<'_>>) -> Vec<Node<'_>> {
+    let Some(list) = field else {
+        return Vec::new();
+    };
+    // 括弧のない単一の戻り値は型ノードそのもの。
+    if list.kind() != "parameter_list" {
+        return vec![list];
+    }
     let mut types = Vec::new();
-    for p in params {
+    for p in list
+        .named_children(&mut list.walk())
+        .filter(|n| !n.is_extra())
+    {
         let count = p
             .children_by_field_name("name", &mut p.walk())
             .count()
             .max(1);
-        let ty = p
-            .child_by_field_name("type")
-            .map(|t| text(t, source))
-            .unwrap_or("");
+        let ty = p.child_by_field_name("type").unwrap_or(p);
         types.extend(std::iter::repeat_n(ty, count));
     }
-    let result = node
-        .child_by_field_name("result")
-        .map(|n| text(n, source))
-        .unwrap_or("");
-    let possible = match (name, types.as_slice()) {
-        ("ServeHTTP", [writer, request]) => {
-            bare_name(writer) == "ResponseWriter"
+    types
+}
+
+fn go_method(node: Node<'_>, source: &[u8], name: &str) -> Usage {
+    let params = go_types(node.child_by_field_name("parameters"));
+    let results = go_types(node.child_by_field_name("result"));
+    let ty = |n: &Node<'_>| text(*n, source);
+    let possible = match (name, params.as_slice(), results.as_slice()) {
+        ("ServeHTTP", [writer, request], []) => {
+            let request = ty(request);
+            bare_name(ty(writer)) == "ResponseWriter"
                 && request.starts_with('*')
                 && bare_name(request) == "Request"
-                && result.is_empty()
         }
-        ("MarshalJSON", []) => result.split_whitespace().collect::<String>() == "([]byte,error)",
-        ("Error", []) => result == "string",
-        ("Len", []) => result == "int",
-        ("Less", ["int", "int"]) => result == "bool",
-        ("Swap", ["int", "int"]) => result.is_empty(),
+        ("MarshalJSON", [], [data, err]) => {
+            data.kind() == "slice_type"
+                && data
+                    .child_by_field_name("element")
+                    .is_some_and(|element| text(element, source) == "byte")
+                && ty(err) == "error"
+        }
+        ("Error", [], [message]) => ty(message) == "string",
+        ("Len", [], [n]) => ty(n) == "int",
+        ("Less", [i, j], [ok]) => ty(i) == "int" && ty(j) == "int" && ty(ok) == "bool",
+        ("Swap", [i, j], []) => ty(i) == "int" && ty(j) == "int",
         _ => false,
     };
     if possible {

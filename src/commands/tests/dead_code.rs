@@ -19,6 +19,62 @@ use std::io::Cursor;
 use std::process::Command;
 
 #[test]
+fn detect_dead_go_runtime_methods_match_result_types() {
+    for (signature, unverified) in [
+        ("MarshalJSON() ([]byte, error)", true),
+        ("MarshalJSON() (data []byte, err error)", true),
+        ("MarshalJSON() (data [] /* */ byte, err error,)", true),
+        ("MarshalJSON() (data []int, err error)", false),
+        ("MarshalJSON() (data [1]byte, err error)", false),
+        ("MarshalJSON() (data []byte, err string)", false),
+        ("MarshalJSON() (data, extra []byte, err error)", false),
+        ("Error() string", true),
+        ("Error() (string)", true),
+        ("Error() (message string)", true),
+        ("Error() (message int)", false),
+        ("Error() (first, second string)", false),
+        ("Len() (n int)", true),
+        ("Len() (n uint)", false),
+        ("Less(i, j int) (ok bool)", true),
+        ("Less(i, j int) (ok int)", false),
+        ("Swap(i, j int) (ok bool)", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.go");
+        fs::write(
+            &file,
+            format!(
+                r#"package main
+import "encoding/json"
+type Item struct{{}}
+func (Item) {signature} {{ panic("stub") }}
+func (Item) Unused() {{}}
+func main() {{ _, _ = json.Marshal(Item{{}}) }}
+"#
+            ),
+        )
+        .unwrap();
+        let detected = crate::commands::dead_code::detect_dead_symbols(
+            dir.path().to_str().unwrap(),
+            &[file],
+            false,
+        );
+        let name = format!("Item.{}", signature.split_once('(').unwrap().0);
+        assert_eq!(
+            detected.unverified.iter().any(|s| s.name == name),
+            unverified,
+            "{signature}"
+        );
+        assert_eq!(
+            detected.dead.iter().any(|s| s.name == name),
+            !unverified,
+            "{signature}"
+        );
+        assert!(detected.dead.iter().any(|s| s.name == "Item.Unused"));
+    }
+}
+
+#[test]
 fn detect_dead_ruby_new_keeps_the_instance_initializer_live() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("example.rb");

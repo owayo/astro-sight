@@ -1892,7 +1892,8 @@ Ruby では `Builder.new`・`Demo::Builder.new`・`::Demo::Builder.new` のよ�
 
 言語の構文や外部ライブラリから呼ばれる宣言も調べる。呼び出しの可能性が残る場合は `unverified_symbols` に出し、未使用の警告を保留する。クラス内のほかのメソッドは個別に判定する。これらの規則は API 差分と `refs` の出力には適用しない。
 
-- Go ではレシーバーと引数・結果の型を調べ、`ServeHTTP`、`MarshalJSON`、`Error`、`Len`、`Less`、`Swap` を判定する。Python では基底クラスを調べ、Thread の `run`、Handler の `emit`、JSONEncoder の `default`、HTTP ハンドラーの `do_*` を判定する。
+- Go ではレシーバーと引数・戻り値の型を調べ、`ServeHTTP`、`MarshalJSON`、`Error`、`Len`、`Less`、`Swap` を判定する。戻り値に名前を付けた `MarshalJSON() (data []byte, err error)` も `MarshalJSON() ([]byte, error)` と同じ扱いになる。
+- Python では基底クラスを調べ、Thread の `run`、Handler の `emit`、JSONEncoder の `default`、HTTP ハンドラーの `do_*` を判定する。
 - Ruby では演算子、`[]`、`[]=`、`method_missing`、`respond_to_missing?` を引数の数と合わせて判定する。`obj.level = 3` は `level=` の利用に数える。PHP ではマジックメソッドと JsonSerializable の `jsonSerialize` を扱う。
 - C# では `Dispose`、`Deconstruct`、拡張メソッドだけを持つクラス、Java では `toString` と Runnable の `run`、C++ では範囲 for の `begin` と `end`、`override` のあるメソッド、Zig では最上位の `main` と型内の `format` を扱う。
 - JavaScript・TypeScript では `toJSON` と `toString`、React の Component と Web Components のライフサイクルメソッドを扱う。
