@@ -138,6 +138,7 @@ pub(super) struct RustPathOwnerIndex {
     registry_qualifiers: RefCell<HashMap<String, bool>>,
     source_hash: blake3::Hash,
     direct_imports: HashMap<String, Vec<String>>,
+    crate_root_imports: HashSet<String>,
     qualified_call_owners: RefCell<HashMap<Vec<String>, Option<QualifiedCallOwner>>>,
     field_types: std::cell::OnceCell<HashSet<String>>,
     macro_paths: std::cell::OnceCell<HashMap<usize, RuleName>>,
@@ -290,6 +291,7 @@ pub(super) struct RustPathOwnerProjectProof {
     layout_cargo_settings: OnceLock<bool>,
     pub(super) canonical_root: Option<PathBuf>,
     ordinary_sources: OnceLock<bool>,
+    nested_checkout_sources: OnceLock<bool>,
     private_scope_sources: OnceLock<bool>,
     reexport_sources: OnceLock<bool>,
     safe_private_import_environment: OnceLock<bool>,
@@ -412,6 +414,7 @@ impl RustPathOwnerProjectProof {
             layout_cargo_settings: OnceLock::new(),
             canonical_root: root.canonicalize().ok(),
             ordinary_sources: OnceLock::new(),
+            nested_checkout_sources: OnceLock::new(),
             private_scope_sources: OnceLock::new(),
             reexport_sources: OnceLock::new(),
             safe_private_import_environment: OnceLock::new(),
@@ -534,6 +537,31 @@ impl RustPathOwnerProjectProof {
             && *self
                 .ordinary_sources
                 .get_or_init(|| scan_ordinary_sources(&self.root))
+    }
+
+    /// 別のリポジトリ内の独立した checkout では、明示した import と定義を照合する場合に限り、
+    /// 内側の Cargo の配置を使う。祖先に Cargo.toml があれば外からの取り込みを否定できない。
+    fn allows_imported_module_paths(&self) -> bool {
+        self.allows_module_paths()
+            || self.module_wiring_unchanged
+                && self.layout_cargo_settings_known()
+                && *self.nested_checkout_sources.get_or_init(|| {
+                    let Some(root) = self.canonical_root.as_ref() else {
+                        return false;
+                    };
+                    let mut nested = false;
+                    for ancestor in root.ancestors().skip(1) {
+                        if !matches!(ancestor.join("Cargo.toml").try_exists(), Ok(false)) {
+                            return false;
+                        }
+                        nested |= ancestor.join(".git").exists();
+                    }
+                    let git = root.join(".git");
+                    nested
+                        && git.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+                        && git_directory_shape(&git)
+                        && scan_package_sources(root, source_can_retarget_modules)
+                })
     }
 
     /// 変更元と参照元を、manifest と mod の宣言だけで通常の Cargo ソースのモジュールに結び付ける。
@@ -2631,6 +2659,10 @@ impl RustPathOwnerIndex {
                 .count()
                 == 1
         });
+        let crate_root_imports = direct_imports
+            .extract_if(|_, path| path.len() == 2)
+            .map(|(name, _)| name)
+            .collect();
         let safe_name = |name: &str| {
             !root_uncertain
                 && import_names
@@ -2667,6 +2699,7 @@ impl RustPathOwnerIndex {
             registry_qualifiers: RefCell::new(HashMap::new()),
             source_hash: blake3::hash(source),
             direct_imports,
+            crate_root_imports,
             qualified_call_owners: RefCell::new(HashMap::new()),
             field_types: std::cell::OnceCell::new(),
             independent_pointers: Default::default(),
@@ -2844,6 +2877,9 @@ impl RustPathOwnerIndex {
                 })
                 && !project.reexport_old_sources.contains_key(ref_file)
             {
+                if self.crate_root_imports.contains(child) {
+                    return self.declared_module_function(dir, ref_file, child, function, project);
+                }
                 if self
                     .inline_child_functions
                     .get(child)
@@ -2860,7 +2896,7 @@ impl RustPathOwnerIndex {
                 {
                     if !ordinary {
                         return self
-                            .declared_child_function(dir, ref_file, child, function, project);
+                            .declared_module_function(dir, ref_file, child, function, project);
                     }
                     segments.insert(0, "self".to_owned());
                 }
@@ -2880,7 +2916,7 @@ impl RustPathOwnerIndex {
             .then(|| ref_file.to_owned())
     }
 
-    fn declared_child_function(
+    fn declared_module_function(
         &self,
         dir: &Path,
         ref_file: &Path,
@@ -2888,7 +2924,12 @@ impl RustPathOwnerIndex {
         function: &str,
         project: &RustPathOwnerProjectProof,
     ) -> Option<PathBuf> {
-        if !project.allows_reexport_paths() {
+        let imported = self.crate_root_imports.contains(child);
+        if imported {
+            if !project.allows_imported_module_paths() {
+                return None;
+            }
+        } else if !project.allows_reexport_paths() {
             return None;
         }
         let (_, src, modules) = self
@@ -2898,7 +2939,11 @@ impl RustPathOwnerIndex {
         if project.declared_module_file(src, modules)?.as_path() != ref_file {
             return None;
         }
-        let mut target = modules.clone();
+        let mut target = if imported {
+            Vec::new()
+        } else {
+            modules.clone()
+        };
         target.push(child.to_owned());
         let owner = project.declared_module_file(src, &target)?;
         if project.reexport_old_sources.contains_key(&owner) {
@@ -3898,16 +3943,25 @@ fn omissions_allow_typed_scan(root: &Path) -> bool {
         })
 }
 
-fn scan_sources<F>(root: &Path, mut source_is_uncertain: F) -> bool
+fn scan_sources<F>(root: &Path, source_is_uncertain: F) -> bool
 where
     F: FnMut(&[u8]) -> bool,
 {
     let Ok(root) = root.canonicalize() else {
         return false;
     };
+    for ancestor in root.ancestors().skip(1) {
+        if ancestor.join("Cargo.toml").exists() || ancestor.join(".git").exists() {
+            return false;
+        }
+    }
+    scan_package_sources(&root, source_is_uncertain)
+}
+
+fn scan_package_sources(root: &Path, mut source_is_uncertain: impl FnMut(&[u8]) -> bool) -> bool {
     // root の直下の `.git`・`target` は名前で先に読み飛ばす。それ以外の、snapshot が書き出さなかった
     // 要素は、実際の checkout の symlink と同じく障壁にする (Issue #376)。
-    if !crate::git_support::tree_view(&root)
+    if !crate::git_support::tree_view(root)
         .omitted()
         .is_some_and(|omitted| {
             omitted
@@ -3917,18 +3971,13 @@ where
     {
         return false;
     }
-    for ancestor in root.ancestors().skip(1) {
-        if ancestor.join("Cargo.toml").exists() || ancestor.join(".git").exists() {
-            return false;
-        }
-    }
     // root の package と、依存の `path` が (推移的に) 指す package。どれも通常の置き場の package
     // でなければならない。走査ではこれらの manifest だけを許し、ソースは全て同じ述語で確かめる
     // (別の package のソースも `#[path]` などでこの package のファイルを取り込み得る)。Issue #686。
-    let mut packages = HashSet::from([root.clone()]);
-    let mut unchecked = vec![root.clone()];
+    let mut packages = HashSet::from([root.to_owned()]);
+    let mut unchecked = vec![root.to_owned()];
     while let Some(package) = unchecked.pop() {
-        let Some(dependencies) = ordinary_package_dependencies(&root, &package) else {
+        let Some(dependencies) = ordinary_package_dependencies(root, &package) else {
             return false;
         };
         for dependency in dependencies {
@@ -3948,7 +3997,7 @@ where
             };
             let path = entry.path();
             let name = entry.file_name();
-            if directory == root.as_path() && matches!(name.to_str(), Some(".git" | "target")) {
+            if directory == root && matches!(name.to_str(), Some(".git" | "target")) {
                 continue;
             }
             let Ok(kind) = entry.file_type() else {
@@ -5249,7 +5298,7 @@ pub(super) fn path_segments(node: Node<'_>, source: &[u8]) -> Option<Vec<String>
 fn plain_crate_import_path(text: &str) -> Option<Vec<String>> {
     let path = text.trim().strip_prefix("use ")?.strip_suffix(';')?.trim();
     let parts = path.split("::").collect::<Vec<_>>();
-    if parts.len() < 3 || parts[0] != "crate" {
+    if parts.len() < 2 || parts[0] != "crate" {
         return None;
     }
     if parts.iter().any(|part| {
