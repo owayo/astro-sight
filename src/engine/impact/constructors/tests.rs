@@ -524,6 +524,43 @@ class Report {
 }
 
 #[test]
+fn csharp_record_deconstruction_resolves_members_and_expressions() {
+    let before = "public record Rect(int W, int H);";
+    let after = "public record Rect(int W, int H, int Page);";
+    let caller = r#"class Canvas {
+    Rect first;
+    void Draw(Rect[] boxes, Other box) {
+        var (a, b) = first;
+        var (c, d) = this.box;
+        var (e, f) = Box;
+        var (g, h) = Build();
+        var (i, j) = boxes[0];
+        var (k, l) = first with { W = 9 };
+        var (m, n) = box;
+        var (o, p, _) = this.box;
+    }
+    void Local(Other value) { var box = value; var (x, y) = box; }
+    void Field() { var (x, y) = box; }
+    Rect left, box;
+    Rect Box { get; set; }
+    Rect Build() => box;
+    class Nested {
+        Other box;
+        void Read() { var (x, y) = box; }
+    }
+    void Again() { var (x, y) = this.Build(); }
+}
+class Another {
+    Other Box { get; set; }
+    void Read() { var (x, y) = Box; }
+}"#;
+    assert_eq!(
+        broken_rows(LangId::CSharp, before, after, caller),
+        BTreeSet::from([3, 4, 5, 6, 7, 8, 13, 21])
+    );
+}
+
+#[test]
 fn csharp_arguments_check_names_modifiers_and_params() {
     check(
         LangId::CSharp,
@@ -650,7 +687,7 @@ fn constructor_node_names_exist_in_every_grammar() {
         ),
         (
             LangId::CSharp,
-            "file_scoped_namespace_declaration namespace_declaration class_declaration struct_declaration record_declaration interface_declaration constructor_declaration constructor_initializer base_list primary_constructor_base_type modifier parameter_list parameter argument_list object_creation_expression implicit_object_creation_expression nullable_type using_directive variable_declarator property_declaration method_declaration local_function_statement arrow_expression_clause return_statement lambda_expression anonymous_method_expression block identifier implicit_type local_declaration_statement field_declaration global_statement tuple_pattern tuple_expression assignment_expression parenthesized_expression cast_expression invocation_expression member_access_expression",
+            "file_scoped_namespace_declaration namespace_declaration class_declaration struct_declaration record_declaration interface_declaration constructor_declaration constructor_initializer base_list primary_constructor_base_type modifier parameter_list parameter argument_list object_creation_expression implicit_object_creation_expression nullable_type using_directive variable_declarator property_declaration method_declaration local_function_statement arrow_expression_clause return_statement lambda_expression anonymous_method_expression block identifier implicit_type local_declaration_statement field_declaration global_statement tuple_pattern tuple_expression assignment_expression parenthesized_expression cast_expression invocation_expression member_access_expression with_expression element_access_expression array_type",
             "name body parameters type returns type_parameters left right function arguments expression",
             "this struct = out",
         ),
