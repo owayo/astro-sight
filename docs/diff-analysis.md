@@ -805,6 +805,8 @@ A change is also reported when the contracts cannot be shown to match:
 
 Declarations of classes, structs, enums, interfaces, and other types are also compared by their parts rather than as text. The parts are the kind and name, modifiers, annotations, type parameters, primary constructor parameters, bases, and constraints such as `where`. Changes that only affect wrapping, whitespace, comments, trailing commas, or the position of `{` produce neither an unresolved impact in `impact` nor `api.mod` in `review`. A change to a parameter or base on the second line or later is reported just as if it were on one line. `old_signature` and `new_signature` in `review` show the whole header on one line.
 
+For Go type aliases, the comparison includes the equals sign and every token on the right-hand side. Adding spaces in `type Loaves = int` produces no report. Changing `int` to `string` or removing the equals sign to define a new type does. The comparison preserves spaces inside struct tags and field boundaries introduced by newlines.
+
 | Change | Result |
 | --- | --- |
 | Default values of primary constructor parameters, expressions passed to a base, names of type parameters. Annotations added to a type, except those that raise warnings in its users, such as `[Obsolete]` in C# | Not reported |

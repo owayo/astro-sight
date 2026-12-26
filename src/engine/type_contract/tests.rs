@@ -39,6 +39,11 @@ fn rule_tables_exist_in_every_grammar() {
             rules.modifiers,
             rules.annotations,
             rules.braced,
+            if lang == LangId::Go {
+                super::GO_ALIAS_MEMBERS
+            } else {
+                &[]
+            },
         ];
         assert!(!rules.declarations.is_empty(), "{lang}: 宣言の節が無い");
         for kind in tables.into_iter().flatten() {
@@ -380,4 +385,32 @@ fn headers_are_shown_on_one_line() {
         "type Rate interface { Show() int }"
     );
     assert_eq!(shown(LangId::C, "enum Rate { LOW, HIGH };\n"), "enum Rate");
+}
+
+#[test]
+fn go_alias_includes_the_entire_target() {
+    let old = "package a\ntype Rate[T any] = map[string]T\n";
+    for (ty, expected) in [
+        ("map [string] /* value */ T", Same),
+        ("map[string]int", Breaking),
+    ] {
+        let new = format!("package a\ntype Rate[T any] = {ty}\n");
+        assert_eq!(compare(LangId::Go, old, &new), expected);
+    }
+    assert_eq!(
+        compare(
+            LangId::Go,
+            "package a\ntype Rate = struct { X int; Y string }\n",
+            "package a\ntype Rate =\n struct {\n X int\n Y string\n}\n",
+        ),
+        Same
+    );
+    assert_eq!(
+        compare(
+            LangId::Go,
+            "package a\ntype Rate = interface {\n Price() int\n}\n",
+            "package a\ntype Rate = interface {\n Price() string\n}\n",
+        ),
+        Breaking
+    );
 }

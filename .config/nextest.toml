@@ -301,3 +301,9 @@ failure-output = "immediate-final"
 filter = 'test(commands::api_changes::rust_opaque_return::tests::borrowed_filter_)'
 priority = 50
 threads-required = 2
+
+# Go の型別名を作業ツリーと index の両方で複数の差分に対して調べる。
+[[profile.default.overrides]]
+filter = 'test(=integration::type_headers::go_alias_spacing_keeps_the_contract_but_changing_the_type_does_not)'
+priority = 50
+threads-required = 2
