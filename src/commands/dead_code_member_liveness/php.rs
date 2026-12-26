@@ -39,7 +39,10 @@ impl PhpMemberLiveness {
         }
 
         let bare_to_members = group_php_members_by_bare(&php_members);
-        if !has_duplicate_php_member_set(&bare_to_members) {
+        // コンストラクターは候補が一つでも new から使われる。
+        if !bare_to_members.contains_key("__construct")
+            && !has_duplicate_php_member_set(&bare_to_members)
+        {
             return Self { statuses };
         }
 
@@ -56,7 +59,7 @@ impl PhpMemberLiveness {
             .filter_map(|(bare_key, members)| {
                 let owners: HashSet<String> =
                     members.iter().map(|m| php_fold_name(&m.owner)).collect();
-                if owners.len() < 2 {
+                if owners.len() < 2 && bare_key != "__construct" {
                     return None;
                 }
                 Some((bare_key.as_str(), owners))

@@ -47,6 +47,7 @@ struct FileFacts {
 #[derive(Default)]
 pub(super) struct SwiftProtocolLiveness {
     witnesses: HashSet<(String, String, String)>,
+    uncertain: HashSet<(String, String, String)>,
     lines: HashMap<(String, String, String), Option<usize>>,
 }
 
@@ -100,9 +101,6 @@ impl SwiftProtocolLiveness {
         }
         let mut conformances: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
         for file in &facts {
-            if blocked.contains(file.module.as_str()) {
-                continue;
-            }
             for owner in &file.owners {
                 if nominal.get(&(file.module.as_str(), owner.name.as_str())) != Some(&1) {
                     continue;
@@ -125,11 +123,9 @@ impl SwiftProtocolLiveness {
             }
         }
         let mut witnesses = HashSet::new();
+        let mut uncertain = HashSet::new();
         let mut lines = HashMap::new();
         for file in &facts {
-            if blocked.contains(file.module.as_str()) {
-                continue;
-            }
             for method in &file.methods {
                 let key = (
                     file.path.clone(),
@@ -157,12 +153,25 @@ impl SwiftProtocolLiveness {
                             &bindings[&file.module.as_str()],
                         )
                 }) {
-                    witnesses.insert(key);
+                    if blocked.contains(file.module.as_str()) {
+                        uncertain.insert(key);
+                    } else {
+                        witnesses.insert(key);
+                    }
                 }
             }
         }
         witnesses.retain(|key| lines.get(key).is_some_and(Option::is_some));
-        Self { witnesses, lines }
+        Self {
+            witnesses,
+            uncertain,
+            lines,
+        }
+    }
+
+    pub(super) fn is_uncertain(&self, file: &str, name: &str, signature: &str) -> bool {
+        self.uncertain
+            .contains(&(file.to_owned(), name.to_owned(), signature.to_owned()))
     }
 
     pub(super) fn contains(&self, file: &str, name: &str, signature: &str) -> bool {
@@ -336,14 +345,32 @@ fn file_facts(path: String, module: String, root: Node<'_>, source: &[u8]) -> Fi
         blocked: root.has_error()
             || all.iter().any(|node| {
                 node.is_missing()
-                    || matches!(
-                        node.kind(),
-                        "directive" | "macro_invocation" | "macro_declaration"
-                    )
+                    || matches!(node.kind(), "macro_invocation" | "macro_declaration")
                     || (node.kind() == "attribute" && !known_attribute(*node, source))
             }),
     };
+    // 条件付きの型宣言やメソッドだけが準拠の証明に影響する。
+    let mut conditional = 0usize;
     for node in all {
+        if node.kind() == "directive" {
+            let directive = node.utf8_text(source).unwrap_or("").trim();
+            if directive.starts_with("#if") {
+                conditional += 1;
+            } else if directive.starts_with("#endif") {
+                conditional = conditional.saturating_sub(1);
+            }
+        }
+        if conditional > 0
+            && matches!(
+                node.kind(),
+                "import_declaration"
+                    | "typealias_declaration"
+                    | "class_declaration"
+                    | "protocol_declaration"
+            )
+        {
+            facts.blocked = true;
+        }
         if node.kind() == "import_declaration" {
             let mut cursor = node.walk();
             for identifier in node
@@ -465,7 +492,7 @@ fn known_attribute(attribute: Node<'_>, source: &[u8]) -> bool {
     attribute.utf8_text(source).ok().is_some_and(|text| {
         matches!(
             text,
-            "@MainActor" | "@objc" | "@preconcurrency" | "@testable"
+            "@MainActor" | "@objc" | "@preconcurrency" | "@testable" | "@discardableResult"
         ) || text.starts_with("@available(")
     })
 }

@@ -108,7 +108,7 @@ fn build_batch_acs(symbol_names: &[String]) -> Result<Vec<(usize, aho_corasick::
     build_batch_acs_for::<false>(symbol_names)
 }
 
-fn prefilter_pattern<const OCCURRENCES: bool>(name: &str) -> &str {
+pub(crate) fn prefilter_pattern<const OCCURRENCES: bool>(name: &str) -> &str {
     let pattern = identifier_prefilter_pattern(name);
     // Ruby のセッターは呼び出し側で「obj.level = value」のように空白を挟める。
     if OCCURRENCES && let Some(base) = pattern.strip_suffix('=').filter(|s| !s.is_empty()) {
@@ -882,7 +882,7 @@ where
     // ファイル走査と parse は名前数に依らず 1 回で済む。旧実装は 1024 名 chunk 毎に
     // 全ファイルを再読込・再パースしており、dead-code の名前数に比例して全リポ走査が
     // 繰り返されていた。
-    let acs = build_batch_acs(symbol_names)?;
+    let acs = build_batch_acs_for::<true>(symbol_names)?;
     // 失敗は稀なので Mutex で十分 (成功したファイルはロックを取らない)。
     let uncounted: std::sync::Mutex<Vec<UncountedFile>> = std::sync::Mutex::new(Vec::new());
 
