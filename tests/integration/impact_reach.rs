@@ -60,6 +60,58 @@ fn marked(path: &str, source: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn impact_uses_shebang_for_reference_language() {
+    let script = "#!/bin/bash\n/bin/bash ./helper.sh install\n";
+    let repo = changed_repo(
+        &[
+            ("tool.rs", "pub fn install() {}\n"),
+            ("postinstall", script),
+            ("caller.sh", script),
+        ],
+        &[("tool.rs", "install()", "install(_target: &str)")],
+    );
+    let refs = repo.run_json("refs", &["--name", "install"]);
+    for path in ["postinstall", "caller.sh"] {
+        assert!(
+            refs["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["path"] == path && hit["ln"] == 1),
+            "{refs}"
+        );
+    }
+    assert_unresolved(&repo, &[]);
+    let review = repo.run_json("review", &["--git"]);
+    let change = &review["impact"]["changes"][0];
+    assert_eq!(
+        change["signature_changes"][0]["name"], "install",
+        "{review}"
+    );
+    assert!(change.get("impacted_callers").is_none(), "{review}");
+}
+
+#[test]
+fn impact_keeps_shebang_callers_from_the_same_language() {
+    let repo = changed_repo(
+        &[
+            ("tool.py", "def install():\n    pass\n"),
+            (
+                "setup",
+                "#!/usr/bin/env python3\nfrom tool import install\ninstall()\n",
+            ),
+            (
+                "caller.py",
+                "#!/bin/bash\nfrom tool import install\ninstall()\n",
+            ),
+            ("postinstall", "#!/bin/bash\ninstall\n"),
+        ],
+        &[("tool.py", "install()", "install(target)")],
+    );
+    assert_unresolved(&repo, &["setup:3 [install]", "caller.py:3 [install]"]);
+}
+
 const GO_RATES: &str = "package shop\n\nfunc convert(amount int) int {\n\treturn amount\n}\n";
 const GO_REPORT: &str = "package shop\n\nfunc report() int {\n\treturn convert(1)\n}\n";
 const GO_CHANGE: (&str, &str) = ("amount int)", "amount int, percent int)");

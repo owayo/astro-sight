@@ -578,8 +578,7 @@ pub(super) struct ImpactCollector<'a> {
     /// `path_str` が属する workspace dir。`import_facts_cache` の構築で
     /// `dir/ref_path` を読むために使う。
     pub(super) dir: &'a str,
-    /// ref file 自身の言語 (`path_str` から導出)。on_ref で都度 `LangId::from_path` するのを
-    /// 避けるため、`new` 相当の初期化時にキャッシュしておく。失敗時は `None`。
+    /// 参照元の言語。パスから判定できない場合は走査の開始時に shebang から補う。
     pub(super) ref_lang: Option<LangId>,
     /// 「定義を別モジュールへ移動し旧公開パスを `pub use` で維持した」変更の索引。
     /// 旧パス側に残る未変更参照を informational へ降格するために参照する。
@@ -594,6 +593,9 @@ pub(super) struct ImpactCollector<'a> {
 
 impl<'a> refs::RefVisitor for ImpactCollector<'a> {
     fn begin(&mut self, present: &std::collections::HashSet<usize>, source: &[u8]) {
+        self.ref_lang = self
+            .ref_lang
+            .or_else(|| LangId::from_shebang_source(source));
         self.find_removed_names(present, source);
     }
 
@@ -1137,9 +1139,7 @@ impl ImpactCollector<'_> {
             None => node.is_some_and(|node| {
                 self.import_spans
                     .get_or_init(|| {
-                        // 拡張子の無いスクリプトの言語は shebang で決まる。
                         self.ref_lang
-                            .or_else(|| LangId::from_shebang_source(source))
                             .map(|lang| filters::ImportSpans::build(node, lang, source))
                             .unwrap_or_default()
                     })
@@ -3405,8 +3405,6 @@ impl<'a> ImpactCollector<'a> {
         if filters::is_same_source_file(self.path_str, &ctx.new_path) {
             return true;
         }
-        // ref file の言語は `self.ref_lang` に初期化時キャッシュ済み。
-        // ホットループ内で `LangId::from_path` を都度再導出しない。
         if let Some(ref_lang) = self.ref_lang
             && lang_compat_group(ref_lang) != source_lang_group
         {
