@@ -466,7 +466,13 @@ pub(super) struct CallerFile<'t> {
     pub(super) path: &'t str,
 }
 
-/// 引数の合わなくなった生成の呼び出し。
+/// 変更後に受け付けなくなった操作。
+pub(super) enum RejectedOperation {
+    Construct,
+    Deconstruct,
+}
+
+/// 引数の合わなくなった生成・分解の呼び出し。
 pub(super) struct Site {
     /// [`Index::change`] の番号。
     pub(super) change: usize,
@@ -474,8 +480,8 @@ pub(super) struct Site {
     pub(super) column: usize,
     /// 変更したクラスを指すことを、import で確かめられなかった (JavaScript と TypeScript)。
     pub(super) is_unproven: bool,
-    /// 書いた引数を、変えた後のどのコンストラクターも受け付けないか。
-    pub(super) is_rejected: bool,
+    /// 書いた引数や分解の個数を、変更後に受け付けないと確かめた操作。
+    pub(super) rejected: Option<RejectedOperation>,
     /// 呼び出しの始まりから終わりまで。
     pub(super) bytes: std::ops::Range<usize>,
     pub(super) end_row: usize,
@@ -625,7 +631,7 @@ impl Index {
             .into_iter()
             .filter_map(|call| {
                 let change = &self.changes[call.change];
-                let is_rejected = match call.operation {
+                let rejected = match call.operation {
                     Operation::Construct(arguments, scope) => {
                         // 非公開のコンストラクターも、宣言したファイルの中では使える。
                         let scope = if change.file == file.path {
@@ -636,13 +642,15 @@ impl Index {
                         if !change.breaks(&arguments, scope) {
                             return None;
                         }
-                        change.rejects(&arguments, scope)
+                        change
+                            .rejects(&arguments, scope)
+                            .then_some(RejectedOperation::Construct)
                     }
                     Operation::Deconstruct(count) => {
                         if change.lost_deconstruction != Some(count) {
                             return None;
                         }
-                        true
+                        Some(RejectedOperation::Deconstruct)
                     }
                 };
                 Some(Site {
@@ -650,7 +658,7 @@ impl Index {
                     row: call.row,
                     column: call.column,
                     is_unproven: call.is_unproven,
-                    is_rejected,
+                    rejected,
                     bytes: call.bytes,
                     end_row: call.end_row,
                 })
@@ -698,7 +706,7 @@ impl ConstructorCheck {
         };
         let sites = self.index.broken_calls(&file, None).into_iter();
         sites
-            .map(|site| (site.row, site.end_row, site.is_rejected))
+            .map(|site| (site.row, site.end_row, site.rejected.is_some()))
             .collect()
     }
 }

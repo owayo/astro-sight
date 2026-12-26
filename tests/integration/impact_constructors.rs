@@ -1053,3 +1053,59 @@ fn unproven_javascript_constructor_calls_have_low_confidence() {
     let paths: Vec<_> = callers.iter().map(|caller| &caller["path"]).collect();
     assert_eq!(paths, ["global.js", "package.js"]);
 }
+
+#[test]
+fn impact_keeps_record_deconstruction_on_an_edited_line() {
+    let repo = TestRepo::new();
+    repo.write("Rect.cs", "public record Rect(int W, int H);\n");
+    let caller = r#"public class Canvas {
+    public void Draw() {
+        var (w, h) = new Rect(4, 6);
+        var box = new Rect(4, 6);
+        var (x, y) = box;
+    }
+}
+"#;
+    repo.write("Canvas.cs", caller);
+    repo.init_git();
+    repo.commit_all("two outputs");
+    repo.write("Rect.cs", "public record Rect(int W, int H, int Page);\n");
+    let stale = caller.replace("Rect(4, 6)", "Rect(4, 6, 2)");
+    repo.write("Canvas.cs", &stale);
+    let rows = vec![
+        "Canvas.cs:3 [Rect]".to_owned(),
+        "Canvas.cs:5 [Rect]".to_owned(),
+    ];
+    assert_eq!(unresolved(&repo), (Some(1), rows.clone()));
+    assert_eq!(hook_impacts(&repo), rows);
+
+    repo.stage_all();
+    let staged = |args: &[&str]| {
+        cargo_bin()
+            .args(args)
+            .args(["--git", "--staged", "--dir"])
+            .arg(repo.root())
+            .output()
+            .unwrap()
+    };
+    let impact = staged(&["impact"]);
+    let stderr = String::from_utf8_lossy(&impact.stderr);
+    assert_eq!(impact.status.code(), Some(1), "{stderr}");
+    assert!(rows.iter().all(|row| stderr.contains(row)), "{stderr}");
+
+    let fixed = stale
+        .replace("(w, h)", "(w, h, _)")
+        .replace("(x, y)", "(x, y, _)");
+    repo.write("Canvas.cs", fixed);
+    let hook = staged(&["review", "--hook"]);
+    let json: serde_json::Value = serde_json::from_slice(&hook.stderr).unwrap();
+    let refs = &json["impacts"][0]["refs"];
+    assert_eq!(hook.status.code(), Some(1), "{json}");
+    assert_eq!(refs[0]["p"], "Canvas.cs", "{json}");
+    assert_eq!(refs[0]["ln"], 2, "{json}");
+    assert_eq!(refs[1]["ln"], 4, "{json}");
+    assert_eq!(unresolved(&repo), (Some(0), vec![]));
+    assert!(hook_impacts(&repo).is_empty());
+    repo.stage_all();
+    assert!(staged(&["impact"]).status.success());
+}

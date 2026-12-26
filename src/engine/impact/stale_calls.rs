@@ -148,8 +148,9 @@ pub(super) fn changes<'t>(
     found
 }
 
-/// 引数の並びを変えたコンストラクターの受け付けない、生成の呼び出し。
+/// 変更した型が受け付けなくなった生成・分解の呼び出し。
 pub(super) struct RejectedCall {
+    pub(super) operation: super::constructors::RejectedOperation,
     /// 変更したファイルの番号。
     pub(super) context: usize,
     pub(super) path: String,
@@ -308,8 +309,12 @@ impl StaleCalls {
         }
         for call in input.rejected_calls {
             let mut files = files.iter();
+            // 同じ行で生成の引数を直しても、分解先の個数は独立に確かめられる。
             if let Some(file) = files.find(|file| file.path == call.path)
-                && !file.is_touched(&call.bytes, &call.rows)
+                && (matches!(
+                    call.operation,
+                    super::constructors::RejectedOperation::Deconstruct
+                ) || !file.is_touched(&call.bytes, &call.rows))
             {
                 found.add(call.context, file, call.at, &call.name);
             }
