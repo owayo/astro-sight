@@ -180,6 +180,7 @@ pub(super) fn collect<'a>(
         is_opaque |= contested_names::is_opaque(df, has_error);
         let Some(analyzed) = analyzed else {
             deltas.extend(removed::Delta::deleted(df));
+            fields.extend(removed::fields::Delta::deleted(df));
             continue;
         };
         deltas.extend(analyzed.delta);

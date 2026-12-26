@@ -521,7 +521,7 @@ pub(super) struct Removal {
 }
 
 /// 宣言をどう変えたか。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Change {
     Removed,
     /// 名前は同じで、型を変えた。
@@ -1056,11 +1056,36 @@ impl<'a> Impacts<'a> {
         let Some(leftovers) = self.by_path.remove(&impact.path) else {
             return;
         };
-        let mut added = BTreeSet::new();
+        // Go と TypeScript の型別名は変更の一覧に既にある。利用行だけを足す。
+        let modified_types: HashSet<_> = impact
+            .affected_symbols
+            .iter()
+            .filter(|symbol| {
+                symbol.change_type == "modified"
+                    && symbol.kind == "type"
+                    && symbol.qualified_name.is_none()
+            })
+            .map(|symbol| symbol.name.clone())
+            .collect();
+        // Python の代入などは import とファイル直下の宣言の両方から同じ利用が届く。
+        let mut added = HashSet::new();
         for leftover in &leftovers {
             let removal = &self.removals.items[leftover.removal];
             let declaration = &removal.declaration;
-            if added.insert(leftover.removal) {
+            if removal.change == Change::Modified
+                && declaration.kind == "type"
+                && declaration.owner.is_none()
+                && modified_types.contains(&declaration.name)
+            {
+                continue;
+            }
+            if added.insert((
+                declaration.at,
+                &declaration.name,
+                &declaration.owner,
+                declaration.kind,
+                removal.change,
+            )) {
                 let owner = declaration.owner.as_ref();
                 impact.affected_symbols.push(AffectedSymbol {
                     qualified_name: owner.map(|owner| format!("{owner}.{}", declaration.name)),

@@ -193,13 +193,21 @@ fn refs_python_lambda_binding_has_definition_and_real_use() {
             "{symbols}"
         );
     }
+    assert!(
+        symbols["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "plain" && s["kind"] == "var"),
+        "直下の通常の代入は変数として一覧に出す: {symbols}"
+    );
     for name in ["plain", "chain", "another"] {
         assert!(
             !symbols["symbols"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|s| s["name"] == name),
+                .any(|s| s["name"] == name && s["kind"] == "fn"),
             "単純な lambda 束縛以外は新たに callable と扱わない: {symbols}"
         );
     }

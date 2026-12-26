@@ -152,6 +152,7 @@ fn is_type(kind: SymbolKind) -> bool {
         | SymbolKind::Type => true,
         SymbolKind::Function
         | SymbolKind::Method
+        | SymbolKind::Macro
         | SymbolKind::Constant
         | SymbolKind::Variable
         | SymbolKind::Module

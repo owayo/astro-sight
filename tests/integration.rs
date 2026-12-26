@@ -31,6 +31,7 @@ mod integration {
     mod dead_code_uncounted;
     mod deep_nesting;
     mod destructured_optional_defaults;
+    mod file_scope;
     mod fixed_callback_contract;
     mod function_value_handoff;
     mod git_invocations;

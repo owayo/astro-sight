@@ -426,9 +426,10 @@ fn review_attempt_with_swift_protocols(
     api_changes
         .modified
         .extend(unverified_removals.map(unverified_modification));
+    let binding_names = add_binding_changes(&mut api_changes, impact_evidence.bindings);
     super::api_changes::fill_modification_diagnostics(&mut api_changes.modified[previous..]);
     attach_contract_evidence(&api_changes, &mut impact);
-    drop_reported_removals(&api_changes, &mut impact);
+    drop_reported_removals(&api_changes, &mut impact, &binding_names);
     if matches!(new_side, crate::models::impact::DiffNewSide::Index) && snapshot.is_none() {
         invalidate_staged_syntax_evidence(&mut api_changes, &mut impact);
     }
@@ -731,11 +732,20 @@ fn unverified_modification(
 
 /// `api.rm` に出す宣言の残った利用は、impact に重ねて出さない。`api.rm_unresolved` は止めない報告なので、
 /// そちらに出る宣言の利用は impact にも残す。
-fn drop_reported_removals(api: &ApiChanges, impact: &mut crate::models::impact::ContextResult) {
+fn drop_reported_removals(
+    api: &ApiChanges,
+    impact: &mut crate::models::impact::ContextResult,
+    binding_names: &[(String, String)],
+) {
     let reported: HashSet<(&str, &str)> = api
         .removed
         .iter()
         .map(|removal| (removal.file.as_str(), removal.name.as_str()))
+        .chain(
+            binding_names
+                .iter()
+                .map(|(file, name)| (file.as_str(), name.as_str())),
+        )
         .collect();
     if reported.is_empty() {
         return;
@@ -772,6 +782,58 @@ fn drop_reported_removals(api: &ApiChanges, impact: &mut crate::models::impact::
     impact.changes.retain(|change| {
         !change.affected_symbols.is_empty() || !change.impacted_callers.is_empty()
     });
+}
+
+/// 既に import の解決や型の比較で報告したものは、そちらの根拠を残す。
+fn add_binding_changes(
+    api: &mut ApiChanges,
+    changes: Vec<crate::engine::impact::BindingChange>,
+) -> Vec<(String, String)> {
+    let mut reported = Vec::new();
+    for change in changes {
+        let same = |path: &str, name: &str| {
+            path == change.path
+                && (name == change.name
+                    || name
+                        .strip_suffix(&change.name)
+                        .is_some_and(|prefix| prefix.ends_with('.')))
+        };
+        if let Some((old, new)) = change.signatures {
+            if !api
+                .modified
+                .iter()
+                .chain(&api.modified_closed_in_diff)
+                .any(|item| same(&item.file, &item.name))
+                && !api
+                    .compatible_modified
+                    .iter()
+                    .any(|item| same(&item.file, &item.name))
+            {
+                api.modified.push(ApiSymbolChange::new(
+                    change.name,
+                    change.kind.to_owned(),
+                    change.path,
+                    Some(old),
+                    Some(new),
+                ));
+            }
+        } else if !api.removed.iter().any(|item| same(&item.file, &item.name)) {
+            api.removed.push(ApiSymbol {
+                name: change.name,
+                kind: change.kind.to_owned(),
+                file: change.path,
+                inline_module: None,
+                refs_internal: 0,
+                cfg_availability: None,
+                name_lookups: None,
+                stale_imports: None,
+            });
+        } else {
+            // import の報告はパッケージ名を付ける。impact 側の名前も重複の照合に使う。
+            reported.push((change.path, change.name));
+        }
+    }
+    reported
 }
 
 /// API で特定した型依存を、同じ宣言に由来する impact の根拠にも載せる。
