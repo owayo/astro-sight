@@ -295,6 +295,62 @@ fn hook(repo: &TestRepo, args: &[&str]) -> (Option<i32>, Value) {
 }
 
 #[test]
+fn csharp_record_deconstruction_must_follow_the_new_arity() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write(".gitattributes", "* -text\n");
+    repo.write("Pixel.cs", "public record Pixel(int X, int Y);\n");
+    let caller = r#"public record Pair(int A, int B);
+public static class Canvas
+{
+    public static int Offset()
+    {
+        var point = new Pixel(3, 5);
+        var (x, y) = point;
+        var other = new Pair(1, 2);
+        var (a, b) = other;
+        var (c, d) = (3, 4);
+        return x + y + a + b + c + d;
+    }
+}
+"#;
+    repo.write("Canvas.cs", caller);
+    repo.commit_all("before");
+    let header = "public record Pixel(int X, int Y, int Layer)";
+    repo.write("Pixel.cs", format!("{header};\n"));
+    let stale = caller.replace("Pixel(3, 5)", "Pixel(3, 5, 1)");
+    repo.write("Canvas.cs", &stale);
+    let check = |args: &[&str], broken: bool| {
+        let (code, json) = hook(&repo, args);
+        let has = |key: &str| array(&json["api"][key]).any(|one| one["n"] == "Pixel");
+        assert_eq!(has("mod"), broken, "{args:?}: {json}");
+        assert_eq!(has("mod_closed"), !broken, "{args:?}: {json}");
+        let lines: Vec<_> = array(&json["impacts"])
+            .flat_map(|group| array(&group["refs"]))
+            .filter(|place| place["p"] == "Canvas.cs")
+            .map(|place| place["ln"].as_u64().unwrap())
+            .collect();
+        assert_eq!(lines, if broken { &[6][..] } else { &[] }, "{json}");
+        assert_eq!(code, Some(i32::from(broken)), "{json}");
+    };
+    check(&[], true);
+    repo.stage_all();
+    repo.write("Canvas.cs", stale.replace("(x, y)", "(x, y, _)"));
+    check(&["--staged"], true);
+    check(&[], false);
+    repo.stage_all();
+    repo.write("Canvas.cs", &stale);
+    check(&["--staged"], false);
+    repo.write(
+        "Pixel.cs",
+        format!("{header}\n{{\n    public void Deconstruct(out int x, out int y) => (x, y) = (X, Y);\n}}\n"),
+    );
+    check(&[], false);
+    repo.stage_all();
+    check(&["--staged"], false);
+}
+
+#[test]
 fn type_headers_are_compared_by_their_parts() {
     for case in CASES {
         let repo = TestRepo::new();

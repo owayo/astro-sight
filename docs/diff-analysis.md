@@ -816,9 +816,11 @@ For Go type aliases, the comparison includes the equals sign and every token on 
 | Change | Result |
 | --- | --- |
 | Default values of primary constructor parameters, expressions passed to a base, names of type parameters. Annotations added to a type, except those that raise warnings in its users, such as `[Obsolete]` in C# | Not reported |
-| Adding a base or an interface, removing `final` or `abstract`, adding `open` or `public`, adding optional parameters at the end of the primary constructor | `api.mod_compat`, with no impacts |
-| Changing primary constructor parameters (Kotlin, C#, and the components of a Java `record`) | Only the `Rate(1)` or `new Rate(1)` calls that no longer fit are reported as impacts. If none are left, `api.mod_closed`. Lines that only name the type are not reported |
+| Adding a base or an interface, removing `final` or `abstract`, adding `open` or `public`, adding optional parameters at the end of the primary constructor (unless a C# record loses its previous deconstruction) | `api.mod_compat`, with no impacts |
+| Changing primary constructor parameters (Kotlin, C#, and the components of a Java `record`) | Impacts include `Rate(1)` or `new Rate(1)` calls that no longer fit and C# record deconstructions with the old number of outputs. If none remain, `api.mod_closed`. Lines that only name the type are not reported |
 | Removing or changing a base, changing type parameters, the kind, or constraints, narrowing the visibility | `api.mod`, with every line that uses the type as an impact |
+
+Adding a parameter to a positional C# `record` adds an output to the generated `Deconstruct` method, even if the parameter is optional. After you update the constructor call to `var p = new Pixel(3, 5, 1);`, `impact` still flags `var (x, y) = p;` and `review` reports `api.mod`. Change the line to `var (x, y, _) = p;` or provide a public `Deconstruct` method on the record with the original output types in order. The check relies on types it can infer from declarations and `new` expressions in the same file.
 
 For Rust and TypeScript, this comparison only tells whether the change is limited to formatting. Other changes are compared by the public shape of the type.
 
