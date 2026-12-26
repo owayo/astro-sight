@@ -4,6 +4,8 @@
 
 Rust の `format!`・`format_args!`・`print!`・`println!`・`eprint!`・`eprintln!`・`write!`・`writeln!` のリテラル内で暗黙に参照する名前を、幅・精度の指定も含めて数えます。明示した名前付き引数を優先し、raw/cooked 文字列・Unicode エスケープ・CRLF の元の byte 位置を保ちます。エスケープ (`\x`・`\u{...}`) で綴った名前や、文字列の行継続 (`\` と改行) で分けた名前も、名前がそのままの形で現れないファイルを含めて数えます。通常の文章・二重波括弧・生成した書式・マクロ定義・未知の外側マクロからはキャプチャを追加しません。マクロの別名や一般のマクロ展開・名前解決は行いません。[Rust の書式規則](https://doc.rust-lang.org/std/fmt/#named-parameters)を参照してください。
 
+JavaScript、TypeScript、TSX の識別子では、Unicode エスケープを展開して参照を照合する。たとえば `foo` を検索すると `\u0066oo()` と `f\u{6F}o()` も見つかる。位置は元のソース上の行と列で返す。
+
 Rust の弱いキーワード `default`・`gen`・`union` は、マクロと属性の引数の中ではどれも名前として数えます。`assert_eq!(union(1, 2), 3)` のほか、`#[serde(default)]` のような属性の項目の名前も `refs` に出ます。
 
 ## グローバルオプション

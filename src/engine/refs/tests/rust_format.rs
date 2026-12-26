@@ -288,7 +288,14 @@ fn rust_format_stream_scan_keeps_continuation_markers_across_chunks() {
     ] {
         for chunk in 1..=16 {
             assert_eq!(
-                stream_present_indices_from(&acs, &names, source.as_bytes(), chunk, u64::MAX),
+                stream_present_indices_from(
+                    &acs,
+                    &names,
+                    source.as_bytes(),
+                    chunk,
+                    u64::MAX,
+                    Some(LangId::Rust),
+                ),
                 Some(vec![0, 1]),
                 "chunk={chunk}: {source:?}"
             );
@@ -298,7 +305,14 @@ fn rust_format_stream_scan_keeps_continuation_markers_across_chunks() {
     let plain = format!("let s = \"a\\\n b\";{padding}let t = TOKEN;");
     for chunk in 1..=16 {
         assert_eq!(
-            stream_present_indices_from(&acs, &names, plain.as_bytes(), chunk, u64::MAX),
+            stream_present_indices_from(
+                &acs,
+                &names,
+                plain.as_bytes(),
+                chunk,
+                u64::MAX,
+                Some(LangId::Rust),
+            ),
             Some(vec![0]),
             "chunk={chunk}"
         );

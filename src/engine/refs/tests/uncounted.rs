@@ -1,13 +1,34 @@
 use super::*;
 
 #[test]
+fn stream_scan_keeps_js_unicode_escapes_across_chunks() {
+    let names = vec!["foo".to_string(), "bar".to_string()];
+    let acs = build_batch_acs(&names).unwrap();
+    let source = br"bar(); \u0066\u{6f}o();";
+    for chunk in 1..=12 {
+        let scan = |lang| {
+            stream_present_indices_from(
+                &acs,
+                &names,
+                source.as_slice(),
+                chunk,
+                u64::MAX,
+                Some(lang),
+            )
+        };
+        assert_eq!(scan(LangId::Typescript), Some(vec![0, 1]), "chunk={chunk}");
+        assert_eq!(scan(LangId::Python), Some(vec![1]), "chunk={chunk}");
+    }
+}
+
+#[test]
 fn stream_scan_keeps_escaped_format_names_across_chunks() {
     let names = vec!["VALUE".to_string(), "OTHER".to_string()];
     let acs = build_batch_acs(&names).unwrap();
     let source = b"format!(\"{VA\\u{4c}UE}\")";
     for chunk in 1..=12 {
         assert_eq!(
-            stream_present_indices_from(&acs, &names, source.as_slice(), chunk, u64::MAX),
+            stream_present_indices_from(&acs, &names, source.as_slice(), chunk, u64::MAX, None),
             Some(vec![0, 1]),
             "chunk={chunk}"
         );
@@ -35,14 +56,14 @@ fn stream_scan_matches_whole_source_across_chunk_boundaries() {
     );
     for chunk in 1..=9 {
         assert_eq!(
-            stream_present_indices_from(&acs, &names, text.as_slice(), chunk, u64::MAX),
+            stream_present_indices_from(&acs, &names, text.as_slice(), chunk, u64::MAX, None),
             Some(expected.clone()),
             "chunk={chunk}"
         );
     }
     // 上限を超えて読んだら、途中までの結果で絞らずに None (全部の名前を参照しうる)
     assert_eq!(
-        stream_present_indices_from(&acs, &names, text.as_slice(), 4, 8),
+        stream_present_indices_from(&acs, &names, text.as_slice(), 4, 8, None),
         None
     );
 }
@@ -65,7 +86,7 @@ fn stream_scan_failure_midway_is_none() {
     let names = vec!["alpha".to_string(), "beta".to_string()];
     let acs = build_batch_acs(&names).unwrap();
     assert_eq!(
-        stream_present_indices_from(&acs, &names, FailAfterFirstRead(false), 16, u64::MAX),
+        stream_present_indices_from(&acs, &names, FailAfterFirstRead(false), 16, u64::MAX, None),
         None
     );
 }

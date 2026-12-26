@@ -6,6 +6,26 @@ use super::support::*;
 use std::process::{Command, Stdio};
 
 #[test]
+fn dead_code_js_unicode_escapes_match_calls_across_files() {
+    for extension in ["js", "ts", "tsx"] {
+        let repo = TestRepo::new();
+        repo.write(
+            format!("defs.{extension}"),
+            r"export function foo() {}
+export function \u0062ar() {}
+export function ordinary() {}
+export function spare() {}",
+        );
+        repo.write(
+            format!("caller.{extension}"),
+            r"\u0066\u{6f}o(); \u{73}park();",
+        );
+        repo.write(format!("plain.{extension}"), "bar(); ordinary();");
+        assert_eq!(dead_symbol_names(repo.root()), ["spare"], "{extension}");
+    }
+}
+
+#[test]
 fn dead_code_php_string_callable_prevents_false_positive() {
     // N4 の影響: Gate::define / routing 等で string callable 経由で呼ばれるだけのメソッドが
     // dead_symbols に入らないこと。実際のユースケースは Laravel の Policy/Ability だが、
