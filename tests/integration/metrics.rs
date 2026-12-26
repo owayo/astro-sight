@@ -85,6 +85,53 @@ fn metrics_empty_isolated_and_internal_cycles() {
 }
 
 #[test]
+fn metrics_resolves_dotted_typescript_imports() {
+    let repo = TestRepo::new();
+    repo.write(
+        "main.ts",
+        "import './task.content'; import './user.model'; import './simple';",
+    );
+    for file in ["task.content.tsx", "user.model.ts", "simple.tsx"] {
+        repo.write(file, "export const value = 1;");
+    }
+    let result = repo.run_json("metrics", &[]);
+    assert_eq!(result["resolution_summary"]["resolved_local_imports"], 3);
+    assert_eq!(result["unresolved_dependencies"], serde_json::json!([]));
+    assert_eq!(result["edges"][0]["to"], "simple.tsx");
+    assert_eq!(result["edges"][1]["to"], "task.content.tsx");
+    assert_eq!(result["edges"][2]["to"], "user.model.ts");
+}
+
+#[test]
+fn metrics_preserves_js_resolution_for_dotted_names() {
+    let repo = TestRepo::new();
+    repo.write(
+        "main.ts",
+        "import './item.model'; import './shim.web.js'; import './exact.py'; import './missing.view.ts';",
+    );
+    for file in [
+        "item.model.ts",
+        "item.model.tsx",
+        "shim.web.js",
+        "shim.web.ts",
+        "exact.py.ts",
+        "missing.view.ts.ts",
+    ] {
+        repo.write(file, "export const value = 1;");
+    }
+    repo.write("exact.py", "value = 1");
+    let result = repo.run_json("metrics", &[]);
+    assert_eq!(result["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(result["edges"][0]["to"], "exact.py");
+    assert_eq!(result["edges"][1]["to"], "shim.web.ts");
+    let unresolved = &result["unresolved_dependencies"];
+    assert_eq!(unresolved[0]["source"], "./item.model");
+    assert_eq!(unresolved[0]["reason"], "ambiguous");
+    assert_eq!(unresolved[1]["source"], "./missing.view.ts");
+    assert_eq!(unresolved[1]["reason"], "local_target_unresolved");
+}
+
+#[test]
 fn metrics_resolution_coverage_and_determinism() {
     let repo = TestRepo::new();
     repo.write("a.ts", "import './b'; import './missing'; import 'external'; import('.' + name); export * from './c.js';");
