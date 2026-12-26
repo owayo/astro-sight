@@ -25,6 +25,7 @@ use super::definition::rust::{
 };
 use super::definition::{is_definition_context, is_identifier_kind, is_ignored_identifier_context};
 use super::line_index::{LineIndex, TrimmedLine};
+use super::occurrence;
 use super::role::{
     PhpReceiverCache, RefUsageRole, classify_method_ref_confidence, classify_ref_usage_role,
     is_rust_macro_invocation_callee,
@@ -349,8 +350,8 @@ impl RefMatcher for IndexedMatcher<'_, '_> {
 /// 型レベルで宣言し、不要な sink (CountSink) では呼び出し側が LineIndex 構築を省ける。
 pub(crate) trait RawRefSink {
     const NEEDS_LINE_INDEX: bool;
-    /// 出現検索だけが Bash の変数名前空間を受け取る。関数の判定面とは分ける。
-    const INCLUDES_SHELL_VARS: bool;
+    /// 公開の出現検索では、同名の別の束縛や Bash の変数も返す。
+    const PUBLIC_OCCURRENCES: bool;
 
     /// Rust の「フィールド名位置」の識別子 (`obj.redact` / `pub redact: bool` /
     /// `Cfg { redact: v }` / `let Cfg { redact: v }`) を参照集合から落とすか。
@@ -369,7 +370,7 @@ pub(crate) trait RawRefSink {
 
 /// hit を index 別の `Vec<SymbolReference>` に積む sink。単一名検索は長さ 1、
 /// batch 検索は長さ num のバッファを渡すことで両者を兼ねる。
-pub(crate) struct NamespaceReferenceSink<'a, const SHELL_VARS: bool> {
+pub(crate) struct NamespaceReferenceSink<'a, const OCCURRENCES: bool> {
     pub(crate) buckets: &'a mut [Vec<SymbolReference>],
     pub(crate) path: &'a str,
 }
@@ -377,9 +378,9 @@ pub(crate) struct NamespaceReferenceSink<'a, const SHELL_VARS: bool> {
 pub(crate) type SymbolReferenceSink<'a> = NamespaceReferenceSink<'a, false>;
 pub(crate) type OccurrenceReferenceSink<'a> = NamespaceReferenceSink<'a, true>;
 
-impl<const SHELL_VARS: bool> RawRefSink for NamespaceReferenceSink<'_, SHELL_VARS> {
+impl<const OCCURRENCES: bool> RawRefSink for NamespaceReferenceSink<'_, OCCURRENCES> {
     const NEEDS_LINE_INDEX: bool = true;
-    const INCLUDES_SHELL_VARS: bool = SHELL_VARS;
+    const PUBLIC_OCCURRENCES: bool = OCCURRENCES;
     // `refs` の出力面。識別子の出現をそのまま返す (ApiRefIndex も同経路だが、
     // 参照を過大に数える方向は api.rm を blocking のまま残す保守側に倒れる)。
     const EXCLUDES_NON_CALLABLE_FIELDS: bool = false;
@@ -431,7 +432,7 @@ pub(crate) struct VisitorAdapter<'v, V: RefVisitor> {
 
 impl<V: RefVisitor> RawRefSink for VisitorAdapter<'_, V> {
     const NEEDS_LINE_INDEX: bool = true;
-    const INCLUDES_SHELL_VARS: bool = false;
+    const PUBLIC_OCCURRENCES: bool = false;
     // impact の caller 列挙。フィールドアクセスは「更新すべき呼び出し側」ではない。
     const EXCLUDES_NON_CALLABLE_FIELDS: bool = true;
 
@@ -533,7 +534,7 @@ pub(crate) struct PositionSink<'a, F> {
 
 impl<F: FnMut(usize, usize, usize, bool)> RawRefSink for PositionSink<'_, F> {
     const NEEDS_LINE_INDEX: bool = false;
-    const INCLUDES_SHELL_VARS: bool = false;
+    const PUBLIC_OCCURRENCES: bool = false;
     const EXCLUDES_NON_CALLABLE_FIELDS: bool = true;
 
     fn on_hit(&mut self, hit: RawRefHit<'_, '_>, _env: &RefEnvironment<'_>) {
@@ -555,7 +556,7 @@ pub(crate) struct CountSink<'a> {
 
 impl RawRefSink for CountSink<'_> {
     const NEEDS_LINE_INDEX: bool = false;
-    const INCLUDES_SHELL_VARS: bool = false;
+    const PUBLIC_OCCURRENCES: bool = false;
     // dead-code の参照カウント。フィールド名位置は同名関数への参照ではないと
     // 構造的に確定するので数えない (shorthand は述語から外したのでここでも残る)。
     const EXCLUDES_NON_CALLABLE_FIELDS: bool = true;
@@ -655,6 +656,7 @@ fn visit_ref_node<M: RefMatcher, S: RawRefSink>(
         .flatten()
         .map(|ix| env.bash_declarations[ix].name.as_str());
     if (is_identifier_kind(node.kind()) || recovered_name.is_some()
+        || (S::PUBLIC_OCCURRENCES && occurrence::additional_identifier(lang_id, node, ancestors))
         || (lang_id == LangId::Bash && node.kind() == "variable_name"))
         && let Some(text) = recovered_name.or_else(|| node.utf8_text(source).ok())
         && let Some(matches) = matcher.identifier_matches(node, text)
@@ -663,21 +665,26 @@ fn visit_ref_node<M: RefMatcher, S: RawRefSink>(
             && is_rust_struct_field_non_callable(node))
         // closure パラメータが同名を束縛していれば、その配下の識別子は外側シンボルの
         // 参照ではない (シャドーイング)。参照として数えると dead-code が fail-open する。
-        && !(lang_id == LangId::Rust
+        && !(!S::PUBLIC_OCCURRENCES && lang_id == LangId::Rust
             && is_rust_closure_bound_identifier(node, ancestors, text, source, &env.rust_binding_cache))
         && !(lang_id == LangId::Rust
             && is_rust_cfg_condition_identifier(node, ancestors, source))
-        && !is_ignored_identifier_context(node, ancestors, lang_id)
+        && ((S::PUBLIC_OCCURRENCES && node.kind() == "shorthand_property_identifier_pattern")
+            || !is_ignored_identifier_context(node, ancestors, lang_id))
     {
         let bash_role = (lang_id == LangId::Bash)
             .then(|| classify_bash_occurrence(node, source, &env.bash_declaration_cache))
             .flatten();
-        if !S::INCLUDES_SHELL_VARS && bash_role.is_some_and(|role| role.is_variable()) {
+        if !S::PUBLIC_OCCURRENCES && bash_role.is_some_and(|role| role.is_variable()) {
             return;
         }
         let is_def = bash_role.map_or_else(
-            || is_definition_context(node, ancestors, definition_kinds, lang_id),
-            |role| role.is_definition(S::INCLUDES_SHELL_VARS),
+            || {
+                is_definition_context(node, ancestors, definition_kinds, lang_id)
+                    || (S::PUBLIC_OCCURRENCES
+                        && occurrence::additional_definition(lang_id, node, ancestors))
+            },
+            |role| role.is_definition(S::PUBLIC_OCCURRENCES),
         );
         let pos = node.start_position();
         sink.on_hit(
@@ -695,6 +702,21 @@ fn visit_ref_node<M: RefMatcher, S: RawRefSink>(
 
     let exact = RefConfidence::ExactOwner;
 
+    if S::PUBLIC_OCCURRENCES
+        && let Some((name, offset)) = occurrence::alias(lang_id, node, ancestors, source)
+    {
+        let pos = node.start_position();
+        emit_synthetic_hit(
+            &name,
+            pos.row,
+            pos.column + offset,
+            exact,
+            matcher,
+            sink,
+            env,
+        );
+    }
+
     // (2) Rust serde 属性文字列値
     for (seg, row, col) in rust_attr_string_ref_segments(node, source, lang_id) {
         emit_synthetic_hit(seg, row, col, exact, matcher, sink, env);
@@ -702,19 +724,21 @@ fn visit_ref_node<M: RefMatcher, S: RawRefSink>(
 
     if lang_id == LangId::Rust && node.kind() == "token_tree" {
         for (name, byte) in super::definition::rust_format::captures(node, ancestors, source) {
-            if ancestors.iter().rev().any(|ancestor| {
-                ancestor.kind() == "closure_expression"
-                    && ancestor
-                        .child_by_field_name("parameters")
-                        .is_some_and(|params| {
-                            super::definition::rust::rust_pattern_binds_name(
-                                params,
-                                &name,
-                                source,
-                                &env.rust_binding_cache,
-                            )
-                        })
-            }) {
+            if !S::PUBLIC_OCCURRENCES
+                && ancestors.iter().rev().any(|ancestor| {
+                    ancestor.kind() == "closure_expression"
+                        && ancestor
+                            .child_by_field_name("parameters")
+                            .is_some_and(|params| {
+                                super::definition::rust::rust_pattern_binds_name(
+                                    params,
+                                    &name,
+                                    source,
+                                    &env.rust_binding_cache,
+                                )
+                            })
+                })
+            {
                 continue;
             }
             // 件数だけの sink は座標を使わない。各キャプチャで全ソースを走査し直さない。
@@ -758,7 +782,10 @@ fn visit_ref_node<M: RefMatcher, S: RawRefSink>(
 
     // (7) Ruby のシンボルリテラル `:name` / `%i[name]` / `:"name"`
     //     (`before_action :set_user` のようなメソッドの名指し) と値省略キー `{ name: }`
-    if let Some((name, row, col)) = ruby_symbol_ref_segment(node, source, lang_id) {
+    // 公開検索のハッシュキーは値の有無にかかわらず (1) で返している。
+    if !(S::PUBLIC_OCCURRENCES && node.kind() == "hash_key_symbol")
+        && let Some((name, row, col)) = ruby_symbol_ref_segment(node, source, lang_id)
+    {
         emit_synthetic_hit(name, row, col, exact, matcher, sink, env);
     }
 

@@ -670,7 +670,7 @@ impl AppService {
         Ok((results, parse_error_files))
     }
 
-    fn find_references_batch_with_generated_policy<const SHELL_VARS: bool>(
+    fn find_references_batch_with_generated_policy<const OCCURRENCES: bool>(
         &self,
         names: &[String],
         dir: &str,
@@ -682,7 +682,7 @@ impl AppService {
         debug!(names = ?names, dir = dir, glob = ?glob, "find_references_batch called");
         let canonical_dir = self.validate_dir(dir)?;
 
-        let scan = refs::find_references_batch_with_scan_policy::<SHELL_VARS>(
+        let scan = refs::find_references_batch_with_scan_policy::<OCCURRENCES>(
             names,
             &canonical_dir,
             glob,
@@ -1099,7 +1099,7 @@ fn relativize_paths(
 
 /// 参照検索の結果を誰が読むか。検索範囲に検索できる入力が無いことをエラーにするかを決める。
 ///
-/// Bash の変数を数えるか (`SHELL_VARS`) は参照の意味を変える別の方針なので、この判定には
+/// Bash の変数を数えるか (`OCCURRENCES`) は参照の意味を変える別の方針なので、この判定には
 /// 流用しない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefSearchAudience {

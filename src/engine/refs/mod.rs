@@ -9,6 +9,7 @@ mod definition;
 mod files;
 mod lexer_path;
 mod line_index;
+mod occurrence;
 mod role;
 mod walker;
 
@@ -104,6 +105,21 @@ fn refs_ac_split_size() -> usize {
 /// バッチ検索用の AC 群を構築する。返り値は (グローバル index オフセット, AC) の列で、
 /// パターン数が `refs_ac_split_size()` 以下なら常に 1 要素。
 fn build_batch_acs(symbol_names: &[String]) -> Result<Vec<(usize, aho_corasick::AhoCorasick)>> {
+    build_batch_acs_for::<false>(symbol_names)
+}
+
+fn prefilter_pattern<const OCCURRENCES: bool>(name: &str) -> &str {
+    let pattern = identifier_prefilter_pattern(name);
+    // Ruby のセッターは呼び出し側で「obj.level = value」のように空白を挟める。
+    if OCCURRENCES && let Some(base) = pattern.strip_suffix('=').filter(|s| !s.is_empty()) {
+        return base;
+    }
+    pattern
+}
+
+fn build_batch_acs_for<const OCCURRENCES: bool>(
+    symbol_names: &[String],
+) -> Result<Vec<(usize, aho_corasick::AhoCorasick)>> {
     let split = refs_ac_split_size();
     let mut acs = Vec::with_capacity(symbol_names.len().div_ceil(split));
     for (chunk_ix, chunk) in symbol_names.chunks(split).enumerate() {
@@ -114,7 +130,11 @@ fn build_batch_acs(symbol_names: &[String]) -> Result<Vec<(usize, aho_corasick::
         // (`identifier_prefilter_pattern`)。外した形は元の部分文字列なので超集合のまま。
         let ac = aho_corasick::AhoCorasick::builder()
             .ascii_case_insensitive(true)
-            .build(chunk.iter().map(|name| identifier_prefilter_pattern(name)))
+            .build(
+                chunk
+                    .iter()
+                    .map(|name| prefilter_pattern::<OCCURRENCES>(name)),
+            )
             .map_err(|e| anyhow::anyhow!("Failed to build pattern matcher: {e}"))?;
         acs.push((chunk_ix * split, ac));
     }
@@ -222,7 +242,7 @@ impl<'n> SingleNamePrefilter<'n> {
     fn new(symbol_name: &'n str) -> Result<Self> {
         // `r#gen` / `` `default` `` で検索しても、`gen()` / `.default()` とだけ書いた
         // ファイルを読み飛ばさないよう、名前の一部でない書き方を外した形で探す。
-        let pattern = identifier_prefilter_pattern(symbol_name);
+        let pattern = prefilter_pattern::<true>(symbol_name);
         Ok(Self {
             exact: memchr::memmem::Finder::new(pattern.as_bytes()),
             ci: aho_corasick::AhoCorasick::builder()
@@ -395,6 +415,15 @@ fn sort_references(refs: &mut [SymbolReference]) {
     });
 }
 
+/// 位置と行の抜粋は同じ本文から取る。解析用のバイト位置は元ファイルに合わせる。
+fn search_source<const OCCURRENCES: bool>(source: &[u8]) -> &[u8] {
+    if OCCURRENCES {
+        source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source)
+    } else {
+        source
+    }
+}
+
 /// 単一ファイル内でシンボル参照を検索する。
 ///
 /// lexer-only 言語 (現状 Xojo) は手書き lexer で identifier 列挙する。
@@ -404,31 +433,32 @@ fn find_refs_in_file(
     path: &camino::Utf8Path,
     prefilter: &SingleNamePrefilter<'_>,
 ) -> Result<Vec<SymbolReference>> {
-    let source = parser::read_file(path)?;
+    let buffer = parser::read_file(path)?;
+    let source = search_source::<true>(&buffer);
 
     // ファイル言語を先読みし、CI 言語ではバイト事前フィルタを skip
     // (memchr は case-sensitive のため Xojo の `MyVar`/`myvar` 一致を取りこぼす)。
     // 拡張子で決まらなければ parse と同じく shebang で判定する。拡張子だけで見ると
     // `bin/console` (`#!/usr/bin/env php`) のような拡張子なし PHP が大小区別の memmem に
     // 落ち、batch 経路 (AC は常に ASCII CI) が返す大小違いの呼び出しを single だけが落とす。
-    let detected_lang = LangId::detect(path, source.as_bytes()).ok();
+    let detected_lang = LangId::detect(path, source).ok();
     let is_ci = detected_lang.is_some_and(|l| l.is_case_insensitive());
     if !is_ci
         && !(detected_lang == Some(LangId::Rust)
             && ((!symbol_name.is_ascii() && !unicode_normalization::is_nfc(symbol_name))
-                || rust_nfc_source_can_change(source.as_bytes())))
+                || rust_nfc_source_can_change(source)))
     {
         // PHP は関数/メソッド/クラス名が case-insensitive なため、大小無視で事前フィルタして
         // case 違いの参照を取りこぼさない。他の case-sensitive 言語は従来どおり memmem で弾く。
         let present = if detected_lang == Some(LangId::Php) {
-            prefilter.ci.is_match(source.as_bytes())
+            prefilter.ci.is_match(source)
         } else {
-            prefilter.exact.find(&source).is_some()
+            prefilter.exact.find(source).is_some()
         };
         // Rust の書式マクロの暗黙キャプチャはエスケープで綴れるので、復号した写しでも探す。
         if !present
             && !(detected_lang == Some(LangId::Rust)
-                && definition::rust_format::escaped_capture_view(source.as_bytes())
+                && definition::rust_format::escaped_capture_view(source)
                     .is_some_and(|decoded| prefilter.exact.find(&decoded).is_some()))
         {
             return Ok(Vec::new());
@@ -439,10 +469,10 @@ fn find_refs_in_file(
     if let Some(lang) = detected_lang
         && let crate::language::DetectedLang::LexerOnly(lexer_lang) = lang.detected()
     {
-        return Ok(find_refs_via_lexer(symbol_name, &source, path, lexer_lang));
+        return Ok(find_refs_via_lexer(symbol_name, source, path, lexer_lang));
     }
 
-    let (tree, lang_id) = parser::parse_file(path, &source)?;
+    let (tree, lang_id) = parser::parse_file(path, source)?;
     let root = tree.root_node();
 
     let definition_kinds = definition_node_kinds(lang_id);
@@ -457,14 +487,7 @@ fn find_refs_in_file(
         buckets: &mut buckets,
         path: path.as_str(),
     };
-    run_ref_walk(
-        root,
-        &source,
-        lang_id,
-        definition_kinds,
-        &matcher,
-        &mut sink,
-    );
+    run_ref_walk(root, source, lang_id, definition_kinds, &matcher, &mut sink);
 
     Ok(buckets.into_iter().next().unwrap_or_default())
 }
@@ -545,7 +568,7 @@ impl SourceReferenceBatch {
 }
 
 /// 解析済みの木から、`present` の番号の名前の出現を、名前ごとに集める。
-fn collect_refs_in_tree<const SHELL_VARS: bool>(
+fn collect_refs_in_tree<const OCCURRENCES: bool>(
     symbol_names: &[String],
     present: &std::collections::HashSet<usize>,
     root: tree_sitter::Node<'_>,
@@ -558,7 +581,7 @@ fn collect_refs_in_tree<const SHELL_VARS: bool>(
     let matcher = IndexedMatcher {
         name_index: &name_index,
     };
-    let mut sink = NamespaceReferenceSink::<SHELL_VARS> {
+    let mut sink = NamespaceReferenceSink::<OCCURRENCES> {
         buckets: &mut buckets,
         path: path.as_str(),
     };
@@ -632,8 +655,8 @@ pub fn find_references_batch_with_scan(
     )
 }
 
-/// API 判定は Bash の変数を含めず、公開の出現検索は含める。
-pub(crate) fn find_references_batch_with_scan_policy<const SHELL_VARS: bool>(
+/// 公開の出現検索と API 判定で対象の識別子を切り替える。
+pub(crate) fn find_references_batch_with_scan_policy<const OCCURRENCES: bool>(
     symbol_names: &[String],
     dir: &Path,
     glob_pattern: Option<&str>,
@@ -662,7 +685,7 @@ pub(crate) fn find_references_batch_with_scan_policy<const SHELL_VARS: bool>(
     // 非 Angular リポでは `None` となり、template scan を完全に skip する。
     let angular_ctx =
         crate::engine::angular_template_refs::AngularBatchContext::prepare(dir, glob_pattern);
-    let acs = build_batch_acs(symbol_names)?;
+    let acs = build_batch_acs_for::<OCCURRENCES>(symbol_names)?;
     let (unanalyzable, unsupported_only) =
         scan_coverage(&collection, dir, angular_ctx.as_ref(), |path| {
             coverage == RefCoverage::AllSources
@@ -685,7 +708,7 @@ pub(crate) fn find_references_batch_with_scan_policy<const SHELL_VARS: bool>(
                 |(mut local, mut failed, mut parse_errors), path| {
                     let scanned = path.to_str().and_then(|path_str| {
                         let utf8_path = camino::Utf8Path::new(path_str);
-                        find_refs_batch_with_syntax_status::<SHELL_VARS>(
+                        find_refs_batch_with_syntax_status::<OCCURRENCES>(
                             symbol_names,
                             &acs,
                             utf8_path,
@@ -1187,26 +1210,27 @@ pub(crate) fn visit_ref_positions_in_file(
 /// 単一ファイル内で複数シンボルの参照を index ベースの Vec に格納する。
 /// find_references_batch の fold/reduce から呼ばれる。
 #[cfg(test)]
-pub(crate) fn find_refs_batch_in_file_indexed<const SHELL_VARS: bool>(
+pub(crate) fn find_refs_batch_in_file_indexed<const OCCURRENCES: bool>(
     symbol_names: &[String],
     acs: &[(usize, aho_corasick::AhoCorasick)],
     path: &camino::Utf8Path,
 ) -> Result<Vec<Vec<SymbolReference>>> {
-    find_refs_batch_with_syntax_status::<SHELL_VARS>(symbol_names, acs, path)
+    find_refs_batch_with_syntax_status::<OCCURRENCES>(symbol_names, acs, path)
         .map(|(references, _)| references)
 }
 
-fn find_refs_batch_with_syntax_status<const SHELL_VARS: bool>(
+fn find_refs_batch_with_syntax_status<const OCCURRENCES: bool>(
     symbol_names: &[String],
     acs: &[(usize, aho_corasick::AhoCorasick)],
     path: &camino::Utf8Path,
 ) -> Result<(Vec<Vec<SymbolReference>>, bool)> {
     let num = symbol_names.len();
-    let source = parser::read_file(path)?;
+    let buffer = parser::read_file(path)?;
+    let source = search_source::<OCCURRENCES>(&buffer);
 
     // マルチパターン事前フィルタ (AC は ASCII CI で構築済、超集合フィルタ)
-    let mut present_indices = ac_present_indices_multi(acs, source.as_bytes(), num);
-    extend_rust_nfc_candidates(path, source.as_bytes(), symbol_names, &mut present_indices);
+    let mut present_indices = ac_present_indices_multi(acs, source, num);
+    extend_rust_nfc_candidates(path, source, symbol_names, &mut present_indices);
     if present_indices.is_empty() {
         return Ok((vec![Vec::new(); num], false));
     }
@@ -1216,20 +1240,20 @@ fn find_refs_batch_with_syntax_status<const SHELL_VARS: bool>(
         && let crate::language::DetectedLang::LexerOnly(lexer_lang) = lang.detected()
     {
         return Ok((
-            find_refs_batch_via_lexer(symbol_names, &present_indices, &source, path, lexer_lang),
+            find_refs_batch_via_lexer(symbol_names, &present_indices, source, path, lexer_lang),
             false,
         ));
     }
 
-    let (tree, lang_id) = parser::parse_file(path, &source)?;
+    let (tree, lang_id) = parser::parse_file(path, source)?;
     let root = tree.root_node();
     // 言語別に照合ドメイン別の index を構築する (Xojo は case 折りたたみ、PHP は
     // 関数/メソッド/クラス系の case-insensitive 参照用に folded map を別途持つ)。
-    let result = collect_refs_in_tree::<SHELL_VARS>(
+    let result = collect_refs_in_tree::<OCCURRENCES>(
         symbol_names,
         &present_indices,
         root,
-        &source,
+        source,
         lang_id,
         path,
     );
