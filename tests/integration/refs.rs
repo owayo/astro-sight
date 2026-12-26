@@ -1501,51 +1501,73 @@ fn refs_applies_default_result_limits_and_declares_omissions() {
     );
 }
 
-/// 読み込みに失敗したファイルがあれば `result_summary.complete_input` を false にする。
-///
-/// 旧実装は `skipped` (生成物の除外) だけで判定しており、読めなかったファイルの参照を
-/// 黙って数え落としたまま `total` を「全入力の総数」として申告していた。
-/// 失敗は読み込み上限 (100MB) を超える sparse file で起こす (`chmod 000` は root で再現しない)。
+/// 読み込み失敗は、参照が 0 件の名前が先頭でも、出力を省略しなくても申告する。
 #[test]
 fn refs_declares_incomplete_input_when_a_file_cannot_be_read() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("a.py"), "value = 1\nprint(value)\n").expect("write a");
-    std::fs::write(dir.path().join("b.py"), "value = 2\nprint(value)\n").expect("write b");
+    let repo = TestRepo::new();
+    repo.write("a.py", "value = 1\nprint(value)\n");
+    repo.write("b.py", "value = 2\nprint(value)\n");
 
-    let summary_of = |args: &[&str]| -> serde_json::Value {
+    let run = |args: &[&str], limits: &[&str]| -> Vec<serde_json::Value> {
         let output = cargo_bin()
+            .args(["refs", "--dir"])
+            .arg(repo.root())
             .args(args)
-            .arg("--dir")
-            .arg(dir.path())
+            .args(limits)
             .output()
             .expect("failed to run");
         assert!(output.status.success());
-        let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
-        let first = stdout.lines().next().expect("at least one record");
-        let json: serde_json::Value = serde_json::from_str(first).expect("invalid JSON");
-        json["result_summary"].clone()
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     };
-    let single = ["refs", "--name", "value", "--max-results", "1"];
-    let batch = ["refs", "--names", "value", "--max-results", "1"];
+    let queries = [(["--name", "value"], 0), (["--names", "missing,value"], 1)];
+    let cap = ["--max-results", "1"];
+    for (args, index) in queries {
+        let complete = run(&args, &[]);
+        assert_eq!(complete[index]["refs"].as_array().unwrap().len(), 4);
+        for record in complete {
+            assert!(record.get("failed_files").is_none());
+            assert!(record.get("complete_input").is_none());
+            assert!(record.get("result_summary").is_none());
+        }
+        let capped = run(&args, &cap);
+        assert_eq!(capped[index]["result_summary"]["total"], 4);
+        assert_eq!(capped[index]["result_summary"]["complete_input"], true);
+    }
 
-    // 対照: 全ファイルを読めるなら complete_input は true のまま。
-    let summary = summary_of(&single);
-    assert_eq!(summary["total"], 4);
-    assert_eq!(summary["complete_input"], true, "{summary}");
-    assert_eq!(summary_of(&batch)["complete_input"], true);
+    // 権限によらず読み込みを失敗させるため、片方を 100 MiB の上限より 1 バイト大きくする。
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(repo.path("b.py"))
+        .unwrap()
+        .set_len(100 * 1024 * 1024 + 1)
+        .unwrap();
+    let unlimited = ["--max-results", "unlimited", "--token-budget", "unlimited"];
+    for (args, index) in queries {
+        let records = run(&args, &[]);
+        assert_eq!(records, run(&args, &unlimited));
+        assert_eq!(records.len(), index + 1);
+        assert_eq!(records[0]["failed_files"], 1);
+        assert_eq!(records[0]["complete_input"], false);
+        for record in &records[1..] {
+            assert!(record.get("failed_files").is_none());
+            assert!(record.get("complete_input").is_none());
+        }
+        assert!(records.iter().all(|r| r.get("result_summary").is_none()));
+        let refs = records[index]["refs"].as_array().unwrap();
+        assert_eq!(refs.len(), 2);
+        assert!(refs.iter().all(|r| r["path"] == "a.py"));
 
-    // 実データを書かない sparse file で読み込み上限を超えさせる。
-    let huge = std::fs::File::create(dir.path().join("huge.py")).expect("create huge");
-    huge.set_len(100 * 1024 * 1024 + 1).expect("extend huge");
-    drop(huge);
-
-    let summary = summary_of(&single);
-    assert_eq!(summary["total"], 4, "読めたファイルの件数はそのまま");
-    assert_eq!(
-        summary["complete_input"], false,
-        "読めなかったファイルがあれば total は全入力の総数ではない: {summary}"
-    );
-    assert_eq!(summary_of(&batch)["complete_input"], false);
+        let capped = run(&args, &cap);
+        assert_eq!(capped[0]["failed_files"], 1);
+        let summary = &capped[index]["result_summary"];
+        assert_eq!(summary["total"], 2);
+        assert_eq!(summary["shown"], 1);
+        assert_eq!(summary["complete_input"], false);
+    }
 }
 
 /// `unlimited` で全件返り、サマリも出ない (明示的な全件取得の導線)。

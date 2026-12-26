@@ -93,10 +93,36 @@ pub struct RefsResult {
     pub result_summary: Option<ResultSummary>,
     /// 走査対象に選んだが、読み込み・parse に失敗して参照を数えられなかったファイル数。
     ///
-    /// `result_summary.complete_input` の判定にだけ使う内部情報で、出力には含めない
-    /// (既存の JSON 出力を変えないため)。
-    #[serde(skip)]
+    /// 失敗時は参照の省略がなくても `complete_input: false` と共に申告する。
+    /// `refs --names` の出力では他の走査情報と同じく先頭の結果だけに付ける。
+    #[serde(flatten, with = "failed_input")]
     pub failed_files: usize,
+}
+
+// 失敗件数から完全性を導出し、件数と矛盾するフラグをモデルに持たせない。
+mod failed_input {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Report {
+        #[serde(default)]
+        failed_files: usize,
+        #[serde(skip_deserializing)]
+        complete_input: bool,
+    }
+
+    pub fn serialize<S: Serializer>(count: &usize, serializer: S) -> Result<S::Ok, S::Error> {
+        (*count > 0)
+            .then_some(Report {
+                failed_files: *count,
+                complete_input: false,
+            })
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+        Ok(Report::deserialize(deserializer)?.failed_files)
+    }
 }
 
 impl RefsResult {
