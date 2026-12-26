@@ -3281,6 +3281,13 @@ impl<'a> ImpactCollector<'a> {
             {
                 return None;
             }
+            if e.rust_name_site == super::rust_macro_site::MacroSite::Unknown
+                && ctx.rust_private_root_functions.contains(name)
+                && ctx.rust_free_function_names.contains(name)
+                && self.independent_test_method(e, ctx, evidence)
+            {
+                return None;
+            }
             let outside_subtree = evidence
                 .rust_private_scope
                 .entry(fc_ix)
@@ -3379,6 +3386,45 @@ impl<'a> ImpactCollector<'a> {
                 || private_method_owner_mismatch
                 || private_method_unanchored,
         })
+    }
+
+    /// 生成物の取り込みで木全体の配置が分からなくても、別の package の独立した結合テストで
+    /// 標準マクロの引数のメソッド呼び出しと確かめられれば、非公開の自由関数は指さない。
+    fn independent_test_method(
+        &self,
+        e: &RefEventMini,
+        ctx: &FileContext,
+        evidence: &RefFileEvidence<'a>,
+    ) -> bool {
+        let prove = || {
+            let path = Path::new(self.path_str);
+            if path.parent()?.file_name()? != "tests" {
+                return None;
+            }
+            let readers = ctx.rust_free_function_diff.as_ref()?;
+            let project = self.rust_path_owner_project.private_call_project()?;
+            let source = self.reference_source(&evidence.rust_ref_source)?;
+            if !self.rust_path_owner_enabled && !self.indexed_rust_source_matches(project, source) {
+                return None;
+            }
+            let sites = evidence
+                .rust_reader_sites
+                .get_or_init(|| ReaderSites::parse(source))
+                .as_ref()?;
+            let at = tree_sitter::Point::new(e.line as usize, e.column as usize);
+            let member = sites.test_method_site(source, at, path, project)?;
+            let owner = project.enclosing_package(Path::new(&ctx.new_path))?;
+            let reader = project.enclosing_package(path)?;
+            Some(
+                is_rust_receiver_member(member)
+                    && rust_member_is_called(member)
+                    && owner != reader
+                    && !project.is_proc_macro_package(reader)?
+                    && !project.package_reaches(reader, owner)?
+                    && readers.allows_test_method(&project.root, self.path_str),
+            )
+        };
+        prove() == Some(true)
     }
 
     /// 参照ファイルの `define_class!` を 1 度だけ確かめる ([`Self::define_class_verified`])。

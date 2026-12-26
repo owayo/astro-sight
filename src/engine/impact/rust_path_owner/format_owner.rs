@@ -414,19 +414,12 @@ fn sibling(mut node: Node<'_>, previous: bool) -> Option<Node<'_>> {
     }
 }
 
-/// tests/target.rs の inline module が tests/target/leaf.rs を直接宣言する配置。
-/// 親の字句マクロと、兄弟 module から glob で取り込み得る名前を合わせる。
-fn integration_macro_base(
+/// Cargo が tests/ 直下のファイルを独立したテストとして選ぶ通常の配置か。
+pub(super) fn integration_package(
     dir: &Path,
-    path: &Path,
+    package: &Path,
     project: &RustPathOwnerProjectProof,
-) -> Option<Environment> {
-    let folder = path.parent()?;
-    let tests = folder.parent()?;
-    if tests.file_name()? != "tests" || path.extension()? != "rs" {
-        return None;
-    }
-    let package = tests.parent()?;
+) -> Option<()> {
     let manifest = project.alias_cache.manifest(dir, package)?;
     let targets = RustTargets::from_manifest(&manifest, package)?;
     if !targets.has_package
@@ -442,10 +435,30 @@ fn integration_macro_base(
             manifest.get("package")?.get("edition")?.as_str()?,
             "2018" | "2021" | "2024"
         )
-        || !project
-            .cargo_configs
-            .keeps_dependency_sources(&dir.join(package))
         || super::super::rust_std_origin::has_sysroot_dependency(&manifest, false)
+    {
+        return None;
+    }
+    Some(())
+}
+
+/// tests/target.rs の inline module が tests/target/leaf.rs を直接宣言する配置。
+/// 親の字句マクロと、兄弟 module から glob で取り込み得る名前を合わせる。
+fn integration_macro_base(
+    dir: &Path,
+    path: &Path,
+    project: &RustPathOwnerProjectProof,
+) -> Option<Environment> {
+    let folder = path.parent()?;
+    let tests = folder.parent()?;
+    if tests.file_name()? != "tests" || path.extension()? != "rs" {
+        return None;
+    }
+    let package = tests.parent()?;
+    integration_package(dir, package, project)?;
+    if !project
+        .cargo_configs
+        .keeps_dependency_sources(&dir.join(package))
     {
         return None;
     }
