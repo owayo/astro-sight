@@ -1131,9 +1131,10 @@ pub(crate) fn visit_refs_and_defs_in_file_cb<V: RefVisitor>(
     ac: &aho_corasick::AhoCorasick,
     path: &camino::Utf8Path,
     visitor: &mut V,
-) -> Result<()> {
-    let source = parser::read_file(path)?;
+) -> Result<(), String> {
+    let source = parser::read_file(path).map_err(|_| read_failure_cause(path.as_std_path()))?;
     visit_refs_and_defs_in_source_cb(symbol_names, ac, path, &source, visitor)
+        .map_err(|_| PARSE_FAILURE_CAUSE.to_owned())
 }
 
 pub(crate) fn visit_refs_and_defs_in_source_cb<V: RefVisitor>(

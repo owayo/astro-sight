@@ -1198,6 +1198,10 @@ Python、JavaScript、TypeScript、Ruby、Go、Java、Kotlin、C#、PHP、C、Ru
 
 Git が `.gitignore` を読めなかったと警告した場合、未追跡ファイルの一覧には除外対象が含まれる可能性がある。その回は未追跡ファイルの一覧を使わず、`truncations` に `source_analysis_failed` と理由を記録する。追跡済みの変更は引き続き解析する。
 
+### 呼び出し元の走査が完了しなかった場合
+
+変更した宣言の呼び出し元を調べる途中でソースを読めない場合、`context` と `review` は `truncations` に `impact_scan_incomplete` と対象のパスを記録する。読み込めたファイルの結果は残る。`impact` はパスと原因を標準エラーに出し、`review --hook` は `blocking_categories` に `impacts.incomplete` を加える。どちらも終了コードは 1 になる。
+
 ### staged review の書き出しの上限
 
 `review --git --staged` は通常、index 全体を一時ディレクトリに書き出す。通常ファイルが 50,000 件または合計 512 MiB を超えると、`truncations` に `staged_snapshot_unavailable` が出る。API 判定に使う変更ファイルと関連するソース・設定は、作業ツリーと index の一致にかかわらず index から読む。たとえば、関数の削除をステージした後に作業ツリーの宣言を元に戻しても、ステージした削除が報告される。この書き出しにも同じ件数・容量の上限を適用し、収まらなければエラーを返す。

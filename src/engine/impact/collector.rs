@@ -38,6 +38,7 @@ mod removed_uses;
 /// per-worker の中間状態。per-file バッファ (`ref_hit` / `ref_events` / `def_events`) は
 /// `finish_file` / `reset_buffers` で再利用されるため、巨大ファイルでも再割当ては発生しない。
 pub(super) struct WorkerState {
+    pub(super) truncations: Vec<crate::models::truncation::TruncationInfo>,
     pub(super) local_maps: Vec<TypedCallerMap>,
     /// Phase 4: 低確信度 caller (BareNameOnly + generic name) の振り分け先。
     /// `local_maps` と同じ shape (per FileContext) で並走し、`build_file_impact` で

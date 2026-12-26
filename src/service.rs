@@ -760,7 +760,7 @@ impl AppService {
         checkout: &str,
     ) -> Result<(ContextResult, impact::ReviewImpactEvidence)> {
         let mut changes = Vec::new();
-        let queried =
+        let mut queried =
             self.analyze_context_streaming_at_checkout(diff, dir, options, checkout, |impact| {
                 changes.push(impact);
                 Ok(())
@@ -773,8 +773,7 @@ impl AppService {
                     .as_ref()
                     .map(|e| e.scope().clone()),
                 skipped: None,
-                // 打ち切りは diff 取得層 (git_input) が持つ情報なので、CLI 側で結果に載せる。
-                truncations: Vec::new(),
+                truncations: std::mem::take(&mut queried.truncations),
             },
             queried,
         ))
@@ -812,11 +811,11 @@ impl AppService {
     where
         F: FnMut(crate::models::impact::FileImpact) -> Result<()>,
     {
-        self.analyze_context_streaming_at_checkout(diff, dir, options, dir, on_file_impact)
-            .map(drop)
+        self.analyze_context_streaming_at_checkout(diff, dir, options, dir, on_file_impact)?
+            .ensure_complete()
     }
 
-    fn analyze_context_streaming_at_checkout<F>(
+    pub(crate) fn analyze_context_streaming_at_checkout<F>(
         &self,
         diff: &str,
         dir: &str,

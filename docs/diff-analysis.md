@@ -1192,6 +1192,10 @@ If adding another untracked file would push the combined diff above 100 MiB, ast
 
 If Git warns that it cannot read a `.gitignore` file, its list of untracked files can include paths that should be ignored. Astro-sight omits the entire untracked list for that run and reports `source_analysis_failed` in `truncations`. It still analyzes tracked changes.
 
+### Incomplete caller scans
+
+If a source file cannot be read while checking callers, `context` and `review` report its path with `impact_scan_incomplete` in `truncations`. Results from readable files are preserved. `impact` prints the path and cause to stderr, and `review --hook` adds `impacts.incomplete` to `blocking_categories`. Both exit with status 1.
+
 ### Size limit of the staged snapshot
 
 `review --git --staged` normally writes the entire index to a temporary directory. When the index exceeds 50,000 regular files or 512 MiB, `truncations` reports `staged_snapshot_unavailable`. API analysis reads the changed files and supporting source and configuration files from the index, including when the working tree matches the index. For example, a function deleted in the index is still reported as removed after its declaration is restored in the working tree. The same size and file-count limits apply to this smaller snapshot. If it also exceeds a limit, review returns an error.
