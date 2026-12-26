@@ -12,6 +12,8 @@ use super::{
 };
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 
+pub(super) mod extensions;
+
 fn is_type_declaration(kind: &str) -> bool {
     matches!(
         kind,
@@ -111,6 +113,14 @@ fn header_parameters(declaration: Node<'_>) -> Option<Node<'_>> {
 pub(super) struct Record {
     generated: Vec<String>,
     declared: Vec<Vec<String>>,
+    /// 拡張メソッドが参照する位置指定プロパティの名前を、宣言から確かめられる場合だけ残す。
+    property_names: Option<Vec<String>>,
+}
+
+pub(super) struct Deconstruction {
+    pub(super) count: usize,
+    /// 拡張メソッドと照合できる場合に限り、変更前の出力型を残す。
+    extension_outputs: Option<Vec<String>>,
 }
 
 impl Record {
@@ -131,34 +141,76 @@ impl Record {
             .flat_map(children)
             .filter_map(|member| deconstruct_outputs(member, source))
             .collect();
+        let property_names = header
+            .filter(|_| !node.has_error() && !modifiers(node, source).contains(&"partial"))
+            .filter(|_| {
+                !children(node)
+                    .iter()
+                    .any(|n| matches!(n.kind(), "type_parameter_list" | "base_list"))
+            })
+            .map(|parameters| {
+                children(parameters)
+                    .into_iter()
+                    .filter(|param| param.kind() == "parameter")
+                    .filter_map(|param| param.child_by_field_name("name"))
+                    .map(|name| plain_name(name, source).to_owned())
+                    .collect()
+            });
         Self {
             generated,
             declared,
+            property_names,
         }
     }
 
-    pub(super) fn lost_arity(&self, new: &Self) -> Option<usize> {
+    pub(super) fn lost_deconstruction(&self, new: &Self) -> Option<Deconstruction> {
         let count = self.generated.len();
-        (count > 0 && new.generated.len() != count && !new.declared.contains(&self.generated))
-            .then_some(count)
+        if count == 0 || new.generated.len() == count || new.declared.contains(&self.generated) {
+            return None;
+        }
+        // 既存の位置指定プロパティを保った追加に限る。同じ個数のインスタンスメソッドがあれば優先される。
+        let names = self
+            .property_names
+            .as_ref()
+            .zip(new.property_names.as_ref());
+        let can_extend = new.generated.starts_with(&self.generated)
+            && names.is_some_and(|(old, current)| old.len() == count && current.starts_with(old))
+            && !self
+                .declared
+                .iter()
+                .chain(&new.declared)
+                .any(|outputs| outputs.len() == count);
+        Some(Deconstruction {
+            count,
+            extension_outputs: can_extend.then(|| self.generated.clone()),
+        })
     }
 }
 
 fn deconstruct_outputs(method: Node<'_>, source: &[u8]) -> Option<Vec<String>> {
-    if method.kind() != "method_declaration"
-        || plain_name(method.child_by_field_name("name")?, source) != "Deconstruct"
+    if method.kind() != "method_declaration" || modifiers(method, source).contains(&"static") {
+        return None;
+    }
+    let outputs = children(method.child_by_field_name("parameters")?);
+    deconstruct_signature(method, &outputs, source)
+}
+
+/// 拡張メソッドでは、先頭のレシーバーを除いた並びを渡す。
+fn deconstruct_signature(
+    method: Node<'_>,
+    outputs: &[Node<'_>],
+    source: &[u8],
+) -> Option<Vec<String>> {
+    if plain_name(method.child_by_field_name("name")?, source) != "Deconstruct"
         || text(method.child_by_field_name("returns")?, source) != "void"
         || method.child_by_field_name("type_parameters").is_some()
+        || !modifiers(method, source).contains(&"public")
     {
         return None;
     }
-    let flags = modifiers(method, source);
-    if !flags.contains(&"public") || flags.contains(&"static") {
-        return None;
-    }
-    children(method.child_by_field_name("parameters")?)
-        .into_iter()
-        .map(|param| {
+    outputs
+        .iter()
+        .map(|&param| {
             if !modifiers(param, source).contains(&"out") {
                 return None;
             }
@@ -710,7 +762,10 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
             requests.push(Request {
                 name,
                 scope: scope(),
-                operation: Operation::Deconstruct(count),
+                operation: Operation::Deconstruct {
+                    count,
+                    package: nesting.package(),
+                },
                 at: node,
                 call: node,
             });
@@ -769,7 +824,14 @@ pub(super) fn calls(index: &Index, file: &CallerFile<'_>) -> Vec<Call> {
     });
     let mut found = Vec::new();
     for request in requests {
-        for change in names.targets(index, file, &request.name, &request.scope) {
+        let targets = names.targets(index, file, &request.name, &request.scope);
+        if let [change] = targets.as_slice()
+            && index.csharp_extensions.contains(change)
+            && extensions::applies(&request, &index.changes[*change].product, file)
+        {
+            continue;
+        }
+        for change in targets {
             let call = Call::at(change, request.operation.clone(), request.at);
             found.push(call.up_to(request.call));
         }

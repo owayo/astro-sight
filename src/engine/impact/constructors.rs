@@ -162,8 +162,8 @@ pub(super) struct Change {
     previous: Vec<Constructor>,
     /// 変えた後に使えるコンストラクター。分からなければ `None`。
     current: Option<Vec<Constructor>>,
-    /// C# の位置指定 record が分解できなくなった個数。
-    lost_deconstruction: Option<usize>,
+    /// C# の位置指定 record が生成しなくなった分解。
+    lost_deconstruction: Option<csharp::Deconstruction>,
 }
 
 impl Change {
@@ -371,7 +371,7 @@ fn changed_classes(lang: LangId, file: &str, old: &[Class], current: &[Class]) -
             .record
             .as_ref()
             .zip(present.record.as_ref())
-            .and_then(|(old, new)| old.lost_arity(new));
+            .and_then(|(old, new)| old.lost_deconstruction(new));
         if previous.is_empty() && lost_deconstruction.is_none() {
             continue;
         }
@@ -490,7 +490,7 @@ pub(super) struct Site {
 #[derive(Clone)]
 enum Operation {
     Construct(Arguments, Scope),
-    Deconstruct(usize),
+    Deconstruct { count: usize, package: usize },
 }
 
 /// 言語ごとに集めた、変更したクラスを指しうる生成と分解。
@@ -539,6 +539,8 @@ pub(super) struct Index {
     names: HashMap<String, Vec<usize>>,
     python: Option<PythonImportCache>,
     namesakes: Namesakes,
+    /// 同じ名前空間で従来の分解を補う拡張メソッドが一意にある、変更の番号。
+    csharp_extensions: HashSet<usize>,
 }
 
 /// 変更したクラスと同じ名前の、ほかのファイルのクラス。値は宣言したファイル。
@@ -547,6 +549,17 @@ type Namesakes = HashMap<LangId, HashMap<Vec<String>, Vec<String>>>;
 impl Index {
     /// `files` は走査するファイル、`changed` は差分のファイルの経路。
     pub(super) fn build<'a>(
+        dir: &Path,
+        files: &[PathBuf],
+        changes: Vec<Change>,
+        changed: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let mut index = Self::for_changes(dir, files, changes, changed);
+        index.csharp_extensions = csharp::extensions::resolve(files, &index);
+        index
+    }
+
+    fn for_changes<'a>(
         dir: &Path,
         files: &[PathBuf],
         changes: Vec<Change>,
@@ -564,6 +577,7 @@ impl Index {
             dir: dir.to_str().unwrap_or_default().to_owned(),
             python: has_python.then(|| PythonImportCache::new(dir, files, changed)),
             namesakes: read_namesakes(dir, files, &changes),
+            csharp_extensions: HashSet::new(),
             changes,
             names,
         }
@@ -646,8 +660,9 @@ impl Index {
                             .rejects(&arguments, scope)
                             .then_some(RejectedOperation::Construct)
                     }
-                    Operation::Deconstruct(count) => {
-                        if change.lost_deconstruction != Some(count) {
+                    Operation::Deconstruct { count, .. } => {
+                        if change.lost_deconstruction.as_ref().map(|lost| lost.count) != Some(count)
+                        {
                             return None;
                         }
                         Some(RejectedOperation::Deconstruct)
@@ -686,7 +701,8 @@ impl ConstructorCheck {
         let mut changes = changed_classes(lang, file, &read(old.0, old.1), &read(new.0, new.1));
         changes.retain(|change| change.name() == name);
         (!changes.is_empty()).then(|| Self {
-            index: Index::build(dir, callers, changes, [file]),
+            // 呼び出し側で見える拡張メソッドは、公開型自体の互換性を保証しない。
+            index: Index::for_changes(dir, callers, changes, [file]),
         })
     }
 

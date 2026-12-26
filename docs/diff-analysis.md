@@ -840,6 +840,8 @@ Adding a parameter to a positional C# `record` adds an output to the generated `
 
 The check also covers positional patterns such as `item is Pixel(var x, var y)` and those in a `switch`, deconstruction in `foreach (var (x, y) in pixels)` when the array element type is known, and conditional calls such as `p?.Deconstruct(out var x, out var y)`. The public API check runs separately even when the deconstruction remains valid.
 
+When you append parameters and keep the original positional property names and types, an extension method can preserve the old deconstruction. For callers in the same namespace, `impact` accepts a unique public extension in the record’s file and namespace if the receiver matches the record and the `out` parameters match the original built-in types in order. A candidate in a different file may belong to another project, so it cannot establish compatibility on its own.
+
 For Rust and TypeScript, this comparison only tells whether the change is limited to formatting. Other changes are compared by the public shape of the type.
 
 When it cannot be decided whether a change breaks anything, it is reported only if the first line of the declaration changed. Examples are adding a base to an interface, removing an annotation from a type, and a header that cannot be read because of an unexpanded macro.
