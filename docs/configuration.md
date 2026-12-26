@@ -16,6 +16,8 @@ format = "json"
 skip_generated = true
 ```
 
+You can omit any top-level key to use its default. If a key is unknown, astro-sight stops and reports its name. For example, `formt = "toon"` produces an error because the key is spelled `format`.
+
 When `log_path` is omitted, astro-sight uses `logs/` in the directory of the configuration file it loaded. The same applies when a custom file is given with `--config /path/to/config.toml`. An explicit `log_path` is respected as explicit, even when its value equals the default path.
 
 ## Swift protocol methods
