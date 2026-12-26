@@ -3,6 +3,78 @@
 use super::support::*;
 
 #[test]
+fn rust_private_function_in_nested_checkout_distinguishes_an_imported_module() {
+    let outer = TestRepo::new();
+    outer.init_git();
+    let repo = TestRepo::new_in(outer.root());
+    let manifest = "[package]\nname='sample'\nversion='0.1.0'\nedition='2024'\n";
+    repo.write("Cargo.toml", manifest);
+    repo.create_dir_all("src");
+    repo.write(
+        "src/lib.rs",
+        "#[allow(dead_code)]\nmod alpha;\nmod beta;\nmod runner;\n",
+    );
+    let original = "fn serve(a: i32) { let _ = a; }\n";
+    let changed = "fn serve(a: i32, b: i32) { let _ = a + b; }\n";
+    repo.write("src/alpha.rs", original);
+    repo.write("src/beta.rs", format!("pub(crate) {original}"));
+    repo.write(
+        "src/runner.rs",
+        "use crate::beta;\npub(crate) fn run() { beta::serve(2); }\n",
+    );
+    repo.init_git();
+    repo.commit_all("initial");
+    let check = |caller: Option<&str>| {
+        let output = cargo_bin()
+            .current_dir(repo.root())
+            .env("__CARGO_TEST_ROOT", outer.root().canonicalize().unwrap())
+            .args(["impact", "--dir", ".", "--git"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(caller.is_some())),
+            "{stderr}"
+        );
+        if let Some(caller) = caller {
+            assert!(stderr.contains(caller), "{stderr}");
+        }
+    };
+
+    repo.write("src/alpha.rs", changed);
+    check(None);
+
+    // 親の Cargo プロジェクトからもソースが取り込まれる可能性を残す。
+    outer.write("Cargo.toml", manifest);
+    check(Some("src/runner.rs:2 [serve]"));
+    outer.remove_file("Cargo.toml");
+
+    repo.write("src/alpha.rs", original);
+    repo.write("src/beta.rs", format!("pub(crate) {changed}"));
+    check(Some("src/runner.rs:2 [serve]"));
+
+    repo.write("src/beta.rs", format!("pub(crate) {original}"));
+    repo.write("src/alpha.rs", format!("pub(crate) {original}"));
+    repo.write(
+        "src/runner.rs",
+        "use crate::beta;\npub(crate) fn run() { use crate::alpha as beta; beta::serve(2); }\n",
+    );
+    repo.commit_all("shadow the imported module in the block");
+    repo.write("src/alpha.rs", format!("pub(crate) {changed}"));
+    check(Some("src/runner.rs:2 [serve]"));
+
+    repo.write("src/alpha.rs", original);
+    repo.write(
+        "src/runner.rs",
+        "include!(\"alpha.rs\");\npub(crate) fn run() { self::serve(2); }\n",
+    );
+    repo.commit_all("include alpha in runner");
+    repo.write("src/alpha.rs", changed);
+    check(Some("src/runner.rs:2 [serve]"));
+}
+
+#[test]
 fn impact_rust_block_imports_preserve_the_owner_of_a_bare_call() {
     for (visibility, import, reported) in [
         ("", "std::cmp::min", false),
