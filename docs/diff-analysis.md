@@ -271,6 +271,14 @@ A line is dropped only when the syntax alone shows that it does not refer to the
 
 The rules for Go are in the previous section, those for Python under [Python Variables and Argument Names](#python-variables-and-argument-names), and those for Rust under [context](#context-smart-context-diff--impact-analysis).
 
+### Required methods and their implementations
+
+If you add a required `close()` to `Sink`, `impact` points to the declaration of each `FileSink` that lacks the method. The review hook reports `Sink` in `api.mod` and drops `Sink.close` from `api.add`. A default implementation, a matching implementation in the same change, or the absence of any known implementors does not by itself trigger this check. Existing API checks for public TypeScript interfaces still apply.
+
+When the parameter count changes, the check also locates implementations and overrides that still have the old count. The `api_changes.implementations` array in `review` (`api.implementations` in the hook) identifies the changed type and method, the implementing type, its file and zero-based line, and the reason. A missing method is reported as `missing`, an outdated implementation as `stale_signature`. An external base (`external_base`), ambiguous name (`ambiguous_type`), or incomplete declaration such as a macro or partial class (`incomplete_body`) produces an informational finding.
+
+The check follows explicit inheritance and implementation declarations in Java, Kotlin, C#, Swift, Rust, Python, PHP, TypeScript, and C++. In Go it checks only assertions of the form `var _ Sink = (*FileSink)(nil)` in the same directory. PHP interface and abstract methods participate in API comparisons and stay out of dead-code candidates. Matching uses names and parameter counts. It cannot verify type compatibility, implicit implementations, or relationships introduced by aliases or macros.
+
 ### Changes to functions stored in fields and variables
 
 `impact` checks callers after parameter changes to JavaScript and TypeScript class fields such as `onTick = (step) => step`, TypeScript `declare function` declarations, Go package variables such as `var Scale = func(…)`, and Python assignments such as `convert = lambda value: value`. Changing only the lambda body leaves callers unaffected. The API comparison in `review` still includes the expression body.

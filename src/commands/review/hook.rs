@@ -325,6 +325,8 @@ struct HookFieldOwner<'a> {
 
 #[derive(Serialize)]
 struct HookApi<'a> {
+    #[serde(skip_serializing_if = "<[crate::models::review::ImplementationCheck]>::is_empty")]
+    implementations: &'a [crate::models::review::ImplementationCheck],
     #[serde(skip_serializing_if = "Vec::is_empty")]
     import_rebindings: Vec<&'a crate::models::python_import_rebinding::PythonImportRebinding>,
     #[serde(rename = "rm_unresolved", skip_serializing_if = "Vec::is_empty")]
@@ -394,6 +396,7 @@ impl<'a> HookApi<'a> {
             .collect();
         let added_scope = (!added.is_empty()).then_some("no_cross_file_refs_in_diff");
         Self {
+            implementations: &api.implementations,
             added,
             import_rebindings: api.import_rebindings.iter().collect(),
             removed_unresolved: api
@@ -538,7 +541,8 @@ impl<'a> HookApi<'a> {
     }
 
     fn is_empty(&self) -> bool {
-        self.import_rebindings.is_empty()
+        self.implementations.is_empty()
+            && self.import_rebindings.is_empty()
             && self.added.is_empty()
             && self.removed_unresolved.is_empty()
             && self.uncertain_removals.is_empty()

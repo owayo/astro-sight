@@ -657,7 +657,20 @@ fn php_impact_covers_abstract_and_interface_methods() {
             ("Convertible.php", "$amount)", "$amount, $percent)"),
         ],
     );
-    assert_unresolved(&repo, &["Child.php:5 [hook]", "Report.php:3 [convert]"]);
+    // 古い引数のままの実装と、その呼び出しを別々に出す。
+    assert_unresolved(
+        &repo,
+        &[
+            "Child.php:3 [hook]",
+            "Child.php:5 [hook]",
+            "Report.php:3 [convert]",
+        ],
+    );
+    repo.write(
+        "Child.php",
+        "<?php\nclass Child extends Base {\n    protected function hook($amount, $percent) { return $amount; }\n    public function run() {\n        return $this->hook(1, 2);\n    }\n}\n",
+    );
+    assert_unresolved(&repo, &["Report.php:3 [convert]"]);
 }
 
 /// `__init__` のような特殊メソッドはどのクラスも持つので、名前では探さない。同じ名前のクラスを自分で定義した

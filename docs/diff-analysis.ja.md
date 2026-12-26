@@ -270,6 +270,14 @@ JavaScript と TypeScript では、宣言に `export` を付けたもののほ�
 
 Go の規則は前の節に、Python は[同名の変数と引数の名前](#python-の同名の変数と引数の名前)に、Rust は [context](#context---スマートコンテキストdiff--影響分析) の節にある。
 
+### 必須メソッドと実装の照合
+
+`Sink` に必須の `close()` を追加すると、`impact` は実装が足りない `FileSink` の宣言行を示します。`review --hook` は `Sink` を `api.mod` に載せ、`Sink.close` を `api.add` から外します。既定の実装がある場合や実装側にも同時に追加した場合、実装が見つからない場合は、この判定だけでは止まりません。TypeScript の公開 interface に対する既存の API 判定は変わりません。
+
+引数の数を変えると、変更前の形が残った実装やオーバーライドの行も調べます。`review` の `api_changes.implementations`（hook では `api.implementations`）に、変更した型とメソッド、実装のファイル・名前・行（0 始まり）、理由が出ます。`missing` は実装の不足、`stale_signature` は古い引数のままの実装です。外部の基底型（`external_base`）、同名の型（`ambiguous_type`）、マクロや分割された宣言（`incomplete_body`）で判断がつかない場合は情報として出します。
+
+Java・Kotlin・C#・Swift・Rust・Python・PHP・TypeScript・C++ では、継承や実装を明記した型をたどります。Go では同じディレクトリの `var _ Sink = (*FileSink)(nil)` という宣言だけを調べます。PHP の interface と抽象メソッドは API 差分に含め、未使用の判定からは引き続き外します。照合には名前と引数の数を使います。型の互換性、暗黙の実装、別名やマクロが作る関係は判定できません。
+
 ### フィールドや変数に入れた関数の変更
 
 `impact` は、JavaScript・TypeScript のクラスの `onTick = (step) => step`、TypeScript の `declare function`、Go のパッケージ直下の `var Scale = func(…)`、Python の `convert = lambda value: value` でも、引数を変えた後に残る呼び出しを探す。Python の式本体だけを変えたときは、呼び出しに影響を出さない。従来どおり `review` の API 比較には式本体も含む。
