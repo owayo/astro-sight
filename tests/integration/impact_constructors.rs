@@ -912,6 +912,33 @@ fn impact_checks_arguments_of_php_parent_constructors() {
     assert_eq!(hook_impacts(&repo), rows);
 }
 
+#[test]
+fn csharp_record_deconstruction_finds_fields_declared_after_use() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write("Rect.cs", "public record Rect(int W, int H);\n");
+    let caller = "class Canvas {\n    void Draw() { var (w, h) = box; }\n    Rect box;\n}\n";
+    repo.write("Canvas.cs", caller);
+    repo.commit_all("before");
+    repo.write("Rect.cs", "public record Rect(int W, int H, int Page);\n");
+    let rows = vec!["Canvas.cs:2 [Rect]".to_owned()];
+    assert_eq!(unresolved(&repo), (Some(1), rows.clone()));
+    assert_eq!(hook_impacts(&repo), rows);
+    repo.stage_all();
+    repo.write("Canvas.cs", caller.replace("(w, h)", "(w, h, _)"));
+    assert_eq!(unresolved(&repo), (Some(0), vec![]));
+    assert!(hook_impacts(&repo).is_empty());
+    let output = cargo_bin()
+        .args(["review", "--git", "--hook", "--staged", "--dir"])
+        .arg(repo.root())
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{json}");
+    assert_eq!(json["impacts"][0]["refs"][0]["ln"], 1, "{json}");
+    assert_eq!(json["api"]["mod"][0]["n"], "Rect", "{json}");
+}
+
 /// オーバーロードのうち、変えたものを使う呼び出しだけが出る。
 #[test]
 fn impact_checks_only_the_changed_constructor_overload() {

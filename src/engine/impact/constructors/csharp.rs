@@ -355,6 +355,7 @@ impl Names {
 #[derive(Default)]
 struct Locals<'t, 's> {
     bindings: HashMap<&'s str, Vec<Binding<'t>>>,
+    members: Vec<Members<'t, 's>>,
 }
 
 struct Binding<'t> {
@@ -362,25 +363,123 @@ struct Binding<'t> {
     ty: Option<Node<'t>>,
 }
 
+/// メンバーは宣言よりも前で使えるので、型に入るときに直下の宣言を集める。
+struct Members<'t, 's> {
+    end: usize,
+    values: HashMap<&'s str, Node<'t>>,
+    methods: HashMap<&'s str, Node<'t>>,
+}
+
+impl<'t, 's> Members<'t, 's> {
+    fn read(owner: Node<'t>, source: &'s [u8]) -> Self {
+        let mut values = HashMap::new();
+        let mut methods = HashMap::new();
+        let body = owner.child_by_field_name("body");
+        for member in body.into_iter().flat_map(children) {
+            let name = member.child_by_field_name("name");
+            match member.kind() {
+                "field_declaration" => {
+                    for declaration in children(member) {
+                        let Some(ty) = declaration.child_by_field_name("type") else {
+                            continue;
+                        };
+                        for variable in children(declaration) {
+                            if variable.kind() == "variable_declarator"
+                                && let Some(name) = variable.child_by_field_name("name")
+                            {
+                                values.insert(plain_name(name, source), ty);
+                            }
+                        }
+                    }
+                }
+                "property_declaration" => {
+                    if let (Some(name), Some(ty)) = (name, member.child_by_field_name("type")) {
+                        values.insert(plain_name(name, source), ty);
+                    }
+                }
+                "method_declaration" => {
+                    if let (Some(name), Some(ty)) = (name, member.child_by_field_name("returns"))
+                        && member.child_by_field_name("type_parameters").is_none()
+                        && let Some(params) = member.child_by_field_name("parameters")
+                        && children(params).is_empty()
+                    {
+                        methods.insert(plain_name(name, source), ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            end: owner.end_byte(),
+            values,
+            methods,
+        }
+    }
+}
+
 impl<'t, 's> Locals<'t, 's> {
     fn value_type(&mut self, mut value: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
-        while value.kind() == "parenthesized_expression" {
-            value = *children(value).first()?;
-        }
-        match value.kind() {
-            "object_creation_expression" | "cast_expression" => value.child_by_field_name("type"),
-            "identifier" => {
-                let bindings = self.bindings.get_mut(plain_name(value, source))?;
-                while bindings
-                    .last()
-                    .is_some_and(|binding| binding.end <= value.start_byte())
-                {
-                    bindings.pop();
+        let mut indices = 0;
+        let mut ty = loop {
+            match value.kind() {
+                "parenthesized_expression" | "with_expression" => {
+                    value = *children(value).first()?
                 }
-                bindings.last()?.ty
+                "element_access_expression" => {
+                    indices += 1;
+                    value = value.child_by_field_name("expression")?;
+                }
+                "object_creation_expression" | "cast_expression" => {
+                    break value.child_by_field_name("type")?;
+                }
+                _ => break self.named_type(value, source)?,
             }
-            _ => None,
+        };
+        for _ in 0..indices {
+            if ty.kind() != "array_type" {
+                return None;
+            }
+            ty = ty.child_by_field_name("type")?;
         }
+        Some(ty)
+    }
+
+    fn named_type(&mut self, mut value: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+        let method = value.kind() == "invocation_expression";
+        if method {
+            if !children(value.child_by_field_name("arguments")?).is_empty() {
+                return None;
+            }
+            value = value.child_by_field_name("function")?;
+        }
+        let (name, scopes) = match value.kind() {
+            "identifier" => {
+                let name = plain_name(value, source);
+                if let Some(bindings) = self.bindings.get_mut(name) {
+                    while bindings.last().is_some_and(|b| b.end <= value.start_byte()) {
+                        bindings.pop();
+                    }
+                    if let Some(binding) = bindings.last() {
+                        // 型が分からないローカル変数も同名のメンバーを隠す。
+                        return binding.ty.filter(|_| !method);
+                    }
+                }
+                (name, self.members.as_slice())
+            }
+            "member_access_expression" if has_token(value, "this") => {
+                let name = plain_name(value.child_by_field_name("name")?, source);
+                (name, std::slice::from_ref(self.members.last()?))
+            }
+            _ => return None,
+        };
+        scopes.iter().rev().find_map(|members| {
+            let types = if method {
+                &members.methods
+            } else {
+                &members.values
+            };
+            types.get(name).copied()
+        })
     }
 
     /// 宣言を記録しながら、分解なら右辺の型と受け取る個数を返す。
@@ -390,6 +489,17 @@ impl<'t, 's> Locals<'t, 's> {
         ancestors: &[Node<'t>],
         source: &'s [u8],
     ) -> Option<(TypeName, usize)> {
+        while self
+            .members
+            .last()
+            .is_some_and(|m| m.end <= node.start_byte())
+        {
+            self.members.pop();
+        }
+        if is_type_declaration(node.kind()) {
+            self.members.push(Members::read(node, source));
+            return None;
+        }
         let field = |name| node.child_by_field_name(name);
         let (value, count) = match node.kind() {
             "parameter" => {
@@ -410,6 +520,9 @@ impl<'t, 's> Locals<'t, 's> {
                     let [.., outer, statement, declaration] = ancestors else {
                         return None;
                     };
+                    if statement.kind() == "field_declaration" {
+                        return None;
+                    }
                     let name = plain_name(field("name")?, source);
                     let ty = declaration.child_by_field_name("type")?;
                     let ty = if ty.kind() == "implicit_type" {
@@ -421,7 +534,7 @@ impl<'t, 's> Locals<'t, 's> {
                         "local_declaration_statement" if outer.kind() == "global_statement" => {
                             ancestors.first()?.end_byte()
                         }
-                        "local_declaration_statement" | "field_declaration" => outer.end_byte(),
+                        "local_declaration_statement" => outer.end_byte(),
                         _ => statement.end_byte(),
                     };
                     self.bindings
