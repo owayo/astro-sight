@@ -364,7 +364,7 @@ impl<'a> FileFacts<'a> {
         //    存在だけでファイル全体を Ambiguous にはしない (対象 member への access が
         //    無いファイルまで巻き込むのを避ける)。
         if has_grammar
-            && let Ok(query) = crate::engine::query_cache::cached_query(lang, IMPORT_QUERY)
+            && let Ok(query) = crate::engine::query_cache::builtin_query(lang, IMPORT_QUERY)
         {
             let mut cursor = QueryCursor::new();
             let mut matches = cursor.matches(&query, root, source);
@@ -394,7 +394,7 @@ impl<'a> FileFacts<'a> {
 
         // 3. `obj.member` / `obj?.member`。receiver の分類は set ごとに `analyze` で行う。
         if has_grammar
-            && let Ok(query) = crate::engine::query_cache::cached_query(lang, MEMBER_ACCESS_QUERY)
+            && let Ok(query) = crate::engine::query_cache::builtin_query(lang, MEMBER_ACCESS_QUERY)
         {
             let mut cursor = QueryCursor::new();
             let mut matches = cursor.matches(&query, root, source);
@@ -419,7 +419,7 @@ impl<'a> FileFacts<'a> {
         // 4. 分割代入パターンのキー位置の名前 (`analyze` の説明を参照)。
         if has_grammar
             && let Ok(query) =
-                crate::engine::query_cache::cached_query(lang, DESTRUCTURED_KEY_QUERY)
+                crate::engine::query_cache::builtin_query(lang, DESTRUCTURED_KEY_QUERY)
         {
             let mut cursor = QueryCursor::new();
             let mut matches = cursor.matches(&query, root, source);
@@ -1210,7 +1210,7 @@ mod tests {
             //    無いファイルまで巻き込むのを避ける)。
             let mut local_to_owner: HashMap<String, String> = HashMap::new();
             if ts_language_for(lang).is_some()
-                && let Ok(query) = crate::engine::query_cache::cached_query(lang, IMPORT_QUERY)
+                && let Ok(query) = crate::engine::query_cache::builtin_query(lang, IMPORT_QUERY)
             {
                 let mut cursor = QueryCursor::new();
                 let mut matches = cursor.matches(&query, root, source);
@@ -1256,7 +1256,7 @@ mod tests {
             // 3. `obj.member` / `obj?.member` の receiver を分類して票を入れる。
             if ts_language_for(lang).is_some()
                 && let Ok(query) =
-                    crate::engine::query_cache::cached_query(lang, MEMBER_ACCESS_QUERY)
+                    crate::engine::query_cache::builtin_query(lang, MEMBER_ACCESS_QUERY)
             {
                 let mut cursor = QueryCursor::new();
                 let mut matches = cursor.matches(&query, root, source);
@@ -1298,7 +1298,7 @@ mod tests {
             //    パターンのキーに同名が現れた時点で不解決 (duplicate set 全体を Ambiguous) に倒す。
             if ts_language_for(lang).is_some()
                 && let Ok(query) =
-                    crate::engine::query_cache::cached_query(lang, DESTRUCTURED_KEY_QUERY)
+                    crate::engine::query_cache::builtin_query(lang, DESTRUCTURED_KEY_QUERY)
             {
                 let mut cursor = QueryCursor::new();
                 let mut matches = cursor.matches(&query, root, source);

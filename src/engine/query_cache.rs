@@ -9,36 +9,34 @@
 //! 呼び出し毎に作る。
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
+use lru::LruCache;
 use tree_sitter::Query;
 
 use crate::language::LangId;
 
-/// キャッシュ総数の上限。built-in クエリは言語数 × クエリ種別で数十件に収まる。
-/// custom query (`symbols --query` / lint ルール) が MCP / session の常駐プロセスへ
-/// 際限なく流入してもメモリが増え続けないよう、上限到達後の新規クエリはキャッシュせず
-/// 都度コンパイルへフォールバックする (結果は不変、速度だけ従来相当に戻る)。
 const MAX_CACHED_QUERIES: usize = 512;
+// 組み込みは言語ごとのシンボル・import と JS/TS の生存判定用で数十件。カスタムの入れ替えから守る。
+const BUILTIN_CAPACITY: usize = 128;
 
-/// 言語毎の「クエリ文字列 → コンパイル済み Query」マップ。
 type PerLangQueries = HashMap<String, Arc<Query>>;
-
-static CACHE: LazyLock<RwLock<HashMap<LangId, PerLangQueries>>> =
+static BUILTINS: LazyLock<RwLock<HashMap<LangId, PerLangQueries>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-/// (lang_id, query_src) のコンパイル済み Query を返す。未キャッシュならコンパイルして
-/// 登録する。呼び出し前提は従来の `Query::new(&lang_id.ts_language(), ..)` と同じで、
-/// lexer-only 言語を渡してはならない (`ts_language()` が panic する)。
-///
-/// コンパイルは lock の外で行う (ms 級の処理で read/write lock を塞がないため)。
-/// 同一クエリを複数 worker が同時にコンパイルした場合も結果は同一で、`or_insert_with`
-/// により先着エントリが残るだけなので正しさに影響しない。
-pub fn cached_query(
+type CustomQueries = LruCache<(LangId, String), Arc<Query>>;
+static CUSTOM: LazyLock<Mutex<CustomQueries>> = LazyLock::new(|| {
+    let capacity = NonZeroUsize::new(MAX_CACHED_QUERIES - BUILTIN_CAPACITY).unwrap();
+    Mutex::new(LruCache::new(capacity))
+});
+
+/// 固定の組み込みクエリは、並列走査中も読み取りロックだけで再利用する。
+pub(crate) fn builtin_query(
     lang_id: LangId,
     query_src: &str,
 ) -> Result<Arc<Query>, tree_sitter::QueryError> {
-    if let Some(query) = CACHE
+    if let Some(query) = BUILTINS
         .read()
         .expect("query cache poisoned")
         .get(&lang_id)
@@ -49,16 +47,40 @@ pub fn cached_query(
 
     let query = Arc::new(Query::new(&lang_id.ts_language(), query_src)?);
 
-    let mut cache = CACHE.write().expect("query cache poisoned");
+    let mut cache = BUILTINS.write().expect("query cache poisoned");
     let total: usize = cache.values().map(HashMap::len).sum();
-    if total < MAX_CACHED_QUERIES {
-        cache
-            .entry(lang_id)
-            .or_default()
-            .entry(query_src.to_string())
-            .or_insert_with(|| Arc::clone(&query));
+    if total >= BUILTIN_CAPACITY {
+        return Ok(query);
     }
-    Ok(query)
+    let entry = cache.entry(lang_id).or_default();
+    Ok(Arc::clone(
+        entry.entry(query_src.to_owned()).or_insert(query),
+    ))
+}
+
+/// `symbols --query` と lint のカスタムクエリを言語ごとに区別し、最近使ったものを残す。
+/// lexer-only 言語は呼び出し元で除く。
+pub fn cached_query(
+    lang_id: LangId,
+    query_src: &str,
+) -> Result<Arc<Query>, tree_sitter::QueryError> {
+    custom_query(&CUSTOM, lang_id, query_src)
+}
+
+fn custom_query(
+    cache: &Mutex<CustomQueries>,
+    lang_id: LangId,
+    query_src: &str,
+) -> Result<Arc<Query>, tree_sitter::QueryError> {
+    let key = (lang_id, query_src.to_owned());
+    if let Some(query) = cache.lock().expect("query cache poisoned").get(&key) {
+        return Ok(Arc::clone(query));
+    }
+
+    // 重いコンパイルはロック外で行い、並行して登録された場合は先着の結果を共有する。
+    let query = Arc::new(Query::new(&lang_id.ts_language(), query_src)?);
+    let mut cache = cache.lock().expect("query cache poisoned");
+    Ok(Arc::clone(cache.get_or_insert(key, || query)))
 }
 
 #[cfg(test)]
@@ -87,5 +109,52 @@ mod tests {
     #[test]
     fn cached_query_propagates_compile_errors() {
         assert!(cached_query(LangId::Rust, "(nonexistent_node_kind) @x").is_err());
+    }
+
+    #[test]
+    fn cached_query_reuses_new_and_frequent_queries_after_saturation() {
+        let cache = Mutex::new(CustomQueries::new(NonZeroUsize::new(2).unwrap()));
+        let get = |src| custom_query(&cache, LangId::Python, src).unwrap();
+        let frequent = get("(identifier) @frequent");
+        let old = get("(identifier) @old");
+        assert!(Arc::ptr_eq(&frequent, &get("(identifier) @frequent")));
+        let new = get("(identifier) @new");
+        assert!(Arc::ptr_eq(&new, &get("(identifier) @new")));
+        assert!(Arc::ptr_eq(&frequent, &get("(identifier) @frequent")));
+        assert!(!Arc::ptr_eq(&old, &get("(identifier) @old")));
+        assert_eq!(old.capture_names(), &["old"]);
+        assert_eq!(cache.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn builtin_queries_do_not_take_custom_slots() {
+        let lang = LangId::Python;
+        let src = "(identifier) @builtin";
+        let builtin = builtin_query(lang, src).unwrap();
+        let hit = builtin_query(lang, src).unwrap();
+        assert!(Arc::ptr_eq(&builtin, &hit));
+        let cache = CUSTOM.lock().unwrap();
+        assert!(!cache.contains(&(lang, src.to_owned())));
+        assert_eq!(cache.cap().get() + BUILTIN_CAPACITY, MAX_CACHED_QUERIES);
+    }
+
+    #[test]
+    fn concurrent_queries_share_the_first_compilation() {
+        let barrier = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            let workers = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        cached_query(LangId::Python, "(identifier) @concurrent").unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            barrier.wait();
+            let expected = cached_query(LangId::Python, "(identifier) @concurrent").unwrap();
+            for worker in workers {
+                assert!(Arc::ptr_eq(&expected, &worker.join().unwrap()));
+            }
+        });
     }
 }

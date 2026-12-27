@@ -1176,7 +1176,7 @@ fn collect_blame_commits_for_file(
     // 1 起動の git blame に複数 -L を渡す。
     // rename=true: `-M` でファイル内移動 + ファイル間 rename を追跡。
     // copy=true:   `-C` でファイル間コピーも検出 (`-M` より重い、別フラグでオプトイン)。
-    let mut args: Vec<String> = vec!["blame".into(), "--line-porcelain".into()];
+    let mut args: Vec<String> = vec!["blame".into(), "--porcelain".into()];
     if rename {
         args.push("-M".into());
     }
@@ -1210,36 +1210,38 @@ fn is_commit_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// blame `--line-porcelain` 出力から SHA → BlameInfo を抽出する。
+/// blame `--porcelain` 出力から SHA → BlameInfo を抽出する。
 /// 各 entry の先頭行 `<sha40|sha64> <orig> <final> [count]` をエントリ境界とし、
 /// それ以降の `author-mail <addr>` / `author-time <unix>` を SHA に紐付ける。
 fn parse_blame_porcelain(blame_text: &str) -> Result<HashMap<String, BlameInfo>> {
     let mut out: HashMap<String, BlameInfo> = HashMap::new();
-    let mut current_sha: Option<String> = None;
+    let mut current = None;
     for line in blame_text.lines() {
         if let Some((sha, _)) = line.split_once(' ')
             && is_commit_oid(sha)
         {
-            let sha = sha.to_owned();
-            // 既出の SHA でも info を上書きしない (最初に出た情報を信頼)
-            out.entry(sha.clone()).or_default();
-            current_sha = Some(sha);
+            // --porcelain は初出のコミットにだけ著者情報を付ける。
+            current = if out.contains_key(sha) {
+                None
+            } else {
+                Some(out.entry(sha.to_owned()).or_default())
+            };
             continue;
         }
         // メタデータ行 (`author-mail <addr>` / `author-time <unix>`)
-        let Some(sha) = current_sha.as_ref() else {
+        let Some(info) = current.as_deref_mut() else {
             continue;
         };
         if let Some(rest) = line.strip_prefix("author-mail ") {
             // git porcelain の author-mail は通常 `<addr>` で囲まれている
             let trimmed = rest.trim().trim_start_matches('<').trim_end_matches('>');
             if !trimmed.is_empty() {
-                out.entry(sha.clone()).or_default().author_mail = Some(trimmed.to_string());
+                info.author_mail = Some(trimmed.to_string());
             }
         } else if let Some(rest) = line.strip_prefix("author-time ")
             && let Ok(t) = rest.trim().parse::<i64>()
         {
-            out.entry(sha.clone()).or_default().author_time = Some(t);
+            info.author_time = Some(t);
         }
     }
     Ok(out)
@@ -3836,7 +3838,10 @@ filename a.rs
             let first = "aB12".repeat(width / 4);
             let second = "dEf0".repeat(width / 4);
             let blame = format!(
-                "{first} 1 1 1\nauthor-mail <first@example.com>\nauthor-time 1700000000\nfilename a.rs\n\tfn a() {{}}\n{second} 2 2\nauthor-mail <second@example.com>\nauthor-time 1701000000\nfilename a.rs\n\tfn b() {{}}\n"
+                "{first} 1 1 2\nauthor-mail <first@example.com>\nauthor-time 1700000000\nboundary\nfilename a.rs\n\tfn a() {{}}\n\
+                 {first} 2 2\n\t// comment\n\
+                 {second} 3 3 1\nauthor-mail <second@example.com>\nauthor-time 1701000000\nfilename a.rs\n\tfn b() {{}}\n\
+                 {first} 7 8 1\nfilename old.rs\n\tfn c() {{}}\n"
             );
             let parsed = parse_blame_porcelain(&blame).unwrap();
             assert_eq!(parsed.len(), 2, "width={width}: {parsed:?}");

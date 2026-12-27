@@ -21,9 +21,25 @@ use crate::models::sequence::SequenceDiagramResult;
 // AppService: CLI / Session / MCP で共有する中核ロジック
 // ---------------------------------------------------------------------------
 
+// 構文木はソースの数十倍になるため、session ごとに小さな入力の直近 1 件だけを保持する。
+const SESSION_TREE_BYTES: usize = 512 * 1024;
+
+struct SessionTree {
+    path: camino::Utf8PathBuf,
+    source: Box<[u8]>,
+    lang_id: LangId,
+    tree: tree_sitter::Tree,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub struct AppService {
     workspace_root: Option<PathBuf>,
     max_input_size: usize,
+    session_tree: Option<std::sync::Mutex<Option<SessionTree>>>,
 }
 
 /// AST 抽出パラメータ。
@@ -79,11 +95,17 @@ impl AppService {
         Ok(result)
     }
 
+    fn with_session_cache(mut self) -> Self {
+        self.session_tree = Some(std::sync::Mutex::default());
+        self
+    }
+
     /// 制限なしのサービスを生成する（CLI モード）。
     pub fn new() -> Self {
         Self {
             workspace_root: None,
             max_input_size: 0,
+            session_tree: None,
         }
     }
 
@@ -111,6 +133,7 @@ impl AppService {
         Ok(Self {
             workspace_root: Some(canonical_root),
             max_input_size: 100 * 1024 * 1024, // 100 MB
+            session_tree: None,
         })
     }
 
@@ -148,6 +171,7 @@ impl AppService {
                 "Invalid ASTRO_SIGHT_WORKSPACE: value is not valid UTF-8",
             )),
         }
+        .map(Self::with_session_cache)
     }
 
     // -----------------------------------------------------------------------
@@ -285,11 +309,58 @@ impl AppService {
         Ok(())
     }
 
-    /// tree-sitter を使う単一ファイル操作の共通ロード処理。
+    fn load_source(&self, path: &str) -> Result<(camino::Utf8PathBuf, parser::SourceBuf, LangId)> {
+        let path = self.validate_path_utf8(path)?;
+        let mut source = parser::read_file(&path)?;
+        // mmap の内容が後から変わっても、照合・言語判定・解析には同じバイト列を使う。
+        if self.session_tree.is_some()
+            && source.len() <= SESSION_TREE_BYTES
+            && matches!(source, parser::SourceBuf::Mmap(_))
+        {
+            source = parser::SourceBuf::Vec(source.to_vec());
+        }
+        let lang_id = parser::detect_lang(&path, &source)?;
+        Ok((path, source, lang_id))
+    }
+
+    fn parse_tree(
+        &self,
+        path: camino::Utf8PathBuf,
+        source: &[u8],
+        lang_id: LangId,
+    ) -> Result<tree_sitter::Tree> {
+        if let Some(slot) = &self.session_tree {
+            let mut cached = slot.lock().expect("session tree cache poisoned");
+            if let Some(entry) = cached.as_ref()
+                && entry.path == path
+                && entry.lang_id == lang_id
+                && entry.source.as_ref() == source
+            {
+                return Ok(entry.tree.clone());
+            }
+            // 次の構文木を作る前に、前回の木を解放する。
+            *cached = None;
+        }
+
+        #[cfg(test)]
+        PARSE_CALLS.set(PARSE_CALLS.get() + 1);
+        let tree = parser::parse_source(source, lang_id)?;
+        if let Some(slot) = &self.session_tree
+            && source.len() <= SESSION_TREE_BYTES
+        {
+            *slot.lock().expect("session tree cache poisoned") = Some(SessionTree {
+                path,
+                source: source.into(),
+                lang_id,
+                tree: tree.clone(),
+            });
+        }
+        Ok(tree)
+    }
+
     fn load_parsed_file(&self, path: &str) -> Result<ParsedFile> {
-        let utf8_path = self.validate_path_utf8(path)?;
-        let source = parser::read_file(&utf8_path)?;
-        let (tree, lang_id) = parser::parse_file(&utf8_path, &source)?;
+        let (path, source, lang_id) = self.load_source(path)?;
+        let tree = self.parse_tree(path, &source, lang_id)?;
         Ok(ParsedFile {
             source,
             tree,
@@ -405,13 +476,7 @@ impl AppService {
         query: Option<&str>,
     ) -> Result<AstgenResponse> {
         debug!(path = path, query = ?query, "extract_symbols called");
-        let utf8_path_buf = self.validate_path_utf8(path)?;
-        let utf8_path = utf8_path_buf.as_path();
-
-        let source = parser::read_file(utf8_path)?;
-
-        // 言語検出 (shebang fallback と .h の C/C++ 判定を考慮)。
-        let lang_id = parser::detect_lang(utf8_path, &source)?;
+        let (utf8_path, source, lang_id) = self.load_source(path)?;
 
         // lexer-only 言語は tree-sitter を使わず手書き lexer で抽出する。
         if let DetectedLang::LexerOnly(lexer_lang) = lang_id.detected() {
@@ -437,7 +502,7 @@ impl AppService {
             return Ok(response);
         }
 
-        let tree = parser::parse_source(&source, lang_id)?;
+        let tree = self.parse_tree(utf8_path, &source, lang_id)?;
         let root = tree.root_node();
 
         let syms = match query {
@@ -1501,6 +1566,93 @@ mod tests {
         assert!(syms.iter().any(|s| s.name == "Foo"));
     }
 
+    #[test]
+    fn session_tree_reuses_one_parse_across_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "use std::thread;\nfn run() { thread::yield_now(); }\n";
+        std::fs::write(dir.path().join("lib.rs"), source).unwrap();
+        let session = AppService::sandboxed(dir.path().into())
+            .unwrap()
+            .with_session_cache();
+        let uncached = AppService::sandboxed(dir.path().into()).unwrap();
+        let run = |service: &AppService| {
+            PARSE_CALLS.set(0);
+            let responses = ["symbols", "imports", "calls"].map(|command| {
+                let request = serde_json::json!({"command": command, "path": "lib.rs"});
+                crate::commands::handle_request(service, serde_json::from_value(request).unwrap())
+                    .unwrap()
+            });
+            (responses, PARSE_CALLS.get())
+        };
+        let (expected, count) = run(&uncached);
+        assert_eq!(count, 3);
+        let (actual, count) = run(&session);
+        assert_eq!(actual, expected);
+        assert_eq!(count, 1);
+        let another = AppService::sandboxed(dir.path().into())
+            .unwrap()
+            .with_session_cache();
+        assert_eq!(run(&another).1, 1);
+    }
+
+    #[test]
+    fn session_tree_rechecks_paths_and_same_size_rewrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = AppService::sandboxed(dir.path().into())
+            .unwrap()
+            .with_session_cache();
+        let file = dir.path().join("a.rs");
+        // mmap 経路で同じ長さの関数宣言を構造の違う宣言に書き換える。
+        let padded = |text: &str| format!("{text}{}", " ".repeat(70_000 - text.len()));
+        std::fs::write(&file, padded("fn alpha() {}")).unwrap();
+        PARSE_CALLS.set(0);
+        session.extract_imports("a.rs").unwrap();
+        session.extract_calls("./a.rs", None).unwrap();
+        assert_eq!(PARSE_CALLS.get(), 1);
+
+        let changed = padded("struct Bravo;");
+        std::fs::write(&file, &changed).unwrap();
+        let symbols = session.extract_symbols("a.rs").unwrap().symbols.unwrap();
+        assert_eq!(symbols[0].name, "Bravo");
+        assert_eq!(PARSE_CALLS.get(), 2);
+
+        std::fs::write(dir.path().join("b.rs"), changed).unwrap();
+        session.extract_imports("b.rs").unwrap();
+        session.extract_imports("a.rs").unwrap();
+        assert_eq!(PARSE_CALLS.get(), 4);
+        std::fs::remove_file(file).unwrap();
+        let error = session.extract_imports("a.rs").unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<AstroError>().unwrap().code,
+            ErrorCode::FileNotFound
+        );
+        assert_eq!(PARSE_CALLS.get(), 4);
+    }
+
+    #[test]
+    fn session_tree_skips_large_sources_and_lexer_only_languages() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = AppService::sandboxed(dir.path().into())
+            .unwrap()
+            .with_session_cache();
+        PARSE_CALLS.set(0);
+        std::fs::write(
+            dir.path().join("big.rs"),
+            vec![b' '; SESSION_TREE_BYTES + 1],
+        )
+        .unwrap();
+        session.extract_imports("big.rs").unwrap();
+        session.extract_imports("big.rs").unwrap();
+        assert_eq!(PARSE_CALLS.get(), 2);
+        std::fs::write(dir.path().join("test.xojo_code"), "").unwrap();
+        session.extract_symbols("test.xojo_code").unwrap();
+        let error = session.extract_imports("test.xojo_code").unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<AstroError>().unwrap().code,
+            ErrorCode::UnsupportedLanguage
+        );
+    }
+
     /// from_env で ASTRO_SIGHT_WORKSPACE が未設定の場合は無制限モード
     #[test]
     fn from_env_without_workspace() {
@@ -1508,6 +1660,7 @@ mod tests {
         unsafe { std::env::remove_var("ASTRO_SIGHT_WORKSPACE") };
         let service = AppService::from_env().unwrap();
         assert!(service.workspace_root.is_none());
+        assert!(service.session_tree.is_some());
     }
 
     /// validate_path_utf8 で正常 UTF-8 パスは Utf8PathBuf を返す

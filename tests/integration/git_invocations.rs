@@ -156,7 +156,7 @@ fn review_git_hook_starts_each_git_query_once() {
         run.counts(),
         counts(&[
             // 起点ごと (3 ファイル)。blame の証拠が 1 コミットなので履歴へ広げる。
-            ("blame --line-porcelain", 3),
+            ("blame --porcelain", 3),
             ("log --format=%H%x00%aE%x00%at", 3),
             ("cat-file --batch", 1),
             // 起点と候補の生成物判定は git を起動しない (属性は gix で解決する)
@@ -200,7 +200,7 @@ fn staged_review_hook_starts_each_git_query_once() {
     assert_eq!(
         run.counts(),
         counts(&[
-            ("blame --line-porcelain", 3),
+            ("blame --porcelain", 3),
             ("log --format=%H%x00%aE%x00%at", 3),
             // 一時リポジトリの index tree と、API 差分の base
             ("cat-file --batch", 2),
