@@ -48,10 +48,13 @@ pub fn lint_file(
     lang_id: LangId,
     rules: &[Rule],
 ) -> Result<(Vec<PatternMatch>, Vec<String>)> {
-    let mut matches = Vec::new();
+    // query と pattern を別々に照合し、最後にルール順で出力する。
+    let mut hits = vec![Vec::new(); rules.len()];
+    let mut patterns = Vec::new();
+    let mut empty_patterns = Vec::new();
     let mut warnings = Vec::new();
 
-    for rule in rules {
+    for (index, rule) in rules.iter().enumerate() {
         // 知らない言語名は「違反なし」と見分けられないので、黙って飛ばさず申告する
         let Some(rule_lang) = resolve_rule_language(&rule.language) else {
             warnings.push(format!(
@@ -92,16 +95,10 @@ pub fn lint_file(
                     while let Some(m) = query_matches.next() {
                         for capture in m.captures() {
                             let node = capture.node;
-                            let matched_text = node.utf8_text(source).unwrap_or("").to_string();
-
-                            matches.push(PatternMatch {
-                                rule_id: rule.id.clone(),
-                                severity: rule.severity,
-                                message: rule.message.clone(),
-                                line: node.start_position().row,
-                                column: node.start_position().column,
-                                matched_text,
-                            });
+                            hits[index].push((
+                                node.start_position(),
+                                node.utf8_text(source).unwrap_or(""),
+                            ));
                         }
                     }
                 }
@@ -113,12 +110,30 @@ pub fn lint_file(
                     continue;
                 }
             }
-        } else if let Some(pattern) = &rule.pattern {
-            // モード 2: identifier ノードへのテキストパターンマッチ
-            collect_pattern_matches(root, source, lang_id, pattern, rule, &mut matches);
+        } else if let Some(pattern) = rule.pattern.as_deref() {
+            // 空文字は識別子ごとに 1 件。各バイト境界での一致を列挙せずに扱う。
+            if pattern.is_empty() {
+                empty_patterns.push(index);
+            } else {
+                patterns.push((index, pattern));
+            }
         }
     }
 
+    if !patterns.is_empty() || !empty_patterns.is_empty() {
+        collect_pattern_matches(root, source, lang_id, &patterns, &empty_patterns, &mut hits);
+    }
+    let mut matches = Vec::with_capacity(hits.iter().map(Vec::len).sum());
+    for (rule, bucket) in rules.iter().zip(hits) {
+        matches.extend(bucket.into_iter().map(|(position, text)| PatternMatch {
+            rule_id: rule.id.clone(),
+            severity: rule.severity,
+            message: rule.message.clone(),
+            line: position.row,
+            column: position.column,
+            matched_text: text.to_owned(),
+        }));
+    }
     Ok((matches, warnings))
 }
 
@@ -193,40 +208,65 @@ fn extra_pattern_kinds(lang_id: LangId) -> &'static [&'static str] {
 ///
 /// 木全体を辿るので、子 1 段ごとに再帰すると深い式を持つファイル 1 つでスタックを
 /// 使い切る。children の再帰と同じ前順で反復して辿り、一致を同じ順に返す。
-fn collect_pattern_matches(
+fn collect_pattern_matches<'a>(
     root: Node<'_>,
-    source: &[u8],
+    source: &'a [u8],
     lang_id: LangId,
-    pattern: &str,
-    rule: &Rule,
-    matches: &mut Vec<PatternMatch>,
+    patterns: &[(usize, &str)],
+    empty_patterns: &[usize],
+    hits: &mut [Vec<(tree_sitter::Point, &'a str)>],
 ) {
     use std::ops::ControlFlow;
 
     use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 
     let extra_kinds = extra_pattern_kinds(lang_id);
+    // 単一パターンやオートマトンの構築限界を超える入力は contains で照合する。
+    let matcher = if patterns.len() > 1 {
+        aho_corasick::AhoCorasick::new(patterns.iter().map(|&(_, pattern)| pattern)).ok()
+    } else {
+        None
+    };
+    let mut last_seen = vec![0; patterns.len()];
+    let mut visit = 0usize;
 
+    #[cfg(test)]
+    PATTERN_WALKS.set(PATTERN_WALKS.get() + 1);
     let _: ControlFlow<()> = walk_preorder(root, Children::All, |node, _| {
         let kind = node.kind();
         // identifier 系ノードをチェック
         let is_identifier = COMMON_PATTERN_KINDS.contains(&kind) || extra_kinds.contains(&kind);
 
-        if is_identifier
-            && let Ok(text) = node.utf8_text(source)
-            && text.contains(pattern)
-        {
-            matches.push(PatternMatch {
-                rule_id: rule.id.clone(),
-                severity: rule.severity,
-                message: rule.message.clone(),
-                line: node.start_position().row,
-                column: node.start_position().column,
-                matched_text: text.to_string(),
-            });
+        if is_identifier && let Ok(text) = node.utf8_text(source) {
+            let mut record = |index: usize| hits[index].push((node.start_position(), text));
+            for &index in empty_patterns {
+                record(index);
+            }
+            if let Some(matcher) = &matcher {
+                // 重なるパターンも拾い、同一ノード内の同じルールの再一致だけを除く。
+                visit += 1;
+                for found in matcher.find_overlapping_iter(text) {
+                    let id = found.pattern().as_usize();
+                    if last_seen[id] != visit {
+                        last_seen[id] = visit;
+                        record(patterns[id].0);
+                    }
+                }
+            } else {
+                for &(index, pattern) in patterns {
+                    if text.contains(pattern) {
+                        record(index);
+                    }
+                }
+            }
         }
         ControlFlow::Continue(Walk::Descend)
     });
+}
+
+#[cfg(test)]
+thread_local! {
+    static PATTERN_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -371,6 +411,65 @@ mod tests {
 
     // --- テキストパターンモードのテスト ---
 
+    #[test]
+    fn lint_walks_once_for_all_applicable_patterns() {
+        let source = "fn ababa() {}\nfn aba() {}";
+        let (tree, lang) = parse_rust(source);
+        let pattern = |id, text| make_rule(id, "rust", Severity::Warning, None, Some(text));
+        let rules = [
+            pattern("first", "aba"),
+            make_rule("other", "python", Severity::Info, None, Some("a")),
+            make_rule("missing", "rust", Severity::Error, None, None),
+            make_rule(
+                "query",
+                "rust",
+                Severity::Info,
+                Some("(identifier) @name"),
+                Some("a"),
+            ),
+            pattern("overlap", "bab"),
+            pattern("empty", ""),
+            pattern("duplicate", "aba"),
+            pattern("absent", "xyz"),
+        ];
+        let run = |rules: &[Rule]| {
+            PATTERN_WALKS.set(0);
+            lint_file(tree.root_node(), source.as_bytes(), lang, rules).unwrap()
+        };
+        let (query, warnings) = run(&rules[1..4]);
+        assert_eq!(PATTERN_WALKS.get(), 0);
+        assert_eq!(query.len(), 2);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("'missing'"));
+        assert!(warnings[1].contains("'query'"));
+
+        let (actual, mixed_warnings) = run(&rules);
+        assert_eq!(PATTERN_WALKS.get(), 1);
+        assert_eq!(mixed_warnings, warnings);
+        assert_eq!(
+            actual
+                .iter()
+                .map(|m| (
+                    m.rule_id.as_str(),
+                    m.line,
+                    m.column,
+                    m.matched_text.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("first", 0, 3, "ababa"),
+                ("first", 1, 3, "aba"),
+                ("query", 0, 3, "ababa"),
+                ("query", 1, 3, "aba"),
+                ("overlap", 0, 3, "ababa"),
+                ("empty", 0, 3, "ababa"),
+                ("empty", 1, 3, "aba"),
+                ("duplicate", 0, 3, "ababa"),
+                ("duplicate", 1, 3, "aba"),
+            ]
+        );
+    }
+
     /// identifier のテキストパターンマッチ
     #[test]
     fn lint_pattern_mode_matches_identifier() {
@@ -500,15 +599,14 @@ mod tests {
                       fn other_target() -> u32 { (((1))) }\n";
         let (tree, _) = parse_rust(source);
         let rule = make_rule("t", "rust", Severity::Info, None, Some("arget"));
-        let mut actual = Vec::new();
-        collect_pattern_matches(
+        let (actual, warnings) = lint_file(
             tree.root_node(),
             source.as_bytes(),
             LangId::Rust,
-            "arget",
-            &rule,
-            &mut actual,
-        );
+            std::slice::from_ref(&rule),
+        )
+        .unwrap();
+        assert!(warnings.is_empty());
         let mut expected = Vec::new();
         collect_pattern_matches_recursive(
             tree.root_node(),
