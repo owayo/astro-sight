@@ -474,12 +474,8 @@ pub(crate) fn scan_references(
     options: FileScanOptions,
     limit: Option<usize>,
 ) -> Result<RefScan<RefBucket>> {
-    let collection = collect_files_scan(dir, glob_pattern, options)?;
+    let (collection, angular_ctx) = files::collect_reference_inputs(dir, glob_pattern, options)?;
     let skipped = collection.skipped(dir);
-    // Angular の前処理 (canonicalize / プロジェクト判定 / component の走査) は 1 回で済ます。
-    // 非 Angular リポでは `None` となり、template scan を完全に skip する。
-    let angular_ctx =
-        crate::engine::angular_template_refs::AngularBatchContext::prepare(dir, glob_pattern);
     let prefilter = SingleNamePrefilter::new(symbol_name)?;
     let (unanalyzable, unsupported_only) =
         scan_coverage(&collection, dir, angular_ctx.as_ref(), |path| {
@@ -855,14 +851,8 @@ pub(crate) fn scan_references_batch<const OCCURRENCES: bool>(
         });
     }
 
-    let collection = collect_files_scan(dir, glob_pattern, options)?;
+    let (collection, angular_ctx) = files::collect_reference_inputs(dir, glob_pattern, options)?;
     let skipped = collection.skipped(dir);
-
-    // Angular template scan の前処理 (canonicalize / `is_angular_project` の全 dir 走査 /
-    // `collect_component_templates` の全 `.ts` 走査) も 1 回で済ます。
-    // 非 Angular リポでは `None` となり、template scan を完全に skip する。
-    let angular_ctx =
-        crate::engine::angular_template_refs::AngularBatchContext::prepare(dir, glob_pattern);
     let acs = build_batch_acs_for::<OCCURRENCES>(symbol_names)?;
     let spellings = NameSpellings::default();
     let (unanalyzable, unsupported_only) =

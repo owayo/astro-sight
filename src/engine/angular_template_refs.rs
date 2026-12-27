@@ -91,25 +91,36 @@ pub fn collect_angular_template_refs(dir: &Path) -> HashSet<String> {
 ///
 /// fast-path で先に決着が付くケースは大規模 dir walk を skip できる。
 fn is_angular_project(dir: &Path) -> bool {
+    has_angular_config(dir) || has_component_marker(dir)
+}
+
+fn has_angular_config(dir: &Path) -> bool {
     if dir.join("angular.json").is_file() || dir.join(".angular-cli.json").is_file() {
         return true;
     }
-    // package.json の `@angular/core` 依存だけで判定できれば dir walk を skip する。
-    if let Some(pkg_json) =
-        read_utf8_file_limited(&dir.join("package.json"), MAX_TEMPLATE_FILE_SIZE)
-        && pkg_json.contains("@angular/core")
-    {
-        return true;
-    }
-    let walker = ignore::WalkBuilder::new(dir).hidden(false).build();
-    for entry in walker.flatten() {
-        if let Some(name) = entry.path().file_name().and_then(|n| n.to_str())
-            && name.ends_with(".component.ts")
-        {
-            return true;
-        }
-    }
-    false
+    read_utf8_file_limited(&dir.join("package.json"), MAX_TEMPLATE_FILE_SIZE)
+        .is_some_and(|pkg| pkg.contains("@angular/core"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static MARKER_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn component_marker(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".component.ts"))
+}
+
+fn has_component_marker(dir: &Path) -> bool {
+    #[cfg(test)]
+    MARKER_WALKS.set(MARKER_WALKS.get() + 1);
+    ignore::WalkBuilder::new(dir)
+        .hidden(false)
+        .build()
+        .flatten()
+        .any(|entry| component_marker(entry.path()))
 }
 
 /// HTML テンプレートから Angular binding 式内の識別子を抽出する。
@@ -769,10 +780,44 @@ impl AngularBatchContext {
         if !is_angular_project(dir) {
             return None;
         }
-        // glob は実ファイルパスで判定する (`src/**/*.html` のようなパス限定 glob にも対応)。
+        let sources = ignore::WalkBuilder::new(dir)
+            .hidden(true)
+            .git_ignore(true)
+            .git_global(true)
+            .build()
+            .flatten()
+            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+            .map(|entry| entry.into_path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "ts"));
+        Some(Self::from_sources(dir, glob, sources))
+    }
+
+    /// glob 適用前の可視 TS を受け取る。隠し標識は有効だが、その配下は所有者にならない。
+    pub(crate) fn prepare_visible(
+        dir: &Path,
+        glob: Option<&str>,
+        sources: Vec<PathBuf>,
+    ) -> Option<Self> {
+        if sources.is_empty() {
+            return None;
+        }
+        if !sources.iter().any(|path| component_marker(path))
+            && !has_angular_config(dir)
+            && (!may_have_component(&sources) || !has_component_marker(dir))
+        {
+            return None;
+        }
+        Some(Self::from_sources(dir, glob, sources))
+    }
+
+    fn from_sources(
+        dir: &Path,
+        glob: Option<&str>,
+        sources: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
         let glob_ov = build_glob_override(dir, glob);
-        let model = collect_component_templates(dir, &glob_ov);
-        Some(Self { model })
+        let model = collect_component_templates(dir, &glob_ov, sources);
+        Self { model }
     }
 
     /// 参照検索の入力になるテンプレートの数 (外部 html は重複除去済みのファイル単位、
@@ -784,6 +829,22 @@ impl AngularBatchContext {
     pub fn input_count(&self) -> usize {
         self.model.linked_html.len() + self.model.inline.len()
     }
+}
+
+/// 少数の TS にも @Component が無ければ、隠し標識を探しても入力は増えない。
+/// 先読みはテンプレート 1 件分までとし、判定できないときは従来どおり標識を探す。
+fn may_have_component(sources: &[PathBuf]) -> bool {
+    let mut budget = MAX_TEMPLATE_FILE_SIZE;
+    for path in sources {
+        let Some(content) = read_utf8_file_limited(path, budget) else {
+            return true;
+        };
+        if content.contains("@Component") {
+            return true;
+        }
+        budget -= content.len() as u64;
+    }
+    false
 }
 
 /// `glob` から override matcher を構築する。`glob` 未指定 / 構築失敗時は `None` (= 全許可)。
@@ -811,27 +872,14 @@ fn path_matches_glob(ov: &Option<ignore::overrides::Override>, path: &Path) -> b
 fn collect_component_templates(
     dir: &Path,
     glob_ov: &Option<ignore::overrides::Override>,
+    sources: impl IntoIterator<Item = PathBuf>,
 ) -> ComponentTemplates {
     let mut linked_html: Vec<PathBuf> = Vec::new();
     let mut seen_html: HashSet<PathBuf> = HashSet::new();
     let mut inline: Vec<InlineTemplate> = Vec::new();
 
-    // refs の collect_files と可視性ポリシーを揃える (hidden を除外、.gitignore を尊重)。
-    // 通常の refs が拾わない `.hidden/` 配下のテンプレートから参照が出ないようにする。
-    let walker = ignore::WalkBuilder::new(dir)
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(true)
-        .build();
-    for entry in walker.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("ts") {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() || meta.len() > MAX_TEMPLATE_FILE_SIZE {
-            continue;
-        }
+    for source in sources {
+        let path = source.as_path();
         let Some(content) = read_utf8_file_limited(path, MAX_TEMPLATE_FILE_SIZE) else {
             continue;
         };
@@ -2134,5 +2182,76 @@ export class HeaderComponent {
         // (refs の collect_files が hidden を除外するのと揃える)。
         assert!(!find_angular_template_references("okFn", dir.path(), None).is_empty());
         assert!(find_angular_template_references("hiddenFn", dir.path(), None).is_empty());
+    }
+    #[test]
+    fn refs_skip_marker_walk_without_a_visible_component() {
+        use crate::engine::refs::{find_references, find_references_batch};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "fn local() {}").unwrap();
+        std::fs::create_dir(dir.join(".hidden")).unwrap();
+        std::fs::write(dir.join(".hidden/a.component.ts"), "@Component({})").unwrap();
+        MARKER_WALKS.set(0);
+        assert_eq!(
+            find_references("local", &dir, Some("src/a.rs"))
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::write(dir.join("other.ts"), "const value = 1;").unwrap();
+        let batch = find_references_batch(&["local".into()], &dir, None).unwrap();
+        assert_eq!(batch["local"].len(), 1);
+        assert_eq!(MARKER_WALKS.get(), 0);
+    }
+
+    #[test]
+    fn refs_share_visible_owners_but_keep_hidden_markers_and_glob_scope() {
+        use crate::engine::refs::{FileScanOptions, find_references, find_references_with_scan};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        for name in ["src", "view", ".hidden"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+        }
+        std::fs::write(dir.join("view/page.tpl"), "{{ member() }}").unwrap();
+        std::fs::write(dir.join("view/unused.html"), "{{ member() }}").unwrap();
+        std::fs::write(
+            dir.join(".hidden/a.component.ts"),
+            "@Component({ templateUrl: '../view/unused.html' })",
+        )
+        .unwrap();
+        std::fs::write(dir.join(".ignore"), "src/ignored.ts\n").unwrap();
+        std::fs::write(
+            dir.join("src/ignored.ts"),
+            "@Component({ templateUrl: '../view/unused.html' }) class Ignored {}",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/owner.ts"), "@Component({ templateUrl: '../view/page.tpl', template: '{{ member() }}' }) class Visible {}").unwrap();
+
+        let scan = |glob| {
+            find_references_with_scan("member", &dir, Some(glob), FileScanOptions::default())
+                .unwrap()
+        };
+        MARKER_WALKS.set(0);
+        let external = scan("view/page.tpl");
+        assert_eq!(MARKER_WALKS.get(), 1);
+        assert_eq!(external.references.len(), 1);
+        assert!(external.unsupported_only.is_none());
+        assert_eq!(scan("src/owner.ts").references.len(), 1);
+        assert!(scan("view/unused.html").unsupported_only.is_some());
+        assert!(scan("**/*.html").unsupported_only.is_some());
+        assert_eq!(
+            find_references("Ignored", &dir, Some("src/ignored.ts"))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        std::fs::write(dir.join("src/a.component.ts"), "").unwrap();
+        MARKER_WALKS.set(0);
+        assert_eq!(scan("view/page.tpl").references.len(), 1);
+        assert_eq!(MARKER_WALKS.get(), 0);
     }
 }
