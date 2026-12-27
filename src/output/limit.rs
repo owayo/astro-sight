@@ -14,7 +14,8 @@ use anyhow::Result;
 
 use crate::models::reference::{RefsResult, SymbolReference};
 use crate::models::result_summary::{
-    ResultLimitKind, ResultLimits, ResultSummary, RollupRecord, build_rollup,
+    ResultLimitKind, ResultLimits, ResultSummary, RollupCounts, RollupRecord,
+    build_rollup_with_counts,
 };
 use crate::output::estimated_tokens;
 
@@ -64,6 +65,7 @@ where
                 complete_input,
                 capped_by_count,
                 limits.token_budget,
+                None,
             );
             (shown, summary)
         },
@@ -88,6 +90,20 @@ pub fn apply_grouped_limits<T, F>(
     groups: &[&[T]],
     limits: ResultLimits,
     complete_input: bool,
+    render: F,
+) -> Result<(Vec<usize>, Vec<Option<ResultSummary>>)>
+where
+    T: RollupRecord,
+    F: FnMut(&[usize], &[Option<ResultSummary>]) -> Result<String>,
+{
+    apply_grouped_limits_with_counts(groups, &[], limits, complete_input, render)
+}
+
+fn apply_grouped_limits_with_counts<T, F>(
+    groups: &[&[T]],
+    omitted: &[Option<&RollupCounts>],
+    limits: ResultLimits,
+    complete_input: bool,
     mut render: F,
 ) -> Result<(Vec<usize>, Vec<Option<ResultSummary>>)>
 where
@@ -99,7 +115,7 @@ where
         return Ok((counts, vec![None; groups.len()]));
     }
 
-    let plan = GroupedCountPlan::new(groups, limits);
+    let plan = GroupedCountPlan::new(groups, limits, omitted);
     let ((alloc, mut summaries), exceeded) = fit_token_budget(
         plan.capped_by_count,
         limits.token_budget,
@@ -144,6 +160,45 @@ fn fit_token_budget<T>(
     }
 }
 
+/// 表示用の候補と、走査中に候補外になった分の集計。重複する検索名は集計を共有する。
+pub(crate) struct RefPage<T> {
+    pub(crate) results: T,
+    pub(crate) omitted: std::collections::HashMap<String, RollupCounts>,
+}
+
+impl RefPage<RefsResult> {
+    pub(crate) fn finish(
+        mut self,
+        limits: ResultLimits,
+        mut render: impl FnMut(&RefsResult) -> Result<String>,
+    ) -> Result<RefsResult> {
+        let tail = self.omitted.get(&self.results.symbol);
+        apply_refs_batch_with_counts(
+            std::slice::from_mut(&mut self.results),
+            &[tail],
+            limits,
+            |probe| render(&probe[0]),
+        )?;
+        Ok(self.results)
+    }
+}
+
+impl RefPage<Vec<RefsResult>> {
+    pub(crate) fn finish(
+        mut self,
+        limits: ResultLimits,
+        render: impl FnMut(&[RefsResult]) -> Result<String>,
+    ) -> Result<Vec<RefsResult>> {
+        let tails: Vec<_> = self
+            .results
+            .iter()
+            .map(|r| self.omitted.get(&r.symbol))
+            .collect();
+        apply_refs_batch_with_counts(&mut self.results, &tails, limits, render)?;
+        Ok(self.results)
+    }
+}
+
 /// `RefsResult` 単体へ上限を適用する。
 ///
 /// `render` には出力面が**実際に使う描画**を渡す (CLI は `--format` / `--pretty` に従う
@@ -156,7 +211,7 @@ fn fit_token_budget<T>(
 /// ([`RefsResult::input_is_complete`])。
 ///
 /// 参照を削る前に、申告 (`skipped` / `truncations`) の代表パスを縮める
-/// ([`fit_declaration_samples`])。代表パスが長いと、申告だけで予算を使い切って参照が
+/// ([`fit_batch_declaration_samples`])。代表パスが長いと、申告だけで予算を使い切って参照が
 /// 0 件まで削られていたため。
 pub fn apply_refs_limits<F>(
     result: &mut RefsResult,
@@ -166,25 +221,9 @@ pub fn apply_refs_limits<F>(
 where
     F: FnMut(&RefsResult) -> Result<String>,
 {
-    let complete_input = result.input_is_complete();
-    let references = std::mem::take(&mut result.references);
-    fit_declaration_samples(result, &references, limits, complete_input, &mut render)?;
-    let (shown, summary) = apply_limits(&references, limits, complete_input, |k, summary| {
-        let probe = RefsResult {
-            symbol: result.symbol.clone(),
-            references: references[..k].to_vec(),
-            skipped: result.skipped.clone(),
-            truncations: result.truncations.clone(),
-            result_summary: summary.cloned(),
-            failed_files: result.failed_files,
-        };
-        render(&probe)
-    })?;
-    let mut rendered = references;
-    rendered.truncate(shown);
-    result.references = rendered;
-    result.result_summary = summary;
-    Ok(())
+    apply_refs_batch_limits(std::slice::from_mut(result), limits, |probe| {
+        render(&probe[0])
+    })
 }
 
 /// compact JSON で描画する出力面 (session の NDJSON) 向けの [`apply_refs_limits`]。
@@ -199,11 +238,20 @@ pub fn apply_refs_limits_json(result: &mut RefsResult, limits: ResultLimits) -> 
 pub fn apply_refs_batch_limits<F>(
     results: &mut [RefsResult],
     limits: ResultLimits,
-    mut render: F,
+    render: F,
 ) -> Result<()>
 where
     F: FnMut(&[RefsResult]) -> Result<String>,
 {
+    apply_refs_batch_with_counts(results, &[], limits, render)
+}
+
+fn apply_refs_batch_with_counts(
+    results: &mut [RefsResult],
+    omitted: &[Option<&RollupCounts>],
+    limits: ResultLimits,
+    mut render: impl FnMut(&[RefsResult]) -> Result<String>,
+) -> Result<()> {
     // 同じ走査の失敗件数を名前ごとに持っている。採寸と出力では先頭に一度だけ載せる。
     if let Some((first, rest)) = results.split_first_mut() {
         for result in rest {
@@ -213,10 +261,14 @@ where
         }
     }
     let complete_input = results.iter().all(RefsResult::input_is_complete);
-    fit_batch_declaration_samples(results, limits, complete_input, &mut render)?;
+    fit_batch_declaration_samples(results, omitted, limits, complete_input, &mut render)?;
     let groups: Vec<&[SymbolReference]> = results.iter().map(|r| r.references.as_slice()).collect();
-    let (alloc, summaries) =
-        apply_grouped_limits(&groups, limits, complete_input, |alloc, summaries| {
+    let (alloc, summaries) = apply_grouped_limits_with_counts(
+        &groups,
+        omitted,
+        limits,
+        complete_input,
+        |alloc, summaries| {
             let capped: Vec<RefsResult> = results
                 .iter()
                 .enumerate()
@@ -230,10 +282,16 @@ where
                 })
                 .collect();
             render(&capped)
-        })?;
-    for (i, result) in results.iter_mut().enumerate() {
-        result.references.truncate(alloc[i]);
-        result.result_summary = summaries[i].clone();
+        },
+    )?;
+    for ((result, shown), summary) in results.iter_mut().zip(alloc).zip(summaries) {
+        if shown == 0 {
+            // 全件を省く名前が多い場合は、シリアライズ前に参照の領域も返す。
+            result.references = Vec::new();
+        } else {
+            result.references.truncate(shown);
+        }
+        result.result_summary = summary;
     }
     Ok(())
 }
@@ -254,56 +312,12 @@ pub fn apply_refs_batch_limits_json(
 /// 収まらなければ 0 件にして、参照の縮小 ([`apply_limits`]) に任せる。件数
 /// (`generated` / `detail.count`) は残し、縮めたリストには理由 (`token_budget`) を付ける。
 /// 元から予算に収まる出力は変えない。
-fn fit_declaration_samples<F>(
-    result: &mut RefsResult,
-    references: &[SymbolReference],
-    limits: ResultLimits,
-    complete_input: bool,
-    render: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&RefsResult) -> Result<String>,
-{
-    let max_cap = result.declaration_sample_len();
-    let Some(budget) = limits.token_budget else {
-        return Ok(());
-    };
-    if max_cap == 0 {
-        return Ok(());
-    }
-    let shown = count_capped(references.len(), limits);
-    let mut probe = RefsResult {
-        symbol: result.symbol.clone(),
-        references: references[..shown].to_vec(),
-        skipped: None,
-        truncations: Vec::new(),
-        result_summary: build_summary(
-            references,
-            shown,
-            limits,
-            complete_input,
-            shown,
-            limits.token_budget,
-        ),
-        failed_files: result.failed_files,
-    };
-    let cap = largest_fitting_sample_cap(max_cap, budget, |cap| {
-        (probe.skipped, probe.truncations) =
-            result.declarations_with_sample_cap(cap, ResultLimitKind::TokenBudget);
-        render(&probe)
-    })?
-    .unwrap_or(0);
-    (result.skipped, result.truncations) =
-        result.declarations_with_sample_cap(cap, ResultLimitKind::TokenBudget);
-    Ok(())
-}
-
-/// [`fit_declaration_samples`] のバッチ版 (呼び出し全体で 1 予算)。
 ///
 /// 件数上限だけを配った状態 ([`GroupedCountPlan`]) で収まる最大の件数を探し、全結果の
 /// 申告に同じ上限を掛ける。申告は通常先頭の結果にだけ付くが、それを前提にしない。
 fn fit_batch_declaration_samples<F>(
     results: &mut [RefsResult],
+    omitted: &[Option<&RollupCounts>],
     limits: ResultLimits,
     complete_input: bool,
     render: &mut F,
@@ -323,7 +337,7 @@ where
         return Ok(());
     }
     let groups: Vec<&[SymbolReference]> = results.iter().map(|r| r.references.as_slice()).collect();
-    let plan = GroupedCountPlan::new(&groups, limits);
+    let plan = GroupedCountPlan::new(&groups, limits, omitted);
     let summaries = plan.summaries(&groups, &plan.count_only, limits, complete_input);
     let mut probes: Vec<RefsResult> = results
         .iter()
@@ -382,7 +396,8 @@ fn count_capped(total: usize, limits: ResultLimits) -> usize {
 
 /// グループ版の「件数上限だけを掛けた状態」と、グループごとのサマリの組み立て方。
 /// [`apply_grouped_limits`] と [`fit_batch_declaration_samples`] で同じ計算を使う。
-struct GroupedCountPlan {
+struct GroupedCountPlan<'a> {
+    omitted: &'a [Option<&'a RollupCounts>],
     counts: Vec<usize>,
     capped_by_count: usize,
     /// 件数上限だけを適用したときの配分。各グループのサマリで「件数上限で切れたのか、
@@ -393,15 +408,24 @@ struct GroupedCountPlan {
     per_group_rollup_budget: Option<usize>,
 }
 
-impl GroupedCountPlan {
-    fn new<T>(groups: &[&[T]], limits: ResultLimits) -> Self {
-        let counts: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+impl<'a> GroupedCountPlan<'a> {
+    fn new<T>(
+        groups: &[&[T]],
+        limits: ResultLimits,
+        omitted: &'a [Option<&'a RollupCounts>],
+    ) -> Self {
+        let counts: Vec<usize> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| g.len() + omitted.get(i).copied().flatten().map_or(0, |c| c.total))
+            .collect();
         let capped_by_count = count_capped(counts.iter().sum(), limits);
         let count_only = round_robin_allocate(&counts, capped_by_count);
         let per_group_rollup_budget = limits
             .token_budget
             .map(|b| (b / groups.len().max(1)).max(1));
         Self {
+            omitted,
             counts,
             capped_by_count,
             count_only,
@@ -428,6 +452,7 @@ impl GroupedCountPlan {
                     complete_input,
                     self.count_only[i],
                     self.per_group_rollup_budget,
+                    self.omitted.get(i).copied().flatten(),
                 )
             })
             .collect()
@@ -475,12 +500,13 @@ fn build_summary<T: RollupRecord>(
     complete_input: bool,
     capped_by_count: usize,
     rollup_budget: Option<usize>,
+    omitted: Option<&RollupCounts>,
 ) -> Option<ResultSummary> {
-    let total = records.len();
+    let total = records.len() + omitted.map_or(0, |counts| counts.total);
     if shown >= total {
         return None;
     }
-    let rollup = build_rollup(&records[shown..], rollup_budget);
+    let rollup = build_rollup_with_counts(&records[shown..], rollup_budget, omitted);
 
     // どの上限が実際に効いたかを両方申告する。件数上限で切れた位置より更に下がって
     // いれば予算側も効いている。
@@ -832,6 +858,16 @@ mod refs_tests {
             max_results: Some(10),
             token_budget: None,
         }
+    }
+
+    #[test]
+    fn fully_omitted_groups_release_their_reference_storage() {
+        let mut batch = vec![refs_result(1, 0); 11];
+        apply_refs_batch_limits_json(&mut batch, count_limit()).unwrap();
+        assert_eq!(batch[0].references.len(), 1);
+        assert!(batch[0].result_summary.is_none());
+        assert_eq!(batch[10].result_summary.as_ref().unwrap().total, 1);
+        assert_eq!(batch[10].references.capacity(), 0);
     }
 
     /// 読み込み・parse に失敗したファイルがあれば `complete_input` を false にする。
@@ -1330,6 +1366,7 @@ mod declaration_sample_tests {
                 original.input_is_complete(),
                 shown,
                 limits.token_budget,
+                None,
             ),
             ..original.clone()
         })
@@ -1344,7 +1381,7 @@ mod declaration_sample_tests {
         let complete_input = batch.iter().all(RefsResult::input_is_complete);
         let groups: Vec<&[SymbolReference]> =
             batch.iter().map(|r| r.references.as_slice()).collect();
-        let plan = GroupedCountPlan::new(&groups, limits);
+        let plan = GroupedCountPlan::new(&groups, limits, &[]);
         let summaries = plan.summaries(&groups, &plan.count_only, limits, complete_input);
         let probes: Vec<RefsResult> = batch
             .iter()

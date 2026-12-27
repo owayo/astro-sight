@@ -16,6 +16,7 @@ use crate::models::location::LocationKey;
 use crate::models::reference::RefsResult;
 use crate::models::response::AstgenResponse;
 use crate::models::sequence::SequenceDiagramResult;
+use crate::output::limit::RefPage;
 
 // ---------------------------------------------------------------------------
 // AppService: CLI / Session / MCP で共有する中核ロジック
@@ -655,19 +656,34 @@ impl AppService {
         glob: Option<&str>,
         include_generated: bool,
     ) -> Result<RefsResult> {
+        Ok(self
+            .find_references_page(name, dir, glob, include_generated, None)?
+            .results)
+    }
+
+    pub(crate) fn find_references_page(
+        &self,
+        name: &str,
+        dir: &str,
+        glob: Option<&str>,
+        include_generated: bool,
+        limit: Option<usize>,
+    ) -> Result<RefPage<RefsResult>> {
         debug!(name = name, dir = dir, glob = ?glob, "find_references called");
         let canonical_dir = self.validate_dir(dir)?;
 
-        let scan = refs::find_references_with_scan(
+        let scan = refs::scan_references(
             name,
             &canonical_dir,
             glob,
             refs::FileScanOptions { include_generated },
+            limit,
         )?;
         reject_unsupported_only_scope(scan.unsupported_only.as_ref())?;
 
         // 絶対パスを `dir` 基準の相対パスへ変換する。
-        let references = relativize_paths(scan.references, &canonical_dir);
+        let mut omitted = std::collections::HashMap::new();
+        let references = unpack_references(scan.references, name, &canonical_dir, &mut omitted);
 
         let result = RefsResult {
             symbol: name.to_string(),
@@ -678,7 +694,6 @@ impl AppService {
                 .into_iter()
                 .chain(scan.generated_undetermined)
                 .collect(),
-            // 上限適用は表現層 (commands / MCP) の責務。解析結果そのものは常に全件持つ。
             result_summary: None,
             failed_files: scan.failed_files,
         };
@@ -688,7 +703,10 @@ impl AppService {
             references = result.references.len(),
             "find_references completed"
         );
-        Ok(result)
+        Ok(RefPage {
+            results: result,
+            omitted,
+        })
     }
 
     /// 複数シンボルの参照をバッチで横断検索する。
@@ -713,12 +731,25 @@ impl AppService {
         glob: Option<&str>,
         include_generated: bool,
     ) -> Result<Vec<RefsResult>> {
+        Ok(self
+            .find_references_batch_page(names, dir, glob, include_generated, None)?
+            .results)
+    }
+
+    pub(crate) fn find_references_batch_page(
+        &self,
+        names: &[String],
+        dir: &str,
+        glob: Option<&str>,
+        include_generated: bool,
+        limit: Option<usize>,
+    ) -> Result<RefPage<Vec<RefsResult>>> {
         self.find_references_batch_with_generated_policy::<true>(
             names,
             dir,
             glob,
             include_generated,
-            RefSearchAudience::User,
+            RefSearchAudience::User(limit),
             None,
         )
     }
@@ -730,14 +761,16 @@ impl AppService {
         dir: &str,
         glob: Option<&str>,
     ) -> Result<Vec<RefsResult>> {
-        self.find_references_batch_with_generated_policy::<false>(
-            names,
-            dir,
-            glob,
-            false,
-            RefSearchAudience::Internal,
-            None,
-        )
+        Ok(self
+            .find_references_batch_with_generated_policy::<false>(
+                names,
+                dir,
+                glob,
+                false,
+                RefSearchAudience::Internal,
+                None,
+            )?
+            .results)
     }
 
     pub(crate) fn find_symbol_references_batch_with_diagnostics(
@@ -755,7 +788,7 @@ impl AppService {
             RefSearchAudience::Internal,
             Some(&mut parse_error_files),
         )?;
-        Ok((results, parse_error_files))
+        Ok((results.results, parse_error_files))
     }
 
     fn find_references_batch_with_generated_policy<const OCCURRENCES: bool>(
@@ -766,36 +799,60 @@ impl AppService {
         include_generated: bool,
         audience: RefSearchAudience,
         parse_error_files: Option<&mut usize>,
-    ) -> Result<Vec<RefsResult>> {
+    ) -> Result<RefPage<Vec<RefsResult>>> {
         debug!(names = ?names, dir = dir, glob = ?glob, "find_references_batch called");
         let canonical_dir = self.validate_dir(dir)?;
 
-        let scan = refs::find_references_batch_with_scan_policy::<OCCURRENCES>(
-            names,
+        let (coverage, limit) = match audience {
+            RefSearchAudience::User(limit) => (refs::RefCoverage::MatchingNames, limit),
+            RefSearchAudience::Internal => (refs::RefCoverage::AllSources, None),
+        };
+        // 同じ名前を何度指定しても走査は一度。最後の出現に配列を移し、それ以前だけ複製する。
+        let mut last = std::collections::HashMap::with_capacity(names.len());
+        let mut unique = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            if last.insert(name, i).is_none() {
+                unique.push(name.clone());
+            }
+        }
+        let scan = refs::scan_references_batch::<OCCURRENCES>(
+            &unique,
             &canonical_dir,
             glob,
             refs::FileScanOptions { include_generated },
-            if audience == RefSearchAudience::User {
-                refs::RefCoverage::MatchingNames
-            } else {
-                refs::RefCoverage::AllSources
-            },
+            coverage,
+            limit,
         )?;
+        drop(unique);
         if let Some(parse_error_files) = parse_error_files {
             *parse_error_files = scan.parse_error_files;
         }
-        if audience == RefSearchAudience::User {
+        if matches!(audience, RefSearchAudience::User(_)) {
             reject_unsupported_only_scope(scan.unsupported_only.as_ref())?;
         }
 
         // 入力順を保ったまま `Vec<RefsResult>` に変換し、パスも相対化する。
         // どの名前の参照が欠けたか分からないため、内部判定用に全名前に失敗件数を持たせる。
         // 出力時に apply_refs_batch_limits が先頭の結果にまとめる。
+        let mut omitted = std::collections::HashMap::new();
+        let mut by_name = scan.references;
         let mut results: Vec<RefsResult> = names
             .iter()
-            .map(|name| {
-                let references = scan.references.get(name).cloned().unwrap_or_default();
-                let references = relativize_paths(references, &canonical_dir);
+            .enumerate()
+            .map(|(i, name)| {
+                let references = if last[name] == i {
+                    let bucket = by_name.remove(name).unwrap_or_default();
+                    let mut refs = unpack_references(bucket, name, &canonical_dir, &mut omitted);
+                    refs.shrink_to_fit();
+                    refs
+                } else {
+                    // 省略分の集計は最後の出現で一度だけ取り出す。
+                    let refs = by_name
+                        .get(name)
+                        .map(|b| b.references.clone())
+                        .unwrap_or_default();
+                    relativize_paths(refs, &canonical_dir)
+                };
                 RefsResult {
                     symbol: name.clone(),
                     references,
@@ -822,7 +879,7 @@ impl AppService {
             total_refs = results.iter().map(|r| r.references.len()).sum::<usize>(),
             "find_references_batch completed"
         );
-        Ok(results)
+        Ok(RefPage { results, omitted })
     }
 
     /// unified diff がコードベースへ与える影響を解析する。
@@ -1177,6 +1234,27 @@ fn validate_exclude_globs(globs: &[String]) -> Result<()> {
 // パス補助関数
 // ---------------------------------------------------------------------------
 
+fn unpack_references(
+    bucket: refs::RefBucket,
+    name: &str,
+    dir: &Path,
+    omitted: &mut std::collections::HashMap<String, crate::models::result_summary::RollupCounts>,
+) -> Vec<crate::models::reference::SymbolReference> {
+    if let Some(mut tail) = bucket.omitted {
+        for (path, count) in std::mem::take(&mut tail.per_file) {
+            let relative = Path::new(&path)
+                .strip_prefix(dir)
+                .map(|rel| {
+                    crate::git_support::normalize_workspace_separators(&rel.to_string_lossy())
+                })
+                .unwrap_or(path);
+            *tail.per_file.entry(relative).or_default() += count;
+        }
+        omitted.insert(name.to_owned(), *tail);
+    }
+    relativize_paths(bucket.references, dir)
+}
+
 /// 絶対パスを `dir` 基準の相対パス (`/` 区切り) へ変換する。
 /// `dir` 配下でないパスはそのまま残す。
 ///
@@ -1203,7 +1281,7 @@ fn relativize_paths(
 enum RefSearchAudience {
     /// CLI / session / MCP の利用者。結果の 0 件を「参照が無い」と読むので、検索できなかった
     /// ことはエラーにして区別させる。
-    User,
+    User(Option<usize>),
     /// API 差分などの内部判定。従来どおり、検索できる入力が無ければ参照 0 件として扱う。
     Internal,
 }
@@ -1303,6 +1381,86 @@ fn collect_error_nodes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refs_limited_pages_match_full_results() {
+        use crate::models::result_summary::ResultLimits;
+        use crate::output::{OutputFormat, OutputOptions, limit, serialize_document};
+
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path().to_str().unwrap();
+        let service = AppService::new();
+        let names = ["hot", "rare", "hot", "missing"].map(str::to_owned);
+        for i in 0..18 {
+            std::fs::write(
+                repo.path().join(format!("{i:02}.py")),
+                "hot(); hot(); hot()\n".repeat(i + 1),
+            )
+            .unwrap();
+        }
+        std::fs::write(repo.path().join("zzz.py"), "def hot(): pass\nrare()\n").unwrap();
+        std::fs::write(repo.path().join("skip.py"), "# @generated\nhot()\n").unwrap();
+        std::fs::write(repo.path().join("unknown.m"), "hot()\n").unwrap();
+        let all = service.find_references_batch(&names, dir, None).unwrap();
+        assert_eq!(all.len(), names.len());
+        assert_eq!(all[0].references.len(), 514);
+        assert_eq!(all[0].references[0].path, "zzz.py");
+        assert_eq!(all[0].references[1].column, 0);
+        assert_eq!(all[0].references[2].column, 7);
+        assert_eq!(all[1].references.len(), 1);
+        assert_eq!(all[2].references.len(), 514);
+        assert!(all[3].references.is_empty());
+        for (max_results, token_budget, format) in [
+            (Some(0), None, OutputFormat::Json),
+            (Some(9), None, OutputFormat::Json),
+            (Some(100), Some(510), OutputFormat::Json),
+            (Some(100), Some(760), OutputFormat::Toon),
+            (Some(7), Some(256), OutputFormat::Auto),
+            (None, Some(1000), OutputFormat::Json),
+        ] {
+            let limits = ResultLimits {
+                max_results,
+                token_budget,
+            };
+            let output = OutputOptions::resolve(Some(format), OutputFormat::Json, false);
+            let page = service
+                .find_references_batch_page(&names, dir, None, false, max_results)
+                .unwrap();
+            if let Some(limit) = max_results {
+                assert!(page.results.iter().all(|r| r.references.len() <= limit));
+                assert_eq!(page.omitted["hot"].total, 514 - limit);
+            }
+            let mut expected = all.clone();
+            limit::apply_refs_batch_limits(&mut expected, limits, |items| {
+                serialize_document(items, output)
+            })
+            .unwrap();
+            let actual = page
+                .finish(limits, |items| serialize_document(items, output))
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "{limits:?} {format:?}"
+            );
+            let mut expected = all[0].clone();
+            limit::apply_refs_limits(&mut expected, limits, |item| {
+                serialize_document(item, output)
+            })
+            .unwrap();
+            let page = service
+                .find_references_page("hot", dir, None, false, max_results)
+                .unwrap();
+            let actual = page
+                .finish(limits, |item| serialize_document(item, output))
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "{limits:?} {format:?}"
+            );
+        }
+    }
 
     /// `normalize_contained_relative` は検証と正規化を同時に行う。
     ///

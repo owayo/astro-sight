@@ -10,7 +10,7 @@ use crate::engine::bash_trap_refs::bash_trap_handler_ref_segments;
 use crate::engine::phpunit_refs::phpunit_metadata_ref_segments;
 use crate::engine::tree_walk::{self, Children, Walk, walk_preorder};
 use crate::language::{LangId, normalize_identifier};
-use crate::models::reference::{RefConfidence, RefKind, SymbolReference};
+use crate::models::reference::{RefConfidence, RefKind};
 
 use super::definition::bash::{BashDeclarationCache, classify_bash_occurrence};
 use super::definition::cpp::cpp_macro_body_ref_segments;
@@ -373,7 +373,7 @@ pub(crate) trait RawRefSink {
 /// hit を index 別の `Vec<SymbolReference>` に積む sink。単一名検索は長さ 1、
 /// batch 検索は長さ num のバッファを渡すことで両者を兼ねる。
 pub(crate) struct NamespaceReferenceSink<'a, const OCCURRENCES: bool> {
-    pub(crate) buckets: &'a mut [Vec<SymbolReference>],
+    pub(crate) buckets: &'a mut [super::RefBucket],
     pub(crate) path: &'a str,
 }
 
@@ -388,7 +388,7 @@ impl<const OCCURRENCES: bool> RawRefSink for NamespaceReferenceSink<'_, OCCURREN
     const EXCLUDES_NON_CALLABLE_FIELDS: bool = false;
 
     fn on_hit(&mut self, hit: RawRefHit<'_, '_>, env: &RefEnvironment<'_>) {
-        let kind = Some(if hit.is_def {
+        let kind = if hit.is_def {
             RefKind::Definition
         } else if matches!(hit.origin, HitOrigin::Identifier(node)
             if env.bash_declarations.binary_search_by_key(&node.start_byte(), |d| d.byte).is_ok())
@@ -396,33 +396,12 @@ impl<const OCCURRENCES: bool> RawRefSink for NamespaceReferenceSink<'_, OCCURREN
             RefKind::Unknown
         } else {
             RefKind::Reference
+        };
+        hit.matches.for_each_index(|ix| {
+            self.buckets[ix].push(self.path, hit.line, hit.column, kind, || {
+                env.line(hit.line).context()
+            });
         });
-        // context は 1 hit につき 1 回だけ抽出し、複数 index には clone で配る。
-        let context = env.line(hit.line).context();
-        match hit.matches {
-            MatchSet::One(ix) => {
-                self.buckets[ix].push(SymbolReference {
-                    path: self.path.to_string(),
-                    line: hit.line,
-                    column: hit.column,
-                    context: Some(context),
-                    kind,
-                    confidence: None,
-                });
-            }
-            MatchSet::Many(ixs) => {
-                for &ix in ixs {
-                    self.buckets[ix].push(SymbolReference {
-                        path: self.path.to_string(),
-                        line: hit.line,
-                        column: hit.column,
-                        context: Some(context.clone()),
-                        kind,
-                        confidence: None,
-                    });
-                }
-            }
-        }
     }
 }
 

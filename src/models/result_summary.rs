@@ -301,6 +301,38 @@ fn rollup_files_for_budget(token_budget: Option<usize>, ranked_paths: &[(&str, u
     count.max(1)
 }
 
+/// 件数上限より後ろの参照は、入力全体を持たずに分布だけを保持する。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RollupCounts {
+    pub(crate) total: usize,
+    pub(crate) per_file: BTreeMap<String, usize>,
+    by_kind: BTreeMap<&'static str, usize>,
+}
+
+impl RollupCounts {
+    pub(crate) fn record(&mut self, path: &str, kind: Option<&'static str>) {
+        self.total += 1;
+        if let Some(kind) = kind {
+            *self.by_kind.entry(kind).or_default() += 1;
+        }
+        if let Some(count) = self.per_file.get_mut(path) {
+            *count += 1;
+        } else {
+            self.per_file.insert(path.to_owned(), 1);
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.total += other.total;
+        for (kind, count) in other.by_kind {
+            *self.by_kind.entry(kind).or_default() += count;
+        }
+        for (path, count) in other.per_file {
+            *self.per_file.entry(path).or_default() += count;
+        }
+    }
+}
+
 /// 省略された `omitted` から rollup を組み立てる。
 ///
 /// 並び順は **件数降順 → パス昇順** で固定する。`HashMap` の反復順や入力順が
@@ -313,8 +345,21 @@ pub fn build_rollup<T: RollupRecord>(
     omitted: &[T],
     token_budget: Option<usize>,
 ) -> RollupBreakdown {
-    let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut per_file: BTreeMap<&str, usize> = BTreeMap::new();
+    build_rollup_with_counts(omitted, token_budget, None)
+}
+
+/// 走査中に除いた分と、表示枠の配分・トークン予算で追加で省いた分を合算してから順位を決める。
+pub(crate) fn build_rollup_with_counts<T: RollupRecord>(
+    omitted: &[T],
+    token_budget: Option<usize>,
+    counts: Option<&RollupCounts>,
+) -> RollupBreakdown {
+    let mut by_kind = counts.map(|c| c.by_kind.clone()).unwrap_or_default();
+    let mut per_file: BTreeMap<&str, usize> = counts
+        .into_iter()
+        .flat_map(|c| &c.per_file)
+        .map(|(path, &count)| (path.as_str(), count))
+        .collect();
     for record in omitted {
         if let Some(kind) = record.rollup_kind() {
             *by_kind.entry(kind).or_insert(0) += 1;

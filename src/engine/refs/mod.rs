@@ -5,6 +5,7 @@
 //! ドライバをここに置く。外部からの参照パス `crate::engine::refs::X` は、
 //! 分割前と同じものが引けるよう本モジュールで再エクスポートする。
 
+mod bucket;
 mod definition;
 mod files;
 mod lexer_path;
@@ -23,9 +24,10 @@ use std::path::Path;
 use crate::engine::parse_budget::{BudgetScheduler, JobOutcome, ParseBudget};
 use crate::engine::parser;
 use crate::language::{LangId, identifier_prefilter_pattern, normalize_identifier};
-use crate::models::reference::{RefKind, SymbolReference};
+use crate::models::reference::SymbolReference;
 use crate::models::skip::SkippedFiles;
 use crate::models::truncation::TruncationInfo;
+pub(crate) use bucket::RefBucket;
 
 pub(crate) use definition::is_identifier_kind;
 pub(crate) use definition::rust::{
@@ -301,6 +303,20 @@ pub struct RefScan<T> {
     pub unsupported_only: Option<UnsupportedScope>,
 }
 
+impl<T> RefScan<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> RefScan<U> {
+        RefScan {
+            references: f(self.references),
+            parse_error_files: self.parse_error_files,
+            skipped: self.skipped,
+            failed_files: self.failed_files,
+            unanalyzable: self.unanalyzable,
+            generated_undetermined: self.generated_undetermined,
+            unsupported_only: self.unsupported_only,
+        }
+    }
+}
+
 /// 公開の参照検索は検索名で申告を絞り、API の閉包証明は未知の入力をすべて保持する。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefCoverage {
@@ -423,6 +439,19 @@ pub fn find_references_with_scan(
     glob_pattern: Option<&str>,
     options: FileScanOptions,
 ) -> Result<RefScan<Vec<SymbolReference>>> {
+    Ok(
+        scan_references(symbol_name, dir, glob_pattern, options, None)?
+            .map(|bucket| bucket.references),
+    )
+}
+
+pub(crate) fn scan_references(
+    symbol_name: &str,
+    dir: &Path,
+    glob_pattern: Option<&str>,
+    options: FileScanOptions,
+    limit: Option<usize>,
+) -> Result<RefScan<RefBucket>> {
     let collection = collect_files_scan(dir, glob_pattern, options)?;
     let skipped = collection.skipped(dir);
     // Angular の前処理 (canonicalize / プロジェクト判定 / component の走査) は 1 回で済ます。
@@ -443,11 +472,12 @@ pub fn find_references_with_scan(
         scan_reference_files(
             &files,
             budget,
-            Vec::new,
+            || RefBucket::new(limit),
             |path, source| {
-                find_refs_in_source(symbol_name, path, &prefilter, source).map(|refs| (refs, false))
+                find_refs_in_source(symbol_name, path, &prefilter, source, limit)
+                    .map(|refs| (refs, false))
             },
-            |all, mut refs| all.append(&mut refs),
+            RefBucket::merge,
         )
     })?;
 
@@ -460,10 +490,12 @@ pub fn find_references_with_scan(
             crate::engine::angular_template_refs::find_angular_template_references_batch_with_context(
                 &names, ctx,
             );
-        all_refs.extend(template_refs.into_iter().flatten());
+        for mut refs in template_refs {
+            all_refs.append(&mut refs);
+        }
     }
 
-    sort_references(&mut all_refs);
+    all_refs.finish();
 
     Ok(RefScan {
         references: all_refs,
@@ -474,20 +506,6 @@ pub fn find_references_with_scan(
         generated_undetermined,
         unsupported_only,
     })
-}
-
-fn sort_references(refs: &mut [SymbolReference]) {
-    // ソート: 定義を先頭に、その後パス/行番号順
-    refs.sort_by(|a, b| {
-        let def_order = |k: &Option<RefKind>| match k {
-            Some(RefKind::Definition) => 0,
-            _ => 1,
-        };
-        def_order(&a.kind)
-            .cmp(&def_order(&b.kind))
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.line.cmp(&b.line))
-    });
 }
 
 /// 位置と行の抜粋は同じ本文から取る。解析用のバイト位置は元ファイルに合わせる。
@@ -505,7 +523,14 @@ fn find_refs_in_file(
     path: &camino::Utf8Path,
     prefilter: &SingleNamePrefilter<'_>,
 ) -> Result<Vec<SymbolReference>> {
-    find_refs_in_source(symbol_name, path, prefilter, &parser::read_file(path)?)
+    find_refs_in_source(
+        symbol_name,
+        path,
+        prefilter,
+        &parser::read_file(path)?,
+        None,
+    )
+    .map(|bucket| bucket.references)
 }
 
 /// 単一ファイル内でシンボル参照を検索する。
@@ -517,7 +542,8 @@ fn find_refs_in_source(
     path: &camino::Utf8Path,
     prefilter: &SingleNamePrefilter<'_>,
     buffer: &[u8],
-) -> Result<Vec<SymbolReference>> {
+    limit: Option<usize>,
+) -> Result<RefBucket> {
     let source = search_source::<true>(buffer);
 
     // ファイル言語を先読みし、CI 言語ではバイト事前フィルタを skip
@@ -545,7 +571,7 @@ fn find_refs_in_source(
                 && definition::rust_format::escaped_capture_view(source)
                     .is_some_and(|decoded| prefilter.exact.find(&decoded).is_some()))
         {
-            return Ok(Vec::new());
+            return Ok(RefBucket::new(limit));
         }
     }
 
@@ -553,7 +579,13 @@ fn find_refs_in_source(
     if let Some(lang) = detected_lang
         && let crate::language::DetectedLang::LexerOnly(lexer_lang) = lang.detected()
     {
-        return Ok(find_refs_via_lexer(symbol_name, source, path, lexer_lang));
+        return Ok(find_refs_via_lexer(
+            symbol_name,
+            source,
+            path,
+            lexer_lang,
+            limit,
+        ));
     }
 
     let (tree, lang_id) = parser::parse_file(path, source)?;
@@ -566,14 +598,15 @@ fn find_refs_in_source(
         target: target.as_ref(),
     };
     // 単一名検索は長さ 1 のバッファへ集約し、SymbolReferenceSink を batch と共用する。
-    let mut buckets = vec![Vec::new()];
+    let mut buckets = [RefBucket::new(limit)];
     let mut sink = OccurrenceReferenceSink {
         buckets: &mut buckets,
         path: path.as_str(),
     };
     run_ref_walk(root, source, lang_id, definition_kinds, &matcher, &mut sink);
 
-    Ok(buckets.into_iter().next().unwrap_or_default())
+    let [bucket] = buckets;
+    Ok(bucket)
 }
 
 /// References and declaration ranges from an already loaded source blob.
@@ -627,7 +660,11 @@ impl SourceReferenceBatch {
                     source,
                     path,
                     lexer_lang,
-                ),
+                    None,
+                )
+                .into_iter()
+                .map(|bucket| bucket.references)
+                .collect(),
                 symbols: crate::engine::lexer::extract_symbols(source, lexer_lang),
             });
         }
@@ -643,7 +680,11 @@ impl SourceReferenceBatch {
             source,
             lang_id,
             path,
-        );
+            None,
+        )
+        .into_iter()
+        .map(|bucket| bucket.references)
+        .collect();
         Ok(SourceReferenceScan {
             references,
             symbols,
@@ -659,8 +700,9 @@ fn collect_refs_in_tree<const OCCURRENCES: bool>(
     source: &[u8],
     lang_id: LangId,
     path: &camino::Utf8Path,
-) -> Vec<Vec<SymbolReference>> {
-    let mut buckets = vec![Vec::new(); symbol_names.len()];
+    limit: Option<usize>,
+) -> Vec<RefBucket> {
+    let mut buckets = vec![RefBucket::new(limit); symbol_names.len()];
     let name_index = build_name_index(lang_id, symbol_names, present);
     let matcher = IndexedMatcher {
         name_index: &name_index,
@@ -689,7 +731,10 @@ pub(crate) fn find_references_in_tree(
     path: &camino::Utf8Path,
 ) -> Vec<Vec<SymbolReference>> {
     let all = (0..symbol_names.len()).collect();
-    collect_refs_in_tree::<false>(symbol_names, &all, root, source, lang_id, path)
+    collect_refs_in_tree::<false>(symbol_names, &all, root, source, lang_id, path, None)
+        .into_iter()
+        .map(|bucket| bucket.references)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -747,6 +792,30 @@ pub(crate) fn find_references_batch_with_scan_policy<const OCCURRENCES: bool>(
     options: FileScanOptions,
     coverage: RefCoverage,
 ) -> Result<RefScan<ReferenceBatchMap>> {
+    Ok(scan_references_batch::<OCCURRENCES>(
+        symbol_names,
+        dir,
+        glob_pattern,
+        options,
+        coverage,
+        None,
+    )?
+    .map(|buckets| {
+        buckets
+            .into_iter()
+            .map(|(name, bucket)| (name, bucket.references))
+            .collect()
+    }))
+}
+
+pub(crate) fn scan_references_batch<const OCCURRENCES: bool>(
+    symbol_names: &[String],
+    dir: &Path,
+    glob_pattern: Option<&str>,
+    options: FileScanOptions,
+    coverage: RefCoverage,
+    limit: Option<usize>,
+) -> Result<RefScan<std::collections::HashMap<String, RefBucket>>> {
     use std::collections::HashMap;
 
     if symbol_names.is_empty() {
@@ -785,13 +854,19 @@ pub(crate) fn find_references_batch_with_scan_policy<const OCCURRENCES: bool>(
         scan_reference_files(
             &files,
             budget,
-            || vec![Vec::new(); symbol_names.len()],
+            || vec![RefBucket::new(limit); symbol_names.len()],
             |path, source| {
-                find_refs_batch_with_syntax_status::<OCCURRENCES>(symbol_names, &acs, path, source)
+                find_refs_batch_with_syntax_status::<OCCURRENCES>(
+                    symbol_names,
+                    &acs,
+                    path,
+                    source,
+                    limit,
+                )
             },
             |all, per_file| {
-                for (bucket, mut refs) in all.iter_mut().zip(per_file) {
-                    bucket.append(&mut refs);
+                for (bucket, refs) in all.iter_mut().zip(per_file) {
+                    bucket.merge(refs);
                 }
             },
         )
@@ -808,13 +883,11 @@ pub(crate) fn find_references_batch_with_scan_policy<const OCCURRENCES: bool>(
         }
     }
 
-    let mut merged: HashMap<String, Vec<SymbolReference>> =
-        HashMap::with_capacity(symbol_names.len());
-    for (i, name) in symbol_names.iter().enumerate() {
-        let mut refs = std::mem::take(&mut buckets[i]);
-        sort_references(&mut refs);
-        if !refs.is_empty() {
-            merged.insert(name.clone(), refs);
+    let mut merged = HashMap::with_capacity(symbol_names.len());
+    for (name, mut bucket) in symbol_names.iter().zip(buckets) {
+        bucket.finish();
+        if !bucket.references.is_empty() || bucket.omitted.is_some() {
+            merged.insert(name.clone(), bucket);
         }
     }
 
@@ -1283,8 +1356,14 @@ pub(crate) fn find_refs_batch_in_file_indexed<const OCCURRENCES: bool>(
         acs,
         path,
         &parser::read_file(path)?,
+        None,
     )
-    .map(|(references, _)| references)
+    .map(|(buckets, _)| {
+        buckets
+            .into_iter()
+            .map(|bucket| bucket.references)
+            .collect()
+    })
 }
 
 fn find_refs_batch_with_syntax_status<const OCCURRENCES: bool>(
@@ -1292,7 +1371,8 @@ fn find_refs_batch_with_syntax_status<const OCCURRENCES: bool>(
     acs: &[(usize, aho_corasick::AhoCorasick)],
     path: &camino::Utf8Path,
     buffer: &[u8],
-) -> Result<(Vec<Vec<SymbolReference>>, bool)> {
+    limit: Option<usize>,
+) -> Result<(Vec<RefBucket>, bool)> {
     let num = symbol_names.len();
     let source = search_source::<OCCURRENCES>(buffer);
 
@@ -1300,7 +1380,7 @@ fn find_refs_batch_with_syntax_status<const OCCURRENCES: bool>(
     let mut present_indices = ac_present_indices_multi(acs, source, num);
     extend_normalized_candidates(path, source, symbol_names, &mut present_indices);
     if present_indices.is_empty() {
-        return Ok((vec![Vec::new(); num], false));
+        return Ok((vec![RefBucket::new(limit); num], false));
     }
 
     // lexer-only 言語は parse_file を呼ばず lexer 経路で identifier 列挙する。
@@ -1308,7 +1388,14 @@ fn find_refs_batch_with_syntax_status<const OCCURRENCES: bool>(
         && let crate::language::DetectedLang::LexerOnly(lexer_lang) = lang.detected()
     {
         return Ok((
-            find_refs_batch_via_lexer(symbol_names, &present_indices, source, path, lexer_lang),
+            find_refs_batch_via_lexer(
+                symbol_names,
+                &present_indices,
+                source,
+                path,
+                lexer_lang,
+                limit,
+            ),
             false,
         ));
     }
@@ -1324,6 +1411,7 @@ fn find_refs_batch_with_syntax_status<const OCCURRENCES: bool>(
         source,
         lang_id,
         path,
+        limit,
     );
     Ok((result, root.has_error()))
 }

@@ -320,21 +320,14 @@ impl AstroSightServer {
         };
         let result = self
             .service
-            .find_references_with_generated(
+            .find_references_page(
                 name,
                 &p.dir,
                 p.glob.as_deref(),
                 p.include_generated.unwrap_or(self.refs_include_generated),
+                limits.max_results,
             )
-            .and_then(|mut r| {
-                // 出力件数の上限は表現層の責務。MCP はエージェントが直接消費する面なので
-                // CLI と同じ既定値を適用する。予算は tool result と同じ描画で採寸する
-                // (`--format` / `--pretty` に従うため、compact JSON 固定で測ると超過する)。
-                crate::output::limit::apply_refs_limits(&mut r, limits, |probe| {
-                    self.render_text(probe)
-                })?;
-                Ok(r)
-            });
+            .and_then(|page| page.finish(limits, |probe| self.render_text(probe)));
         self.to_tool_result(result)
     }
 
@@ -365,18 +358,14 @@ impl AstroSightServer {
         };
         let result = self
             .service
-            .find_references_batch_with_generated(
+            .find_references_batch_page(
                 &filtered,
                 &p.dir,
                 p.glob.as_deref(),
                 p.include_generated.unwrap_or(self.refs_include_generated),
+                limits.max_results,
             )
-            .and_then(|mut r| {
-                crate::output::limit::apply_refs_batch_limits(&mut r, limits, |capped| {
-                    self.render_text(capped)
-                })?;
-                Ok(r)
-            });
+            .and_then(|page| page.finish(limits, |probe| self.render_text(probe)));
         self.to_tool_result(result)
     }
 

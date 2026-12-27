@@ -316,7 +316,8 @@ pub fn cmd_refs(
     limits: ResultLimits,
     output: OutputOptions,
 ) -> Result<()> {
-    let result = service.find_references_with_generated(name, dir, glob, include_generated)?;
+    let result =
+        service.find_references_page(name, dir, glob, include_generated, limits.max_results)?;
     let (text, shown, total) = render_refs_within_limits(result, limits, output)?;
     info!(command = "refs", name = name, dir = dir, glob = ?glob, shown = shown, total = total, output_bytes = text.len(), "command completed");
     write_cli_output(text)
@@ -329,15 +330,13 @@ pub fn cmd_refs(
 /// 生成物としてスキャンから外したファイル (`skipped`) や読み込み・parse に失敗した
 /// ファイルがあれば入力集合が完全でないため `complete_input` を false にする。
 fn render_refs_within_limits(
-    mut result: RefsResult,
+    page: crate::output::limit::RefPage<RefsResult>,
     limits: ResultLimits,
     output: OutputOptions,
 ) -> Result<(String, usize, usize)> {
-    let total = result.references.len();
-    crate::output::limit::apply_refs_limits(&mut result, limits, |probe| {
-        serialize_cli_document(probe, output)
-    })?;
+    let result = page.finish(limits, |probe| serialize_cli_document(probe, output))?;
     let shown = result.references.len();
+    let total = result.result_summary.as_ref().map_or(shown, |s| s.total);
     let text = serialize_cli_document(&result, output)?;
     Ok((text, shown, total))
 }
@@ -359,16 +358,26 @@ pub fn cmd_refs_batch(
     // 集約するため、ここでは全名を 1 回で渡す（以前は呼び出し側で chunk 分割していたが
     // chunk 毎に walk し直していた）。service は入力順を保った `Vec<RefsResult>` を返すので
     // NDJSON 出力も names 順を維持する。
-    let mut results =
-        service.find_references_batch_with_generated(names, dir, glob, include_generated)?;
-    let total_refs: usize = results.iter().map(|r| r.references.len()).sum();
+    let page = service.find_references_batch_page(
+        names,
+        dir,
+        glob,
+        include_generated,
+        limits.max_results,
+    )?;
 
     // 上限は **呼び出し全体**に 1 つだけ課し、名前間へ round-robin で配分する
     // (名前ごとに上限を課すと全体が名前数に比例して膨らみ、先頭から詰めると
     // 高頻度な 1 名が予算を食い尽くして後続が 0 件になる)。
-    crate::output::limit::apply_refs_batch_limits(&mut results, limits, |capped| {
-        render_refs_batch(capped, output)
-    })?;
+    let results = page.finish(limits, |capped| render_refs_batch(capped, output))?;
+    let total_refs: usize = results
+        .iter()
+        .map(|r| {
+            r.result_summary
+                .as_ref()
+                .map_or(r.references.len(), |s| s.total)
+        })
+        .sum();
 
     let text = render_refs_batch(&results, output)?;
     write!(out, "{text}")?;
