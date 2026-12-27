@@ -11,7 +11,8 @@
 
 use super::*;
 use crate::engine::rust_use_tree::expand_rust_use_tree_edges_marking_self;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use tree_sitter::Node;
 
 /// 型の名前空間。
 pub(crate) const TYPE: u8 = 1;
@@ -120,16 +121,22 @@ pub(crate) struct ScopeExports {
     pub(crate) macro_order: Vec<String>,
 }
 
-/// スコープの項目の並び `order` ((種類, 名前, 字面と条件の指紋))。マクロの定義か呼び出しか、`#[macro_use]` の
-/// module のあるスコープだけ (定義と子の module の前後で、子の呼び出しの見る定義が変わり得る。無ければ空)。
-fn macro_order(order: &[(&'static str, String, String)]) -> Vec<String> {
-    if order.iter().all(|(kind, _, _)| *kind == "mod") {
-        return Vec::new();
+type MacroOrderEntry = (&'static str, String, String);
+
+/// マクロの定義・呼び出しか `#[macro_use]` があれば、子の module との前後関係も記録する。
+fn append_macro_order(order: &mut Vec<String>, entries: &[MacroOrderEntry]) {
+    if entries.iter().all(|(kind, _, _)| *kind == "mod") {
+        return;
     }
-    order
-        .iter()
-        .map(|(kind, name, detail)| format!("{kind} {name} {detail}"))
-        .collect()
+    // cfg で分けた同じ経路の inline module は、別々の並びをつなぐ。
+    if !order.is_empty() {
+        order.push("--".to_owned());
+    }
+    order.extend(
+        entries
+            .iter()
+            .map(|(kind, name, detail)| format!("{kind} {name} {detail}")),
+    );
 }
 
 /// 字面の指紋 (並びの比較に使う短い字面)。
@@ -156,18 +163,26 @@ pub(crate) fn narrower(a: Option<Vec<String>>, b: Option<Vec<String>>) -> Option
     }
 }
 
+/// 公開範囲を制限する module の経路。無制限の `pub` は None。
+type ModuleScope = Option<Vec<String>>;
+
+struct ConstructorScope {
+    narrow: ModuleScope,
+    /// 条件付きの制限が効かない場合の範囲と、その条件を示す字面。
+    wide: Option<(ModuleScope, String)>,
+}
+
 /// タプル構造体・ユニット構造体 `item` (module `current` の中、見える範囲 `scope`) のコンストラクタ (値の
 /// 名前空間) の見える範囲: 構造体と全てのフィールドの見える範囲の狭いほう (`#[non_exhaustive]` なら
 /// `pub(crate)` まで)。条件の付いた制限 (`cfg_attr` の `non_exhaustive`、`cfg` の付いたフィールド) は、
 /// 設定によって効くかが変わるので、効く場合の狭い範囲と、効かない場合の広い範囲を返す (同じなら None)。
 /// フィールドに名前のある構造体は値の名前を作らない (None)。
-#[allow(clippy::type_complexity)]
 fn constructor_scope(
-    item: tree_sitter::Node<'_>,
+    item: Node<'_>,
     source: &[u8],
     current: &[String],
-    scope: &Option<Vec<String>>,
-) -> Option<(Option<Vec<String>>, Option<Option<Vec<String>>>)> {
+    scope: &ModuleScope,
+) -> Option<ConstructorScope> {
     let mut certain = scope.clone();
     let mut conditional = scope.clone();
     let mut uncertain = false;
@@ -212,11 +227,9 @@ fn constructor_scope(
         }
     }
     let narrow = narrower(certain.clone(), conditional);
-    Some(if uncertain && narrow != certain {
-        (narrow, Some(certain))
-    } else {
-        (certain, None)
-    })
+    let wide =
+        (uncertain && narrow != certain).then(|| (certain, "conditional constructor".to_owned()));
+    Some(ConstructorScope { narrow, wide })
 }
 
 /// 項目 `item` の前の属性のうち、`name` (`macro_export`・`non_exhaustive`・`macro_use`) を付けるもの。直接
@@ -652,546 +665,530 @@ pub(crate) fn exports(
 ) -> BTreeMap<Vec<String>, ScopeExports> {
     let source = &index.source;
     let mut result: BTreeMap<Vec<String>, ScopeExports> = BTreeMap::new();
-    let mut pending: Vec<(tree_sitter::Node<'_>, Vec<String>)> =
-        vec![(index.tree.root_node(), Vec::new())];
+    let mut pending: Vec<(Node<'_>, Vec<String>)> = vec![(index.tree.root_node(), Vec::new())];
     // enum の variant を名前として持つ、enum の名前の擬似的なスコープ (`E::V` を module の経路と同じく解く)。
     let mut enum_scopes: Vec<(Vec<String>, Vec<Provider>)> = Vec::new();
     while let Some((scope_node, scope)) = pending.pop() {
         let mut current = module.to_vec();
         current.extend(scope.iter().cloned());
         let exports = result.entry(scope.clone()).or_default();
-        // マクロの定義・呼び出しと `mod` の宣言の並び。中身の内側の `#![macro_use]` (この module のマクロを
-        // 親の後の textual scope へ出す) も。
-        let mut order: Vec<(&'static str, String, String)> = Vec::new();
-        // このスコープで `#[macro_export]` するマクロの名前。同じスコープの `use m as x;` は、textual scope の
-        // マクロ (crate root の `m` と同じもの。見える範囲もそれ) を取り込む。
-        let exported_here: std::collections::HashSet<String> = {
-            let mut cursor = scope_node.walk();
-            scope_node
-                .named_children(&mut cursor)
-                .filter(|child| {
-                    child.kind() == "macro_definition"
-                        && attribute_named(*child, source, "macro_export") == Some(None)
-                })
-                .filter_map(|child| {
-                    child
-                        .child_by_field_name("name")
-                        .and_then(|name| name.utf8_text(source).ok())
-                        .map(|name| unraw(name).into_owned())
-                })
-                .collect()
-        };
+        let mut order = Vec::new();
+        let exported_here = exported_macro_names(scope_node, source);
         if let Some(attribute) = inner_macro_use(scope_node, source) {
             order.push(("use-scope", String::new(), text_digest(&attribute)));
         }
         let mut cursor = scope_node.walk();
         for item in scope_node.named_children(&mut cursor) {
-            let item_scope = scope_of(visibility(item, source, &current));
-            let named = |field: &str| {
-                item.child_by_field_name(field)
-                    .and_then(|name| name.utf8_text(source).ok())
-                    .map(|name| unraw(name).into_owned())
-            };
-            let declared = |kind: &'static str, namespaces: u8, scope: Option<Vec<String>>| {
-                let (availability, availability_raw) = item_availability(item, source);
-                named("name").map(|name| Provider {
-                    name,
+            let declared = |kind, namespaces| {
+                declared_provider(
+                    item,
+                    source,
+                    kind,
                     namespaces,
-                    scope,
-                    availability,
-                    availability_raw,
-                    kind: ProviderKind::Declared(kind),
-                    text: String::new(),
-                })
+                    scope_of(visibility(item, source, &current)),
+                )
             };
             match item.kind() {
                 "function_item" | "function_signature_item" => {
-                    exports
-                        .providers
-                        .extend(declared("function", VALUE, item_scope));
+                    exports.providers.extend(declared("function", VALUE));
                 }
-                "const_item" => {
-                    exports
-                        .providers
-                        .extend(declared("constant", VALUE, item_scope));
-                }
-                "static_item" => {
-                    exports
-                        .providers
-                        .extend(declared("static", VALUE, item_scope));
-                }
+                "const_item" => exports.providers.extend(declared("constant", VALUE)),
+                "static_item" => exports.providers.extend(declared("static", VALUE)),
+                "union_item" => exports.providers.extend(declared("union", TYPE)),
+                "trait_item" => exports.providers.extend(declared("trait", TYPE)),
+                "type_item" => exports.providers.extend(declared("type", TYPE)),
                 "struct_item" => {
-                    let constructor = constructor_scope(item, source, &current, &item_scope);
-                    exports
-                        .providers
-                        .extend(declared("struct", TYPE, item_scope));
-                    if let Some((narrow, wide)) = constructor {
-                        exports.providers.extend(declared("struct", VALUE, narrow));
-                        // 条件付きの制限が効かない設定の広い範囲は、有るかを決められないものにする。
-                        if let Some(wide) = wide
-                            && let Some(mut provider) = declared("struct", VALUE, wide)
-                        {
-                            provider.availability = None;
-                            provider
-                                .availability_raw
-                                .push("conditional constructor".to_owned());
-                            exports.providers.push(provider);
-                        }
+                    let Some(ty) = declared("struct", TYPE) else {
+                        continue;
+                    };
+                    if let Some(constructor) = constructor_scope(item, source, &current, &ty.scope)
+                    {
+                        push_with_constructor(&mut exports.providers, ty, constructor);
+                    } else {
+                        exports.providers.push(ty);
                     }
                 }
                 "enum_item" => {
-                    exports
-                        .providers
-                        .extend(declared("enum", TYPE, item_scope.clone()));
-                    if let (Some(name), Some(body)) =
-                        (named("name"), item.child_by_field_name("body"))
-                    {
-                        let (enum_availability, enum_raw) = item_availability(item, source);
-                        let mut variants: Vec<Provider> = Vec::new();
-                        let mut variant_cursor = body.walk();
-                        for variant in body.named_children(&mut variant_cursor) {
-                            if variant.kind() != "enum_variant" {
-                                continue;
-                            }
-                            let Some(variant_name) = variant
-                                .child_by_field_name("name")
-                                .and_then(|name| name.utf8_text(source).ok())
-                                .map(|name| unraw(name).into_owned())
-                            else {
-                                continue;
-                            };
-                            let (own, own_raw) = item_availability(variant, source);
-                            let availability = enum_availability
-                                .clone()
-                                .zip(own)
-                                .map(|(outer, inner)| outer.into_iter().chain(inner).collect());
-                            let mut availability_raw = enum_raw.clone();
-                            availability_raw.extend(own_raw);
-                            let provider = |namespaces: u8, scope: Option<Vec<String>>| Provider {
-                                name: variant_name.clone(),
-                                namespaces,
-                                scope,
-                                availability: availability.clone(),
-                                availability_raw: availability_raw.clone(),
-                                kind: ProviderKind::Declared("variant"),
-                                text: String::new(),
-                            };
-                            // 名前の付いたフィールドの variant は型だけ、ほかは型と値 (コンストラクタ)。
-                            // `#[non_exhaustive]` の variant のコンストラクタは crate の外から使えない
-                            // (`cfg_attr` で付くなら、効く設定の狭い範囲と、有るかを決めない広い範囲)。
-                            if variant
-                                .child_by_field_name("body")
-                                .is_some_and(|body| body.kind() == "field_declaration_list")
-                            {
-                                variants.push(provider(TYPE, item_scope.clone()));
-                                continue;
-                            }
-                            let restricted = attribute_named(variant, source, "non_exhaustive");
-                            let narrow = narrower(item_scope.clone(), Some(Vec::new()));
-                            match restricted {
-                                Some(conditional) if narrow != item_scope => {
-                                    variants.push(provider(TYPE, item_scope.clone()));
-                                    variants.push(provider(VALUE, narrow));
-                                    if let Some(attribute) = conditional {
-                                        let mut wide = provider(VALUE, item_scope.clone());
-                                        wide.availability = None;
-                                        wide.availability_raw.push(attribute);
-                                        variants.push(wide);
-                                    }
-                                }
-                                _ => variants.push(provider(TYPE | VALUE, item_scope.clone())),
-                            }
-                        }
+                    let Some(ty) = declared("enum", TYPE) else {
+                        continue;
+                    };
+                    if let Some(body) = item.child_by_field_name("body") {
                         let mut pseudo = scope.clone();
-                        pseudo.push(name);
-                        enum_scopes.push((pseudo, variants));
+                        pseudo.push(ty.name.clone());
+                        enum_scopes.push((pseudo, enum_variants(body, source, &ty)));
                     }
+                    exports.providers.push(ty);
                 }
-                "union_item" => exports
-                    .providers
-                    .extend(declared("union", TYPE, item_scope)),
-                "trait_item" => exports
-                    .providers
-                    .extend(declared("trait", TYPE, item_scope)),
-                "type_item" => exports.providers.extend(declared("type", TYPE, item_scope)),
                 "mod_item" => {
-                    exports
-                        .providers
-                        .extend(declared("module", TYPE, item_scope));
-                    if let Some(name) = named("name") {
-                        // cfg で分けた同じ名前の module を区別し (条件の字面の指紋)、`#[macro_use]` (中の
-                        // マクロを後の textual scope へ出す) は、それだけで並びを持つ理由にする。
-                        let (_, availability_raw) = item_availability(item, source);
-                        let macro_use = attribute_named(item, source, "macro_use").or_else(|| {
-                            item.child_by_field_name("body")
-                                .and_then(|body| inner_macro_use(body, source))
-                                .map(Some)
-                        });
-                        let detail =
-                            text_digest(&format!("{} | {macro_use:?}", availability_raw.join(" ")));
-                        order.push((
-                            if macro_use.is_some() {
-                                "use-mod"
-                            } else {
-                                "mod"
-                            },
-                            name,
-                            detail,
-                        ));
-                    }
-                    if let (Some(body), Some(name)) =
-                        (item.child_by_field_name("body"), named("name"))
-                    {
+                    let Some(module) = declared("module", TYPE) else {
+                        continue;
+                    };
+                    order.push(module_order_entry(item, source, &module));
+                    if let Some(body) = item.child_by_field_name("body") {
                         let mut child = scope.clone();
-                        child.push(name);
+                        child.push(module.name.clone());
                         pending.push((body, child));
                     }
-                }
-                "macro_definition" => {
-                    // `#[macro_export]` の `macro_rules!` は crate root の公開の名前を作る。ほかは今の
-                    // スコープだけ (`pub(crate) use m;` で取り込める)。`cfg_attr` で条件付きに export
-                    // するものは、crate root の名前の有る条件を決められない (読めない属性とする)。
-                    match attribute_named(item, source, "macro_export") {
-                        Some(None) => exports
-                            .exported_macros
-                            .extend(declared("macro", MACRO, None)),
-                        Some(Some(attribute)) => {
-                            exports.providers.extend(declared(
-                                "macro",
-                                MACRO,
-                                Some(current.clone()),
-                            ));
-                            if let Some(mut exported) = declared("macro", MACRO, None) {
-                                exported.availability = None;
-                                exported.availability_raw.push(attribute);
-                                exports.exported_macros.push(exported);
-                            }
-                        }
-                        None => exports.providers.extend(declared(
-                            "macro",
-                            MACRO,
-                            Some(current.clone()),
-                        )),
-                    }
-                    if let Some(name) = named("name") {
-                        // 作り得る名前と呼び出すマクロは、規則の右辺 (展開する字句) から集める (見出しの
-                        // マクロ自身の名前や、左辺の断片の指定は数えない)。
-                        let mut expansion: Vec<String> = Vec::new();
-                        let mut rule_cursor = item.walk();
-                        for rule in item.named_children(&mut rule_cursor) {
-                            if rule.kind() == "macro_rule"
-                                && let Some(right) = rule.child_by_field_name("right")
-                            {
-                                expansion.extend(tokens_of(right, source));
-                            }
-                        }
-                        let (_, availability_raw) = item_availability(item, source);
-                        let text = format!(
-                            "{} | {}",
-                            tokens_of(item, source).join(" "),
-                            availability_raw.join(" ")
-                        );
-                        order.push(("def", name.clone(), text_digest(&text)));
-                        exports.macro_bodies.push(MacroBody {
-                            name,
-                            mentions: names_in(&expansion),
-                            calls: calls_in(&expansion),
-                            paths: call_paths_in(&expansion),
-                            dynamic: passes_arguments(&expansion),
-                            forwards: forwarded_calls(&expansion),
-                            text,
-                        });
-                    }
-                }
-                "extern_crate_declaration" => {
-                    let crate_name = named("name");
-                    // `#[macro_use]` の `extern crate` は、その crate のマクロを macro_use prelude に入れる (取り込み
-                    // の無い名前の呼び出しが見る)。並びに入れて、crate の並びに依らせる (`as _` でも)。
-                    // 取り込むマクロのリスト (`#[macro_use(m)]`) も字面に入れる。
-                    let macro_use = attribute_texts(item, source, "macro_use");
-                    if !macro_use.is_empty() {
-                        let (_, availability_raw) = item_availability(item, source);
-                        order.push((
-                            "use-crate",
-                            crate_name.clone().unwrap_or_default(),
-                            text_digest(&format!(
-                                "{} | {} | {}",
-                                availability_raw.join(" "),
-                                macro_use.join(" "),
-                                tokens_of(item, source).join(" ")
-                            )),
-                        ));
-                    }
-                    let bound = named("alias").or_else(|| crate_name.clone());
-                    if let (Some(crate_name), Some(bound)) = (crate_name, bound)
-                        && bound != "_"
-                    {
-                        let (availability, availability_raw) = item_availability(item, source);
-                        exports.providers.push(Provider {
-                            name: bound,
-                            namespaces: TYPE,
-                            scope: item_scope,
-                            availability,
-                            availability_raw,
-                            kind: ProviderKind::ExternCrate(crate_name),
-                            text: tokens_of(item, source).join(" "),
-                        });
-                    }
-                }
-                "use_declaration" => {
-                    let (availability, availability_raw) = item_availability(item, source);
-                    let text = tokens_of(item, source).join(" ");
-                    let Some(argument) = item.child_by_field_name("argument") else {
-                        continue;
-                    };
-                    let mut edges = Vec::new();
-                    let mut self_edges = Vec::new();
-                    if expand_rust_use_tree_edges_marking_self(
-                        argument,
-                        source,
-                        &[],
-                        &current,
-                        &current,
-                        None,
-                        &mut edges,
-                        &mut self_edges,
-                    )
-                    .is_none()
-                    {
-                        let tokens = tokens_of(item, source);
-                        exports.opaque.push(Opaque {
-                            availability,
-                            availability_raw,
-                            text,
-                            mentions: names_in(&tokens),
-                            macro_name: None,
-                            calls: Vec::new(),
-                            paths: Vec::new(),
-                        });
-                        continue;
-                    }
-                    let unraw_all = |module: Vec<String>| -> Vec<String> {
-                        module.iter().map(|s| unraw(s).into_owned()).collect()
-                    };
-                    // `crate`・`self`・`super` だけの経路の別名は、先の module の取り込みにする (crate
-                    // root は先の名前の無い取り込み)。
-                    for (alias, target) in keyword_aliases(argument, source, &current) {
-                        let (module, item) = match target.split_last() {
-                            Some((last, parent)) => (parent.to_vec(), last.clone()),
-                            None => (Vec::new(), String::new()),
-                        };
-                        exports.providers.push(Provider {
-                            name: alias,
-                            namespaces: TYPE,
-                            scope: item_scope.clone(),
-                            availability: availability.clone(),
-                            availability_raw: availability_raw.clone(),
-                            kind: ProviderKind::Use {
-                                module,
-                                item,
-                                origin: UsePathOrigin::Anchored,
-                            },
-                            text: text.clone(),
-                        });
-                    }
-                    for (position, edge) in edges.into_iter().enumerate() {
-                        match edge {
-                            RustPubUseEdge::Named {
-                                exported_name,
-                                target_module,
-                                target_item,
-                                origin,
-                                ..
-                            } => {
-                                let name = unraw(&exported_name).into_owned();
-                                if name == "_" {
-                                    continue;
-                                }
-                                let module = unraw_all(target_module);
-                                let item = unraw(&target_item).into_owned();
-                                let namespaces = if self_edges.contains(&position) {
-                                    TYPE
-                                } else {
-                                    ALL
-                                };
-                                let provider =
-                                    |namespaces: u8, module: Vec<String>, origin: UsePathOrigin| {
-                                        Provider {
-                                            name: name.clone(),
-                                            namespaces,
-                                            scope: item_scope.clone(),
-                                            availability: availability.clone(),
-                                            availability_raw: availability_raw.clone(),
-                                            kind: ProviderKind::Use {
-                                                module,
-                                                item: item.clone(),
-                                                origin,
-                                            },
-                                            text: text.clone(),
-                                        }
-                                    };
-                                // 同じスコープで export したマクロを 1 語で取り込む `use m as x;` は、マクロの
-                                // 名前空間では crate root の `m` を取り込む (型・値の名前空間は書いたとおり)。
-                                if origin == UsePathOrigin::Bare
-                                    && module.is_empty()
-                                    && namespaces & MACRO != 0
-                                    && exported_here.contains(&item)
-                                {
-                                    exports.providers.push(provider(
-                                        namespaces & !MACRO,
-                                        module,
-                                        origin,
-                                    ));
-                                    exports.providers.push(provider(
-                                        MACRO,
-                                        Vec::new(),
-                                        UsePathOrigin::Anchored,
-                                    ));
-                                } else {
-                                    exports.providers.push(provider(namespaces, module, origin));
-                                }
-                            }
-                            RustPubUseEdge::Wildcard {
-                                target_module,
-                                origin,
-                                ..
-                            } => exports.globs.push(Glob {
-                                scope: item_scope.clone(),
-                                availability: availability.clone(),
-                                availability_raw: availability_raw.clone(),
-                                module: unraw_all(target_module),
-                                origin,
-                                text: text.clone(),
-                            }),
-                        }
-                    }
+                    exports.providers.push(module);
                 }
                 "foreign_mod_item" => {
-                    // `extern "C" { pub fn f(); pub static S: u8; }` の中の項目も module の名前を作る。
-                    if let Some(body) = item.child_by_field_name("body") {
-                        let mut inner_cursor = body.walk();
-                        for inner in body.named_children(&mut inner_cursor) {
-                            let namespaces = match inner.kind() {
-                                "function_signature_item" | "static_item" => VALUE,
-                                "type_item" => TYPE,
-                                _ => continue,
-                            };
-                            let kind = match inner.kind() {
-                                "function_signature_item" => "function",
-                                "static_item" => "static",
-                                _ => "type",
-                            };
-                            let Some(name) = inner
-                                .child_by_field_name("name")
-                                .and_then(|name| name.utf8_text(source).ok())
-                                .map(|name| unraw(name).into_owned())
-                            else {
-                                continue;
-                            };
-                            let (availability, availability_raw) = item_availability(inner, source);
-                            exports.providers.push(Provider {
-                                name,
-                                namespaces,
-                                scope: scope_of(visibility(inner, source, &current)),
-                                availability,
-                                availability_raw,
-                                kind: ProviderKind::Declared(kind),
-                                text: String::new(),
-                            });
-                        }
-                    }
+                    collect_foreign_items(&mut exports.providers, item, source, &current)
+                }
+                "use_declaration" => collect_use(exports, item, source, &current, &exported_here),
+                "extern_crate_declaration" => {
+                    collect_extern_crate(exports, &mut order, item, source, &current)
+                }
+                "macro_definition" => {
+                    collect_macro_definition(exports, &mut order, item, source, &current)
                 }
                 "macro_invocation" | "expression_statement" => {
-                    let (availability, availability_raw) = item_availability(item, source);
-                    let binding_tokens = |node| {
-                        private_macro_bodies::binding_tokens(
-                            node,
-                            source,
-                            &index.private_macro_bodies,
-                        )
-                    };
-                    let tokens = binding_tokens(item);
-                    // 呼び出すマクロの名前 (`a::b!` なら `b`)。
-                    let invocation = if item.kind() == "macro_invocation" {
-                        Some(item)
-                    } else {
-                        let mut inner_cursor = item.walk();
-                        item.named_children(&mut inner_cursor)
-                            .find(|child| child.kind() == "macro_invocation")
-                    };
-                    // 経路の名前は構文の字句から取る (コメントを挟んでも名前を変えない)。
-                    let macro_path: Vec<String> = invocation
-                        .and_then(|invocation| invocation.child_by_field_name("macro"))
-                        .map(|path| {
-                            tokens_of(path, source)
-                                .iter()
-                                .filter_map(|token| {
-                                    token
-                                        .split_once(':')
-                                        .filter(|(kind, _)| !kind.is_empty())
-                                        .map(|(_, text)| unraw(text).into_owned())
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let macro_name = macro_path.last().cloned();
-                    // 呼び出すマクロの名前は作る名前に数えない (引数の中の名前だけ)。
-                    let arguments: Vec<String> = invocation
-                        .and_then(|invocation| {
-                            let mut inner_cursor = invocation.walk();
-                            invocation
-                                .named_children(&mut inner_cursor)
-                                .find(|child| child.kind() == "token_tree")
-                        })
-                        .map(binding_tokens)
-                        .unwrap_or_else(|| tokens.clone());
-                    if let Some(name) = &macro_name {
-                        order.push((
-                            "call",
-                            name.clone(),
-                            text_digest(&format!(
-                                "{} | {}",
-                                tokens.join(" "),
-                                availability_raw.join(" ")
-                            )),
-                        ));
+                    let call = macro_invocation(item, index);
+                    if let Some(name) = &call.macro_name {
+                        let detail = format!("{} | {}", call.text, call.availability_raw.join(" "));
+                        order.push(("call", name.clone(), text_digest(&detail)));
                     }
-                    // 呼び出しの経路の名前 (呼ぶ名前を除く) と、引数の中の呼び出しの経路の名前。
-                    let mut paths = call_paths_in(&arguments);
-                    paths.extend(
-                        macro_path
-                            .iter()
-                            .take(macro_path.len().saturating_sub(1))
-                            .cloned(),
-                    );
-                    paths.sort();
-                    paths.dedup();
-                    exports.opaque.push(Opaque {
-                        availability,
-                        availability_raw,
-                        text: tokens.join(" "),
-                        mentions: names_in(&arguments),
-                        macro_name,
-                        calls: calls_in(&arguments),
-                        paths,
-                    });
+                    exports.opaque.push(call);
                 }
                 _ => {}
             }
         }
-        // cfg で分けた同じ経路の inline module は、別々の並びをつなぐ (上書きしない)。
-        let found = macro_order(&order);
-        if !found.is_empty() {
-            if !exports.macro_order.is_empty() {
-                exports.macro_order.push("--".to_owned());
-            }
-            exports.macro_order.extend(found);
-        }
+        append_macro_order(&mut exports.macro_order, &order);
     }
     for (pseudo, variants) in enum_scopes {
         result.entry(pseudo).or_default().providers.extend(variants);
     }
     result
+}
+
+fn field_name(item: Node<'_>, source: &[u8], field: &str) -> Option<String> {
+    item.child_by_field_name(field)
+        .and_then(|name| name.utf8_text(source).ok())
+        .map(|name| unraw(name).into_owned())
+}
+
+fn declared_provider(
+    item: Node<'_>,
+    source: &[u8],
+    kind: &'static str,
+    namespaces: u8,
+    scope: ModuleScope,
+) -> Option<Provider> {
+    let name = field_name(item, source, "name")?;
+    let (availability, availability_raw) = item_availability(item, source);
+    Some(Provider {
+        name,
+        namespaces,
+        scope,
+        availability,
+        availability_raw,
+        kind: ProviderKind::Declared(kind),
+        text: String::new(),
+    })
+}
+
+fn push_with_constructor(providers: &mut Vec<Provider>, ty: Provider, scope: ConstructorScope) {
+    let constructor = Provider {
+        namespaces: VALUE,
+        scope: scope.narrow,
+        ..ty.clone()
+    };
+    providers.push(ty);
+    if let Some((wide, condition)) = scope.wide {
+        let mut conditional = Provider {
+            scope: wide,
+            availability: None,
+            ..constructor.clone()
+        };
+        conditional.availability_raw.push(condition);
+        providers.push(constructor);
+        providers.push(conditional);
+    } else {
+        providers.push(constructor);
+    }
+}
+
+fn enum_variants(body: Node<'_>, source: &[u8], ty: &Provider) -> Vec<Provider> {
+    let mut variants = Vec::new();
+    let mut cursor = body.walk();
+    for variant in body.named_children(&mut cursor) {
+        if variant.kind() != "enum_variant" {
+            continue;
+        }
+        let Some(mut provider) =
+            declared_provider(variant, source, "variant", TYPE, ty.scope.clone())
+        else {
+            continue;
+        };
+        provider.availability = ty
+            .availability
+            .clone()
+            .zip(provider.availability)
+            .map(|(outer, inner)| outer.into_iter().chain(inner).collect());
+        let mut raw = ty.availability_raw.clone();
+        raw.append(&mut provider.availability_raw);
+        provider.availability_raw = raw;
+
+        // 名前の付いたフィールドの variant は型だけ、ほかは型と値 (コンストラクタ)。
+        // `#[non_exhaustive]` の variant のコンストラクタは crate の外から使えない
+        // (`cfg_attr` で付くなら、効く設定の狭い範囲と、有るかを決めない広い範囲)。
+        if variant
+            .child_by_field_name("body")
+            .is_some_and(|body| body.kind() == "field_declaration_list")
+        {
+            variants.push(provider);
+            continue;
+        }
+        let narrow = narrower(ty.scope.clone(), Some(Vec::new()));
+        match attribute_named(variant, source, "non_exhaustive") {
+            Some(conditional) if narrow != ty.scope => {
+                let wide = conditional.map(|attribute| (ty.scope.clone(), attribute));
+                push_with_constructor(&mut variants, provider, ConstructorScope { narrow, wide });
+            }
+            _ => {
+                provider.namespaces |= VALUE;
+                variants.push(provider);
+            }
+        }
+    }
+    variants
+}
+
+// `extern "C"` の中の項目も module の名前を作る。
+fn collect_foreign_items(
+    providers: &mut Vec<Provider>,
+    item: Node<'_>,
+    source: &[u8],
+    current: &[String],
+) {
+    let Some(body) = item.child_by_field_name("body") else {
+        return;
+    };
+    let mut cursor = body.walk();
+    for inner in body.named_children(&mut cursor) {
+        let (kind, namespaces) = match inner.kind() {
+            "function_signature_item" => ("function", VALUE),
+            "static_item" => ("static", VALUE),
+            "type_item" => ("type", TYPE),
+            _ => continue,
+        };
+        let scope = scope_of(visibility(inner, source, current));
+        providers.extend(declared_provider(inner, source, kind, namespaces, scope));
+    }
+}
+
+fn collect_extern_crate(
+    exports: &mut ScopeExports,
+    order: &mut Vec<MacroOrderEntry>,
+    item: Node<'_>,
+    source: &[u8],
+    current: &[String],
+) {
+    let crate_name = field_name(item, source, "name");
+    let (availability, availability_raw) = item_availability(item, source);
+    let text = tokens_of(item, source).join(" ");
+    // `#[macro_use]` の `extern crate` は、その crate のマクロを macro_use prelude に入れる (取り込み
+    // の無い名前の呼び出しが見る)。並びに入れて、crate の並びに依らせる (`as _` でも)。
+    // 取り込むマクロのリスト (`#[macro_use(m)]`) も字面に入れる。
+    let macro_use = attribute_texts(item, source, "macro_use");
+    if !macro_use.is_empty() {
+        order.push((
+            "use-crate",
+            crate_name.clone().unwrap_or_default(),
+            text_digest(&format!(
+                "{} | {} | {}",
+                availability_raw.join(" "),
+                macro_use.join(" "),
+                text
+            )),
+        ));
+    }
+    let Some(crate_name) = crate_name else { return };
+    let name = field_name(item, source, "alias").unwrap_or_else(|| crate_name.clone());
+    if name != "_" {
+        exports.providers.push(Provider {
+            name,
+            namespaces: TYPE,
+            scope: scope_of(visibility(item, source, current)),
+            availability,
+            availability_raw,
+            kind: ProviderKind::ExternCrate(crate_name),
+            text,
+        });
+    }
+}
+
+fn collect_use(
+    exports: &mut ScopeExports,
+    item: Node<'_>,
+    source: &[u8],
+    current: &[String],
+    exported_here: &HashSet<String>,
+) {
+    let Some(argument) = item.child_by_field_name("argument") else {
+        return;
+    };
+    let (availability, availability_raw) = item_availability(item, source);
+    let tokens = tokens_of(item, source);
+    let text = tokens.join(" ");
+    let mut edges = Vec::new();
+    let mut self_edges = Vec::new();
+    if expand_rust_use_tree_edges_marking_self(
+        argument,
+        source,
+        &[],
+        current,
+        current,
+        None,
+        &mut edges,
+        &mut self_edges,
+    )
+    .is_none()
+    {
+        exports.opaque.push(Opaque {
+            availability,
+            availability_raw,
+            text,
+            mentions: names_in(&tokens),
+            macro_name: None,
+            calls: Vec::new(),
+            paths: Vec::new(),
+        });
+        return;
+    }
+    let scope = scope_of(visibility(item, source, current));
+    let provider = |name, namespaces, module, item, origin| Provider {
+        name,
+        namespaces,
+        scope: scope.clone(),
+        availability: availability.clone(),
+        availability_raw: availability_raw.clone(),
+        kind: ProviderKind::Use {
+            module,
+            item,
+            origin,
+        },
+        text: text.clone(),
+    };
+    // `crate`・`self`・`super` だけの経路の別名は、先の module の取り込みにする (crate
+    // root は先の名前の無い取り込み)。
+    for (alias, mut module) in keyword_aliases(argument, source, current) {
+        let item = module.pop().unwrap_or_default();
+        exports
+            .providers
+            .push(provider(alias, TYPE, module, item, UsePathOrigin::Anchored));
+    }
+
+    let unraw_all = |module: Vec<String>| -> Vec<String> {
+        module.iter().map(|s| unraw(s).into_owned()).collect()
+    };
+    for (position, edge) in edges.into_iter().enumerate() {
+        match edge {
+            RustPubUseEdge::Named {
+                exported_name,
+                target_module,
+                target_item,
+                origin,
+                ..
+            } => {
+                let name = unraw(&exported_name).into_owned();
+                if name == "_" {
+                    continue;
+                }
+                let module = unraw_all(target_module);
+                let item = unraw(&target_item).into_owned();
+                let namespaces = if self_edges.contains(&position) {
+                    TYPE
+                } else {
+                    ALL
+                };
+                // 同じスコープで export したマクロを 1 語で取り込む `use m as x;` は、マクロの
+                // 名前空間では crate root の `m` を取り込む (型・値の名前空間は書いたとおり)。
+                if origin == UsePathOrigin::Bare
+                    && module.is_empty()
+                    && namespaces & MACRO != 0
+                    && exported_here.contains(&item)
+                {
+                    exports.providers.push(provider(
+                        name.clone(),
+                        namespaces & !MACRO,
+                        module,
+                        item.clone(),
+                        origin,
+                    ));
+                    exports.providers.push(provider(
+                        name,
+                        MACRO,
+                        Vec::new(),
+                        item,
+                        UsePathOrigin::Anchored,
+                    ));
+                } else {
+                    exports
+                        .providers
+                        .push(provider(name, namespaces, module, item, origin));
+                }
+            }
+            RustPubUseEdge::Wildcard {
+                target_module,
+                origin,
+                ..
+            } => exports.globs.push(Glob {
+                scope: scope.clone(),
+                availability: availability.clone(),
+                availability_raw: availability_raw.clone(),
+                module: unraw_all(target_module),
+                origin,
+                text: text.clone(),
+            }),
+        }
+    }
+}
+
+// 同じスコープ内の `use` が定義より前にあっても、crate root のマクロを取り込む。
+fn exported_macro_names(scope: Node<'_>, source: &[u8]) -> HashSet<String> {
+    let mut cursor = scope.walk();
+    scope
+        .named_children(&mut cursor)
+        .filter(|child| {
+            child.kind() == "macro_definition"
+                && attribute_named(*child, source, "macro_export") == Some(None)
+        })
+        .filter_map(|child| field_name(child, source, "name"))
+        .collect()
+}
+
+fn module_order_entry(item: Node<'_>, source: &[u8], module: &Provider) -> MacroOrderEntry {
+    // cfg で分けた同じ名前の module を区別し (条件の字面の指紋)、`#[macro_use]` (中の
+    // マクロを後の textual scope へ出す) は、それだけで並びを持つ理由にする。
+    let macro_use = attribute_named(item, source, "macro_use").or_else(|| {
+        item.child_by_field_name("body")
+            .and_then(|body| inner_macro_use(body, source))
+            .map(Some)
+    });
+    let detail = text_digest(&format!(
+        "{} | {macro_use:?}",
+        module.availability_raw.join(" ")
+    ));
+    let kind = if macro_use.is_some() {
+        "use-mod"
+    } else {
+        "mod"
+    };
+    (kind, module.name.clone(), detail)
+}
+
+fn collect_macro_definition(
+    exports: &mut ScopeExports,
+    order: &mut Vec<MacroOrderEntry>,
+    item: Node<'_>,
+    source: &[u8],
+    current: &[String],
+) {
+    let Some(mut provider) = declared_provider(item, source, "macro", MACRO, None) else {
+        return;
+    };
+    // 作り得る名前と呼び出すマクロは、規則の右辺 (展開する字句) から集める (見出しの
+    // マクロ自身の名前や、左辺の断片の指定は数えない)。
+    let mut expansion: Vec<String> = Vec::new();
+    let mut rule_cursor = item.walk();
+    for rule in item.named_children(&mut rule_cursor) {
+        if rule.kind() == "macro_rule"
+            && let Some(right) = rule.child_by_field_name("right")
+        {
+            expansion.extend(tokens_of(right, source));
+        }
+    }
+    let text = format!(
+        "{} | {}",
+        tokens_of(item, source).join(" "),
+        provider.availability_raw.join(" ")
+    );
+    order.push(("def", provider.name.clone(), text_digest(&text)));
+    exports.macro_bodies.push(MacroBody {
+        name: provider.name.clone(),
+        mentions: names_in(&expansion),
+        calls: calls_in(&expansion),
+        paths: call_paths_in(&expansion),
+        dynamic: passes_arguments(&expansion),
+        forwards: forwarded_calls(&expansion),
+        text,
+    });
+
+    // `#[macro_export]` の `macro_rules!` は crate root の公開の名前を作る。ほかは今の
+    // スコープだけ (`pub(crate) use m;` で取り込める)。`cfg_attr` で条件付きに export
+    // するものは、crate root の名前の有る条件を決められない (読めない属性とする)。
+    match attribute_named(item, source, "macro_export") {
+        Some(None) => exports.exported_macros.push(provider),
+        Some(Some(attribute)) => {
+            exports.providers.push(Provider {
+                scope: Some(current.to_vec()),
+                ..provider.clone()
+            });
+            provider.availability = None;
+            provider.availability_raw.push(attribute);
+            exports.exported_macros.push(provider);
+        }
+        None => {
+            provider.scope = Some(current.to_vec());
+            exports.providers.push(provider);
+        }
+    }
+}
+
+fn macro_invocation(item: Node<'_>, index: &DependencyIndex) -> Opaque {
+    let source = &index.source;
+    let (availability, availability_raw) = item_availability(item, source);
+    let binding_tokens =
+        |node| private_macro_bodies::binding_tokens(node, source, &index.private_macro_bodies);
+    let tokens = binding_tokens(item);
+    // 呼び出すマクロの名前 (`a::b!` なら `b`)。
+    let invocation = if item.kind() == "macro_invocation" {
+        Some(item)
+    } else {
+        let mut inner_cursor = item.walk();
+        item.named_children(&mut inner_cursor)
+            .find(|child| child.kind() == "macro_invocation")
+    };
+    // 経路の名前は構文の字句から取る (コメントを挟んでも名前を変えない)。
+    let mut macro_path: Vec<String> = invocation
+        .and_then(|invocation| invocation.child_by_field_name("macro"))
+        .map(|path| {
+            tokens_of(path, source)
+                .iter()
+                .filter_map(|token| {
+                    token
+                        .split_once(':')
+                        .filter(|(kind, _)| !kind.is_empty())
+                        .map(|(_, text)| unraw(text).into_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let macro_name = macro_path.pop();
+    // 呼び出すマクロの名前は作る名前に数えない (引数の中の名前だけ)。
+    let arguments: Vec<String> = invocation
+        .and_then(|invocation| {
+            let mut inner_cursor = invocation.walk();
+            invocation
+                .named_children(&mut inner_cursor)
+                .find(|child| child.kind() == "token_tree")
+        })
+        .map(binding_tokens)
+        .unwrap_or_else(|| tokens.clone());
+    // 呼び出しの経路の名前 (呼ぶ名前を除く) と、引数の中の呼び出しの経路の名前。
+    let mut paths = call_paths_in(&arguments);
+    paths.extend(macro_path);
+    paths.sort();
+    paths.dedup();
+    Opaque {
+        availability,
+        availability_raw,
+        text: tokens.join(" "),
+        mentions: names_in(&arguments),
+        macro_name,
+        calls: calls_in(&arguments),
+        paths,
+    }
 }
 
 /// 名前を作るものの、旧新の比較に使う字面 (名前、種類と先、名前空間、見える範囲、有る条件)。
@@ -1355,10 +1352,91 @@ pub(crate) fn reexport_change(
 
 #[cfg(test)]
 mod tests {
-    use super::{attribute_applies, attribute_text, cfg_attr_applies_visiting};
+    use super::{
+        ALL, DependencyIndex, MACRO, ProviderKind, TYPE, UsePathOrigin, VALUE, attribute_applies,
+        attribute_text, cfg_attr_applies_visiting, exports,
+    };
     use crate::engine::tree_walk::{Children, Walk, walk_preorder};
     use crate::language::LangId;
     use std::ops::ControlFlow;
+
+    #[test]
+    fn bare_import_splits_only_the_locally_exported_macro() {
+        let source = br#"
+            pub use make as alias;
+            pub use other as ordinary;
+            pub use crate::tools::{self as tools_alias, *};
+            #[macro_export]
+            macro_rules! make { () => {} }
+        "#;
+        let index = DependencyIndex::new(source, "src/inner.rs").unwrap();
+        let scopes = exports(&index, &["inner".to_owned()]);
+        let scope = &scopes[&Vec::new()];
+        let imports: Vec<_> = scope
+            .providers
+            .iter()
+            .map(|provider| {
+                let ProviderKind::Use { origin, .. } = &provider.kind else {
+                    panic!("unexpected provider: {provider:?}");
+                };
+                (provider.name.as_str(), provider.namespaces, *origin)
+            })
+            .collect();
+        assert_eq!(
+            imports,
+            [
+                ("alias", TYPE | VALUE, UsePathOrigin::Bare),
+                ("alias", MACRO, UsePathOrigin::Anchored),
+                ("ordinary", ALL, UsePathOrigin::Bare),
+                ("tools_alias", TYPE, UsePathOrigin::Anchored),
+            ]
+        );
+        assert_eq!(scope.globs.len(), 1);
+        assert_eq!(scope.globs[0].module, ["tools"]);
+        assert_eq!(scope.exported_macros[0].name, "make");
+    }
+
+    #[test]
+    fn variants_inherit_conditions_and_restrict_only_the_constructor() {
+        let source = br#"
+            #[cfg(unix)]
+            pub enum E {
+                Unit,
+                Record { field: u8 },
+                #[cfg(feature = "pair")]
+                #[cfg_attr(test, non_exhaustive)]
+                Pair(u8, u8),
+            }
+        "#;
+        let index = DependencyIndex::new(source, "src/lib.rs").unwrap();
+        let scopes = exports(&index, &[]);
+        let variants = &scopes[&vec!["E".to_owned()]].providers;
+        let entries: Vec<_> = variants
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.namespaces,
+                    p.scope.as_deref(),
+                    p.availability.as_ref().map(Vec::len),
+                )
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("Unit", TYPE | VALUE, None, Some(1)),
+                ("Record", TYPE, None, Some(1)),
+                ("Pair", TYPE, None, Some(2)),
+                ("Pair", VALUE, Some([].as_slice()), Some(2)),
+                ("Pair", VALUE, None, None),
+            ]
+        );
+        assert_eq!(
+            variants[4].availability_raw.last().unwrap(),
+            "#[cfg_attr(test,non_exhaustive)]"
+        );
+    }
 
     /// `source` を Rust として読み、最初の属性の節 (`attribute_item`) を `check` に渡す。
     fn with_first_attribute(source: &[u8], check: impl FnOnce(tree_sitter::Node<'_>)) {
