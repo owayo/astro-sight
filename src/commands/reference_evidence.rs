@@ -96,6 +96,11 @@ pub(super) fn merge_observations(all: &mut ReferenceObservations, extra: &Refere
     all.omitted = all.total - all.shown;
 }
 
+#[cfg(test)]
+thread_local! {
+    static SCOPE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn scope(
     root: &Path,
     files: &[PathBuf],
@@ -104,6 +109,8 @@ fn scope(
     complete: bool,
     diagnostics: Vec<TruncationInfo>,
 ) -> ReferenceScanScope {
+    #[cfg(test)]
+    SCOPE_BUILDS.set(SCOPE_BUILDS.get() + 1);
     let mut paths: Vec<_> = files.iter().map(|file| relative(root, file)).collect();
     paths.sort();
     paths.dedup();
@@ -272,6 +279,14 @@ pub(crate) fn attach_api<'a>(
         .as_ref()
         .map(|collection| collection.unanalyzable_truncations(&root))
         .unwrap_or_default();
+    let common = scope(
+        &root,
+        files,
+        "api_reference_index",
+        false,
+        collection.is_some() && notices.is_empty(),
+        notices,
+    );
     let mut metadata = MetadataCache::default();
     for change in changes
         .iter_mut()
@@ -292,25 +307,19 @@ pub(crate) fn attach_api<'a>(
                 );
             }
         }
-        let mut diagnostics = notices.clone();
-        let complete = collection.is_some() && notices.is_empty() && complete(name);
-        if !complete {
-            diagnostics.push(TruncationInfo::source_analysis_failed(
-                ".",
-                "reference-index input completeness was not proven".to_owned(),
-            ));
+        let mut scan = common.clone();
+        scan.complete = scan.complete && complete(name);
+        if !scan.complete {
+            scan.diagnostics
+                .push(TruncationInfo::source_analysis_failed(
+                    ".",
+                    "reference-index input completeness was not proven".to_owned(),
+                ));
         }
         change.reference_evidence = Some(ReferenceEvidence {
             classification: ReferenceClassification::NoResolvedDirectCallers,
             attribution: "non_definition_name_match",
-            scope: scope(
-                &root,
-                files,
-                "api_reference_index",
-                false,
-                complete,
-                diagnostics,
-            ),
+            scope: scan,
             references,
             external_entry: metadata.evidence(&root, &change.file, &change.name, &change.kind),
         });
@@ -580,6 +589,45 @@ fn valid_path(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_scope_is_built_once_and_completeness_is_per_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_str().unwrap();
+        for i in 0..40 {
+            std::fs::write(temp.path().join(format!("file_{i:02}.rs")), "").unwrap();
+        }
+        let mut changes: Vec<_> = ["first", "second", "third"]
+            .into_iter()
+            .map(|name| {
+                ApiSymbolChange::new(
+                    name.into(),
+                    "function".into(),
+                    "file_00.rs".into(),
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        SCOPE_BUILDS.set(0);
+        attach_api(dir, &mut changes, |_| None, |_| true);
+        assert_eq!(SCOPE_BUILDS.get(), 0);
+
+        for change in &mut changes {
+            change.no_resolved_internal_callers = true;
+        }
+        attach_api(dir, &mut changes, |_| None, |name| name != "second");
+        for change in &changes {
+            let scan = &change.reference_evidence.as_ref().unwrap().scope;
+            assert_eq!(scan.total_files, 40);
+            assert_eq!(scan.omitted_files, 8);
+            assert_eq!(scan.files[0], "file_00.rs");
+            assert_eq!(scan.files[31], "file_31.rs");
+            assert_eq!(scan.complete, change.name != "second");
+            assert_eq!(scan.diagnostics.is_empty(), scan.complete);
+        }
+        assert_eq!(SCOPE_BUILDS.get(), 1);
+    }
 
     #[test]
     fn reference_evidence_samples_report_totals_and_keep_deterministic_sites() {
