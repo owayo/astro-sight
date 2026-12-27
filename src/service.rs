@@ -320,24 +320,28 @@ impl AppService {
         let root = tree.root_node();
 
         // 利用者が見やすいよう、レスポンスの location には元のパス表記を残す。
-        let location = match (p.line, p.col, p.end_line, p.end_col) {
-            (Some(l), Some(c), Some(el), Some(ec)) => LocationKey::range(p.path, l, c, el, ec),
-            (Some(l), Some(c), _, _) => LocationKey::point(p.path, l, c),
-            (Some(l), None, _, _) => LocationKey::point(p.path, l, 0),
-            _ => LocationKey::file_only(p.path),
-        };
-
-        let ast_nodes = match (p.line, p.end_line) {
+        let c = p.col.unwrap_or(0);
+        let (location, ast_nodes) = match (p.line, p.end_line) {
             (Some(l), Some(el)) => {
-                let c = p.col.unwrap_or(0);
+                let location = match p.end_col {
+                    Some(ec) => LocationKey::range(p.path, l, c, el, ec),
+                    None => LocationKey {
+                        end_line: Some(el),
+                        ..LocationKey::point(p.path, l, c)
+                    },
+                };
                 let ec = p.end_col.unwrap_or(usize::MAX);
-                extractor::extract_range(root, &source, l, c, el, ec, p.depth)
+                let nodes = extractor::extract_range(root, &source, l, c, el, ec, p.depth);
+                (location, nodes)
             }
-            (Some(l), None) => {
-                let c = p.col.unwrap_or(0);
-                extractor::extract_at_point(root, &source, l, c, p.depth)
-            }
-            _ => extractor::extract_full(root, &source, p.depth),
+            (Some(l), None) => (
+                LocationKey::point(p.path, l, c),
+                extractor::extract_at_point(root, &source, l, c, p.depth),
+            ),
+            _ => (
+                LocationKey::file_only(p.path),
+                extractor::extract_full(root, &source, p.depth),
+            ),
         };
 
         let source_str = std::str::from_utf8(&source).unwrap_or("");
