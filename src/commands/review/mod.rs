@@ -278,7 +278,7 @@ fn review_attempt_with_swift_protocols(
     // `ASTRO_SIGHT_FORCE_CI_LANG_IMPACT=1` で従来挙動に戻せる (デバッグ用)。
     // diff は CI 言語判定 / changed_file_set / api_changes / dead_code filter / touched-symbols
     // で繰り返し参照するため、ここで一度だけ parse して再利用する。
-    let diff_files = crate::engine::diff::parse_unified_diff(&diff_input);
+    let diff_files = crate::engine::diff::parse_unified_diff_checked(&diff_input)?;
     if crate::engine::impact::should_skip_ci_only_diff(&diff_files) {
         ensure_review_diff_unchanged(
             dir,

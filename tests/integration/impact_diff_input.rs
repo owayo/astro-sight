@@ -7,6 +7,79 @@
 use super::support::*;
 
 #[test]
+fn quoted_diff_file_matches_plain_paths_for_changes_api_and_hook() {
+    let repo = TestRepo::new();
+    let old = "export function size(x: number) { return x; }";
+    let new = "export function size(x: number, y: number) { return x + y; }";
+    repo.write("木.ts", format!("{old}\n"));
+    repo.write("app.ts", "import { size } from './木';\nsize(1);\n");
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write("木.ts", format!("{new}\n"));
+
+    let check = |headers: &str| {
+        repo.write(
+            "change.diff",
+            format!("{headers}\n@@ -1 +1 @@\n-{old}\n+{new}\n"),
+        );
+        let path = repo.path("change.diff");
+        let args = ["--diff-file", path.to_str().unwrap()];
+        let context = repo.run_json("context", &args);
+        let review = repo.run_json("review", &args);
+        let hook = cargo_bin()
+            .args(["review", "--hook", "--dir"])
+            .arg(repo.root())
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            context["changes"].clone(),
+            review["api_changes"].clone(),
+            hook.status.code(),
+        )
+    };
+    let plain = check("--- a/木.ts\n+++ b/木.ts");
+    assert_eq!(plain.0[0]["path"], "木.ts", "{plain:?}");
+    assert_eq!(plain.1["modified"][0]["name"], "size", "{plain:?}");
+    assert_eq!(plain.2, Some(1));
+    let quoted = check("--- \"a/\\346\\234\\250.ts\"\n+++ \"b/\\346\\234\\250.ts\"");
+    assert_eq!(quoted, plain);
+}
+
+#[test]
+fn quoted_diff_file_rejects_undecodable_headers() {
+    let repo = TestRepo::new();
+    for headers in [
+        "--- \"a/\\377.ts\"\n+++ b/file.ts",
+        "--- a/file.ts\n+++ \"b/\\x.ts\"",
+    ] {
+        repo.write("bad.diff", format!("{headers}\n@@ -1 +1 @@\n-a\n+b\n"));
+        for command in ["context", "review", "dead-code"] {
+            let mut cli = cargo_bin();
+            cli.args([command, "--dir"]).arg(repo.root());
+            if command == "review" {
+                cli.arg("--hook");
+            }
+            let output = cli
+                .arg("--diff-file")
+                .arg(repo.path("bad.diff"))
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["error"]["code"], "INVALID_REQUEST", "{result}");
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("header"),
+                "{result}"
+            );
+        }
+    }
+}
+
+#[test]
 fn untracked_source_read_failure_blocks_hooks() {
     let repo = TestRepo::new();
     repo.create_dir_all("src");

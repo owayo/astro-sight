@@ -2244,7 +2244,7 @@ pub fn cmd_dead_code_with_swift_protocols(
                 return write_cli_output(serialize_cli_document(&result, output)?);
             }
 
-            let parsed = crate::engine::diff::parse_unified_diff(&diff);
+            let parsed = crate::engine::diff::parse_unified_diff_checked(&diff)?;
             ResolvedDeadCodeDiff {
                 input: Some(diff),
                 files: Some(parsed),
