@@ -285,15 +285,16 @@ fn dispatch_command(
             component_depth,
             base,
         } => {
-            let result =
-                service.analyze_metrics(&astro_sight::models::metrics::MetricsOptions {
+            let result = service.analyze_metrics_for_output(
+                &astro_sight::models::metrics::MetricsOptions {
                     dir,
                     glob,
                     component,
                     component_depth,
                     include_generated,
                     base,
-                })?;
+                },
+            )?;
             write_cli_output(commands::serialize_cli_document(&result, output)?)
         }
         Commands::Ast {

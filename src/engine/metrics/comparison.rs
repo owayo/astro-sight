@@ -4,9 +4,9 @@ use anyhow::Result;
 
 use crate::models::metrics::*;
 
-pub(crate) fn attach(
-    current: &mut MetricsResult,
-    baseline: MetricsResult,
+pub(crate) fn attach<E: AsRef<[DependencyEdge]>>(
+    current: &mut MetricsResult<E>,
+    baseline: MetricsResult<E>,
     commit: String,
 ) -> Result<()> {
     let before = &baseline.dependencies;
@@ -58,16 +58,28 @@ pub(crate) fn attach(
             })
         })
         .collect();
-    let old_edges: BTreeSet<_> = baseline.edges.iter().map(|e| (&e.from, &e.to)).collect();
-    let new_edges: BTreeSet<_> = current.edges.iter().map(|e| (&e.from, &e.to)).collect();
+    let old_edges: BTreeSet<_> = baseline
+        .edges
+        .as_ref()
+        .iter()
+        .map(|e| (&e.from, &e.to))
+        .collect();
+    let new_edges: BTreeSet<_> = current
+        .edges
+        .as_ref()
+        .iter()
+        .map(|e| (&e.from, &e.to))
+        .collect();
     let added_edges = current
         .edges
+        .as_ref()
         .iter()
         .filter(|e| !old_edges.contains(&(&e.from, &e.to)))
         .cloned()
         .collect();
     let removed_edges = baseline
         .edges
+        .as_ref()
         .iter()
         .filter(|e| !new_edges.contains(&(&e.from, &e.to)))
         .cloned()

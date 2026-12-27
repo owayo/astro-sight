@@ -170,7 +170,8 @@ pub struct UnresolvedDependency {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct MetricsResult {
+#[serde(bound(serialize = "E: AsRef<[DependencyEdge]>"))]
+pub struct MetricsResult<E = Vec<DependencyEdge>> {
     pub component_unit: ComponentUnit,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub component_depth: Option<usize>,
@@ -182,8 +183,10 @@ pub struct MetricsResult {
     pub dependencies: DependencyMetrics,
     pub components: Vec<ComponentMetrics>,
     pub files: Vec<FileMetrics>,
-    pub file_edges: Vec<DependencyEdge>,
-    pub edges: Vec<DependencyEdge>,
+    #[serde(serialize_with = "serialize_edges")]
+    pub file_edges: E,
+    #[serde(serialize_with = "serialize_edges")]
+    pub edges: E,
     /// 強連結成分。自己 import はファイル間依存から除く。
     pub cycles: Vec<Vec<String>>,
     pub cycle_evidence_mode: &'static str,
@@ -197,7 +200,14 @@ pub struct MetricsResult {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub truncations: Vec<TruncationInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub comparison: Option<MetricsComparison>,
+    pub comparison: Option<MetricsComparison<E>>,
+}
+
+fn serialize_edges<S: serde::Serializer>(
+    edges: &impl AsRef<[DependencyEdge]>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    edges.as_ref().serialize(serializer)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -222,10 +232,11 @@ pub struct ComponentChange {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct MetricsComparison {
+#[serde(bound(serialize = "E: AsRef<[DependencyEdge]>"))]
+pub struct MetricsComparison<E = Vec<DependencyEdge>> {
     pub base_commit: String,
     pub target: &'static str,
-    pub baseline: Box<MetricsResult>,
+    pub baseline: Box<MetricsResult<E>>,
     pub delta: MetricsDelta,
     pub normalization_changed: bool,
     pub coverage_changed: bool,

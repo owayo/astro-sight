@@ -230,7 +230,7 @@ impl AstroSightServer {
         &self,
         params: Parameters<crate::models::metrics::MetricsOptions>,
     ) -> Result<CallToolResult, McpError> {
-        self.to_tool_result(self.service.analyze_metrics(&params.0))
+        self.to_tool_result(self.service.analyze_metrics_for_output(&params.0))
     }
 
     pub fn new(output: OutputOptions) -> Self {

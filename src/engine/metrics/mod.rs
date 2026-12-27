@@ -13,11 +13,18 @@ mod js_config;
 mod resolve;
 mod rust_modules;
 
-pub(crate) fn analyze(
+pub(crate) trait EdgeStorage:
+    AsRef<[DependencyEdge]> + From<Vec<DependencyEdge>> + Clone
+{
+}
+impl EdgeStorage for Vec<DependencyEdge> {}
+impl EdgeStorage for std::sync::Arc<[DependencyEdge]> {}
+
+pub(crate) fn analyze<E: EdgeStorage>(
     dir: &Path,
     opts: &MetricsOptions,
     validate_path: impl Fn(&Path) -> Result<()>,
-) -> Result<MetricsResult> {
+) -> Result<MetricsResult<E>> {
     let mut collection = refs::collect_files_scan(
         dir,
         opts.glob.as_deref(),
@@ -42,11 +49,15 @@ pub(crate) fn analyze(
         rust: rust_modules::RustModules::build(dir, &paths, &validate_path)?,
         javascript: js_config::JsConfigs::build(dir, &paths, &validate_path)?,
     };
-    let mut dependencies = Vec::new();
+    let mut edges = BTreeSet::new();
+    let mut evidence: BTreeMap<(usize, usize), BTreeSet<DependencyEvidence>> = BTreeMap::new();
+    let mut summary = ResolutionSummary::default();
+    let mut external = Vec::new();
+    let mut unresolved = Vec::new();
     let mut diagnostics = resolution.javascript.diagnostics.clone();
     let mut total = ComplexityStats::default();
     // 逐次解析し、ファイルの処理が済んだら Tree を解放する。
-    for path in &collection.files {
+    for (from, path) in collection.files.iter().enumerate() {
         let name = relative(dir, path);
         let mut component = FileMetrics {
             path: name.clone(),
@@ -124,8 +135,8 @@ pub(crate) fn analyze(
                 &mut diagnostics,
             )
         })();
-        match analyzed {
-            Ok(imports) => dependencies.push(imports),
+        let imports = match analyzed {
+            Ok(imports) => imports,
             Err(error) => {
                 if error
                     .downcast_ref::<crate::error::AstroError>()
@@ -139,57 +150,63 @@ pub(crate) fn analyze(
                     "analysis_failed",
                     error.to_string(),
                 ));
-                dependencies.push(Vec::new());
+                Vec::new()
             }
-        }
+        };
+        // 全ファイルの ID は確定済み。解析に失敗したファイルも ID に対応する位置へ置く。
         components.push(component);
-    }
-    let mut edges = BTreeSet::new();
-    let mut evidence: BTreeMap<(usize, usize), BTreeSet<DependencyEvidence>> = BTreeMap::new();
-    let mut summary = ResolutionSummary::default();
-    let mut external = Vec::new();
-    let mut unresolved = Vec::new();
-    for (from, imports) in dependencies.into_iter().enumerate() {
-        for import in imports {
-            summary.static_imports += 1;
-            match import.resolve(&paths) {
-                Ok(to) if from != to => {
-                    summary.resolved_local_imports += 1;
-                    edges.insert((from, to));
-                    evidence
-                        .entry((from, to))
-                        .or_default()
-                        .insert(DependencyEvidence {
-                            path: components[from].path.clone(),
+        // 同じ use 宣言の項目は連続する。件数は各項目、重複する根拠は出力する分だけ数える。
+        for group in imports.chunk_by(|a, b| std::rc::Rc::ptr_eq(&a.source, &b.source)) {
+            let mut emitted = BTreeSet::new();
+            for import in group {
+                #[cfg(test)]
+                RESOLVED_IMPORTS.set(RESOLVED_IMPORTS.get() + 1);
+                summary.static_imports += 1;
+                match import.resolve(&paths) {
+                    Ok(to) if from != to => {
+                        summary.resolved_local_imports += 1;
+                        if group.len() > 1 && !emitted.insert(Ok((to, import.rule))) {
+                            continue;
+                        }
+                        edges.insert((from, to));
+                        evidence
+                            .entry((from, to))
+                            .or_default()
+                            .insert(DependencyEvidence {
+                                path: name.clone(),
+                                line: import.line,
+                                source: import.source.to_string(),
+                                target: relative(dir, &collection.files[to]),
+                                kind: import.kind.clone(),
+                                resolution: import.rule.into(),
+                            });
+                    }
+                    Ok(_) => {
+                        summary.resolved_local_imports += 1;
+                    }
+                    Err("external") => {
+                        summary.external_imports += 1;
+                        external.push(UnresolvedDependency {
+                            path: name.clone(),
                             line: import.line,
-                            source: import.source,
-                            target: components[to].path.clone(),
-                            kind: import.kind,
-                            resolution: import.rule.into(),
+                            source: import.source.to_string(),
+                            reason: "declared_external".into(),
                         });
-                }
-                Ok(_) => {
-                    summary.resolved_local_imports += 1;
-                }
-                Err("external") => {
-                    summary.external_imports += 1;
-                    external.push(UnresolvedDependency {
-                        path: components[from].path.clone(),
-                        line: import.line,
-                        source: import.source,
-                        reason: "declared_external".into(),
-                    });
-                }
-                Err(reason) => {
-                    summary.unresolved_imports += 1;
-                    summary.ambiguous_imports +=
-                        usize::from(matches!(reason, "ambiguous" | "ambiguous_path_mapping"));
-                    unresolved.push(UnresolvedDependency {
-                        path: components[from].path.clone(),
-                        line: import.line,
-                        source: import.source,
-                        reason: reason.into(),
-                    });
+                    }
+                    Err(reason) => {
+                        summary.unresolved_imports += 1;
+                        summary.ambiguous_imports +=
+                            usize::from(matches!(reason, "ambiguous" | "ambiguous_path_mapping"));
+                        if group.len() > 1 && !emitted.insert(Err(reason)) {
+                            continue;
+                        }
+                        unresolved.push(UnresolvedDependency {
+                            path: name.clone(),
+                            line: import.line,
+                            source: import.source.to_string(),
+                            reason: reason.into(),
+                        });
+                    }
                 }
             }
         }
@@ -225,25 +242,38 @@ pub(crate) fn analyze(
         };
     }
     let files = components;
-    let (mut components, owners) = group_components(&files, opts);
-    let component_edges: BTreeSet<_> = edges
-        .iter()
-        .filter_map(|&(a, b)| (owners[a] != owners[b]).then_some((owners[a], owners[b])))
-        .collect();
-    let mut grouped_evidence: BTreeMap<(usize, usize), BTreeSet<DependencyEvidence>> =
-        BTreeMap::new();
-    for (&(a, b), proof) in &evidence {
-        if owners[a] != owners[b] {
-            grouped_evidence
-                .entry((owners[a], owners[b]))
-                .or_default()
-                .extend(proof.iter().cloned());
-        }
-    }
-    let grouped = if opts.component == ComponentUnit::File {
-        graph
+    let (mut components, component_edges, grouped, grouped_evidence) = if opts.component
+        == ComponentUnit::File
+    {
+        // ファイル ID はすでにパス順。ディレクトリへのまとめ直しは不要。
+        let components = files
+            .iter()
+            .map(|file| ComponentMetrics {
+                path: file.path.clone(),
+                files: vec![file.path.clone()],
+                complexity: file.complexity.clone(),
+                fan_in: file.fan_in,
+                fan_out: file.fan_out,
+                depends_on: file.depends_on,
+                used_by: file.used_by,
+                instability: file.instability,
+            })
+            .collect();
+        (components, edges, graph, None)
     } else {
-        graph::analyze(components.len(), &component_edges)
+        let (components, owners) = group_components(&files, opts);
+        let mut grouped: BTreeMap<(usize, usize), BTreeSet<DependencyEvidence>> = BTreeMap::new();
+        for (&(a, b), proof) in &evidence {
+            if owners[a] != owners[b] {
+                grouped
+                    .entry((owners[a], owners[b]))
+                    .or_default()
+                    .extend(proof.iter().cloned());
+            }
+        }
+        let edges = grouped.keys().copied().collect();
+        let graph = graph::analyze(components.len(), &edges);
+        (components, edges, graph, Some(grouped))
     };
     for (id, component) in components.iter_mut().enumerate() {
         component.fan_in = grouped.fan_in[id];
@@ -268,13 +298,11 @@ pub(crate) fn analyze(
     let component_edge = |(a, b): (usize, usize)| DependencyEdge {
         from: components[a].path.clone(),
         to: components[b].path.clone(),
-        evidence: grouped_evidence[&(a, b)].iter().cloned().collect(),
+        evidence: grouped_evidence.as_ref().unwrap_or(&evidence)[&(a, b)]
+            .iter()
+            .cloned()
+            .collect(),
     };
-    let edge_output = component_edges
-        .iter()
-        .copied()
-        .map(component_edge)
-        .collect();
     let cycle_paths = graph::representative_cycles(count, &grouped.cycles, &component_edges)?;
     let cycle_evidence = grouped
         .cycles
@@ -288,6 +316,29 @@ pub(crate) fn analyze(
             steps: path.into_iter().map(component_edge).collect(),
         })
         .collect();
+    let file_edges = E::from(
+        evidence
+            .into_iter()
+            .map(|((a, b), proof)| DependencyEdge {
+                from: files[a].path.clone(),
+                to: files[b].path.clone(),
+                evidence: proof.into_iter().collect(),
+            })
+            .collect::<Vec<_>>(),
+    );
+    let edge_output = match grouped_evidence {
+        None => file_edges.clone(),
+        Some(grouped) => E::from(
+            grouped
+                .into_iter()
+                .map(|((a, b), proof)| DependencyEdge {
+                    from: components[a].path.clone(),
+                    to: components[b].path.clone(),
+                    evidence: proof.into_iter().collect(),
+                })
+                .collect::<Vec<_>>(),
+        ),
+    };
     summary.dynamic_imports = diagnostics
         .iter()
         .filter(|d| d.reason == "dynamic_import")
@@ -349,14 +400,7 @@ pub(crate) fn analyze(
             })
             .collect(),
         components,
-        file_edges: edges
-            .into_iter()
-            .map(|(a, b)| DependencyEdge {
-                from: files[a].path.clone(),
-                to: files[b].path.clone(),
-                evidence: evidence[&(a, b)].iter().cloned().collect(),
-            })
-            .collect(),
+        file_edges,
         files,
         unresolved_dependencies: unresolved,
         diagnostics,
@@ -366,6 +410,30 @@ pub(crate) fn analyze(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static RESOLVED_IMPORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn resolves_dependencies_before_reading_the_next_file() {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("a.ts"), "import './b';").unwrap();
+    std::fs::write(repo.path().join("b.ts"), "import './a';").unwrap();
+    let advanced = std::cell::Cell::new(false);
+    RESOLVED_IMPORTS.set(0);
+    let result: MetricsResult = analyze(repo.path(), &MetricsOptions::default(), |path| {
+        if path.ends_with("b.ts") && RESOLVED_IMPORTS.get() == 1 {
+            advanced.set(true);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(result.resolution_summary.resolved_local_imports, 2);
+    assert_eq!(result.edges.len(), 2);
+    assert!(advanced.get());
+}
+
 fn group_components(
     files: &[FileMetrics],
     opts: &MetricsOptions,
@@ -373,9 +441,6 @@ fn group_components(
     let names: Vec<String> = files
         .iter()
         .map(|file| {
-            if opts.component == ComponentUnit::File {
-                return file.path.clone();
-            }
             let parent = file.path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             let group = parent
                 .split('/')
@@ -421,4 +486,45 @@ fn group_components(
 
 fn relative(dir: &Path, path: &Path) -> String {
     normalize_workspace_separators(&path.strip_prefix(dir).unwrap_or(path).to_string_lossy())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_shares_only_identical_edge_lists() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join("lib")).unwrap();
+        std::fs::write(repo.path().join("main.ts"), "import './lib/a';").unwrap();
+        std::fs::write(repo.path().join("lib/a.ts"), "import './b';").unwrap();
+        std::fs::write(repo.path().join("lib/b.ts"), "import './a';").unwrap();
+        let service = crate::service::AppService::new();
+        for component in [ComponentUnit::File, ComponentUnit::Directory] {
+            let opts = MetricsOptions {
+                dir: repo.path().to_str().unwrap().into(),
+                component,
+                ..Default::default()
+            };
+            let output = service.analyze_metrics_for_output(&opts).unwrap();
+            let owned = service.analyze_metrics(&opts).unwrap();
+            assert_eq!(output.file_edges.len(), 3);
+            assert_eq!(
+                output.edges.len(),
+                if component == ComponentUnit::File {
+                    3
+                } else {
+                    1
+                }
+            );
+            assert_eq!(
+                std::sync::Arc::ptr_eq(&output.edges, &output.file_edges),
+                component == ComponentUnit::File
+            );
+            assert_eq!(
+                serde_json::to_vec(&output).unwrap(),
+                serde_json::to_vec(&owned).unwrap()
+            );
+        }
+    }
 }

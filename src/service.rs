@@ -73,6 +73,25 @@ impl AppService {
         &self,
         opts: &crate::models::metrics::MetricsOptions,
     ) -> Result<crate::models::metrics::MetricsResult> {
+        self.analyze_metrics_with_edges(opts)
+    }
+
+    /// CLI・session・MCP の出力用。ファイル単位では 2 つのキーから同じ辺を参照する。
+    pub fn analyze_metrics_for_output(
+        &self,
+        opts: &crate::models::metrics::MetricsOptions,
+    ) -> Result<
+        crate::models::metrics::MetricsResult<
+            std::sync::Arc<[crate::models::metrics::DependencyEdge]>,
+        >,
+    > {
+        self.analyze_metrics_with_edges(opts)
+    }
+
+    pub(crate) fn analyze_metrics_with_edges<E: crate::engine::metrics::EdgeStorage>(
+        &self,
+        opts: &crate::models::metrics::MetricsOptions,
+    ) -> Result<crate::models::metrics::MetricsResult<E>> {
         if opts.component_depth == 0 {
             return Err(AstroError::new(
                 ErrorCode::InvalidRequest,
