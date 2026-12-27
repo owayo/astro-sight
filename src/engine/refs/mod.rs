@@ -5,6 +5,7 @@
 //! ドライバをここに置く。外部からの参照パス `crate::engine::refs::X` は、
 //! 分割前と同じものが引けるよう本モジュールで再エクスポートする。
 
+mod batch;
 mod bucket;
 mod definition;
 mod files;
@@ -27,6 +28,7 @@ use crate::language::{LangId, identifier_prefilter_pattern, normalize_identifier
 use crate::models::reference::SymbolReference;
 use crate::models::skip::SkippedFiles;
 use crate::models::truncation::TruncationInfo;
+use batch::BatchBuckets;
 pub(crate) use bucket::RefBucket;
 
 pub(crate) use definition::is_identifier_kind;
@@ -184,30 +186,50 @@ fn present_indices_with_escapes<'a>(
     present_indices
 }
 
-/// NFC や Unicode エスケープで識別子の表記が変わる場合は、原文に無い名前も AST で照合する。
-fn extend_normalized_candidates(
-    path: &camino::Utf8Path,
-    source: &[u8],
-    names: &[String],
-    present: &mut std::collections::HashSet<usize>,
-) {
-    if present.len() == names.len() {
-        return;
-    }
-    let Ok(lang @ (LangId::Rust | LangId::Javascript | LangId::Typescript | LangId::Tsx)) =
-        LangId::detect(path, source)
-    else {
-        return;
-    };
-    if source_may_change_spelling(lang, source) {
-        present.extend(0..names.len());
-    } else {
-        present.extend(
+/// 名前側の表記揺れは検索ごとに一度だけ調べる。JS / TS / TSX は同じ規則を共有する。
+#[derive(Default)]
+struct NameSpellings {
+    rust: std::sync::OnceLock<Vec<usize>>,
+    javascript: std::sync::OnceLock<Vec<usize>>,
+    stream_overlap: std::sync::OnceLock<usize>,
+}
+
+impl NameSpellings {
+    fn candidates(&self, lang: LangId, names: &[String]) -> &[usize] {
+        let cache = match lang {
+            LangId::Rust => &self.rust,
+            LangId::Javascript | LangId::Typescript | LangId::Tsx => &self.javascript,
+            _ => return &[],
+        };
+        cache.get_or_init(|| {
             names
                 .iter()
                 .enumerate()
-                .filter_map(|(index, name)| name_may_change_spelling(lang, name).then_some(index)),
-        );
+                .filter_map(|(i, name)| name_may_change_spelling(lang, name).then_some(i))
+                .collect()
+        })
+    }
+
+    fn extend_normalized_candidates(
+        &self,
+        path: &camino::Utf8Path,
+        source: &[u8],
+        names: &[String],
+        present: &mut std::collections::HashSet<usize>,
+    ) {
+        if present.len() == names.len() {
+            return;
+        }
+        let Ok(lang @ (LangId::Rust | LangId::Javascript | LangId::Typescript | LangId::Tsx)) =
+            LangId::detect(path, source)
+        else {
+            return;
+        };
+        if source_may_change_spelling(lang, source) {
+            present.extend(0..names.len());
+        } else {
+            present.extend(self.candidates(lang, names));
+        }
     }
 }
 
@@ -619,6 +641,7 @@ pub(crate) struct SourceReferenceScan {
 pub(crate) struct SourceReferenceBatch {
     symbol_names: Vec<String>,
     acs: Vec<(usize, aho_corasick::AhoCorasick)>,
+    spellings: NameSpellings,
 }
 
 impl SourceReferenceBatch {
@@ -626,6 +649,7 @@ impl SourceReferenceBatch {
         Ok(Self {
             symbol_names: symbol_names.to_vec(),
             acs: build_batch_acs(symbol_names)?,
+            spellings: NameSpellings::default(),
         })
     }
 
@@ -635,19 +659,17 @@ impl SourceReferenceBatch {
         path: &camino::Utf8Path,
         source: &[u8],
     ) -> Result<SourceReferenceScan> {
-        let references = vec![Vec::new(); self.symbol_names.len()];
-        if self.symbol_names.is_empty() {
-            return Ok(SourceReferenceScan {
-                references,
-                symbols: Vec::new(),
-            });
-        }
         let mut present_indices =
             ac_present_indices_multi(&self.acs, source, self.symbol_names.len());
-        extend_normalized_candidates(path, source, &self.symbol_names, &mut present_indices);
+        self.spellings.extend_normalized_candidates(
+            path,
+            source,
+            &self.symbol_names,
+            &mut present_indices,
+        );
         if present_indices.is_empty() {
             return Ok(SourceReferenceScan {
-                references,
+                references: vec![Vec::new(); self.symbol_names.len()],
                 symbols: Vec::new(),
             });
         }
@@ -662,6 +684,7 @@ impl SourceReferenceBatch {
                     lexer_lang,
                     None,
                 )
+                .into_ordered(self.symbol_names.len(), None)
                 .into_iter()
                 .map(|bucket| bucket.references)
                 .collect(),
@@ -682,6 +705,7 @@ impl SourceReferenceBatch {
             path,
             None,
         )
+        .into_ordered(self.symbol_names.len(), None)
         .into_iter()
         .map(|bucket| bucket.references)
         .collect();
@@ -701,13 +725,13 @@ fn collect_refs_in_tree<const OCCURRENCES: bool>(
     lang_id: LangId,
     path: &camino::Utf8Path,
     limit: Option<usize>,
-) -> Vec<RefBucket> {
-    let mut buckets = vec![RefBucket::new(limit); symbol_names.len()];
+) -> BatchBuckets {
+    let mut buckets = BatchBuckets::new(symbol_names.len(), present.len(), limit);
     let name_index = build_name_index(lang_id, symbol_names, present);
     let matcher = IndexedMatcher {
         name_index: &name_index,
     };
-    let mut sink = NamespaceReferenceSink::<OCCURRENCES> {
+    let mut sink = NamespaceReferenceSink::<OCCURRENCES, _> {
         buckets: &mut buckets,
         path: path.as_str(),
     };
@@ -732,6 +756,7 @@ pub(crate) fn find_references_in_tree(
 ) -> Vec<Vec<SymbolReference>> {
     let all = (0..symbol_names.len()).collect();
     collect_refs_in_tree::<false>(symbol_names, &all, root, source, lang_id, path, None)
+        .into_ordered(symbol_names.len(), None)
         .into_iter()
         .map(|bucket| bucket.references)
         .collect()
@@ -839,6 +864,7 @@ pub(crate) fn scan_references_batch<const OCCURRENCES: bool>(
     let angular_ctx =
         crate::engine::angular_template_refs::AngularBatchContext::prepare(dir, glob_pattern);
     let acs = build_batch_acs_for::<OCCURRENCES>(symbol_names)?;
+    let spellings = NameSpellings::default();
     let (unanalyzable, unsupported_only) =
         scan_coverage(&collection, dir, angular_ctx.as_ref(), |path| {
             coverage == RefCoverage::AllSources
@@ -850,27 +876,25 @@ pub(crate) fn scan_references_batch<const OCCURRENCES: bool>(
     let files = collection.files;
     let budget = ParseBudget::from_env()?;
     let pool = build_bounded_pool()?;
-    let (mut buckets, failed_files, parse_error_files) = pool.install(|| {
+    let (buckets, failed_files, parse_error_files) = pool.install(|| {
         scan_reference_files(
             &files,
             budget,
-            || vec![RefBucket::new(limit); symbol_names.len()],
+            BatchBuckets::default,
             |path, source| {
                 find_refs_batch_with_syntax_status::<OCCURRENCES>(
                     symbol_names,
                     &acs,
+                    &spellings,
                     path,
                     source,
                     limit,
                 )
             },
-            |all, per_file| {
-                for (bucket, refs) in all.iter_mut().zip(per_file) {
-                    bucket.merge(refs);
-                }
-            },
+            BatchBuckets::merge,
         )
     })?;
+    let mut buckets = buckets.into_ordered(symbol_names.len(), limit);
 
     // Angular template バインディング式からの参照を全名まとめて統合する (GitLab #18)。
     if let Some(ctx) = angular_ctx.as_ref() {
@@ -1075,6 +1099,7 @@ where
     // 全ファイルを再読込・再パースしており、dead-code の名前数に比例して全リポ走査が
     // 繰り返されていた。
     let acs = build_batch_acs_for::<true>(symbol_names)?;
+    let spellings = NameSpellings::default();
     let uncounted: std::sync::Mutex<Vec<UncountedFile>> = std::sync::Mutex::new(Vec::new());
 
     let record = |path: &std::path::PathBuf, per_file: FileRefCount| match per_file {
@@ -1148,7 +1173,7 @@ where
     // 予約より大きくなっていた (書き換えられた) なら、新しい大きさで待ち行列に入れ直す。
     let count_large = |ix: usize, reserved: u64| {
         let path = &files[ix];
-        match open_for_count(symbol_names, &acs, path) {
+        match open_for_count(symbol_names, &acs, &spellings, path) {
             Ok((_, source))
                 if source.len() as u64 > reserved && budget.is_large(source.len() as u64) =>
             {
@@ -1159,7 +1184,7 @@ where
             }
             Ok((utf8, source)) => record(
                 path,
-                count_refs_in_source(symbol_names, &acs, utf8, &source, position_root),
+                count_refs_in_source(symbol_names, &acs, &spellings, utf8, &source, position_root),
             ),
             Err(per_file) => record(path, per_file),
         }
@@ -1168,7 +1193,7 @@ where
     let scheduler = BudgetScheduler::new(budget, &count_large);
     rayon::scope(|scope| {
         files.par_iter().enumerate().for_each(|(ix, path)| {
-            match open_for_count(symbol_names, &acs, path) {
+            match open_for_count(symbol_names, &acs, &spellings, path) {
                 Ok((_, source)) if budget.is_large(source.len() as u64) => {
                     let size = source.len() as u64;
                     drop(source);
@@ -1176,7 +1201,14 @@ where
                 }
                 Ok((utf8, source)) => record(
                     path,
-                    count_refs_in_source(symbol_names, &acs, utf8, &source, position_root),
+                    count_refs_in_source(
+                        symbol_names,
+                        &acs,
+                        &spellings,
+                        utf8,
+                        &source,
+                        position_root,
+                    ),
                 ),
                 Err(per_file) => record(path, per_file),
             }
@@ -1254,7 +1286,7 @@ pub(crate) fn uncounted_file_may_contain_escape(path: &camino::Utf8Path) -> bool
     let names = [String::from("\\")];
     build_batch_acs(&names)
         .ok()
-        .and_then(|acs| stream_present_indices(&acs, &names, path))
+        .and_then(|acs| stream_present_indices(&acs, &names, &NameSpellings::default(), path))
         .is_none_or(|indices| !indices.is_empty())
 }
 
@@ -1266,6 +1298,7 @@ pub(crate) fn uncounted_file_may_contain_escape(path: &camino::Utf8Path) -> bool
 fn stream_present_indices(
     acs: &[(usize, aho_corasick::AhoCorasick)],
     symbol_names: &[String],
+    spellings: &NameSpellings,
     path: &camino::Utf8Path,
 ) -> Option<Vec<usize>> {
     let file = std::fs::File::open(path.as_std_path()).ok()?;
@@ -1273,9 +1306,10 @@ fn stream_present_indices(
     if !metadata.is_file() || metadata.len() > STREAM_SCAN_LIMIT {
         return None;
     }
-    stream_present_indices_from(
+    stream_present_indices_cached(
         acs,
         symbol_names,
+        spellings,
         file,
         STREAM_SCAN_CHUNK,
         STREAM_SCAN_LIMIT,
@@ -1283,30 +1317,57 @@ fn stream_present_indices(
     )
 }
 
-/// `stream_present_indices` の本体。`reader` を `chunk_size` ずつ読み、AC の事前フィルタと
-/// 同じ判定をする。チャンクの境界をまたぐ出現を落とさないよう、前のチャンクの末尾
-/// (パターンの最大長 - 1 バイト) を重ねて検索する。`limit` を超えて読んだら `None`。
+#[cfg(test)]
 fn stream_present_indices_from(
     acs: &[(usize, aho_corasick::AhoCorasick)],
     symbol_names: &[String],
+    reader: impl std::io::Read,
+    chunk_size: usize,
+    limit: u64,
+    lang: Option<LangId>,
+) -> Option<Vec<usize>> {
+    stream_present_indices_cached(
+        acs,
+        symbol_names,
+        &NameSpellings::default(),
+        reader,
+        chunk_size,
+        limit,
+        lang,
+    )
+}
+
+/// `stream_present_indices` の本体。`reader` を `chunk_size` ずつ読み、AC の事前フィルタと
+/// 同じ判定をする。チャンクの境界をまたぐ出現を落とさないよう、前のチャンクの末尾
+/// (パターンの最大長 - 1 バイト) を重ねて検索する。`limit` を超えて読んだら `None`。
+fn stream_present_indices_cached(
+    acs: &[(usize, aho_corasick::AhoCorasick)],
+    symbol_names: &[String],
+    spellings: &NameSpellings,
     mut reader: impl std::io::Read,
     chunk_size: usize,
     limit: u64,
     lang: Option<LangId>,
 ) -> Option<Vec<usize>> {
-    if symbol_names.iter().any(|name| {
-        name_may_change_spelling(LangId::Rust, name)
-            || has_js_identifier_escape(lang, name.as_bytes())
-    }) {
+    if !spellings.candidates(LangId::Rust, symbol_names).is_empty()
+        || matches!(
+            lang,
+            Some(LangId::Javascript | LangId::Typescript | LangId::Tsx)
+        ) && !spellings
+            .candidates(LangId::Javascript, symbol_names)
+            .is_empty()
+    {
         return Some((0..symbol_names.len()).collect());
     }
-    let overlap = symbol_names
-        .iter()
-        .map(|name| identifier_prefilter_pattern(name).len())
-        .max()
-        .unwrap_or(0)
-        .saturating_sub(1)
-        .max(8);
+    let overlap = *spellings.stream_overlap.get_or_init(|| {
+        symbol_names
+            .iter()
+            .map(|name| identifier_prefilter_pattern(name).len())
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1)
+            .max(8)
+    });
     let num = symbol_names.len();
     let mut present: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut buf: Vec<u8> = Vec::with_capacity(chunk_size + overlap);
@@ -1373,7 +1434,12 @@ pub(crate) fn visit_refs_and_defs_in_source_cb<V: RefVisitor>(
 ) -> Result<()> {
     let num = symbol_names.len();
     let mut present_indices = ac_present_indices(ac, source.as_bytes(), num);
-    extend_normalized_candidates(path, source.as_bytes(), symbol_names, &mut present_indices);
+    NameSpellings::default().extend_normalized_candidates(
+        path,
+        source.as_bytes(),
+        symbol_names,
+        &mut present_indices,
+    );
     visitor.begin(&present_indices, source.as_bytes());
     present_indices.retain(|&index| visitor.wants(index));
     let alias_scan =
@@ -1415,12 +1481,14 @@ pub(crate) fn find_refs_batch_in_file_indexed<const OCCURRENCES: bool>(
     find_refs_batch_with_syntax_status::<OCCURRENCES>(
         symbol_names,
         acs,
+        &NameSpellings::default(),
         path,
         &parser::read_file(path)?,
         None,
     )
     .map(|(buckets, _)| {
         buckets
+            .into_ordered(symbol_names.len(), None)
             .into_iter()
             .map(|bucket| bucket.references)
             .collect()
@@ -1430,18 +1498,19 @@ pub(crate) fn find_refs_batch_in_file_indexed<const OCCURRENCES: bool>(
 fn find_refs_batch_with_syntax_status<const OCCURRENCES: bool>(
     symbol_names: &[String],
     acs: &[(usize, aho_corasick::AhoCorasick)],
+    spellings: &NameSpellings,
     path: &camino::Utf8Path,
     buffer: &[u8],
     limit: Option<usize>,
-) -> Result<(Vec<RefBucket>, bool)> {
+) -> Result<(BatchBuckets, bool)> {
     let num = symbol_names.len();
     let source = search_source::<OCCURRENCES>(buffer);
 
     // マルチパターン事前フィルタ (AC は ASCII CI で構築済、超集合フィルタ)
     let mut present_indices = ac_present_indices_multi(acs, source, num);
-    extend_normalized_candidates(path, source, symbol_names, &mut present_indices);
+    spellings.extend_normalized_candidates(path, source, symbol_names, &mut present_indices);
     if present_indices.is_empty() {
-        return Ok((vec![RefBucket::new(limit); num], false));
+        return Ok((BatchBuckets::Empty, false));
     }
 
     // lexer-only 言語は parse_file を呼ばず lexer 経路で identifier 列挙する。
@@ -1484,6 +1553,7 @@ fn find_refs_batch_with_syntax_status<const OCCURRENCES: bool>(
 fn open_for_count<'p>(
     symbol_names: &[String],
     acs: &[(usize, aho_corasick::AhoCorasick)],
+    spellings: &NameSpellings,
     path: &'p Path,
 ) -> std::result::Result<(&'p camino::Utf8Path, parser::SourceBuf), FileRefCount> {
     // UTF-8 でないパスは開けない。中身を確かめられないので全部の名前を参照しうる。
@@ -1500,7 +1570,7 @@ fn open_for_count<'p>(
         .map_err(|_| FileRefCount::Uncounted {
             cause: read_failure_cause(path),
             read_error: true,
-            possible_names: stream_present_indices(acs, symbol_names, utf8),
+            possible_names: stream_present_indices(acs, symbol_names, spellings, utf8),
         })
 }
 
@@ -1511,8 +1581,11 @@ fn count_refs_in_file(
     acs: &[(usize, aho_corasick::AhoCorasick)],
     path: &camino::Utf8Path,
 ) -> std::result::Result<Vec<usize>, String> {
-    let result = match open_for_count(symbol_names, acs, path.as_std_path()) {
-        Ok((path, source)) => count_refs_in_source(symbol_names, acs, path, &source, None),
+    let spellings = NameSpellings::default();
+    let result = match open_for_count(symbol_names, acs, &spellings, path.as_std_path()) {
+        Ok((path, source)) => {
+            count_refs_in_source(symbol_names, acs, &spellings, path, &source, None)
+        }
         Err(uncounted) => uncounted,
     };
     match result {
@@ -1532,13 +1605,14 @@ fn count_refs_in_file(
 fn count_refs_in_source(
     symbol_names: &[String],
     acs: &[(usize, aho_corasick::AhoCorasick)],
+    spellings: &NameSpellings,
     path: &camino::Utf8Path,
     source: &[u8],
     position_root: Option<&Path>,
 ) -> FileRefCount {
     let num = symbol_names.len();
     let mut present_indices = ac_present_indices_multi(acs, source, num);
-    extend_normalized_candidates(path, source, symbol_names, &mut present_indices);
+    spellings.extend_normalized_candidates(path, source, symbol_names, &mut present_indices);
     if present_indices.is_empty() {
         return FileRefCount::Counted(Default::default(), None);
     }
@@ -1605,4 +1679,64 @@ fn count_refs_in_source(
     let incomplete = (position_root.is_some() && root.has_error())
         .then(|| present_indices.into_iter().collect());
     FileRefCount::Counted(counts, incomplete)
+}
+
+#[cfg(test)]
+mod batch_scan_tests {
+    use super::*;
+
+    #[test]
+    fn batch_uses_only_hit_indices_and_preserves_dense_results() {
+        use super::batch::BucketStore;
+
+        let names = ["foo", "bar", "baz", "foo", "zig", "rare"].map(str::to_owned);
+        let acs = build_batch_acs_for::<true>(&names).unwrap();
+        let spellings = NameSpellings::default();
+        let scan = |path: &str, source: &[u8]| {
+            find_refs_batch_with_syntax_status::<true>(
+                &names,
+                &acs,
+                &spellings,
+                camino::Utf8Path::new(path),
+                source,
+                None,
+            )
+            .unwrap()
+            .0
+        };
+        assert!(matches!(scan("main.py", b"pass\n"), BatchBuckets::Empty));
+        let sparse = scan("main.py", b"rare()\n");
+        assert!(
+            matches!(&sparse,BatchBuckets::Sparse { hits, .. } if hits.len()==1 && hits.contains_key(&5))
+        );
+        let mut all = scan("main.py", b"foo(); bar(); baz(); zig(); rare()\n");
+        assert!(matches!(&all, BatchBuckets::Dense(_)));
+        all.merge(sparse);
+        assert_eq!(all.bucket(5).references.len(), 2);
+        assert_eq!(all.bucket(0).references.len(), 1);
+        assert_eq!(all.bucket(3).references.len(), 1);
+
+        let php = scan("caller.php", b"<?php FoO();").into_ordered(names.len(), None);
+        assert_eq!(php[0].references.len(), 1);
+        assert_eq!(php[3].references.len(), 1);
+        let js = scan("caller.js", br"\u0066oo();").into_ordered(names.len(), None);
+        assert_eq!(js[0].references.len(), 1);
+        assert_eq!(js[3].references.len(), 1);
+    }
+
+    #[test]
+    fn normalization_candidates_are_cached_by_spelling_rule() {
+        let names = ["cafe\u{301}", r"\u0066oo", "café", "plain"].map(str::to_owned);
+        let cache = NameSpellings::default();
+        assert!(cache.candidates(LangId::Python, &names).is_empty());
+        assert!(cache.rust.get().is_none() && cache.javascript.get().is_none());
+        let rust = cache.candidates(LangId::Rust, &names);
+        assert_eq!(rust, [0]);
+        assert!(std::ptr::eq(rust, cache.candidates(LangId::Rust, &names)));
+        let escaped = cache.candidates(LangId::Javascript, &names);
+        assert_eq!(escaped, [1]);
+        for lang in [LangId::Javascript, LangId::Typescript, LangId::Tsx] {
+            assert!(std::ptr::eq(escaped, cache.candidates(lang, &names)));
+        }
+    }
 }

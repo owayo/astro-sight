@@ -370,17 +370,22 @@ pub(crate) trait RawRefSink {
     fn on_hit(&mut self, hit: RawRefHit<'_, '_>, env: &RefEnvironment<'_>);
 }
 
-/// hit を index 別の `Vec<SymbolReference>` に積む sink。単一名検索は長さ 1、
-/// batch 検索は長さ num のバッファを渡すことで両者を兼ねる。
-pub(crate) struct NamespaceReferenceSink<'a, const OCCURRENCES: bool> {
-    pub(crate) buckets: &'a mut [super::RefBucket],
+/// 単一名はスライス、複数名は候補数に応じた格納先に出現を積む。
+pub(crate) struct NamespaceReferenceSink<
+    'a,
+    const OCCURRENCES: bool,
+    B: ?Sized = [super::RefBucket],
+> {
+    pub(crate) buckets: &'a mut B,
     pub(crate) path: &'a str,
 }
 
 pub(crate) type SymbolReferenceSink<'a> = NamespaceReferenceSink<'a, false>;
 pub(crate) type OccurrenceReferenceSink<'a> = NamespaceReferenceSink<'a, true>;
 
-impl<const OCCURRENCES: bool> RawRefSink for NamespaceReferenceSink<'_, OCCURRENCES> {
+impl<const OCCURRENCES: bool, B: super::batch::BucketStore + ?Sized> RawRefSink
+    for NamespaceReferenceSink<'_, OCCURRENCES, B>
+{
     const NEEDS_LINE_INDEX: bool = true;
     const PUBLIC_OCCURRENCES: bool = OCCURRENCES;
     // `refs` の出力面。識別子の出現をそのまま返す (ApiRefIndex も同経路だが、
@@ -398,9 +403,11 @@ impl<const OCCURRENCES: bool> RawRefSink for NamespaceReferenceSink<'_, OCCURREN
             RefKind::Reference
         };
         hit.matches.for_each_index(|ix| {
-            self.buckets[ix].push(self.path, hit.line, hit.column, kind, || {
-                env.line(hit.line).context()
-            });
+            self.buckets
+                .bucket(ix)
+                .push(self.path, hit.line, hit.column, kind, || {
+                    env.line(hit.line).context()
+                });
         });
     }
 }

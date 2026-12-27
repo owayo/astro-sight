@@ -4,6 +4,7 @@
 //! 定義ヘッダ行と突き合わせて Definition / Reference に分類する。
 
 use super::RefBucket;
+use super::batch::{BatchBuckets, BucketStore};
 use crate::models::reference::RefKind;
 
 use super::line_index::{LineIndex, extract_line_context_bytes_indexed};
@@ -96,18 +97,17 @@ pub(crate) fn count_refs_in_file_via_lexer(
 }
 
 /// batch 経路向け lexer fallback。複数 symbol の参照を一度の走査で集める。
-pub(crate) fn find_refs_batch_via_lexer(
+pub(super) fn find_refs_batch_via_lexer(
     symbol_names: &[String],
     present_indices: &std::collections::HashSet<usize>,
     source: &[u8],
     path: &camino::Utf8Path,
     lexer_lang: crate::language::LexerLang,
     limit: Option<usize>,
-) -> Vec<RefBucket> {
+) -> BatchBuckets {
     use crate::engine::lexer;
 
-    let num = symbol_names.len();
-    let mut result = vec![RefBucket::new(limit); num];
+    let mut result = BatchBuckets::new(symbol_names.len(), present_indices.len(), limit);
 
     // AC で存在を確認できた names のみ走査する (CI 言語でも safe: AC は ASCII CI 構築済)。
     let active_indices: Vec<usize> = present_indices.iter().copied().collect();
@@ -150,9 +150,11 @@ pub(crate) fn find_refs_batch_via_lexer(
             } else {
                 RefKind::Reference
             };
-            result[*name].push(path.as_str(), m.line, m.column, kind, || {
-                extract_line_context_bytes_indexed(source, &line_index, m.line)
-            });
+            result
+                .bucket(*name)
+                .push(path.as_str(), m.line, m.column, kind, || {
+                    extract_line_context_bytes_indexed(source, &line_index, m.line)
+                });
         }
     }
 
