@@ -154,6 +154,8 @@ pub(super) struct RefEventMini {
     /// Rust type path structurally resolved to a local declaration file.
     pub(super) rust_owner_path_id: u32,
     pub(super) rust_owner_is_free_function: bool,
+    /// パスの途中の名前は、メソッドや関連関数も指さない。
+    rust_nonterminal_path: bool,
     /// 型の関連パスかパスの途中の名前で、自由関数を指さない。
     pub(super) rust_non_function_path: bool,
     pub(super) rust_registry_qualified_call: bool,
@@ -1247,7 +1249,7 @@ impl ImpactCollector<'_> {
         let source_dot_call = rust_dot_call && rust_macro_site.is_none();
         let token_name =
             self.ref_lang == Some(LangId::Rust) && node.is_some_and(|n| n.kind() == "identifier");
-        let rust_attribute_call = (source_dot_call || token_name)
+        let rust_function_target = (source_dot_call || token_name)
             && self.sym_to_fc.get(ix).is_some_and(|contexts| {
                 contexts.iter().any(|&fc| {
                     let ctx = &self.file_contexts[fc as usize];
@@ -1255,7 +1257,8 @@ impl ImpactCollector<'_> {
                         .get(&self.all_symbol_names[ix])
                         .is_some_and(|name| rust_function_only(ctx, name))
                 })
-            })
+            });
+        let rust_attribute_call = rust_function_target
             && node.is_some_and(|node| {
                 let scopes = self.rust_opaque_attributes.get_or_init(|| {
                     super::rust_macro_site::OpaqueAttributeScopes::build(node, source)
@@ -1974,10 +1977,25 @@ impl ImpactCollector<'_> {
                         self.binding_view(source)
                     })
             });
+        // `detail::visible` の `detail` と、メソッドも指せる `Screen::detail` の末尾を区別する。
+        let rust_path_qualifier = (owner_index.is_some() || rust_function_target)
+            && owner_node
+                .is_some_and(super::rust_path_owner::RustPathOwnerIndex::is_nonterminal_path);
+        let rust_nonterminal_path = rust_path_qualifier
+            && rust_function_target
+            && node.is_some_and(|node| {
+                !self
+                    .rust_opaque_attributes
+                    .get_or_init(|| {
+                        super::rust_macro_site::OpaqueAttributeScopes::build(node, source)
+                    })
+                    .contains(node)
+            })
+            && self.binding_view(source).is_some();
         let rust_non_function_path = definite_type
             || tracing_field
             || owner_index.zip(owner_node).is_some_and(|(index, node)| {
-                super::rust_path_owner::RustPathOwnerIndex::is_nonterminal_path(node)
+                rust_path_qualifier
                     || index.is_local_associated_path(
                         node,
                         owner_source,
@@ -2295,6 +2313,7 @@ impl ImpactCollector<'_> {
             python_import_owner_id,
             rust_owner_path_id,
             rust_owner_is_free_function,
+            rust_nonterminal_path,
             rust_non_function_path,
             rust_registry_qualified_call,
             rust_local_owner: rust_local_owner && !attribute_constant,
@@ -3016,6 +3035,9 @@ impl<'a> ImpactCollector<'a> {
         }
         if (e.rust_value_binding
             || e.rust_independent_pointer
+            || !filter_disabled
+                && e.rust_nonterminal_path
+                && !ctx.rust_free_function_names.contains(name)
             || e.rust_collection_value && ctx.rust_receiverless_associated_names.contains(name))
             && rust_function_only(ctx, name)
         {
@@ -3828,6 +3850,7 @@ mod tests {
             python_own_name: false,
             rust_owner_path_id: u32::MAX,
             rust_owner_is_free_function: false,
+            rust_nonterminal_path: false,
             rust_non_function_path: false,
             rust_registry_qualified_call: false,
             rust_local_owner: false,

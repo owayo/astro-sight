@@ -1655,3 +1655,74 @@ fn shadowed() {
         }
     }
 }
+
+#[test]
+fn rust_method_change_ignores_only_path_qualifiers() {
+    let lib = "mod detail;\nmod panel;\nstruct Screen;\nimpl Screen {\n    fn draw(&self) {\n        self.detail();\n    }\n}\n";
+    let detail = "use super::*;\npub(super) fn visible() -> bool { true }\nimpl Screen {\n    pub(super) fn detail(&self) {}\n}\n";
+    let panel = r#"use super::*;
+impl Screen {
+    fn valid(&self) -> bool {
+        detail::visible() &&
+        super::detail::visible()
+    }
+}
+"#;
+    let other_uses = r#"impl Screen {
+    fn stale(&self) {
+        self.detail();
+        Screen::detail(self);
+        let _ = Self::detail;
+        custom!(detail::visible());
+    }
+    #[rewrite]
+    fn opaque(&self) -> bool {
+        detail::visible()
+    }
+}
+"#;
+    for extra in ["", other_uses] {
+        let repo = TestRepo::new();
+        repo.create_dir_all("src");
+        repo.write("src/lib.rs", lib);
+        repo.write("src/detail.rs", detail);
+        repo.write("src/panel.rs", format!("{panel}{extra}"));
+        repo.init_git();
+        repo.commit_all("screen");
+        repo.write("src/detail.rs", detail.replace("&self", "&mut self"));
+        repo.write("src/lib.rs", lib.replace("&self", "&mut self"));
+        repo.stage_all();
+        let refs = repo.run_json("refs", &["--name", "detail"]);
+        let sites = refs["refs"].as_array().unwrap();
+        for line in [3, 4] {
+            assert!(
+                sites
+                    .iter()
+                    .any(|site| site["path"] == "src/panel.rs" && site["ln"] == line),
+                "{refs}"
+            );
+        }
+        for staged in [false, true] {
+            let output = cargo_bin()
+                .args(["impact", "--git", "--dir"])
+                .arg(repo.root())
+                .args(staged.then_some("--staged"))
+                .env("__CARGO_TEST_ROOT", repo.root().canonicalize().unwrap())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let blocked = !extra.is_empty();
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(blocked)),
+                "{staged} {stderr}"
+            );
+            let reported = |line: u32| stderr.contains(&format!("src/panel.rs:{line} [detail]"));
+            assert!(!reported(4) && !reported(5), "{stderr}");
+            // ドット呼び出し、末尾の関連項目、展開を証明できないマクロの入力は残す。
+            if blocked {
+                assert!([10, 11, 12, 13, 17].into_iter().all(reported), "{stderr}");
+            }
+        }
+    }
+}
