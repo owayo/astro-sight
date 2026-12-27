@@ -152,8 +152,11 @@ astro-sight refs --name "AppService" --dir src/
 # 4. 構文ノードを正確に特定したいときだけ ast を使う
 astro-sight ast --path src/main.rs --line 10 --col 0
 
-# 5. 繰り返し確かめる構造ルールは lint、呼び出し順序が重要な場合や 3 段以上の呼び出しは sequence で確認する
+# 5. 繰り返し確認する構造ルールは lint にまとめる
 astro-sight lint --path src/main.rs --rules rules.yaml
+# ファイル内のすべての呼び出しを記述順に表示し、3 段以上の連鎖を追う
+astro-sight sequence --path src/main.rs
+# main からの直接呼び出しだけを表示する
 astro-sight sequence --path src/main.rs --function main
 
 # 6. 種類の違う問い合わせが 2 個以上続くなら session にまとめる

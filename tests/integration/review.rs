@@ -5288,6 +5288,37 @@ fn review_git_head_advance_case(staged: bool) {
     );
 }
 
+#[test]
+fn review_detects_signature_changes_in_paths_with_leading_hyphens() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    let paths = ["normal.py", "--api.py"];
+    for path in paths {
+        repo.write(path, "def public_api(x): return x\n");
+    }
+    repo.commit_all("base");
+    for path in paths {
+        repo.write(path, "def public_api(x, y): return x + y\n");
+    }
+    repo.stage_all();
+    for args in [&["--git"][..], &["--git", "--staged"][..]] {
+        let review = repo.run_json("review", args);
+        let modified = review["api_changes"]["modified"].as_array().unwrap();
+        for path in paths {
+            assert!(
+                modified
+                    .iter()
+                    .any(|change| change["file"] == path && change["name"] == "public_api"),
+                "{args:?} {path}: {review}"
+            );
+        }
+        assert!(
+            review.get("rename_candidate_diagnostics").is_none(),
+            "{args:?}: {review}"
+        );
+    }
+}
+
 /// 通常の `review --git` も、Pydantic の `@model_validator` で登録したメソッドを
 /// dead_symbols に含めない (Issue #85 の再現手順)。除外は dead-code の判定だけで、
 /// API 差分の追加には従来どおり載る。本当に未使用の関数は報告し続ける。

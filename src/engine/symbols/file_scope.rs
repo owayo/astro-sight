@@ -44,6 +44,54 @@ fn child<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
     node.named_children(&mut cursor).find(|n| n.kind() == kind)
 }
 
+fn pattern_wrappers(lang: LangId) -> &'static [&'static str] {
+    match lang {
+        LangId::Python => &[
+            "pattern_list",
+            "tuple_pattern",
+            "list_pattern",
+            "list_splat_pattern",
+        ],
+        LangId::Swift => &["property_declaration", "pattern"],
+        LangId::Kotlin => &["property_declaration", "multi_variable_declaration"],
+        LangId::Go
+        | LangId::Java
+        | LangId::CSharp
+        | LangId::Php
+        | LangId::Rust
+        | LangId::C
+        | LangId::Cpp
+        | LangId::Typescript
+        | LangId::Tsx
+        | LangId::Ruby
+        | LangId::Javascript
+        | LangId::Zig
+        | LangId::Bash
+        | LangId::Xojo => &[],
+    }
+}
+
+/// 分解の入れ子だけをたどる。属性や添字など、代入先に含まれる参照には降りない。
+fn visit_bindings<'t>(
+    root: Node<'t>,
+    lang: LangId,
+    binding: &str,
+    mut visit: impl FnMut(Node<'t>),
+) {
+    let wrappers = pattern_wrappers(lang);
+    let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, _| {
+        let kind = node.kind();
+        if kind == binding {
+            visit(node);
+        }
+        ControlFlow::Continue(if wrappers.contains(&kind) {
+            Walk::Descend
+        } else {
+            Walk::Skip
+        })
+    });
+}
+
 /// 直下の宣言を包む節だけをたどる。関数やクラスの本体には入らない。
 fn containers(lang: LangId) -> &'static [&'static str] {
     match lang {
@@ -164,19 +212,14 @@ pub(crate) fn read<'t>(root: Node<'t>, source: &[u8], lang: LangId) -> Vec<Bindi
                 if let Some(left) = field("left")
                     && !field("right").is_some_and(|n| n.kind() == "lambda")
                 {
-                    let names = if left.kind() == "pattern_list" {
-                        children(left)
-                    } else {
-                        vec![left]
-                    };
-                    for name in names.into_iter().filter(|n| n.kind() == "identifier") {
+                    visit_bindings(left, lang, "identifier", |name| {
                         add(
                             Some(name),
                             Variable,
                             !text(name, source).starts_with('_'),
                             one(field("type")),
                         );
-                    }
+                    });
                 }
             }
             (LangId::Python, "type_alias_statement") => {
@@ -207,14 +250,13 @@ pub(crate) fn read<'t>(root: Node<'t>, source: &[u8], lang: LangId) -> Vec<Bindi
             (LangId::Swift, "property_declaration") => {
                 let k = if word("let") { Constant } else { Variable };
                 let public = modifier("public") || modifier("open");
-                for pattern in children(node).into_iter().filter(|n| n.kind() == "pattern") {
-                    add(
-                        pattern.child_by_field_name("bound_identifier"),
-                        k,
-                        public,
-                        one(child(node, "type_annotation")),
-                    );
-                }
+                let ty = child(node, "type_annotation");
+                visit_bindings(node, lang, "pattern", |pattern| {
+                    // タプル直下の識別子はラベル。葉の pattern だけが名前を束縛する。
+                    if child(pattern, "pattern").is_none() {
+                        add(child(pattern, "simple_identifier"), k, public, one(ty));
+                    }
+                });
             }
             (LangId::Swift, "typealias_declaration") => {
                 add(
@@ -225,22 +267,23 @@ pub(crate) fn read<'t>(root: Node<'t>, source: &[u8], lang: LangId) -> Vec<Bindi
                 );
             }
             (LangId::Kotlin, "property_declaration") => {
-                if let Some(binding) = child(node, "variable_declaration") {
-                    let k = if modifier("const") {
-                        Constant
-                    } else {
-                        Variable
-                    };
+                let k = if modifier("const") {
+                    Constant
+                } else {
+                    Variable
+                };
+                let public = !modifier("private") && !modifier("internal");
+                visit_bindings(node, lang, "variable_declaration", |binding| {
                     let ty = children(binding)
                         .into_iter()
                         .find(|n| n.kind() != "simple_identifier");
                     add(
-                        child(binding, "simple_identifier"),
+                        child(binding, "simple_identifier").filter(|n| text(*n, source) != "_"),
                         k,
-                        !modifier("private") && !modifier("internal"),
+                        public,
                         one(ty),
                     );
-                }
+                });
             }
             (LangId::Kotlin, "type_alias") => {
                 add(
@@ -362,7 +405,7 @@ mod tests {
     fn wrappers_exist_in_each_grammar() {
         for &lang in LangId::ALL_TREE_SITTER {
             let grammar = lang.ts_language();
-            for kind in containers(lang) {
+            for kind in containers(lang).iter().chain(pattern_wrappers(lang)) {
                 assert!(
                     tree_sitter::Query::new(&grammar, &format!("({kind}) @wrapper")).is_ok(),
                     "{lang} {kind}"

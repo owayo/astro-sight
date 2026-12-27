@@ -812,6 +812,82 @@ fn git_show_blob_resolves_paths_relative_to_workspace_dir() {
     );
 }
 
+#[test]
+fn git_blob_accepts_leading_hyphens_only_in_workspace_paths() {
+    let repo = tempfile::tempdir().unwrap();
+    init_git_repo_for_test(repo.path());
+    git_commit_files(
+        repo.path(),
+        &[
+            ("app/normal.py", "plain\n"),
+            ("app/--api.py", "hyphen\n"),
+            ("outside.py", "outside\n"),
+        ],
+        "base",
+    );
+    let app = repo.path().join("app");
+    let dir = app.to_str().unwrap();
+    let batch = git_input::GitBlobBatch::new(dir, "HEAD");
+    let index = git_input::GitBlobBatch::index(dir);
+    for (path, content) in [("normal.py", "plain\n"), ("--api.py", "hyphen\n")] {
+        let expected = Some(content.as_bytes());
+        assert_eq!(git_show_blob(dir, "HEAD", path).as_deref(), expected);
+        assert_eq!(batch.read(path).as_deref(), expected);
+        assert_eq!(index.read(path).as_deref(), expected);
+        assert!(batch.is_regular_file(path));
+    }
+    for path in ["", "bad\0.py", "/outside.py", "../outside.py"] {
+        assert_eq!(git_show_blob(dir, "HEAD", path), None, "{path:?}");
+        assert_eq!(batch.read(path), None, "{path:?}");
+        assert_eq!(batch.tree_mode(path), None, "{path:?}");
+    }
+    let invalid = git_input::GitBlobBatch::new(dir, "--stat");
+    assert_eq!(git_show_blob(dir, "--stat", "normal.py"), None);
+    assert_eq!(invalid.read("normal.py"), None);
+    assert_eq!(invalid.tree_mode("normal.py"), None);
+}
+
+#[test]
+fn api_git_queries_accept_directories_with_leading_hyphens() {
+    use crate::commands::api_changes::{
+        RustSourceTree, changed_new_lines_for_file, collect_rust_rs_files,
+        is_binary_only_rust_crate_at_base, read_rust_manifest,
+    };
+    use std::path::Path;
+
+    let repo = tempfile::tempdir().unwrap();
+    init_git_repo_for_test(repo.path());
+    git_commit_files(
+        repo.path(),
+        &[
+            (
+                "--app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            ),
+            ("--app/src/main.rs", "fn main() {}\n"),
+        ],
+        "base",
+    );
+    let dir = repo.path().to_str().unwrap();
+    let path = "--app/src/main.rs";
+    fs::write(repo.path().join(path), "fn main() { run(); }\n").unwrap();
+    assert_eq!(
+        changed_new_lines_for_file(dir, "HEAD", path, path),
+        HashSet::from([0])
+    );
+    let blobs = git_input::GitBlobBatch::new(dir, "HEAD");
+    assert!(is_binary_only_rust_crate_at_base(&blobs, path));
+    let base = RustSourceTree::Base { blobs: &blobs };
+    assert_eq!(
+        collect_rust_rs_files(base, dir, Path::new("--app/src")).unwrap(),
+        [Path::new(path)]
+    );
+    assert!(matches!(
+        read_rust_manifest(base, dir, Path::new("--app/src/Cargo.toml")),
+        Ok(None)
+    ));
+}
+
 /// 常駐 `git cat-file --batch` の読み出し (`GitBlobBatch`) は `git_show_blob` と同じ結果を返す。
 ///
 /// API 差分の前処理はファイルごとの `git show` をこれに置き換えている (200 ファイルの diff で

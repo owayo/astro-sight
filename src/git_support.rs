@@ -560,7 +560,7 @@ pub(crate) const GIT_DIFF_PARSEABLE_OUTPUT_ARGS: [&str; 12] = [
     "--full-index",
 ];
 
-/// `git diff` / `git show` / `git blame` に渡す revision または path を検証する。
+/// `git diff` / `git show` / `git blame` に渡す revision を検証する。
 ///
 /// 先頭が `-` の値は git がオプションとして解釈するため拒否する。空文字と NUL も
 /// プロセス引数として不正なので、Git subprocess を起動する前に共通して弾く。

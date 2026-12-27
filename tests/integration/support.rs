@@ -234,7 +234,11 @@ pub(super) fn mcp_send_after_init_with(
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    let mut command = cargo_bin();
+    let mut command = if global_args.contains(&"--config") {
+        cargo_bin_with_explicit_config()
+    } else {
+        cargo_bin()
+    };
     command.args(global_args).arg("mcp");
     if let Some(cwd) = cwd {
         command.current_dir(cwd);

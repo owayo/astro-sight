@@ -2,7 +2,7 @@ use crate::engine::parser;
 pub(crate) use crate::engine::rust_use_tree::*;
 use crate::engine::symbols::rust_node_has_unrestricted_pub_visibility;
 
-use super::super::git_input::validate_git_revision;
+use super::super::git_input::{is_valid_git_path, validate_git_revision};
 use super::rust_dependencies::crates::package_of;
 use super::{bare_name, find_mod_decl_visibility, module_path_segments};
 
@@ -78,11 +78,7 @@ pub(crate) fn is_binary_only_rust_crate_at_base(
     if path.extension().and_then(|s| s.to_str()) != Some("rs") {
         return false;
     }
-    // 祖先から導出する `<dir>/Cargo.toml` も同じ検証対象になるため、起点の file_path を
-    // ここで弾いておく (先頭 `-` の dir を含む場合は導出パスも必ず不正になる)。
-    if validate_git_revision(base_blobs.rev(), "--base").is_err()
-        || validate_git_revision(file_path, "diff file path").is_err()
-    {
+    if validate_git_revision(base_blobs.rev(), "--base").is_err() || !is_valid_git_path(file_path) {
         return false;
     }
     // dir 相対パスの祖先を順に辿り、最初に base 時点で存在した Cargo.toml を採用する。

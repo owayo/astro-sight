@@ -122,9 +122,11 @@ impl LangId {
 
     /// Detect language from file extension.
     pub fn from_path(path: &Utf8Path) -> Result<Self, AstroError> {
-        let ext = path.extension().unwrap_or("").to_lowercase();
+        Self::from_extension(path.extension().unwrap_or(""))
+    }
 
-        match ext.as_str() {
+    pub(crate) fn from_extension(ext: &str) -> Result<Self, AstroError> {
+        match ext.to_lowercase().as_str() {
             "rs" => Ok(Self::Rust),
             "c" | "h" => Ok(Self::C),
             "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Ok(Self::Cpp),

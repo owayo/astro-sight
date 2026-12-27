@@ -453,6 +453,102 @@ fn php_reads_relative_to_the_script_after_deleting_a_file() {
 }
 
 #[test]
+fn python_destructuring_rename_removes_the_public_binding() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    repo.write(
+        "prices.py",
+        "plain = 0\n(first, (second, _last)) = (1, (2, 3))\n",
+    );
+    repo.write(
+        "client.py",
+        "from prices import plain, second\nprint(plain, second)\n",
+    );
+    repo.commit_all("initial");
+    repo.write(
+        "prices.py",
+        "base = 0\n(first, (next_price, _last)) = (1, (2, 3))\n",
+    );
+
+    let review = repo.run_json("review", &["--git"]);
+    let mut removed: Vec<_> = review["api_changes"]["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    removed.sort_unstable();
+    assert_eq!(removed, ["plain", "second"], "{review}");
+}
+
+fn assert_destructuring_symbols(path: &str, source: &str, expected: &[&str]) {
+    let repo = TestRepo::new();
+    repo.write(path, source);
+    let out = cargo_bin()
+        .args(["symbols", "--no-cache", "--path"])
+        .arg(repo.path(path))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let actual: Vec<_> = json["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            format!(
+                "{}:{}",
+                s["name"].as_str().unwrap(),
+                s["kind"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(actual, expected, "{json}");
+}
+
+#[test]
+fn python_destructuring_only_lists_assignment_targets() {
+    assert_destructuring_symbols(
+        "prices.py",
+        "plain = seed\na, b = pair\n(first, (second, _last), [head, *rest], obj.prop, arr[idx]) = values\n",
+        &[
+            "plain:var",
+            "a:var",
+            "b:var",
+            "first:var",
+            "second:var",
+            "_last:var",
+            "head:var",
+            "rest:var",
+        ],
+    );
+}
+
+#[test]
+fn swift_destructuring_skips_types_and_wildcards() {
+    assert_destructuring_symbols(
+        "Prices.swift",
+        "let plain = seed\npublic let (first, (_, second)): (Int, (Int, Int)) = values\nvar (key: third, value: fourth) = pair\n",
+        &[
+            "plain:const",
+            "first:const",
+            "second:const",
+            "third:var",
+            "fourth:var",
+        ],
+    );
+}
+
+#[test]
+fn kotlin_destructuring_skips_types_and_wildcards() {
+    assert_destructuring_symbols(
+        "Prices.kt",
+        "val plain = seed\nval (first: First, _, second) = values\n",
+        &["plain:var", "first:var", "second:var"],
+    );
+}
+
+#[test]
 fn list_only_file_bindings_not_locals_or_include_guards() {
     let repo = TestRepo::new();
     for (path, src, names) in [

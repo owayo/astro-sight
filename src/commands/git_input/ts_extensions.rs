@@ -243,6 +243,27 @@ fn read_source(dir: &str, blobs: Option<&GitBlobBatch>, path: &str) -> Option<St
     }
 }
 
+fn read_config(
+    dir: &str,
+    prefix: &str,
+    blobs: Option<&GitBlobBatch>,
+    path: &str,
+) -> Option<String> {
+    let Some(reader) = blobs.filter(|_| path.starts_with("../")) else {
+        return read_source(dir, blobs, path);
+    };
+    // list_tree_files が列挙したリポジトリ内の祖先設定だけ、親を基準に同じ版から読む。
+    let name = path.trim_start_matches("../");
+    let levels = (path.len() - name.len()) / 3;
+    if levels > prefix.matches('/').count() || name.contains('/') || !is_config(name) {
+        return None;
+    }
+    let dir = std::fs::canonicalize(dir).ok()?;
+    let parent = dir.ancestors().nth(levels)?.to_str()?;
+    let configs = GitBlobBatch::new(parent, reader.rev());
+    read_source(parent, Some(&configs), name)
+}
+
 struct Inventory {
     old: HashSet<String>,
     new: HashSet<String>,
@@ -298,7 +319,7 @@ impl Inventory {
             paths.sort();
             for path in paths {
                 if is_config(path) {
-                    let source = read_source(dir, blobs, path)?;
+                    let source = read_config(dir, prefix, blobs, path)?;
                     bytes_left = bytes_left.checked_sub(source.len())?;
                     if !plain_config(&source) {
                         *known_unsupported = true;
@@ -511,7 +532,7 @@ pub(crate) fn index_module_paths(dir: &str) -> Option<(HashSet<String>, bool)> {
     let resolves = plain
         && plain_external_configs(dir, prefix, false).unwrap_or(false)
         && paths.iter().filter(|path| is_config(path)).all(|path| {
-            read_source(dir, Some(&reader), path).is_some_and(|text| plain_config(&text))
+            read_config(dir, prefix, Some(&reader), path).is_some_and(|text| plain_config(&text))
         });
     Some((paths, resolves))
 }

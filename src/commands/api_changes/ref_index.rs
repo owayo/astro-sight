@@ -7,7 +7,7 @@ use crate::engine::own_bindings::{self, OwnBindings};
 use crate::engine::parser;
 use crate::service::AppService;
 
-use super::super::git_input::{git_show_blob, validate_git_revision};
+use super::super::git_input::{git_show_blob, is_valid_git_path, validate_git_revision};
 use super::python_function_owner::ChangedFunction;
 use super::{PreparedDiffFile, bare_name};
 
@@ -2284,7 +2284,7 @@ pub(super) fn changed_lines_for_ref_path(
 /// `path` (dir 相対) が git の index に無い (= 未追跡) か。判定できなければ false
 /// (呼び出し側は git diff の結果をそのまま使い、blocking 側に倒れる)。
 fn is_untracked_path(dir: &str, path: &str) -> bool {
-    if validate_git_revision(path, "diff file path").is_err() {
+    if !is_valid_git_path(path) {
         return false;
     }
     // パスに glob 文字 (`[id].tsx` 等) が含まれても別ファイルに一致させない。
@@ -2336,16 +2336,13 @@ pub(crate) fn changed_new_lines_for_file(
     new_path: &str,
 ) -> std::collections::HashSet<usize> {
     use std::collections::HashSet;
-    if validate_git_revision(base, "--base").is_err()
-        || validate_git_revision(new_path, "diff file path").is_err()
-    {
+    if validate_git_revision(base, "--base").is_err() || !is_valid_git_path(new_path) {
         return HashSet::new();
     }
     // rename 検出を有効化 (-M)。rename された caller を new_path だけの pathspec で diff すると
     // Git は「新規ファイル全行追加」として返し、未更新の古い呼び出しまで changed に見えてしまう
     // (codex 指摘)。old_path も pathspec に含めて rename-aware な diff にする。
-    // core.quotepath=off: 非 ASCII 名の `+++ "b/..."` クォートで extract_changed_new_lines の
-    // パス照合が外れ、追随済み参照まで blocking 維持になるのを防ぐ。
+    // core.quotepath=off で非 ASCII 名の 8 進クォートを避け、通常の差分と同じ形式で受け取る。
     // --relative: `old_path` / `new_path` は `dir` 相対 (pathspec も cwd 基準) なので、
     // 出力ヘッダも `dir` 相対に揃えないと `extract_changed_new_lines` の new_path 照合が
     // サブディレクトリ実行で外れる。`--dir` = リポジトリルートでは無変化。
@@ -2361,7 +2358,7 @@ pub(crate) fn changed_new_lines_for_file(
     }
     args.extend(["-M", "--"]);
     if old_path != "/dev/null" && old_path != new_path {
-        if validate_git_revision(old_path, "diff file path").is_err() {
+        if !is_valid_git_path(old_path) {
             return HashSet::new();
         }
         args.push(old_path);

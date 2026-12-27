@@ -233,6 +233,41 @@ fn mcp_tools_call_refs_search() {
 }
 
 #[test]
+fn mcp_refs_use_generated_config_and_request_overrides() {
+    let repo = TestRepo::new();
+    repo.write("generated.rb", "# @generated\ndef wanted; end\nwanted\n");
+    for skip in [false, true] {
+        repo.write("config.toml", format!("skip_generated = {skip}\n"));
+        for (tool, mut arguments) in [
+            (
+                "refs_search",
+                serde_json::json!({"name":"wanted","dir":"."}),
+            ),
+            (
+                "refs_batch_search",
+                serde_json::json!({"names":["wanted"],"dir":"."}),
+            ),
+        ] {
+            let search =
+                |args| mcp_tool_text(&["--config", "config.toml"], repo.root(), tool, args);
+            let inherited = search(arguments.clone());
+            assert_eq!(
+                shown_refs(&inherited),
+                if skip { 0 } else { 2 },
+                "{tool}: {inherited}"
+            );
+            arguments["include_generated"] = skip.into();
+            let overridden = search(arguments);
+            assert_eq!(
+                shown_refs(&overridden),
+                if skip { 2 } else { 0 },
+                "{tool}: {overridden}"
+            );
+        }
+    }
+}
+
+#[test]
 fn mcp_tools_call_refs_batch_search_keeps_array_response() {
     let request = serde_json::json!({
         "jsonrpc": "2.0",

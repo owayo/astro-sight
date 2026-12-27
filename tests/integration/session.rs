@@ -138,6 +138,67 @@ fn session_refs_reports_generated_skips_and_honors_opt_in() {
 }
 
 #[test]
+fn session_refs_use_generated_config_and_request_overrides() {
+    use std::io::Write;
+
+    let repo = TestRepo::new();
+    repo.write("generated.rb", "# @generated\ndef wanted; end\nwanted\n");
+    for skip in [false, true] {
+        repo.write("config.toml", format!("skip_generated = {skip}\n"));
+        let command = || {
+            let mut cmd = cargo_bin_with_explicit_config();
+            cmd.current_dir(repo.root())
+                .args(["--config", "config.toml"]);
+            cmd
+        };
+        let cli = command()
+            .args(["refs", "--name", "wanted", "--dir", "."])
+            .output()
+            .unwrap();
+        assert!(cli.status.success());
+        let expected: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+        assert_eq!(
+            expected["refs"].as_array().unwrap().len(),
+            if skip { 0 } else { 2 }
+        );
+
+        let mut child = command()
+            .arg("session")
+            .env("ASTRO_SIGHT_WORKSPACE", repo.root())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.as_mut().unwrap();
+        for mut request in [
+            serde_json::json!({"command":"refs","name":"wanted"}),
+            serde_json::json!({"command":"refs","names":["wanted"]}),
+        ] {
+            writeln!(stdin, "{request}").unwrap();
+            request["include_generated"] = skip.into();
+            writeln!(stdin, "{request}").unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let responses: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 4);
+        assert_eq!(responses[0], expected);
+        assert_eq!(responses[2][0], expected);
+        for result in [&responses[1], &responses[3][0]] {
+            assert_eq!(
+                result["refs"].as_array().unwrap().len(),
+                if skip { 2 } else { 0 }
+            );
+            assert_eq!(result.get("skipped").is_some(), !skip);
+        }
+    }
+}
+
+#[test]
 fn session_batch_refs_keeps_array_shape_and_reports_skips_once() {
     use std::io::Write;
     use std::process::Stdio;

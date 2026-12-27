@@ -1,20 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::models::impact::{DiffFile, HunkInfo};
-
-/// `--- a/<path>` / `+++ b/<path>` 形式のファイルヘッダ行から `<path>` を取り出す。
-/// `line` が `prefix` で始まらなければ `None`。
-///
-/// git はラベル (接頭辞 + パス) に空白を含むとき、行末に TAB を付けて出力する
-/// (`+++ b/my lib.rs\t`)。GNU diff も TAB の後ろにタイムスタンプを置く。クォートされない
-/// パスは TAB を含み得ない (TAB を含むパスは git が `"a/x\ty"` の C 形式でクォートし、
-/// そもそもこの接頭辞に一致しない) ため、最初の TAB 以降を落とせば元のパスに戻る。
-/// 落とさないと `"src/my lib.rs\t"` が存在確認で外れ、そのファイルの変更全体が
-/// 解析対象から黙って消える。ヘッダを解析する箇所はすべてこの関数を通すこと。
-pub(crate) fn strip_header_path<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(prefix)?;
-    Some(rest.split_once('\t').map_or(rest, |(path, _)| path))
-}
 
 /// hunk 本体の 1 行を分類した結果。
 pub(crate) enum HunkBodyLine<'a> {
@@ -84,9 +71,9 @@ impl HunkProgress {
 /// unified diff の 1 行を、hunk の本体とそれ以外に分けて分類したもの ([`DiffLines`] が返す)。
 pub(crate) enum DiffLine<'a> {
     /// hunk の外の `--- ` で始まる行 (旧側のファイルヘッダ)。
-    OldHeader(&'a str),
+    OldHeader(HeaderSide<'a>),
     /// hunk の外の `+++ ` で始まる行 (新側のファイルヘッダ)。
-    NewHeader(&'a str),
+    NewHeader(HeaderSide<'a>),
     /// hunk の外の、解釈できた `@@ ` 行。続く行は宣言した行数を消費し切るまで本体になる。
     Hunk(HunkInfo),
     /// hunk の本体の行。
@@ -158,10 +145,10 @@ impl<'a> Iterator for DiffLines<'a> {
             }
             return Some(DiffLine::Body(body));
         }
-        Some(if line.starts_with("--- ") {
-            DiffLine::OldHeader(line)
-        } else if line.starts_with("+++ ") {
-            DiffLine::NewHeader(line)
+        Some(if let Some(label) = line.strip_prefix("--- ") {
+            DiffLine::OldHeader(header_side(label, "a/"))
+        } else if let Some(label) = line.strip_prefix("+++ ") {
+            DiffLine::NewHeader(header_side(label, "b/"))
         } else if line.starts_with("@@ ")
             && let Some(hunk) = parse_hunk_header(line)
         {
@@ -183,7 +170,7 @@ pub(crate) enum FileDiffLine<'a> {
 }
 
 /// diff のうち 1 つのファイルの区間の hunk だけを返す。hunk の外の `--- ` と、`+++ b/<path>` 以外の
-/// `+++ ` (`+++ /dev/null`・クォートされたパスなど) で区間を閉じる。閉じないと、削除ファイルの
+/// `+++ ` (`+++ /dev/null`・不正なパスなど) で区間を閉じる。閉じないと、削除ファイルの
 /// 本文の `-` 行が直前の対象ファイルのものとして数えられる。
 pub(crate) struct FileDiffLines<'a, 'p> {
     lines: DiffLines<'a>,
@@ -216,7 +203,8 @@ impl<'a> Iterator for FileDiffLines<'a, '_> {
                 DiffLine::Hunk(hunk) if self.in_file => return Some(FileDiffLine::Hunk(hunk)),
                 DiffLine::OldHeader(_) => self.in_file = false,
                 DiffLine::NewHeader(header) => {
-                    self.in_file = strip_header_path(header, "+++ b/") == Some(self.file_path);
+                    self.in_file =
+                        matches!(header, HeaderSide::Path(path) if path == self.file_path);
                     if self.in_file {
                         return Some(FileDiffLine::Header);
                     }
@@ -244,18 +232,22 @@ pub(crate) struct FileSections<'a> {
     input: &'a str,
     /// new 側パス → その区間のバイト範囲 (出現順)。同じパスが複数回現れる入力でも
     /// 全区間を順に連結すれば diff 全体を渡した場合と同じ結果になる。
-    ranges_by_path: std::collections::HashMap<&'a str, Vec<std::ops::Range<usize>>>,
+    ranges_by_path: std::collections::HashMap<Cow<'a, str>, Vec<std::ops::Range<usize>>>,
 }
 
 impl<'a> FileSections<'a> {
     pub(crate) fn split(input: &'a str) -> Self {
-        let mut ranges_by_path: std::collections::HashMap<&'a str, Vec<std::ops::Range<usize>>> =
-            std::collections::HashMap::new();
-        let mut current: Option<(&'a str, usize)> = None;
+        let mut ranges_by_path: std::collections::HashMap<
+            Cow<'a, str>,
+            Vec<std::ops::Range<usize>>,
+        > = std::collections::HashMap::new();
+        let mut current: Option<(Cow<'a, str>, usize)> = None;
         let mut lines = DiffLines::new(input);
         while let Some(line) = lines.next() {
-            let (DiffLine::OldHeader(header) | DiffLine::NewHeader(header)) = line else {
-                continue;
+            let new_path = match line {
+                DiffLine::NewHeader(HeaderSide::Path(path)) => Some(path),
+                DiffLine::OldHeader(_) | DiffLine::NewHeader(_) => None,
+                _ => continue,
             };
             let line_start = lines.line_start();
             if let Some((path, start)) = current.take() {
@@ -264,9 +256,7 @@ impl<'a> FileSections<'a> {
                     .or_default()
                     .push(start..line_start);
             }
-            if let Some(path) = strip_header_path(header, "+++ b/") {
-                current = Some((path, line_start));
-            }
+            current = new_path.map(|path| (path, line_start));
         }
         if let Some((path, start)) = current {
             ranges_by_path
@@ -524,13 +514,30 @@ pub(crate) fn has_deletion_in_new_range(
     false
 }
 
-/// unified diff 文字列を `DiffFile` の配列に変換する。
+/// unified diff 文字列から、旧新のパスを読み取れた変更を抽出する。
 ///
 /// 削除ファイル (`+++ /dev/null`) の hunk 内 `-` 行は旧ソース復元用に蓄積し、
 /// `DiffFile.deleted_old_source` にセットする。`extract_exported_symbols_from_git`
 /// が base mismatch で失敗した際の API 差分検出フォールバックで使う。
 pub fn parse_unified_diff(input: &str) -> Vec<DiffFile> {
+    parse_diff_files(input).0
+}
+
+/// 入力を受け取る入口では、読めないヘッダーを含む部分結果を成功として返さない。
+pub(crate) fn parse_unified_diff_checked(input: &str) -> anyhow::Result<Vec<DiffFile>> {
+    let (files, invalid_line) = parse_diff_files(input);
+    if let Some(line) = invalid_line {
+        return Err(crate::error::AstroError::new(
+            crate::error::ErrorCode::InvalidRequest,
+            format!("Invalid diff file header at line {line}: expected a UTF-8 path with the correct prefix or /dev/null"),
+        ).into());
+    }
+    Ok(files)
+}
+
+fn parse_diff_files(input: &str) -> (Vec<DiffFile>, Option<usize>) {
     let mut files = Vec::new();
+    let mut invalid_line = None;
     let mut current_old_path: Option<String> = None;
     let mut current_new_path: Option<String> = None;
     let mut current_hunks: Vec<HunkInfo> = Vec::new();
@@ -539,7 +546,15 @@ pub fn parse_unified_diff(input: &str) -> Vec<DiffFile> {
     // hunk 本体を消費中は、`--- a/...` / `+++ b/...` に見える行も本体行として扱い、
     // ファイルヘッダ判定へ落とさない (`DiffLines`。削除/追加行のコンテンツが diff ヘッダと
     // 衝突するケースで以降の hunk 本体が脱落する false negative を防ぐ)。
-    for line in DiffLines::new(input) {
+    for (index, line) in DiffLines::new(input).enumerate() {
+        let mut file_path = |header: HeaderSide<'_>| match header {
+            HeaderSide::Path(path) => Some(path.into_owned()),
+            HeaderSide::DevNull => Some("/dev/null".to_owned()),
+            HeaderSide::Unknown => {
+                invalid_line.get_or_insert(index + 1);
+                None
+            }
+        };
         match line {
             DiffLine::Body(body) => {
                 if current_new_path.as_deref() == Some("/dev/null")
@@ -559,28 +574,9 @@ pub fn parse_unified_diff(input: &str) -> Vec<DiffFile> {
                     &mut current_hunks,
                     &mut current_deleted_lines,
                 );
-                current_old_path = if let Some(path) = strip_header_path(header, "--- a/") {
-                    Some(path.to_string())
-                } else if header.starts_with("--- /dev/null") {
-                    Some("/dev/null".to_string())
-                } else {
-                    // 認識できない旧側ヘッダ (quotepath クォート `--- "a/..."` 等)。
-                    // 直前ファイルの state を引きずると以降の hunk が誤帰属するため、
-                    // flush して当該ファイルを解析対象から外す (fail-safe)。
-                    None
-                };
+                current_old_path = file_path(header);
             }
-            DiffLine::NewHeader(header) => {
-                current_new_path = if let Some(path) = strip_header_path(header, "+++ b/") {
-                    Some(path.to_string())
-                } else if header.starts_with("+++ /dev/null") {
-                    Some("/dev/null".to_string())
-                } else {
-                    // 認識できない新側ヘッダ。片側だけ認識できたペア (`--- a/x` + `+++ "b/..."`) を
-                    // 別ファイルの hunk と合成しないよう、新側を未確定に戻す。
-                    None
-                };
-            }
+            DiffLine::NewHeader(header) => current_new_path = file_path(header),
             DiffLine::Hunk(hunk) => current_hunks.push(hunk),
             DiffLine::Other => {}
         }
@@ -595,7 +591,7 @@ pub fn parse_unified_diff(input: &str) -> Vec<DiffFile> {
         &mut current_deleted_lines,
     );
 
-    files
+    (files, invalid_line)
 }
 
 fn flush_file(
@@ -795,8 +791,8 @@ pub(crate) struct BlockScan {
 /// diff の全てのブロックを、hunk の有無・binary・パスのクォートを問わず列挙する。
 ///
 /// `parse_unified_diff` (hunk のあるファイル) と `parse_hunkless_changes` (hunk の無い rename と
-/// 空のファイル) は解析の対象を選ぶためのもので、binary のブロック・mode だけの変更・クォートした
-/// 見出しを返さない。差分が何を変えたかを漏れなく確かめる側 (Cargo の構成の変更の判定) はこれを
+/// 空のファイル) は解析の対象を選ぶためのもので、binary のブロック・mode だけの変更を
+/// 返さない。差分が何を変えたかを漏れなく確かめる側 (Cargo の構成の変更の判定) はこれを
 /// 使う (Issue #377)。hunk の本文は [`DiffLines`] で見出しと見分け、本文に見出しのような行が
 /// あっても読み違えない。対応していない行 (`diff --cc`・解釈できない `@@ `・どのブロックにも
 /// 属さない行)、宣言した行数と合わない hunk の本文 (残数の無い側を消費する行・本文の形でない行・
@@ -843,12 +839,12 @@ pub(crate) fn scan_blocks(input: &str) -> BlockScan {
                     current = Some(BlockBuilder::default());
                 }
                 if let Some(block) = current.as_mut() {
-                    block.old_header = Some(header_side(header, "--- ", "a/"));
+                    block.old_header = Some(header);
                 }
             }
             DiffLine::NewHeader(header) => match current.as_mut() {
                 Some(block) if block.old_header.is_some() && block.new_header.is_none() => {
-                    block.new_header = Some(header_side(header, "+++ ", "b/"));
+                    block.new_header = Some(header);
                 }
                 _ => scan.complete = false,
             },
@@ -933,33 +929,36 @@ fn raw_line(input: &str, start: usize) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
-/// `--- ` / `+++ ` の見出しの片側。
-#[derive(Clone)]
-enum HeaderSide {
-    Path(String),
+/// 旧側・新側の見出し。通常のパスは元の diff を借り、引用されたパスだけを復号する。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HeaderSide<'a> {
+    Path(Cow<'a, str>),
     DevNull,
     Unknown,
 }
 
-fn header_side(header: &str, marker: &str, prefix: &str) -> HeaderSide {
-    let Some(rest) = header.strip_prefix(marker) else {
-        return HeaderSide::Unknown;
-    };
-    if rest == "/dev/null" || rest.starts_with("/dev/null\t") {
+fn header_side<'a>(label: &'a str, prefix: &str) -> HeaderSide<'a> {
+    // 空白を含むパスには引用符の後にも Git が TAB を付ける。パス内の TAB は \t にエスケープされる。
+    let label = label.split_once('\t').map_or(label, |(path, _)| path);
+    if label == "/dev/null" {
         return HeaderSide::DevNull;
     }
-    if rest.starts_with('"') {
-        // `--- "a/x\ty"` の後ろに TAB とタイムスタンプは付かない (クォートがラベルを閉じる)。
-        return match split_c_quoted(rest) {
-            Some((quoted, "")) => unquote_c_path(quoted)
-                .and_then(|path| path.strip_prefix(prefix).map(str::to_owned))
-                .map_or(HeaderSide::Unknown, HeaderSide::Path),
-            _ => HeaderSide::Unknown,
+    let path = if label.starts_with('"') {
+        let Some(mut path) = extended_header_path(label).filter(|path| path.starts_with(prefix))
+        else {
+            return HeaderSide::Unknown;
         };
-    }
-    match strip_header_path(header, &format!("{marker}{prefix}")) {
-        Some(path) if !path.is_empty() => HeaderSide::Path(path.to_owned()),
-        _ => HeaderSide::Unknown,
+        path.drain(..prefix.len());
+        Cow::Owned(path)
+    } else if let Some(path) = label.strip_prefix(prefix) {
+        Cow::Borrowed(path)
+    } else {
+        return HeaderSide::Unknown;
+    };
+    if path.is_empty() || path.contains('\0') {
+        HeaderSide::Unknown
+    } else {
+        HeaderSide::Path(path)
     }
 }
 
@@ -1065,15 +1064,15 @@ fn parse_mode(text: &str) -> Option<u32> {
 
 /// [`scan_blocks`] が 1 ブロックの間に集める事実。
 #[derive(Default)]
-struct BlockBuilder {
+struct BlockBuilder<'a> {
     git: bool,
     /// `diff --git` の見出しの旧新 (None は確定できない)。
     header: Option<Option<(String, String)>>,
     /// `rename from` / `copy from` (None は読めない)。
     from: Option<Option<String>>,
     to: Option<Option<String>>,
-    old_header: Option<HeaderSide>,
-    new_header: Option<HeaderSide>,
+    old_header: Option<HeaderSide<'a>>,
+    new_header: Option<HeaderSide<'a>>,
     old_mode: Option<Option<u32>>,
     new_mode: Option<Option<u32>>,
     /// `index <旧>..<新>[ <mode>]` の旧新の OID と mode。
@@ -1097,7 +1096,7 @@ fn is_empty_blob(oid: &str) -> bool {
     oid.len() >= 7 && (EMPTY_BLOB_SHA1.starts_with(oid) || EMPTY_BLOB_SHA256.starts_with(oid))
 }
 
-impl BlockBuilder {
+impl BlockBuilder<'_> {
     /// git のブロックの拡張ヘッダ (と `GIT binary patch` の本体) を 1 行読む。対応しない行なら偽。
     fn read_extended_header(&mut self, line: &str) -> bool {
         if self.in_binary_patch {
@@ -1248,7 +1247,7 @@ impl BlockBuilder {
                 None => {}
             }
             match file_header {
-                Some(HeaderSide::Path(path)) => agree(BlockPath::Known(path.clone())),
+                Some(HeaderSide::Path(path)) => agree(BlockPath::Known(path.to_string())),
                 Some(HeaderSide::DevNull) => agree(BlockPath::Absent),
                 Some(HeaderSide::Unknown) => agree(BlockPath::Unknown),
                 None => {}
@@ -1390,24 +1389,37 @@ mod tests {
     /// 付ける。TAB ごとパスに取り込むと `"src/my lib.rs\t"` が存在確認で外れ、そのファイルの
     /// 変更全体が黙って解析対象から消えていた。GNU diff の `\t<timestamp>` も同じ規約で落とす。
     #[test]
-    fn strip_header_path_drops_git_tab_suffix_and_timestamps() {
+    fn header_side_drops_git_tab_suffix_and_timestamps() {
+        for label in ["b/src/my lib.rs\t", "\"b/src/my lib.rs\"\t"] {
+            assert_eq!(
+                header_side(label, "b/"),
+                HeaderSide::Path("src/my lib.rs".into())
+            );
+        }
         assert_eq!(
-            strip_header_path("+++ b/src/my lib.rs\t", "+++ b/"),
-            Some("src/my lib.rs")
+            header_side("a/src/x.rs\t2026-01-01 00:00:00.000000000 +0900", "a/"),
+            HeaderSide::Path("src/x.rs".into())
         );
         assert_eq!(
-            strip_header_path(
-                "--- a/src/x.rs\t2026-01-01 00:00:00.000000000 +0900",
-                "--- a/"
-            ),
-            Some("src/x.rs")
+            header_side("b/src/x.rs", "b/"),
+            HeaderSide::Path("src/x.rs".into())
         );
-        // 対照: TAB の無いヘッダはそのまま、接頭辞が違えば None。
+        assert_eq!(header_side("/dev/null", "b/"), HeaderSide::DevNull);
+        for label in ["\"b/no-end", "\"b/\\000.rs\"", "\"b/x\"extra", "\"a/x\""] {
+            assert_eq!(header_side(label, "b/"), HeaderSide::Unknown);
+        }
+    }
+
+    #[test]
+    fn quoted_diff_headers_in_hunk_body_are_not_validated() {
+        let diff = "--- /dev/null\n+++ \"b/new\\tpath.rs\"\n@@ -0,0 +1 @@\n+++ \"b/\\377\"\n";
+        let files = parse_unified_diff_checked(diff).unwrap();
+        assert_eq!(files[0].old_path, "/dev/null");
+        assert_eq!(files[0].new_path, "new\tpath.rs");
         assert_eq!(
-            strip_header_path("+++ b/src/x.rs", "+++ b/"),
-            Some("src/x.rs")
+            extract_changed_new_lines(diff, "new\tpath.rs"),
+            HashSet::from([0])
         );
-        assert_eq!(strip_header_path("+++ /dev/null", "+++ b/"), None);
     }
 
     /// 空白を含むパスの実 git 出力 (ヘッダ行末に TAB) を、ヘッダを読む全関数が同じパスとして
@@ -1932,7 +1944,7 @@ index 1234567..0000000
     /// 未 flush のまま後続の `+++ /dev/null` を拾うと直前ファイルの new_path が /dev/null に
     /// 化け、削除 hunk まで誤帰属する (回帰防止)。
     #[test]
-    fn parse_unified_diff_unrecognized_quoted_old_header_does_not_merge_into_previous_file() {
+    fn parse_unified_diff_keeps_quoted_deletion_separate() {
         // ascii.rs の通常ブロックの後に、非 ASCII 名 (git quotepath) の削除ブロックが続く。
         let diff = r#"--- a/ascii.rs
 +++ b/ascii.rs
@@ -1946,7 +1958,13 @@ index 1234567..0000000
 -line2
 "#;
         let files = parse_unified_diff(diff);
-        assert_eq!(files.len(), 1, "quotepath ブロックはファイル化されない");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1].old_path, "日本語.rs");
+        assert_eq!(files[1].new_path, "/dev/null");
+        assert_eq!(
+            files[1].deleted_old_source.as_deref(),
+            Some(b"line1\nline2\n".as_slice())
+        );
         assert_eq!(files[0].old_path, "ascii.rs");
         assert_ne!(
             files[0].new_path, "/dev/null",
@@ -1959,10 +1977,8 @@ index 1234567..0000000
         assert_eq!(files[0].hunks[0].new_count, 2);
     }
 
-    /// 片側だけ認識できたペア (`--- a/x` + quotepath の `+++ "b/..."`、rename 風) は
-    /// files に現れず、後続の正常ブロックは通常どおり解析される。
     #[test]
-    fn parse_unified_diff_unrecognized_quoted_new_header_drops_pair() {
+    fn parse_unified_diff_keeps_quoted_new_path_and_following_file() {
         let diff = r#"--- a/ascii.rs
 +++ "b/\346\227\245\346\234\254\350\252\236.rs"
 @@ -1,1 +1,1 @@
@@ -1975,18 +1991,13 @@ index 1234567..0000000
 +added
 "#;
         let files = parse_unified_diff(diff);
-        assert_eq!(
-            files.len(),
-            1,
-            "新側ヘッダを認識できないペアは files に現れない"
-        );
-        assert!(
-            files.iter().all(|f| f.old_path != "ascii.rs"),
-            "ascii.rs のブロックは別ファイルの hunk と合成されない"
-        );
-        assert_eq!(files[0].new_path, "other.rs");
-        assert_eq!(files[0].hunks.len(), 1);
-        assert_eq!(files[0].hunks[0].new_count, 2);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].old_path, "ascii.rs");
+        assert_eq!(files[0].new_path, "日本語.rs");
+        assert_eq!(files[0].hunks[0].new_count, 1);
+        assert_eq!(files[1].new_path, "other.rs");
+        assert_eq!(files[1].hunks.len(), 1);
+        assert_eq!(files[1].hunks[0].new_count, 2);
     }
 
     /// 内容同一の rename だけを hunk 空の `DiffFile` として返す。内容の差分を持つ rename は
@@ -2100,7 +2111,7 @@ index e69de29..0000000
             // hunk の行数を消費し切った後の metadata は hunk の外の行として読み飛ばす。
             "\\ No newline at end of file\n",
             "--- a/q.rs\n",
-            // 認識できない新側ヘッダーは区間を閉じ、どのファイルの区間も開かない。
+            // 新側だけが引用されている。
             "+++ \"b/q\\tx.rs\"\n",
             "@@ -1 +1 @@\n",
             "-fn q() {}\n",
@@ -2130,7 +2141,17 @@ index e69de29..0000000
             sections.get("cut.rs"),
             "+++ b/cut.rs\n@@ -1,3 +1,3 @@\n-fn cut() {}\n"
         );
-        assert!(sections.get("q\tx.rs").is_empty());
+        let quoted = sections.get("q\tx.rs");
+        assert_eq!(
+            quoted,
+            "+++ \"b/q\\tx.rs\"\n@@ -1 +1 @@\n-fn q() {}\n+fn q2() {}\n"
+        );
+        let rec = reconstruct_old_source(&quoted, "q\tx.rs", b"fn q2() {}\n").unwrap();
+        assert_eq!(rec.source, b"fn q() {}\n");
+        assert_eq!(
+            extract_changed_line_facts(diff, "q\tx.rs").added_lines,
+            HashSet::from([0])
+        );
 
         let a = extract_changed_line_facts(diff, "a.rs");
         assert_eq!(a.added_lines, HashSet::from([0]));
@@ -2163,6 +2184,11 @@ index e69de29..0000000
             files,
             vec![
                 ("a.rs".to_string(), "a.rs".to_string(), vec![(1, 2, 1, 2)]),
+                (
+                    "q.rs".to_string(),
+                    "q\tx.rs".to_string(),
+                    vec![(1, 1, 1, 1)]
+                ),
                 (
                     "cut.rs".to_string(),
                     "cut.rs".to_string(),

@@ -45,7 +45,7 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use crate::engine::diff::{DiffLine, DiffLines, HunkBodyLine, strip_header_path};
+use crate::engine::diff::{DiffLine, DiffLines, HeaderSide, HunkBodyLine};
 use crate::engine::{diff, parser};
 use crate::language::LangId;
 
@@ -562,25 +562,25 @@ fn collect_rust_changed_lines(input: &str) -> HashMap<String, ChangedLines> {
                 }
             }
             DiffLine::OldHeader(header) => {
-                old_path = strip_header_path(header, "--- a/")
-                    .filter(|path| path.ends_with(".rs"))
-                    .map(str::to_string);
+                old_path = match header {
+                    HeaderSide::Path(path) if path.ends_with(".rs") => Some(path.into_owned()),
+                    _ => None,
+                };
                 added_path = None;
                 removed_path = None;
             }
-            DiffLine::NewHeader(header) => {
-                if let Some(path) = strip_header_path(header, "+++ b/") {
-                    // Rust から別拡張子への rename も旧側の削除名は保持する。
-                    added_path = path.ends_with(".rs").then(|| path.to_string());
-                    removed_path = added_path.clone().or_else(|| old_path.clone());
-                } else if header == "+++ /dev/null" {
-                    // 削除ファイルには新側のパスが無い。旧側の宣言名を索引へ残す。
-                    added_path = None;
-                    removed_path = old_path.clone();
-                } else {
-                    added_path = None;
-                    removed_path = None;
-                }
+            DiffLine::NewHeader(HeaderSide::Path(path)) => {
+                // Rust から別拡張子への rename も旧側の削除名は保持する。
+                added_path = path.ends_with(".rs").then(|| path.into_owned());
+                removed_path = added_path.clone().or_else(|| old_path.clone());
+            }
+            DiffLine::NewHeader(HeaderSide::DevNull) => {
+                added_path = None;
+                removed_path = old_path.clone();
+            }
+            DiffLine::NewHeader(HeaderSide::Unknown) => {
+                added_path = None;
+                removed_path = None;
             }
             DiffLine::Body(HunkBodyLine::Context(_) | HunkBodyLine::Metadata)
             | DiffLine::Hunk(_)
@@ -1575,8 +1575,8 @@ mod tests {
     }
 
     /// 変更行を、旧側と新側のヘッダーの両方からパスへ振り分ける規則を固定する: Rust 同士の rename は
-    /// 新側へまとめ、Rust 以外への rename と削除ファイルは削除行を旧側に残す。認識できない新側
-    /// ヘッダーの区間と、hunk 本体のヘッダーに見える行はパスを切り替えない。
+    /// 新側へまとめ、Rust 以外への rename と削除ファイルは削除行を旧側に残す。引用されたパスも復元し、
+    /// hunk 本体のヘッダーに見える行ではパスを切り替えない。
     #[test]
     fn collect_rust_changed_lines_attributes_lines_by_both_headers() {
         let diff = concat!(
@@ -1620,6 +1620,11 @@ mod tests {
                 ("c.rs", lines(&[]), lines(&["pub fn z() {}"])),
                 ("d.rs", lines(&[]), lines(&["pub fn d() {}"])),
                 ("e.rs", lines(&["+++ b/x.rs"]), lines(&["--- a/x.rs"])),
+                (
+                    "q\tx.rs",
+                    lines(&["pub fn q2() {}"]),
+                    lines(&["pub fn q() {}"])
+                ),
             ]
         );
     }

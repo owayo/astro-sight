@@ -201,6 +201,64 @@ fn ast_full_file() {
 }
 
 #[test]
+fn ast_full_location_preserves_optional_columns() {
+    let repo = TestRepo::new();
+    repo.write("sample.rs", "fn one() {}\nfn two() {}\nfn outside() {}\n");
+    let run = |options: &[&str]| {
+        let output = cargo_bin()
+            .current_dir(repo.root())
+            .args([
+                "ast",
+                "--path",
+                "sample.rs",
+                "--line",
+                "0",
+                "--full",
+                "--no-cache",
+                "--context",
+                "0",
+            ])
+            .args(options)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+
+    let point = run(&[]);
+    assert_eq!(
+        point["location"],
+        serde_json::json!({"path":"sample.rs", "line":0, "column":0})
+    );
+    let range = run(&["--col", "3", "--end-line", "1", "--end-col", "11"]);
+    assert_eq!(
+        range["location"],
+        serde_json::json!({"path":"sample.rs", "line":0, "column":3, "end_line":1, "end_column":11})
+    );
+
+    let lines = run(&["--end-line", "1"]);
+    assert_eq!(lines["ast"].as_array().unwrap().len(), 2);
+    assert_eq!(lines["ast"][1]["range"]["start"]["line"], 1);
+    assert_eq!(lines["snippet"].as_str().unwrap().lines().count(), 2);
+    assert_eq!(
+        lines["location"],
+        serde_json::json!({"path":"sample.rs", "line":0, "column":0, "end_line":1})
+    );
+    let start_col = run(&["--col", "3", "--end-line", "1"]);
+    assert_eq!(start_col["ast"], range["ast"]);
+    assert_eq!(
+        start_col["location"],
+        serde_json::json!({"path":"sample.rs", "line":0, "column":3, "end_line":1})
+    );
+    let end_col = run(&["--end-line", "1", "--end-col", "11"]);
+    assert_eq!(end_col["ast"], lines["ast"]);
+    assert_eq!(
+        end_col["location"],
+        serde_json::json!({"path":"sample.rs", "line":0, "column":0, "end_line":1, "end_column":11})
+    );
+}
+
+#[test]
 fn ast_batch_matches_single_file_selection() {
     let repo = TestRepo::new();
     repo.write("a.py", "def alpha(): return 1\ndef beta(): return 2\n");

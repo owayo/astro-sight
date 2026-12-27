@@ -23,6 +23,7 @@ pub fn handle_request(
 ) -> Result<serde_json::Value> {
     use crate::models::request::Command;
 
+    let include_generated = req.include_generated.unwrap_or_default();
     match req.command {
         Command::ScanSymbols => Ok(serde_json::to_value(service.scan_symbols(
             req.dir.as_deref().unwrap_or("."),
@@ -52,7 +53,7 @@ pub fn handle_request(
                 glob: req.glob,
                 component: req.component,
                 component_depth: req.component_depth.unwrap_or(1),
-                include_generated: req.include_generated,
+                include_generated,
                 base: req.base,
             },
         )?)?),
@@ -101,7 +102,7 @@ pub fn handle_request(
                     &filtered,
                     dir,
                     req.glob.as_deref(),
-                    req.include_generated,
+                    include_generated,
                 )?;
                 // 出力件数の上限は表現層の責務。session も CLI と同じ既定値を適用する
                 // (エージェントが消費する面なので、ここだけ無制限だと同じ爆発が起きる)。
@@ -114,7 +115,7 @@ pub fn handle_request(
                     name,
                     dir,
                     req.glob.as_deref(),
-                    req.include_generated,
+                    include_generated,
                 )?;
                 let limits = resolve_refs_limits(&req)?;
                 crate::output::limit::apply_refs_limits_json(&mut result, limits)?;
@@ -171,7 +172,7 @@ pub fn handle_request(
                     .unwrap_or(defaults.max_files_per_commit),
                 // refs / dead-code と同じ opt-out フラグを共有する。除外の対象と判定は
                 // 独立だが、「generated を特別扱いしない」という利用者の意図は共通。
-                include_generated: req.include_generated,
+                include_generated,
                 ..defaults
             };
             let result = service.analyze_cochange(dir, &opts)?;

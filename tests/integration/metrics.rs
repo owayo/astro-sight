@@ -225,6 +225,56 @@ fn metrics_rust_modules_grouped_imports_and_inline_scopes() {
 }
 
 #[test]
+fn metrics_prefers_python_packages_within_one_search_root() {
+    let repo = TestRepo::new();
+    repo.write("main.py", "import both\nimport module\nimport pkg\n");
+    repo.create_dir_all("both");
+    repo.write("both.py", "");
+    repo.write("both/__init__.py", "");
+    repo.write("module.py", "");
+    repo.create_dir_all("pkg/child");
+    repo.write("pkg/__init__.py", "");
+    repo.write("pkg/caller.py", "from . import child\n");
+    repo.write("pkg/child.py", "");
+    repo.write("pkg/child/__init__.py", "");
+
+    let result = repo.run_json("metrics", &[]);
+    let edges = result["file_edges"].as_array().unwrap();
+    for (from, to) in [
+        ("main.py", "module.py"),
+        ("main.py", "pkg/__init__.py"),
+        ("main.py", "both/__init__.py"),
+        ("pkg/caller.py", "pkg/__init__.py"),
+        ("pkg/caller.py", "pkg/child/__init__.py"),
+    ] {
+        assert!(
+            edges
+                .iter()
+                .any(|edge| edge["from"] == from && edge["to"] == to),
+            "{from} -> {to}: {result}"
+        );
+    }
+    assert_eq!(edges.len(), 5);
+    assert_eq!(result["resolution_summary"]["ambiguous_imports"], 0);
+    assert_eq!(result["unresolved_dependencies"], serde_json::json!([]));
+}
+
+#[test]
+fn metrics_keeps_python_imports_ambiguous_across_search_roots() {
+    let repo = TestRepo::new();
+    repo.write("main.py", "import item\n");
+    repo.write("item.py", "");
+    repo.create_dir_all("src/item");
+    repo.write("src/item/__init__.py", "");
+
+    let result = repo.run_json("metrics", &[]);
+    assert_eq!(result["file_edges"], serde_json::json!([]));
+    assert_eq!(result["resolution_summary"]["ambiguous_imports"], 1);
+    assert_eq!(result["unresolved_dependencies"][0]["source"], "item");
+    assert_eq!(result["unresolved_dependencies"][0]["reason"], "ambiguous");
+}
+
+#[test]
 fn metrics_local_python_c_ruby_and_zig_imports() {
     let repo = TestRepo::new();
     repo.create_dir_all("pkg");

@@ -1,9 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 /// astro-sight エンジンへのリクエスト。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AstgenRequest {
@@ -43,9 +39,9 @@ pub struct AstgenRequest {
     pub component: crate::models::metrics::ComponentUnit,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component_depth: Option<usize>,
-    /// generated 判定されたファイルも refs の走査対象に含める。
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub include_generated: bool,
+    /// 生成物を含めるか。refs で省略したときは起動時の設定に従う。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_generated: Option<bool>,
     /// refs の出力件数上限。数値または `"unlimited"`。省略時は既定値 (100)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_results: Option<crate::models::result_summary::LimitValue>,

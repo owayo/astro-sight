@@ -50,7 +50,7 @@ astro-sight 自身の使い方:
 - 「誰がこの関数を呼ぶか」は `refs --name <name>` で調べる。`calls --function <name>` は逆向き (`<name>` が呼ぶもの) しか返さない
 - diff / PR のレビューでは、個別コマンドを積み上げる前に `astro-sight review --dir . --git` で影響・共変更・API 差分・死蔵シンボルをまとめて確認する。公開 API や export を触った変更では `astro-sight dead-code --dir . --git` も使う
 - 構造確認が 2 手以上続く場合 (`symbols` → `imports` / `calls` / `sequence` など) は、最初から `session` にまとめる
-- 呼び出し順序が重要な場合や、caller / callee の連鎖が 3 段以上の場合は、`astro-sight sequence --path <file> --function <name>` で流れを可視化する
+- 呼び出し順序や 3 段以上の連鎖を調べるときは `astro-sight sequence --path <file>` でファイル内のすべての呼び出しを記述順に表示する。`--function <name>` を付けると、`<name>` からの直接呼び出しだけを表示する
 - 構文境界・parse エラー・巨大行の扱いは、`astro-sight ast --path <file> --line <n> --col <n>` で exact node を確認する
 - 関連ファイルの変更漏れは、`review --dir . --git` の `missing_cochanges` か `cochange --dir . --paths <file>` で先に確かめる。0 件だったときは `diagnostics` / `cochange_diagnostics` を読み、「共変更が無い」のか「証拠を作れなかった / 閾値で落ちた」のかを区別する
 - 繰り返しの構造ルールの確認には `astro-sight lint --path <file> --rules <rules.yaml>` を使う

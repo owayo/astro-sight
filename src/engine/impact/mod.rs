@@ -442,7 +442,7 @@ where
     F: FnMut(FileImpact) -> Result<()>,
 {
     use crate::commands::log_phase;
-    let diff_files = diff::parse_unified_diff(diff_input);
+    let diff_files = diff::parse_unified_diff_checked(diff_input)?;
     // 全 changed file が lexer-only 言語 (Xojo) の場合は cross-file impact 解析を skip。
     // 理由: lexer 経路の cross-file refs は汎用名 noise が多く実用精度が出ない (本格対応は将来 PR)。
     // env 名は後方互換のため v26.5 系 `ASTRO_SIGHT_FORCE_CI_LANG_IMPACT` を維持。
@@ -1300,6 +1300,8 @@ mod tests {
         // ファイルの rename (mode が出る)、空の diff は構成を変えない。
         for diff in [
             "diff --git a/src/lib.rs b/src/lib.rs\nindex aaa..bbb 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n",
+            // 引用を解いて同一パスだと確認できる Rust のソース。
+            "diff --git \"a/src/x\\ty.rs\" \"b/src/x\\ty.rs\"\nindex aaa..bbb 100644\n--- \"a/src/x\\ty.rs\"\n+++ \"b/src/x\\ty.rs\"\n@@ -1 +1 @@\n-a\n+b\n",
             "diff --git a/notes.bin b/notes.bin\nindex aaa..bbb 100644\nBinary files a/notes.bin and b/notes.bin differ\n",
             "diff --git a/a.md b/b.md\nsimilarity index 80%\nrename from a.md\nrename to b.md\nindex aaa..bbb 100644\n--- a/a.md\n+++ b/b.md\n@@ -1 +1 @@\n-a\n+b\n",
             "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n",
@@ -1337,9 +1339,9 @@ mod tests {
             // 内容が同じ rename (mode が出ず、gitlink の rename と区別できない)。
             "diff --git a/a.md b/b.md\nsimilarity index 100%\nrename from a.md\nrename to b.md\n",
             "diff --git a/b/src/x.rs b/c/src/x.rs\nsimilarity index 100%\nrename from b/src/x.rs\nrename to c/src/x.rs\n",
-            // 旧新を比べられない Rust のソース (binary・`parse_unified_diff` が読まないクォート)。
+            // 旧新を比べられない Rust のソース (binary・復元できないクォート)。
             "diff --git a/src/lib.rs b/src/lib.rs\nindex aaa..bbb 100644\nBinary files a/src/lib.rs and b/src/lib.rs differ\n",
-            "diff --git \"a/src/x\\ty.rs\" \"b/src/x\\ty.rs\"\nindex aaa..bbb 100644\n--- \"a/src/x\\ty.rs\"\n+++ \"b/src/x\\ty.rs\"\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git \"a/src/x\\377.rs\" \"b/src/x\\377.rs\"\nindex aaa..bbb 100644\n--- \"a/src/x\\377.rs\"\n+++ \"b/src/x\\377.rs\"\n@@ -1 +1 @@\n-a\n+b\n",
             // クォートした見出しの manifest。
             "diff --git \"a/x\\ty/Cargo.toml\" \"b/x\\ty/Cargo.toml\"\nindex aaa..bbb 100644\n--- \"a/x\\ty/Cargo.toml\"\n+++ \"b/x\\ty/Cargo.toml\"\n@@ -1 +1 @@\n-a\n+b\n",
             // 読み切れない入力。
