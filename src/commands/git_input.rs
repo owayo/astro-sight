@@ -141,8 +141,7 @@ pub fn resolve_blame_source_files(
 
 /// `git show <rev>:<path>` で blob を取得する単一のチョークポイント。
 ///
-/// revision と path は必ず `validate_git_revision` を通してから git に渡すため、
-/// 呼び出し側が検証を書き忘れてオプション誤認識 (`-` 始まり) を通すことがない。
+/// revision と path は `git_blob_spec` で別々に検証してから 1 引数にまとめる。
 ///
 /// 次のいずれも `None` に畳む: 検証失敗 / git 実行失敗 / 当該リビジョンに
 /// ファイルが存在しない。呼び出し側はどのケースでも「旧側を確認できなかった」
@@ -153,10 +152,9 @@ pub fn resolve_blame_source_files(
 /// 明示する。`--dir` がリポジトリルートなら `./` の有無で結果は変わらず、サブディレクトリ
 /// でも prefix を別途解決せずに正しい blob を引ける。
 pub(crate) fn git_show_blob(dir: &str, rev: &str, path: &str) -> Option<Vec<u8>> {
-    validate_git_revision(rev, "git revision").ok()?;
-    validate_git_revision(path, "diff file path").ok()?;
+    let spec = git_blob_spec(rev, path)?;
     let output = crate::git_support::git_command_for_dir(dir)
-        .args(["show", &format!("{rev}:{}", cwd_relative_git_path(path))])
+        .args(["show", &spec])
         .current_dir(dir)
         .output()
         .ok()?;
@@ -173,7 +171,7 @@ pub(crate) fn git_show_blob(dir: &str, rev: &str, path: &str) -> Option<Vec<u8>>
 /// 積み上がる (実測: 本体だけを変えた 200 ファイルの diff で API 差分フェーズが 7.4 秒、3000 ファイルの
 /// staged diff の影響分析が 8.7 秒 → 72.7 秒。いずれもほぼ全てが `git show` の起動)。
 ///
-/// 検証 (`validate_git_revision`)・パス解決 (`cwd_relative_git_path`)・「取れなければ `None`」の
+/// 検証・パス解決 (`git_blob_spec`)・「取れなければ `None`」の
 /// 意味は [`git_show_blob`] と同一。`git show` は blob に textconv を適用しないので出力も一致する。
 /// 子プロセスは最初の読み出しまで起動しない (1 ファイルも読まない diff で起動コストを払わない)。
 /// 起動できない・応答の形式が崩れた場合は以降 [`git_show_blob`] へ倒す (遅くなるだけで結果は同じ)。
@@ -227,7 +225,9 @@ impl GitBlobBatch {
         use std::process::Stdio;
 
         validate_git_revision(&self.rev, "git revision").ok()?;
-        validate_git_revision(path, "diff file path").ok()?;
+        if !is_valid_git_path(path) {
+            return None;
+        }
         let mut child = crate::git_support::git_command_for_dir(&self.dir)
             .args([
                 "--literal-pathspecs",
@@ -269,8 +269,7 @@ impl GitBlobBatch {
     /// 読み捨てて `None` を返す。
     pub(crate) fn read_limited(&self, path: &str, max_bytes: usize) -> Option<Vec<u8>> {
         let (dir, rev) = (self.dir.as_str(), self.rev.as_str());
-        validate_git_revision(rev, "git revision").ok()?;
-        validate_git_revision(path, "diff file path").ok()?;
+        let spec = git_blob_spec(rev, path)?;
         // 要求は 1 行 1 件で、cat-file は要求行末の CR も区切りとして落とす (`a<CR>` を要求すると
         // 別ファイル `a` の内容が返る)。改行・CR を含む値は要求に表せないので単発の git show で読む。
         if [rev, path].iter().any(|s| s.contains(['\n', '\r'])) {
@@ -285,7 +284,6 @@ impl GitBlobBatch {
             drop(state);
             return show_blob_limited(dir, rev, path, max_bytes);
         };
-        let spec = format!("{rev}:{}", cwd_relative_git_path(path));
         match batch.read_blob(&spec, max_bytes) {
             Ok(blob) => blob,
             Err(_) => {
@@ -448,15 +446,24 @@ impl Drop for CatFileBatch {
     }
 }
 
-/// `git show <rev>:<path>` の `<path>` を cwd 基準に明示した形へ正規化する。
-///
-/// 既に `./` / `../` で始まるものと絶対パスはそのまま返す (二重の `./` を作らない。
-/// 絶対パスは元から tree に存在せず `None` に倒れるため挙動を変えない)。
-fn cwd_relative_git_path(path: &str) -> std::borrow::Cow<'_, str> {
-    if path.starts_with('/') || path.starts_with("./") || path.starts_with("../") {
-        return std::borrow::Cow::Borrowed(path);
+/// `<rev>:./<path>` の中か `--` の後ろに渡すワークスペース相対パス。先頭の `-` も有効。
+pub(super) fn is_valid_git_path(path: &str) -> bool {
+    use std::path::{Component, Path};
+
+    !path.is_empty()
+        && !path.contains('\0')
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+}
+
+fn git_blob_spec(rev: &str, path: &str) -> Option<String> {
+    validate_git_revision(rev, "git revision").ok()?;
+    if !is_valid_git_path(path) {
+        return None;
     }
-    std::borrow::Cow::Owned(format!("./{path}"))
+    let relative = path.strip_prefix("./").unwrap_or(path);
+    Some(format!("{rev}:./{relative}"))
 }
 
 /// `--git` 入力解決の結果。diff が取れたか、git 管理外で skip かを型で表す。
@@ -918,8 +925,7 @@ fn read_git_diff(
     // git config `diff.renames` がユーザー環境で無効化されていても rename を検出できるよう、
     // 明示的に `--find-renames` を指定する。ファイル rename が api.rm/api.add の誤発報源に
     // なるため、astro-sight 側で強制しておく。
-    // core.quotepath=off: 非 ASCII ファイル名が 8 進クォート (`--- "a/\346..."`) で出力されると
-    // parse_unified_diff がヘッダを認識できず、hunk が直前ファイルへ誤帰属する。
+    // Git が引用したパスも復元できるが、非 ASCII 名は生の UTF-8 で受け取り、復号を省く。
     // --relative: diff ヘッダのパスを `dir` 相対に揃える。astro-sight の内部パス規約は
     // 一貫して `dir` 相対 (参照 index / `Path::new(dir).join(..)` のファイル読み込み /
     // `git ls-files` 由来の未追跡パス / JSON 出力) だが、git diff だけが既定で

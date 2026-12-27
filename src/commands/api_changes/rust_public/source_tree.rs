@@ -73,9 +73,7 @@ pub(crate) fn read_rust_manifest(
                 return Ok(Some(blob));
             }
             let rev = blobs.rev();
-            if validate_git_revision(rev, "--base").is_err()
-                || validate_git_revision(&path, "diff file path").is_err()
-            {
+            if validate_git_revision(rev, "--base").is_err() || !is_valid_git_path(&path) {
                 return Err(ManifestUnreadable);
             }
             // path に glob 文字が含まれても別の path に一致させない。
@@ -131,9 +129,7 @@ pub(crate) fn collect_rust_rs_files(
         RustSourceTree::Base { blobs } => {
             let rev = blobs.rev();
             let src_str = src_root_rel.to_str()?;
-            if validate_git_revision(rev, "--base").is_err()
-                || validate_git_revision(src_str, "diff file path").is_err()
-            {
+            if validate_git_revision(rev, "--base").is_err() || !is_valid_git_path(src_str) {
                 return None;
             }
             // -z: 区切りを NUL にして quoting を無効化する。改行区切りの出力は非 ASCII
