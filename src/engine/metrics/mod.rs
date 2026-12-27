@@ -13,6 +13,46 @@ mod js_config;
 mod resolve;
 mod rust_modules;
 
+fn parse_source(source: &[u8], lang: crate::language::LangId) -> Result<tree_sitter::Tree> {
+    #[cfg(test)]
+    tests::PARSES.set(tests::PARSES.get() + 1);
+    parser::parse_source(source, lang)
+}
+
+struct RustAnalysis {
+    functions: Vec<FunctionComplexity>,
+    declarations: Vec<resolve::RustDeclaration>,
+}
+
+fn functions(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    lang: crate::language::LangId,
+) -> Result<Vec<FunctionComplexity>> {
+    let extracted = symbols::list_symbols(root, source, lang)?;
+    let mut functions = Vec::new();
+    let mut pending: Vec<_> = extracted.iter().rev().collect();
+    while let Some(symbol) = pending.pop() {
+        if let Some(complexity) = symbol.complexity {
+            functions.push(FunctionComplexity {
+                name: symbol.name.clone(),
+                line: symbol.name_line(),
+                container: symbol.container.clone(),
+                complexity,
+            });
+        }
+        pending.extend(symbol.children.iter().rev());
+    }
+    functions.sort_by(|a, b| {
+        a.line
+            .cmp(&b.line)
+            .then(a.name.cmp(&b.name))
+            .then(a.container.cmp(&b.container))
+            .then(a.complexity.cmp(&b.complexity))
+    });
+    Ok(functions)
+}
+
 pub(crate) trait EdgeStorage:
     AsRef<[DependencyEdge]> + From<Vec<DependencyEdge>> + Clone
 {
@@ -45,7 +85,7 @@ pub(crate) fn analyze<E: EdgeStorage>(
         .map(|(id, path)| (relative(dir, path), id))
         .collect();
     let mut components = Vec::new();
-    let resolution = resolve::ResolutionIndex {
+    let mut resolution = resolve::ResolutionIndex {
         rust: rust_modules::RustModules::build(dir, &paths, &validate_path)?,
         javascript: js_config::JsConfigs::build(dir, &paths, &validate_path)?,
     };
@@ -93,7 +133,21 @@ pub(crate) fn analyze<E: EdgeStorage>(
                 ));
                 return Ok(Vec::new());
             }
-            let tree = parser::parse_source(&source, lang)?;
+            // 索引に使った内容と一致することを確認してから、保存した位置を参照する。
+            if lang == crate::language::LangId::Rust
+                && let Some(analysis) = resolution.rust.take_analysis(&name)
+            {
+                let analysis = analysis?;
+                component.functions = analysis.functions;
+                return Ok(resolve::rust_dependencies(
+                    analysis.declarations,
+                    &source,
+                    &name,
+                    &resolution.rust,
+                    &mut diagnostics,
+                ));
+            }
+            let tree = parse_source(&source, lang)?;
             let root = tree.root_node();
             if root.has_error() {
                 diagnostics.push(resolve::diagnostic(
@@ -103,28 +157,7 @@ pub(crate) fn analyze<E: EdgeStorage>(
                     "Syntax errors may make complexity and dependencies incomplete".into(),
                 ));
             }
-            let extracted = symbols::list_symbols(root, &source, lang)?;
-            let mut pending: Vec<_> = extracted.iter().rev().collect();
-            while let Some(symbol) = pending.pop() {
-                if let Some(value) = symbol.complexity {
-                    component.complexity.add(value);
-                    total.add(value);
-                    component.functions.push(FunctionComplexity {
-                        name: symbol.name.clone(),
-                        line: symbol.name_line(),
-                        container: symbol.container.clone(),
-                        complexity: value,
-                    });
-                }
-                pending.extend(symbol.children.iter().rev());
-            }
-            component.functions.sort_by(|a, b| {
-                a.line
-                    .cmp(&b.line)
-                    .then(a.name.cmp(&b.name))
-                    .then(a.container.cmp(&b.container))
-                    .then(a.complexity.cmp(&b.complexity))
-            });
+            component.functions = functions(root, &source, lang)?;
             resolve::extract(
                 root,
                 &source,
@@ -153,6 +186,10 @@ pub(crate) fn analyze<E: EdgeStorage>(
                 Vec::new()
             }
         };
+        for function in &component.functions {
+            component.complexity.add(function.complexity);
+            total.add(function.complexity);
+        }
         // 全ファイルの ID は確定済み。解析に失敗したファイルも ID に対応する位置へ置く。
         components.push(component);
         // 同じ use 宣言の項目は連続する。件数は各項目、重複する根拠は出力する分だけ数える。
@@ -491,6 +528,69 @@ fn relative(dir: &Path, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static PARSES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn metrics_rust_parses_once_and_preserves_module_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "mod a; mod b;").unwrap();
+        std::fs::write(
+            dir.path().join("a.rs"),
+            "mod inner { use super::super::b::{self, T as Alias}; }
+             fn f(flag: bool) { use crate::b::T; if flag {} }",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("b.rs"), "pub struct T;").unwrap();
+
+        PARSES.set(0);
+        let result =
+            analyze::<Vec<DependencyEdge>>(dir.path(), &MetricsOptions::default(), |_| Ok(()))
+                .unwrap();
+        assert_eq!(result.files.len(), 3);
+        assert_eq!(result.complexity.count, 1);
+        assert_eq!(result.complexity.total, 2);
+        assert!(result.diagnostics.is_empty());
+        assert_eq!(result.resolution_summary.resolved_local_imports, 4);
+        assert!(
+            result
+                .file_edges
+                .iter()
+                .any(|edge| edge.from == "a.rs" && edge.to == "b.rs")
+        );
+        assert_eq!(result.unresolved_dependencies.len(), 1);
+        assert_eq!(
+            result.unresolved_dependencies[0].reason,
+            "rust_lexical_scope_unverified"
+        );
+        assert_eq!(PARSES.get(), 3);
+    }
+
+    #[test]
+    fn metrics_rust_rejects_changes_after_indexing() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("lib.rs");
+        std::fs::write(&source, "pub fn old() {}").unwrap();
+        let validated = Cell::new(false);
+        let error =
+            analyze::<Vec<DependencyEdge>>(dir.path(), &MetricsOptions::default(), |path| {
+                if path.ends_with("lib.rs") && validated.replace(true) {
+                    std::fs::write(path, "pub fn new() {}")?;
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::error::AstroError>()
+                .unwrap()
+                .code,
+            crate::error::ErrorCode::ReviewInputChanged
+        );
+    }
 
     #[test]
     fn output_shares_only_identical_edge_lists() {

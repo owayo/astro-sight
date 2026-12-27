@@ -26,6 +26,7 @@ pub(super) struct Context {
 #[derive(Default)]
 struct Facts {
     hash: String,
+    analysis: Option<Result<super::RustAnalysis>>,
     items: BTreeMap<Vec<String>, BTreeSet<String>>,
     declarations: Vec<Declaration>,
     imported: BTreeMap<Vec<String>, BTreeSet<String>>,
@@ -84,11 +85,18 @@ impl RustModules {
             if validate(&path).is_ok()
                 && let Some(path) = camino::Utf8Path::from_path(&path)
                 && let Ok(source) = parser::read_file(path)
-                && let Ok(tree) = parser::parse_source(&source, LangId::Rust)
+                && let Ok(tree) = super::parse_source(&source, LangId::Rust)
                 && !tree.root_node().has_error()
             {
-                self.facts
-                    .insert(file.clone(), collect(tree.root_node(), &source));
+                let root = tree.root_node();
+                let mut facts = collect(root, &source);
+                facts.analysis = Some(super::functions(root, &source, LangId::Rust).map(
+                    |functions| super::RustAnalysis {
+                        functions,
+                        declarations: super::resolve::rust_declarations(root, &source),
+                    },
+                ));
+                self.facts.insert(file.clone(), facts);
             }
             let mut ancestor = parent(file);
             loop {
@@ -217,6 +225,10 @@ impl RustModules {
         self.facts
             .get(file)
             .is_none_or(|facts| facts.hash == blake3::hash(source).to_hex().as_str())
+    }
+
+    pub(super) fn take_analysis(&mut self, file: &str) -> Option<Result<super::RustAnalysis>> {
+        self.facts.get_mut(file)?.analysis.take()
     }
 
     pub fn lookup(&self, context: &Context, path: &[String]) -> Option<Vec<String>> {

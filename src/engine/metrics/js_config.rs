@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::rc::Rc;
 
 use anyhow::Result;
 use serde_json::Value;
@@ -51,6 +52,7 @@ impl JsConfigs {
         };
         let mut configs = BTreeMap::new();
         let mut packages = BTreeMap::new();
+        let mut searches = SearchCache::new();
         for file in paths.keys() {
             let Ok(lang) = LangId::from_path(camino::Utf8Path::new(file)) else {
                 continue;
@@ -59,11 +61,11 @@ impl JsConfigs {
                 continue;
             }
             let names = if lang == LangId::Javascript {
-                ["jsconfig.json", "tsconfig.json"]
+                &["jsconfig.json", "tsconfig.json"]
             } else {
-                ["tsconfig.json", "jsconfig.json"]
+                &["tsconfig.json", "jsconfig.json"]
             };
-            let config = if let Some(path) = nearest(dir, file, &names)? {
+            let config = if let Some(path) = nearest(dir, file, names, &mut searches)? {
                 if !configs.contains_key(&path) {
                     let config = load_config(dir, &path, validate, &mut result.diagnostics)?;
                     let id = result.configs.len();
@@ -74,7 +76,8 @@ impl JsConfigs {
             } else {
                 0
             };
-            let package = if let Some(path) = nearest(dir, file, &["package.json"])? {
+            let package = if let Some(path) = nearest(dir, file, &["package.json"], &mut searches)?
+            {
                 if !packages.contains_key(&path) {
                     let text = read(dir, &path, validate)?;
                     let value: Value = serde_json::from_str(&text)
@@ -230,20 +233,40 @@ impl JsConfigs {
     }
 }
 
-fn nearest(dir: &Path, file: &str, names: &[&str]) -> Result<Option<String>> {
-    let mut directory = parent(file);
-    loop {
+type SearchCache<'a> = BTreeMap<(&'a str, &'a [&'a str]), Option<Rc<str>>>;
+
+fn nearest<'a>(
+    dir: &Path,
+    file: &'a str,
+    names: &'a [&'a str],
+    cache: &mut SearchCache<'a>,
+) -> Result<Option<Rc<str>>> {
+    let mut current = file;
+    let mut visited = Vec::new();
+    let found = 'search: loop {
+        let directory = current.rsplit_once('/').map_or("", |(dir, _)| dir);
+        if let Some(previous) = cache.get(&(directory, names)) {
+            break previous.clone();
+        }
+        visited.push(directory);
         for name in names {
-            let path = join(&directory, name);
+            let path = join(directory, name);
+            #[cfg(test)]
+            tests::PROBES.set(tests::PROBES.get() + 1);
             if dir.join(&path).try_exists()? {
-                return Ok(Some(path));
+                break 'search Some(Rc::from(path));
             }
         }
         if directory.is_empty() {
-            return Ok(None);
+            break None;
         }
-        directory = parent(&directory);
+        current = directory;
+    };
+    // 探索順が同じなら、途中の親から探しても「該当なし」を含め同じ結果になる。
+    for directory in visited {
+        cache.insert((directory, names), found.clone());
     }
+    Ok(found)
 }
 
 fn read(dir: &Path, path: &str, validate: &impl Fn(&Path) -> Result<()>) -> Result<String> {
@@ -434,4 +457,70 @@ fn jsonc(text: &str) -> Result<Value> {
         index += 1;
     }
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        pub(super) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn nearest_checks_each_directory_once_per_search_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(dir.join("a/b/c/d")).unwrap();
+        std::fs::create_dir_all(dir.join("a/b/c/e")).unwrap();
+        let mut paths: BTreeMap<_, _> =
+            (0..1000).map(|i| (format!("a/b/c/d/f{i}.ts"), i)).collect();
+        let build = |paths: &BTreeMap<_, _>| {
+            PROBES.set(0);
+            JsConfigs::build(&dir, paths, &|_| Ok(())).unwrap()
+        };
+        let none = build(&paths);
+        assert!(none.files.values().all(|f| f.config == 0 && f.package == 0));
+        assert_eq!(PROBES.get(), 5 * 3);
+
+        paths.insert("a/b/c/e/view.tsx".into(), 1000);
+        build(&paths);
+        assert_eq!(PROBES.get(), 6 * 3);
+
+        std::fs::write(dir.join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        let found = build(&paths);
+        assert!(
+            found
+                .files
+                .values()
+                .all(|f| f.config == 1 && f.package == 1)
+        );
+        assert_eq!(PROBES.get(), 5 * 3 + 2);
+    }
+
+    #[test]
+    fn nearest_keeps_language_priority_and_child_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(dir.join("a/child")).unwrap();
+        for (path, base) in [
+            ("jsconfig.json", "js"),
+            ("tsconfig.json", "ts"),
+            ("a/child/jsconfig.json", "local"),
+        ] {
+            let config = serde_json::json!({"compilerOptions": {"baseUrl": base}});
+            std::fs::write(dir.join(path), config.to_string()).unwrap();
+        }
+        let paths = BTreeMap::from([
+            ("a/a.js".into(), 0),
+            ("a/b.ts".into(), 1),
+            ("a/child/c.ts".into(), 2),
+        ]);
+        let result = JsConfigs::build(&dir, &paths, &|_| Ok(())).unwrap();
+        let base = |file: &str| result.configs[result.files[file].config].base.as_deref();
+        assert_eq!(base("a/a.js"), Some("js"));
+        assert_eq!(base("a/b.ts"), Some("ts"));
+        assert_eq!(base("a/child/c.ts"), Some("a/child/local"));
+    }
 }

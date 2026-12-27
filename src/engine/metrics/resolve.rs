@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use tree_sitter::Node;
 
-use crate::engine::rust_use_tree::{RustPubUseEdge, UsePathOrigin, expand_rust_use_tree_edges_ast};
+use crate::engine::rust_use_tree::{PendingUse, UsePathOrigin};
 use crate::engine::tree_walk::{Children, Walk, walk_preorder};
 use crate::language::LangId;
 use crate::models::metrics::MetricsDiagnostic;
@@ -50,7 +50,7 @@ pub(super) fn extract(
 ) -> anyhow::Result<Vec<Dependency>> {
     if lang == LangId::Rust {
         return Ok(rust_dependencies(
-            root,
+            rust_declarations(root, source),
             source,
             path,
             &index.rust,
@@ -303,17 +303,25 @@ fn python_candidates(
     vec![candidates]
 }
 
-fn rust_dependencies(
-    root: Node<'_>,
-    source: &[u8],
-    path: &str,
-    index: &super::rust_modules::RustModules,
-    diagnostics: &mut Vec<MetricsDiagnostic>,
-) -> Vec<Dependency> {
-    let context = index.context(path);
-    let mut module = context
-        .map(|context| context.module.clone())
-        .unwrap_or_default();
+pub(super) struct RustDeclaration {
+    inline: Vec<String>,
+    in_block: bool,
+    line: usize,
+    kind: RustDeclarationKind,
+}
+
+enum RustDeclarationKind {
+    Module(String),
+    Extern,
+    Use {
+        pending: PendingUse,
+        declaration: std::ops::Range<usize>,
+        argument: std::ops::Range<usize>,
+    },
+}
+
+pub(super) fn rust_declarations(root: Node<'_>, source: &[u8]) -> Vec<RustDeclaration> {
+    let mut module = Vec::new();
     let mut scopes = Vec::new();
     let mut lexical_scopes = Vec::new();
     let mut out = Vec::new();
@@ -338,15 +346,70 @@ fn rust_dependencies(
                 scopes.push((depth, module.len()));
                 module.push(name.to_string());
             } else {
-                let mut target = module.clone();
-                target.push(name.to_string());
+                out.push(RustDeclaration {
+                    inline: module.clone(),
+                    in_block: !lexical_scopes.is_empty(),
+                    line: node.start_position().row,
+                    kind: RustDeclarationKind::Module(name.into()),
+                });
+            }
+        } else if node.kind() == "extern_crate_declaration" {
+            out.push(RustDeclaration {
+                inline: Vec::new(),
+                in_block: false,
+                line: node.start_position().row,
+                kind: RustDeclarationKind::Extern,
+            });
+        } else if node.kind() == "use_declaration"
+            && let Some(argument) = node.child_by_field_name("argument")
+        {
+            out.push(RustDeclaration {
+                inline: module.clone(),
+                in_block: !lexical_scopes.is_empty(),
+                line: node.start_position().row,
+                kind: RustDeclarationKind::Use {
+                    pending: PendingUse::collect(argument, source),
+                    declaration: node.byte_range(),
+                    argument: argument.byte_range(),
+                },
+            });
+        }
+        ControlFlow::Continue(Walk::Descend)
+    });
+    out
+}
+
+pub(super) fn rust_dependencies(
+    declarations: Vec<RustDeclaration>,
+    source: &[u8],
+    path: &str,
+    index: &super::rust_modules::RustModules,
+    diagnostics: &mut Vec<MetricsDiagnostic>,
+) -> Vec<Dependency> {
+    let context = index.context(path);
+    let mut out = Vec::new();
+    for RustDeclaration {
+        inline,
+        in_block,
+        line,
+        kind,
+    } in declarations
+    {
+        let mut module = context
+            .map(|context| context.module.clone())
+            .unwrap_or_default();
+        module.extend(inline);
+        match kind {
+            RustDeclarationKind::Module(name) => {
+                let source = format!("mod {name}").into();
+                module.push(name);
                 let targets = context
-                    .filter(|_| lexical_scopes.is_empty())
-                    .map(|context| index.module(context, &target))
+                    .filter(|_| !in_block)
+                    .map(|context| index.module(context, &module))
                     .unwrap_or_default();
                 out.push(Dependency {
-                    source: format!("mod {name}").into(),
-                    line: node.start_position().row,
+                    source,
+                    line,
                     tiers: (!targets.is_empty())
                         .then_some(targets)
                         .into_iter()
@@ -356,93 +419,73 @@ fn rust_dependencies(
                     failure: "rust_module_unresolved",
                 });
             }
-        } else if node.kind() == "extern_crate_declaration" {
-            diagnostics.push(diagnostic(
+            RustDeclarationKind::Extern => diagnostics.push(diagnostic(
                 path,
-                Some(node.start_position().row),
+                Some(line),
                 "rust_extern_crate_unverified",
                 "Extern crate bindings are not resolved by metrics".into(),
-            ));
-        } else if node.kind() == "use_declaration"
-            && let Some(argument) = node.child_by_field_name("argument")
-        {
-            let mut edges = Vec::new();
-            if expand_rust_use_tree_edges_ast(
+            )),
+            RustDeclarationKind::Use {
+                pending,
+                declaration,
                 argument,
-                source,
-                &[],
-                &module,
-                &module,
-                None,
-                &mut edges,
-            )
-            .is_none()
-            {
-                diagnostics.push(diagnostic(
-                    path,
-                    Some(node.start_position().row),
-                    "rust_use_unresolved",
-                    text(node, source).into(),
-                ));
-            }
-            let declaration = Rc::<str>::from(text(argument, source));
-            for edge in edges {
-                let origin = edge.origin();
-                let (mut target, item) = match edge {
-                    RustPubUseEdge::Named {
-                        target_module,
-                        target_item,
-                        ..
-                    } => (target_module, Some(target_item)),
-                    RustPubUseEdge::Wildcard { target_module, .. } => (target_module, None),
-                };
-                if let Some(item) = item {
-                    target.push(item);
+            } => {
+                let mut edges = Vec::new();
+                if pending.targets(&module, &mut edges).is_none() {
+                    diagnostics.push(diagnostic(
+                        path,
+                        Some(line),
+                        "rust_use_unresolved",
+                        std::str::from_utf8(&source[declaration])
+                            .unwrap_or("")
+                            .into(),
+                    ));
                 }
-                for segment in &mut target {
-                    *segment = segment.strip_prefix("r#").unwrap_or(segment).to_string();
-                }
+                let original =
+                    Rc::<str>::from(std::str::from_utf8(&source[argument]).unwrap_or(""));
                 let mut current = context.cloned();
                 if let Some(current) = &mut current {
-                    current.module.clone_from(&module);
+                    current.module = module;
                 }
-                let (targets, rule) = match current.as_ref() {
-                    // ブロック内の束縛はモジュールの索引だけでは証明できない。
-                    _ if !lexical_scopes.is_empty() => {
-                        (Vec::new(), "rust_lexical_scope_unverified")
+                for (origin, mut target) in edges {
+                    for segment in &mut target {
+                        *segment = segment.strip_prefix("r#").unwrap_or(segment).to_string();
                     }
-                    Some(context) if origin == UsePathOrigin::Anchored => (
-                        index.lookup(context, &target).unwrap_or_default(),
-                        "rust_module_index",
-                    ),
-                    Some(context) if origin == UsePathOrigin::Global => {
-                        let mut global = context.clone();
-                        global.module = vec!["<extern-prelude>".into()];
-                        index.bare(&global, path, &target)
-                    }
-                    Some(context) => index.bare(context, path, &target),
-                    None => (Vec::new(), "rust_module_context_unverified"),
-                };
-                out.push(Dependency {
-                    source: Rc::clone(&declaration),
-                    line: node.start_position().row,
-                    tiers: (!targets.is_empty())
-                        .then_some(targets)
-                        .into_iter()
-                        .collect(),
-                    kind: "use".into(),
-                    rule,
-                    failure: match rule {
-                        "external"
-                        | "rust_lexical_scope_unverified"
-                        | "rust_module_context_unverified" => rule,
-                        _ => "rust_binding_unresolved",
-                    },
-                });
+                    let (targets, rule) = match current.as_ref() {
+                        // ブロック内の束縛はモジュールの索引だけでは証明できない。
+                        _ if in_block => (Vec::new(), "rust_lexical_scope_unverified"),
+                        Some(context) if origin == UsePathOrigin::Anchored => (
+                            index.lookup(context, &target).unwrap_or_default(),
+                            "rust_module_index",
+                        ),
+                        Some(context) if origin == UsePathOrigin::Global => {
+                            let mut global = context.clone();
+                            global.module = vec!["<extern-prelude>".into()];
+                            index.bare(&global, path, &target)
+                        }
+                        Some(context) => index.bare(context, path, &target),
+                        None => (Vec::new(), "rust_module_context_unverified"),
+                    };
+                    out.push(Dependency {
+                        source: Rc::clone(&original),
+                        line,
+                        tiers: (!targets.is_empty())
+                            .then_some(targets)
+                            .into_iter()
+                            .collect(),
+                        kind: "use".into(),
+                        rule,
+                        failure: match rule {
+                            "external"
+                            | "rust_lexical_scope_unverified"
+                            | "rust_module_context_unverified" => rule,
+                            _ => "rust_binding_unresolved",
+                        },
+                    });
+                }
             }
         }
-        ControlFlow::Continue(Walk::Descend)
-    });
+    }
     if context.is_none() && !out.is_empty() {
         diagnostics.push(diagnostic(
             path,
@@ -511,7 +554,7 @@ fn grouped_use_shares_the_original_text_within_one_declaration() {
     let source = b"use crate::m::{A, B as Alias, nested::*};\nuse crate::m::C;";
     let tree = crate::engine::parser::parse_source(source, LangId::Rust).unwrap();
     let imports = rust_dependencies(
-        tree.root_node(),
+        rust_declarations(tree.root_node(), source),
         source,
         "lib.rs",
         &Default::default(),
