@@ -28,28 +28,28 @@ glob = "0.3.4"
 globset = "0.4.22"
 hashbrown = "0.17.2"
 ignore = "0.4.35"
-logroller = "0.1.12"
+logroller = "0.2.0"
 lru = "0.19.2"
 memchr = "2.8.4"
 memmap2 = "0.9.12"
 mimalloc = "0.1.52"
 rayon = "1.12.0"
-rmcp = { version = "3.13.0", features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3.16.0", features = ["server", "macros", "transport-io"] }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_yaml = "0.9.34"
 sha2 = "0.11.3"
-smallvec = "1.16.6"
+smallvec = "1.16.7"
 streaming-iterator = "0.1.9"
 tempfile = "3.27.0"
 time = { version = "0.3.55", features = ["formatting", "macros", "local-offset"] }
 tokio = { version = "1.54.2", features = ["full"] }
 toml = "1.2.3"
-tracing = "0.1.44"
-tracing-appender = "0.2.5"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "time"] }
-tree-sitter = "0.27.2"
+tracing = "0.1.45"
+tracing-appender = "0.2.6"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "time"] }
+tree-sitter = "0.27.3"
 # 文法の独自修正を使う。上流の更新で path patch が外れないよう版を合わせる。
 tree-sitter-bash = "=0.25.1"
 tree-sitter-c = "0.24.2"
@@ -74,7 +74,7 @@ unicode-normalization = "0.1.26"
 # 避けるために使う。Windows は `FILE_FLAG_OPEN_REPARSE_POINT` を自前定義するので不要なため、
 # 全ターゲット依存にはしない。
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem"] }
