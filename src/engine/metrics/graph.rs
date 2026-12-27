@@ -91,21 +91,34 @@ fn reachable_counts(
 ) -> Vec<usize> {
     let mut seen = vec![usize::MAX; graph.len()];
     let mut counts = vec![0; graph.len()];
-    let mut pending = Vec::new();
+    let mut pending = std::collections::VecDeque::new();
     for start in leaves_first {
         // 行き先が1つなら到達集合が重ならず、計算済みの件数をそのまま足せる。
         if graph[start].len() <= 1 {
             counts[start] = sizes[start] + graph[start].first().map_or(0, |&child| counts[child]);
             continue;
         }
+        // 分岐を幅優先で辿り、合流点の先をまとめて数える。
+        let mut smallest = usize::MAX;
         seen[start] = start;
-        pending.push(start);
-        while let Some(node) = pending.pop() {
+        pending.push_back(start);
+        while let Some(node) = pending.pop_front() {
+            #[cfg(test)]
+            tests::BRANCH_VISITS.set(tests::BRANCH_VISITS.get() + 1);
+            if node != start {
+                // 縮約した DAG では辺を進むと到達数が必ず減る。残りがこの頂点だけで、
+                // その到達数が集計済みの最小値以下なら、その先に集計済みの頂点はない。
+                if pending.is_empty() && counts[node] <= smallest {
+                    counts[start] += counts[node];
+                    break;
+                }
+                smallest = smallest.min(counts[node]);
+            }
             counts[start] += sizes[node];
             for &child in &graph[node] {
                 if seen[child] != start {
                     seen[child] = start;
-                    pending.push(child);
+                    pending.push_back(child);
                 }
             }
         }
@@ -197,6 +210,44 @@ mod tests {
         let graph = analyze(8, &edges);
         assert_eq!(graph.depends_on, [8, 8, 5, 5, 4, 4, 2, 1]);
         assert_eq!(graph.used_by, [2, 2, 3, 3, 6, 6, 7, 8]);
+    }
+
+    thread_local! {
+        pub(super) static BRANCH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn graph_reuses_reachability_after_repeated_joins() {
+        let diamonds = 200;
+        let edges = (0..diamonds)
+            .flat_map(|i| {
+                let a = i * 3;
+                [(a, a + 1), (a, a + 2), (a + 1, a + 3), (a + 2, a + 3)]
+            })
+            .collect();
+        let count = diamonds * 3 + 1;
+        BRANCH_VISITS.set(0);
+        let result = analyze(count, &edges);
+        assert_eq!(result.depends_on[0], count);
+        assert_eq!(result.used_by[count - 1], count);
+        let visits = BRANCH_VISITS.get();
+        assert!(visits <= 8 * diamonds, "{visits} visits");
+    }
+
+    #[test]
+    fn graph_late_branch_cannot_reuse_an_already_counted_suffix() {
+        // 1 → 4 の後で 2 → 3 → 4 を辿る。残りが 3 だけでも 4 はすでに集計済み。
+        let graph = [
+            BTreeSet::from([1, 2]),
+            BTreeSet::from([4]),
+            BTreeSet::from([3]),
+            BTreeSet::from([4]),
+            BTreeSet::new(),
+        ];
+        assert_eq!(
+            reachable_counts(&graph, &[1, 1, 1, 1, 2], (0..5).rev()),
+            [6, 3, 4, 3, 2]
+        );
     }
 
     #[test]
