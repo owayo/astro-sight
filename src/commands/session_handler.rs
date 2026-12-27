@@ -99,26 +99,26 @@ pub fn handle_request(
                     .into());
                 }
                 let limits = resolve_refs_limits(&req)?;
-                let mut results = service.find_references_batch_with_generated(
+                let page = service.find_references_batch_page(
                     &filtered,
                     dir,
                     req.glob.as_deref(),
                     include_generated,
+                    limits.max_results,
                 )?;
-                // 出力件数の上限は表現層の責務。session も CLI と同じ既定値を適用する
-                // (エージェントが消費する面なので、ここだけ無制限だと同じ爆発が起きる)。
-                crate::output::limit::apply_refs_batch_limits_json(&mut results, limits)?;
+                let results = page.finish(limits, |probe| Ok(serde_json::to_string(probe)?))?;
                 Ok(serde_json::to_value(results)?)
             } else if let Some(name) = req.name.as_deref().map(str::trim).filter(|n| !n.is_empty())
             {
                 let limits = resolve_refs_limits(&req)?;
-                let mut result = service.find_references_with_generated(
+                let page = service.find_references_page(
                     name,
                     dir,
                     req.glob.as_deref(),
                     include_generated,
+                    limits.max_results,
                 )?;
-                crate::output::limit::apply_refs_limits_json(&mut result, limits)?;
+                let result = page.finish(limits, |probe| Ok(serde_json::to_string(probe)?))?;
                 Ok(serde_json::to_value(result)?)
             } else {
                 Err(AstroError::new(

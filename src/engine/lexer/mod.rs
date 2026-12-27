@@ -550,6 +550,17 @@ pub fn extract_exported_symbols(
     lexer_lang: LexerLang,
     exclude_runtime_entrypoints: bool,
 ) -> Vec<(String, String, String)> {
+    let symbols = extract_symbols(source, lexer_lang);
+    filter_exported_symbols(&symbols, source, lexer_lang, exclude_runtime_entrypoints)
+}
+
+/// 抽出済みの全宣言からエクスポート候補を選ぶ。宣言行の特定にも同じ一覧を使う。
+pub(crate) fn filter_exported_symbols(
+    symbols: &[Symbol],
+    source: &[u8],
+    lexer_lang: LexerLang,
+    exclude_runtime_entrypoints: bool,
+) -> Vec<(String, String, String)> {
     // entrypoint は定義行 (range.start.line) で照合除外する。bare name 除外だと
     // 汎用名 (Action / KeyDown) で別の通常メソッドまで巻き込むため使わない。
     let entrypoint_lines = if exclude_runtime_entrypoints {
@@ -557,8 +568,8 @@ pub fn extract_exported_symbols(
     } else {
         std::collections::HashSet::new()
     };
-    extract_symbols(source, lexer_lang)
-        .into_iter()
+    symbols
+        .iter()
         .filter(|s| {
             matches!(
                 s.kind,
@@ -588,7 +599,7 @@ pub fn extract_exported_symbols(
                 _ => "unknown",
             }
             .to_string();
-            (s.name, kind_str, String::new())
+            (s.name.clone(), kind_str, String::new())
         })
         .collect()
 }

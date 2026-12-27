@@ -4,8 +4,9 @@
 //! (minified / `@generated` マーカー / IDE ヘルパー) の除外を担う。
 
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::engine::angular_template_refs::AngularBatchContext;
 use crate::engine::gitattributes::AttributeLookupError;
 use crate::language::LangId;
 use crate::models::skip::SkippedFiles;
@@ -352,6 +353,71 @@ pub fn collect_files_scan(
     collect_files_scan_with_excludes(dir, glob_pattern, &[], &[], options)
 }
 
+/// 通常の refs とテンプレート所有者の両方に使える可視ファイルを集める。
+/// glob の明示マッチは ignore や hidden より強い。候補を絞るときは、ルート相対の
+/// 単一パスが override なしでも実際に見つかった場合に限り、その結果を共有する。
+pub(super) fn collect_reference_inputs(
+    dir: &Path,
+    glob: Option<&str>,
+    options: FileScanOptions,
+) -> Result<(FileCollection, Option<AngularBatchContext>)> {
+    if glob.is_none_or(is_literal_relative_path)
+        && let Some(root) = shared_walk_root(dir)
+    {
+        let target = glob.map(|pattern| dir.join(pattern));
+        let mut candidates = Vec::new();
+        let mut sources = Vec::new();
+        walk_candidates(dir, None, &[], &[], |path| {
+            if path.extension().is_some_and(|ext| ext == "ts")
+                && let Ok(relative) = path.strip_prefix(dir)
+            {
+                sources.push(root.join(relative));
+            }
+            if target.as_ref().is_none_or(|file| file == &path) {
+                candidates.push(path);
+            }
+        })?;
+        if target.is_none() || !candidates.is_empty() {
+            let angular = AngularBatchContext::prepare_visible(&root, glob, sources);
+            return Ok((classify_candidates(dir, glob, options, candidates), angular));
+        }
+    }
+    let files = collect_files_scan(dir, glob, options)?;
+    Ok((files, AngularBatchContext::prepare(dir, glob)))
+}
+
+fn is_literal_relative_path(pattern: &str) -> bool {
+    // 区切りなしの "a.ts" は任意の深さに一致する。
+    pattern.contains('/')
+        && pattern.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        })
+}
+
+/// リンクを経由すると親の ignore 規則が異なり得る。実パスと同じ木のときだけ共有する。
+fn shared_walk_root(dir: &Path) -> Option<PathBuf> {
+    let root = dir.canonicalize().ok()?;
+    let absolute = std::path::absolute(dir).ok()?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut actual = root.components();
+        let mut requested = absolute.components();
+        if let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) =
+            (actual.next(), requested.next())
+            && let (Prefix::VerbatimDisk(x), Prefix::Disk(y)) = (a.kind(), b.kind())
+            && x == y
+            && actual.eq(requested)
+        {
+            return Some(root);
+        }
+    }
+    (root == absolute).then_some(root)
+}
+
 /// ignore クレートでファイルを収集し、ディレクトリ名またはネガティブ glob で除外する。
 ///
 /// - `excluded_dir_names`: 完全一致するパスセグメント (例: `vendor`, `node_modules`) を
@@ -368,6 +434,24 @@ pub fn collect_files_scan_with_excludes(
     excluded_globs: &[&str],
     options: FileScanOptions,
 ) -> Result<FileCollection> {
+    let mut candidates = Vec::new();
+    walk_candidates(
+        dir,
+        glob_pattern,
+        excluded_dir_names,
+        excluded_globs,
+        |path| candidates.push(path),
+    )?;
+    Ok(classify_candidates(dir, glob_pattern, options, candidates))
+}
+
+fn walk_candidates(
+    dir: &Path,
+    glob_pattern: Option<&str>,
+    excluded_dir_names: &[&str],
+    excluded_globs: &[&str],
+    mut visit: impl FnMut(PathBuf),
+) -> Result<()> {
     use ignore::WalkBuilder;
 
     let mut builder = WalkBuilder::new(dir);
@@ -381,7 +465,6 @@ pub fn collect_files_scan_with_excludes(
     // shebang) は per-file 並列ステージへ後送する。旧実装は walk ループ内で全候補を
     // 逐次 open + 先頭 4KB read しており、大規模リポでは open の直列待ちが
     // ボトルネックだった (profiler で __open が上位)。
-    let mut candidates = Vec::new();
     for entry in builder.build() {
         let entry = entry?;
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
@@ -397,9 +480,17 @@ pub fn collect_files_scan_with_excludes(
                 continue;
             }
         }
-        candidates.push(path);
+        visit(path);
     }
+    Ok(())
+}
 
+fn classify_candidates(
+    dir: &Path,
+    glob_pattern: Option<&str>,
+    options: FileScanOptions,
+    candidates: Vec<PathBuf>,
+) -> FileCollection {
     // 生成物の判定 (属性 → 名前 → ヘッダー) と言語の判定をファイルごとに並列に行う。属性の
     // 照会は `map_init` で作り、その状態は解決器のプールで使い回す (作り直しても属性ファイルを
     // 読み直さない)。生成物の除外を解除した走査では属性を解決しない。par_iter + collect は
@@ -441,14 +532,14 @@ pub fn collect_files_scan_with_excludes(
         }
     }
 
-    Ok(FileCollection {
+    FileCollection {
         files,
         skipped_generated,
         unanalyzable_sources,
         ignored,
         unreadable_candidates,
         generated_undetermined,
-    })
+    }
 }
 
 /// 生成物か判定できずに残したファイルを、原因ごとに 1 件の申告にまとめる (原因の範囲と

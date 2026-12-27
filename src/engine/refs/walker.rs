@@ -10,7 +10,7 @@ use crate::engine::bash_trap_refs::bash_trap_handler_ref_segments;
 use crate::engine::phpunit_refs::phpunit_metadata_ref_segments;
 use crate::engine::tree_walk::{self, Children, Walk, walk_preorder};
 use crate::language::{LangId, normalize_identifier};
-use crate::models::reference::{RefConfidence, RefKind, SymbolReference};
+use crate::models::reference::{RefConfidence, RefKind};
 
 use super::definition::bash::{BashDeclarationCache, classify_bash_occurrence};
 use super::definition::cpp::cpp_macro_body_ref_segments;
@@ -370,17 +370,22 @@ pub(crate) trait RawRefSink {
     fn on_hit(&mut self, hit: RawRefHit<'_, '_>, env: &RefEnvironment<'_>);
 }
 
-/// hit を index 別の `Vec<SymbolReference>` に積む sink。単一名検索は長さ 1、
-/// batch 検索は長さ num のバッファを渡すことで両者を兼ねる。
-pub(crate) struct NamespaceReferenceSink<'a, const OCCURRENCES: bool> {
-    pub(crate) buckets: &'a mut [Vec<SymbolReference>],
+/// 単一名はスライス、複数名は候補数に応じた格納先に出現を積む。
+pub(crate) struct NamespaceReferenceSink<
+    'a,
+    const OCCURRENCES: bool,
+    B: ?Sized = [super::RefBucket],
+> {
+    pub(crate) buckets: &'a mut B,
     pub(crate) path: &'a str,
 }
 
 pub(crate) type SymbolReferenceSink<'a> = NamespaceReferenceSink<'a, false>;
 pub(crate) type OccurrenceReferenceSink<'a> = NamespaceReferenceSink<'a, true>;
 
-impl<const OCCURRENCES: bool> RawRefSink for NamespaceReferenceSink<'_, OCCURRENCES> {
+impl<const OCCURRENCES: bool, B: super::batch::BucketStore + ?Sized> RawRefSink
+    for NamespaceReferenceSink<'_, OCCURRENCES, B>
+{
     const NEEDS_LINE_INDEX: bool = true;
     const PUBLIC_OCCURRENCES: bool = OCCURRENCES;
     // `refs` の出力面。識別子の出現をそのまま返す (ApiRefIndex も同経路だが、
@@ -388,7 +393,7 @@ impl<const OCCURRENCES: bool> RawRefSink for NamespaceReferenceSink<'_, OCCURREN
     const EXCLUDES_NON_CALLABLE_FIELDS: bool = false;
 
     fn on_hit(&mut self, hit: RawRefHit<'_, '_>, env: &RefEnvironment<'_>) {
-        let kind = Some(if hit.is_def {
+        let kind = if hit.is_def {
             RefKind::Definition
         } else if matches!(hit.origin, HitOrigin::Identifier(node)
             if env.bash_declarations.binary_search_by_key(&node.start_byte(), |d| d.byte).is_ok())
@@ -396,33 +401,14 @@ impl<const OCCURRENCES: bool> RawRefSink for NamespaceReferenceSink<'_, OCCURREN
             RefKind::Unknown
         } else {
             RefKind::Reference
-        });
-        // context は 1 hit につき 1 回だけ抽出し、複数 index には clone で配る。
-        let context = env.line(hit.line).context();
-        match hit.matches {
-            MatchSet::One(ix) => {
-                self.buckets[ix].push(SymbolReference {
-                    path: self.path.to_string(),
-                    line: hit.line,
-                    column: hit.column,
-                    context: Some(context),
-                    kind,
-                    confidence: None,
+        };
+        hit.matches.for_each_index(|ix| {
+            self.buckets
+                .bucket(ix)
+                .push(self.path, hit.line, hit.column, kind, || {
+                    env.line(hit.line).context()
                 });
-            }
-            MatchSet::Many(ixs) => {
-                for &ix in ixs {
-                    self.buckets[ix].push(SymbolReference {
-                        path: self.path.to_string(),
-                        line: hit.line,
-                        column: hit.column,
-                        context: Some(context.clone()),
-                        kind,
-                        confidence: None,
-                    });
-                }
-            }
-        }
+        });
     }
 }
 
@@ -555,44 +541,6 @@ const _: () = assert!(
     !<PositionSink<'static, fn(usize, usize, usize, bool)> as RawRefSink>::NEEDS_LINE_INDEX
 );
 
-/// 非 Definition 参照の件数のみ index 別に加算する sink。context を作らないため
-/// NEEDS_LINE_INDEX=false で、呼び出し側の LineIndex 構築を省ける。
-pub(crate) struct CountSink<'a> {
-    pub(crate) counts: &'a mut [usize],
-    pub(crate) inline_counts: Option<&'a [std::sync::atomic::AtomicUsize]>,
-}
-
-impl RawRefSink for CountSink<'_> {
-    const NEEDS_LINE_INDEX: bool = false;
-    const PUBLIC_OCCURRENCES: bool = false;
-    // dead-code の参照カウント。フィールド名位置は同名関数への参照ではないと
-    // 構造的に確定するので数えない (shorthand は述語から外したのでここでも残る)。
-    const EXCLUDES_NON_CALLABLE_FIELDS: bool = true;
-
-    const DEAD_CODE: bool = true;
-
-    fn on_hit(&mut self, hit: RawRefHit<'_, '_>, env: &RefEnvironment<'_>) {
-        if hit.is_def {
-            return;
-        }
-        if env.inline_test
-            && let Some(tests) = self.inline_counts
-        {
-            hit.matches.for_each_index(|ix| {
-                tests[ix].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            });
-        } else {
-            hit.matches.for_each_index(|ix| self.counts[ix] += 1);
-        }
-    }
-}
-
-// count 経路 (CountSink) は context を作らないため LineIndex 不要 = false を
-// コンパイル時に固定する。`run_ref_walk` は NEEDS_LINE_INDEX=false のとき
-// `LineIndex::new` を呼ばない (`bool::then` の意味論) ので、この不変条件により
-// count 経路で LineIndex / context String が一切生成されないことが保証される。
-// 対照的に context を返す SymbolReferenceSink は LineIndex を必要とする。
-const _: () = assert!(!<CountSink<'static> as RawRefSink>::NEEDS_LINE_INDEX);
 const _: () = assert!(<SymbolReferenceSink<'static> as RawRefSink>::NEEDS_LINE_INDEX);
 
 /// synthetic 参照源 (文字列セグメント由来) 共通の hit 送出。segment が対象シンボルに

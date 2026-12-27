@@ -12,9 +12,9 @@ use crate::output::{OutputOptions, serialize_cli_document, write_cli_output};
 
 use super::common::{MAX_INPUT_SIZE, log_phase, read_to_string_limited, timed, timed_ok};
 use super::dead_code::{
-    detect_dead_symbols_with_swift_protocols, filter_dead_by_touched_symbols,
-    filter_dead_by_wip_added, filter_diff_files_for_dead_code, resolve_dead_code_excludes,
-    resolve_framework_globs, resolve_framework_globs_with_auto_detect,
+    detect_dead_symbols_with_swift_protocols, filter_dead_by_wip_added,
+    filter_diff_files_for_dead_code, resolve_dead_code_excludes, resolve_framework_globs,
+    resolve_framework_globs_with_auto_detect,
 };
 use super::git_input::{DiffSourceResolution, GitDiffShortRead, resolve_diff_source, run_git_diff};
 use hook::review_hook_output;
@@ -1543,6 +1543,7 @@ mod snapshot_tests {
             &[repo.join("pkg/api.py")],
             false,
             &SwiftProtocolMethods::default(),
+            None,
         )
         .unwrap();
         let mut result = ReviewResult {
@@ -1872,17 +1873,16 @@ fn review_dead_symbols(opts: &ReviewDeadSymbolsOpts<'_, '_>) -> Result<ReviewDea
         &combined_globs,
         None,
     )?;
-    let detection =
-        detect_dead_symbols_with_swift_protocols(opts.dir, &files, false, opts.swift_protocols)?;
+    let touched =
+        matches!(opts.dead_scope, crate::cli::DeadScope::TouchedSymbols).then_some(opts.analysis);
+    let detection = detect_dead_symbols_with_swift_protocols(
+        opts.dir,
+        &files,
+        false,
+        opts.swift_protocols,
+        touched,
+    )?;
     let (dead_symbols, test_only_symbols) = (detection.dead, detection.test_only);
-    // dead-scope=touched-symbols: 宣言行が diff の `+` 行と重ならない dead を除外。
-    // `--hook` のデフォルトで「changed file 内の元から存在した dead」の
-    // ノイズを抑える (Issue: zod-inferred-types-pre-existing-dead)。
-    let dead_symbols = if matches!(opts.dead_scope, crate::cli::DeadScope::TouchedSymbols) {
-        filter_dead_by_touched_symbols(opts.dir, dead_symbols, opts.analysis)
-    } else {
-        dead_symbols
-    };
     // WIP dead 抑止: 同一 diff で新規 export された (= api_changes.added に挙がる)
     // シンボルは「多段実装中に consumer 結線が後続コミット予定」の純粋ヘルパー追加
     // 等に該当しうるため、`review --hook` のデフォルトで dead 警告から外す。

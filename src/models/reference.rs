@@ -15,6 +15,16 @@ pub enum RefKind {
     Unknown,
 }
 
+impl RefKind {
+    pub(crate) fn rollup_name(self) -> &'static str {
+        match self {
+            Self::Definition => "def",
+            Self::Reference => "ref",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// 参照の確信度レベル。
 ///
 /// - `ExactOwner`: receiver の型が明示されている (`Foo::bar()`, `[Foo::class, "bar"]` 等)。
@@ -59,11 +69,7 @@ impl RollupRecord for SymbolReference {
     fn rollup_kind(&self) -> Option<&'static str> {
         // `RefKind` の serde 表現 (`def` / `ref`) と揃える。rollup のキーが出力中の
         // `kind` と一致していないと、利用者が省略分と本体を突き合わせられない。
-        match self.kind? {
-            RefKind::Definition => Some("def"),
-            RefKind::Reference => Some("ref"),
-            RefKind::Unknown => Some("unknown"),
-        }
+        self.kind.map(RefKind::rollup_name)
     }
 }
 

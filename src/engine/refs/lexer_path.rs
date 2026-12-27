@@ -3,7 +3,9 @@
 //! tree-sitter parse を持たない言語のため、手書き lexer の identifier 走査結果を
 //! 定義ヘッダ行と突き合わせて Definition / Reference に分類する。
 
-use crate::models::reference::{RefKind, SymbolReference};
+use super::RefBucket;
+use super::batch::{BatchBuckets, BucketStore};
+use crate::models::reference::RefKind;
 
 use super::line_index::{LineIndex, extract_line_context_bytes_indexed};
 
@@ -16,7 +18,8 @@ pub(crate) fn find_refs_via_lexer(
     source: &[u8],
     path: &camino::Utf8Path,
     lexer_lang: crate::language::LexerLang,
-) -> Vec<SymbolReference> {
+    limit: Option<usize>,
+) -> RefBucket {
     use crate::engine::lexer;
 
     // profile はシンボル毎に不変なのでループ外で 1 度だけ引く (batch 版と同形)。
@@ -46,43 +49,27 @@ pub(crate) fn find_refs_via_lexer(
     // 同一 source 内で M 件の line context を取り出すため、改行 index を 1 度だけ構築する。
     let line_index = LineIndex::new(source);
     // lexer 経路は 0-indexed line で統一済み (tree-sitter::Point と同じ)。
-    matches
-        .into_iter()
-        .map(|m| {
-            let is_def = def_lines.contains(&m.line);
-            SymbolReference {
-                path: path.as_str().to_string(),
-                line: m.line,
-                column: m.column,
-                context: Some(extract_line_context_bytes_indexed(
-                    source,
-                    &line_index,
-                    m.line,
-                )),
-                kind: Some(if is_def {
-                    RefKind::Definition
-                } else {
-                    RefKind::Reference
-                }),
-                confidence: None,
-            }
-        })
-        .collect()
+    let mut result = RefBucket::new(limit);
+    for m in matches {
+        let kind = if def_lines.contains(&m.line) {
+            RefKind::Definition
+        } else {
+            RefKind::Reference
+        };
+        result.push(path.as_str(), m.line, m.column, kind, || {
+            extract_line_context_bytes_indexed(source, &line_index, m.line)
+        });
+    }
+    result
 }
 
-/// dead-code 用の count-only lexer fallback。`find_refs_batch_via_lexer` と異なり
-/// `SymbolReference` を作らず `Vec<usize>` だけ返すため、巨大リポでの per-symbol Vec
-/// 確保を避けてピーク RSS を抑える。
+/// lexer 専用の入力では、参照がある名前の件数だけを元の添字で返す。
 pub(crate) fn count_refs_in_file_via_lexer(
     symbol_names: &[String],
     present_indices: &std::collections::HashSet<usize>,
     source: &[u8],
     lexer_lang: crate::language::LexerLang,
-) -> Vec<usize> {
-    let num = symbol_names.len();
-    if present_indices.is_empty() {
-        return vec![0; num];
-    }
+) -> std::collections::HashMap<usize, super::NameCount> {
     // AC で hit した names だけを lexer 走査対象に絞る。
     let active_indices: Vec<usize> = present_indices.iter().copied().collect();
     let active_names: Vec<String> = active_indices
@@ -93,25 +80,34 @@ pub(crate) fn count_refs_in_file_via_lexer(
     let partial =
         crate::engine::lexer::count_non_definition_refs(source, &active_names, lexer_lang);
 
-    let mut counts = vec![0usize; num];
-    for (i, &orig_ix) in active_indices.iter().enumerate() {
-        counts[orig_ix] = partial[i];
-    }
-    counts
+    active_indices
+        .into_iter()
+        .zip(partial)
+        .filter(|(_, count)| *count != 0)
+        .map(|(ix, production)| {
+            (
+                ix,
+                super::NameCount {
+                    production,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
 }
 
 /// batch 経路向け lexer fallback。複数 symbol の参照を一度の走査で集める。
-pub(crate) fn find_refs_batch_via_lexer(
+pub(super) fn find_refs_batch_via_lexer(
     symbol_names: &[String],
     present_indices: &std::collections::HashSet<usize>,
     source: &[u8],
     path: &camino::Utf8Path,
     lexer_lang: crate::language::LexerLang,
-) -> Vec<Vec<SymbolReference>> {
+    limit: Option<usize>,
+) -> BatchBuckets {
     use crate::engine::lexer;
 
-    let num = symbol_names.len();
-    let mut result: Vec<Vec<SymbolReference>> = vec![Vec::new(); num];
+    let mut result = BatchBuckets::new(symbol_names.len(), present_indices.len(), limit);
 
     // AC で存在を確認できた names のみ走査する (CI 言語でも safe: AC は ASCII CI 構築済)。
     let active_indices: Vec<usize> = present_indices.iter().copied().collect();
@@ -148,25 +144,17 @@ pub(crate) fn find_refs_batch_via_lexer(
     for (i, (name, matches)) in active_indices.iter().zip(bucket).enumerate() {
         let normalized = normalize(&active_names[i]);
         let def_set = def_lines.get(&normalized).cloned().unwrap_or_default();
-        let path_str = path.as_str().to_string();
         for m in matches.1 {
-            let is_def = def_set.contains(&m.line);
-            result[*name].push(SymbolReference {
-                path: path_str.clone(),
-                line: m.line,
-                column: m.column,
-                context: Some(extract_line_context_bytes_indexed(
-                    source,
-                    &line_index,
-                    m.line,
-                )),
-                kind: Some(if is_def {
-                    RefKind::Definition
-                } else {
-                    RefKind::Reference
-                }),
-                confidence: None,
-            });
+            let kind = if def_set.contains(&m.line) {
+                RefKind::Definition
+            } else {
+                RefKind::Reference
+            };
+            result
+                .bucket(*name)
+                .push(path.as_str(), m.line, m.column, kind, || {
+                    extract_line_context_bytes_indexed(source, &line_index, m.line)
+                });
         }
     }
 

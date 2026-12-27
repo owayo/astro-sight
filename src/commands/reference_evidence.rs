@@ -6,7 +6,7 @@ use crate::models::reference_evidence::*;
 use crate::models::review::{ApiSymbolChange, DeadSymbol};
 use crate::models::truncation::TruncationInfo;
 
-const SITE_LIMIT: usize = 32;
+const SITE_LIMIT: usize = crate::engine::refs::REF_SITE_LIMIT;
 const SCOPE_FILE_LIMIT: usize = 32;
 const METADATA_LIMIT: u64 = 1024 * 1024;
 
@@ -128,10 +128,22 @@ fn scope(
     }
 }
 
-/// 分類済み集合を変えず、同じ参照走査集合から位置だけを追加する。追加の構文解析は逐次にする。
+fn observations_for(count: &crate::engine::refs::NameCount) -> ReferenceObservations {
+    let mut observations = ReferenceObservations::default();
+    for (file, line, column, inline) in &count.sites {
+        record_site(&mut observations, file, *line, *column, *inline);
+    }
+    observations.total = count.production + count.tests;
+    observations.production_total = count.production;
+    observations.test_total = count.tests;
+    observations.omitted = observations.total - observations.shown;
+    observations
+}
+
+/// 分類後も、参照数を集計したときの位置と診断をそのまま使う。
 pub(crate) fn attach_dead(
     dir: &str,
-    files: &[PathBuf],
+    positions: &crate::engine::refs::RefPositions<'_>,
     dead: &mut [DeadSymbol],
     test_only: &mut [DeadSymbol],
     unverified: &mut [DeadSymbol],
@@ -146,13 +158,13 @@ pub(crate) fn attach_dead(
     };
     let mut languages = HashMap::new();
     let mut notices = diagnostics.to_vec();
-    let mut names = Vec::new();
+    let mut names = std::collections::HashSet::new();
     for symbol in dead.iter().chain(test_only.iter()).chain(unverified.iter()) {
         let lang = languages
             .entry(symbol.file.clone())
             .or_insert_with(|| crate::engine::refs::detect_source_lang(&root.join(&symbol.file)));
         if let Some(lang) = lang {
-            names.push(super::dead_code::normalized_bare_name(*lang, &symbol.name));
+            names.insert(super::dead_code::normalized_bare_name(*lang, &symbol.name));
         } else {
             notices.push(TruncationInfo::source_analysis_failed(
                 &symbol.file,
@@ -160,54 +172,34 @@ pub(crate) fn attach_dead(
             ));
         }
     }
-    names.sort();
-    names.dedup();
-    let mut observations = vec![ReferenceObservations::default(); names.len()];
-    let ac = aho_corasick::AhoCorasickBuilder::new()
-        .ascii_case_insensitive(true)
-        .build(
-            names
+    // 位置の再走査時に事前フィルタを通ったはずのファイルだけを不完全とする。
+    for (path, possible) in &positions.incomplete {
+        if possible.as_ref().is_some_and(|indices| {
+            !indices
                 .iter()
-                .map(|name| crate::engine::refs::prefilter_pattern::<true>(name)),
-        );
-    if let Ok(ac) = ac {
-        let mut paths = files.to_vec();
-        paths.sort();
-        paths.dedup();
-        for path in paths {
-            let file = relative(&root, &path);
-            let Some(path) = camino::Utf8Path::from_path(&path) else {
-                notices.push(TruncationInfo::source_analysis_failed(
-                    &file,
-                    "evidence path is not UTF-8".to_owned(),
-                ));
-                continue;
-            };
-            let mut collect = |index: usize, line: usize, column: usize, inline_test: bool| {
-                if let Some(observations) = observations.get_mut(index) {
-                    record_site(observations, &file, line, column, inline_test);
-                }
-            };
-            if !matches!(
-                crate::engine::refs::visit_ref_positions_in_file(&names, &ac, path, &mut collect,),
-                Ok(true)
-            ) {
-                notices.push(TruncationInfo::source_analysis_failed(
-                    &file,
-                    "reference evidence was unreadable, unavailable, or had parse errors"
-                        .to_owned(),
-                ));
-            }
+                .any(|&ix| names.contains(&positions.names[ix]))
+        }) {
+            continue;
         }
-    } else {
+        let message = if path.to_str().is_none() {
+            "evidence path is not UTF-8"
+        } else {
+            "reference evidence was unreadable, unavailable, or had parse errors"
+        };
         notices.push(TruncationInfo::source_analysis_failed(
-            ".",
-            "reference evidence name index could not be built".to_owned(),
+            &relative(&root, path),
+            message.to_owned(),
         ));
     }
+    let observations: HashMap<_, _> = positions
+        .by_name
+        .iter()
+        .filter(|(ix, _)| names.contains(&positions.names[**ix]))
+        .map(|(&ix, count)| (positions.names[ix].as_str(), observations_for(count)))
+        .collect();
     let scan = scope(
         &root,
-        files,
+        positions.files,
         "dead_code_reference_scan",
         true,
         notices.is_empty(),
@@ -225,11 +217,10 @@ pub(crate) fn attach_dead(
                 .copied()
                 .flatten()
                 .and_then(|lang| {
-                    names
-                        .binary_search(&super::dead_code::normalized_bare_name(lang, &symbol.name))
-                        .ok()
+                    observations
+                        .get(super::dead_code::normalized_bare_name(lang, &symbol.name).as_str())
                 })
-                .map(|index| observations[index].clone())
+                .cloned()
                 .unwrap_or_default();
             let static_exports = exports.named_observations(&symbol.file, &symbol.name);
             if let Some(extra) = static_exports {
@@ -688,9 +679,20 @@ mod tests {
             line: Some(0),
             reference_evidence: None,
         }];
+        let names = ["squared".to_owned()];
+        let (_, positions) = crate::engine::refs::count_refs_with_positions(
+            &names,
+            std::slice::from_ref(&source),
+            |_| false,
+            Default::default(),
+            Some(&root),
+        )
+        .unwrap();
+        // 集計後に書き換わっても、位置と診断は件数と同じ本文から取る。
+        std::fs::write(&source, "other(2)\n").unwrap();
         attach_dead(
             root.to_str().unwrap(),
-            &[source],
+            &positions,
             &mut symbols,
             &mut [],
             &mut [],
@@ -794,6 +796,98 @@ mod tests {
     }
 
     #[test]
+    fn reference_positions_skip_unrelated_diagnostics() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let paths = [root.join("broken.py"), root.join("other.xojo_code")];
+        std::fs::write(&paths[0], "related(2)\ndef broken(:\n").unwrap();
+        std::fs::write(&paths[1], "Sub Caller()\n  Other()\nEnd Sub\n").unwrap();
+        let names = [
+            "related".to_owned(),
+            "other".to_owned(),
+            "unused".to_owned(),
+        ];
+        let (counts, positions) = crate::engine::refs::count_refs_with_positions(
+            &names,
+            &paths,
+            |_| false,
+            Default::default(),
+            Some(&root),
+        )
+        .unwrap();
+        assert_eq!(counts.counts["other"], (1, 0));
+        assert_eq!(positions.by_name.len(), 1);
+        for (name, complete, sites) in [
+            ("unused", true, 0),
+            ("related", false, 1),
+            ("other", false, 0),
+        ] {
+            let mut symbols = [DeadSymbol {
+                name: name.to_owned(),
+                kind: "function".to_owned(),
+                file: "calc.py".to_owned(),
+                line: Some(0),
+                reference_evidence: None,
+            }];
+            attach_dead(
+                root.to_str().unwrap(),
+                &positions,
+                &mut symbols,
+                &mut [],
+                &mut [],
+                &[],
+                &Default::default(),
+            );
+            let evidence = symbols[0].reference_evidence.as_ref().unwrap();
+            assert_eq!(evidence.scope.complete, complete, "{name}");
+            assert_eq!(
+                evidence.scope.diagnostics.len(),
+                usize::from(!complete),
+                "{name}"
+            );
+            assert_eq!(evidence.references.total, sites, "{name}");
+        }
+    }
+
+    #[test]
+    fn reference_positions_keep_order_and_inline_tests() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("tests")).unwrap();
+        let paths = [
+            root.join("tests/test_x.py"),
+            root.join("lib.rs"),
+            root.join("generated.py"),
+        ];
+        std::fs::write(&paths[0], "squared(2)\n".repeat(40)).unwrap();
+        std::fs::write(&paths[1], "#[test]\nfn check() { squared(2); }\n").unwrap();
+        std::fs::write(&paths[2], "# @generated\nsquared(3)\n").unwrap();
+        let names = ["squared".to_owned(), "unused".to_owned()];
+        let (counts, positions) = crate::engine::refs::count_refs_with_positions(
+            &names,
+            &paths,
+            |path| super::super::dead_code::is_workspace_test_path(&root, path),
+            Default::default(),
+            Some(&root),
+        )
+        .unwrap();
+        assert_eq!(counts.counts["squared"], (1, 41));
+        assert_eq!(counts.counts["unused"], (0, 0));
+        assert_eq!(positions.by_name.len(), 1);
+        let sample = &positions.by_name[&0];
+        assert_eq!(sample.sites.len(), SITE_LIMIT);
+        let obs = observations_for(sample);
+        assert_eq!(
+            (obs.total, obs.production_total, obs.test_total, obs.omitted),
+            (42, 1, 41, 10)
+        );
+        assert_eq!(obs.sites[0].file, "generated.py");
+        assert_eq!(obs.sites[1].test_rules, ["inline_test"]);
+        assert_eq!(obs.sites[31].file, "tests/test_x.py");
+        assert_eq!(obs.sites[31].line, 29);
+    }
+
+    #[test]
     fn reference_evidence_minified_line_keeps_positions_with_lightweight_sink() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("tests.js");
@@ -801,20 +895,17 @@ mod tests {
         let source = format!("{prefix}{}", "squared();".repeat(20_000));
         std::fs::write(&path, source).unwrap();
         let names = vec!["squared".to_owned()];
-        let ac = aho_corasick::AhoCorasick::new(&names).unwrap();
-        let mut observations = ReferenceObservations::default();
-        let complete = crate::engine::refs::visit_ref_positions_in_file(
+        let (counts, positions) = crate::engine::refs::count_refs_with_positions(
             &names,
-            &ac,
-            camino::Utf8Path::from_path(&path).unwrap(),
-            &mut |index, line, column, inline_test| {
-                assert_eq!(index, 0);
-                assert!(!inline_test);
-                record(&mut observations, "tests.js", line, column);
-            },
+            std::slice::from_ref(&path),
+            |_| false,
+            Default::default(),
+            Some(temp.path()),
         )
         .unwrap();
-        assert!(complete);
+        assert!(positions.incomplete.is_empty());
+        assert_eq!(counts.counts["squared"], (20_000, 0));
+        let observations = observations_for(&positions.by_name[&0]);
         assert_eq!(observations.total, 20_000);
         assert_eq!(observations.shown, 32);
         assert_eq!(observations.omitted, 19_968);

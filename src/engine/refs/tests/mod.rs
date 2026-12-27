@@ -13,6 +13,7 @@ mod rust_weak_keywords;
 mod uncounted;
 mod walker;
 
+use crate::models::reference::RefKind;
 use tree_sitter::Node;
 
 use super::*;
@@ -47,13 +48,13 @@ fn collect_single_refs_for_test(
     lang_id: LangId,
 ) -> Vec<SymbolReference> {
     let matcher = SingleMatcher { lang_id, target };
-    let mut buckets = vec![Vec::new()];
+    let mut buckets = vec![RefBucket::default()];
     let mut sink = SymbolReferenceSink {
         buckets: &mut buckets,
         path,
     };
     run_ref_walk(root, source, lang_id, definition_kinds, &matcher, &mut sink);
-    buckets.into_iter().next().unwrap_or_default()
+    buckets.into_iter().next().unwrap().references
 }
 
 /// テスト用: index ベースの参照収集 (IndexedMatcher + SymbolReferenceSink)。
@@ -71,13 +72,16 @@ fn collect_batch_refs_for_test(
     let matcher = IndexedMatcher {
         name_index: &name_index,
     };
-    let mut buckets = vec![Vec::new(); symbol_names.len()];
+    let mut buckets = vec![RefBucket::default(); symbol_names.len()];
     let mut sink = SymbolReferenceSink {
         buckets: &mut buckets,
         path,
     };
     run_ref_walk(root, source, lang_id, definition_kinds, &matcher, &mut sink);
     buckets
+        .into_iter()
+        .map(|bucket| bucket.references)
+        .collect()
 }
 
 /// テスト用: 参照リストを (line, column, kind) の順序付き集合へ畳む。
@@ -110,9 +114,8 @@ fn count_refs_for_test(
         name_index: &name_index,
     };
     let mut counts = vec![0usize; num];
-    let mut sink = CountSink {
-        inline_counts: None,
-        counts: &mut counts,
+    let mut sink = PositionSink {
+        callback: &mut |ix: usize, _, _, _| counts[ix] += 1,
     };
     run_ref_walk(root, source, lang_id, definition_kinds, &matcher, &mut sink);
     counts
