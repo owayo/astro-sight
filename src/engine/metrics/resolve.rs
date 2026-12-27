@@ -151,7 +151,7 @@ pub(super) fn extract(
         };
         let tiers = match lang {
             LangId::Javascript | LangId::Typescript | LangId::Tsx => js_tiers,
-            LangId::Python => python_candidates(&parent, target),
+            LangId::Python => python_candidates(&parent, target, paths),
             LangId::C | LangId::Cpp => {
                 if import.context.contains('"') && !target.contains(['\n', '$']) {
                     vec![vec![join(&parent, target)], vec![normalize(target)]]
@@ -214,7 +214,7 @@ pub(super) fn extract(
                     } else {
                         format!("{module}.{name}")
                     };
-                    let tiers = python_candidates(&parent, &target);
+                    let tiers = python_candidates(&parent, &target, paths);
                     // from の属性 import をモジュールの不明依存として二重申告しない。
                     if tiers.iter().flatten().any(|p| paths.contains_key(p)) {
                         dependencies.push(Dependency {
@@ -268,7 +268,11 @@ pub(super) fn js_candidates(base: &str, lang: LangId) -> Vec<Vec<String>> {
     ]
 }
 
-fn python_candidates(parent: &str, target: &str) -> Vec<Vec<String>> {
+fn python_candidates(
+    parent: &str,
+    target: &str,
+    paths: &BTreeMap<String, usize>,
+) -> Vec<Vec<String>> {
     let level = target.bytes().take_while(|&c| c == b'.').count();
     let module = target[level..].replace('.', "/");
     let bases = if level == 0 {
@@ -283,12 +287,19 @@ fn python_candidates(parent: &str, target: &str) -> Vec<Vec<String>> {
         }
         vec![join(&base, &module)]
     };
-    vec![
-        bases
-            .into_iter()
-            .flat_map(|base| [format!("{base}.py"), join(&base, "__init__.py")])
-            .collect(),
-    ]
+    // 同じ検索先では通常パッケージを優先する。ルートと src の検索順は不明なので同じ段に残す。
+    let candidates = bases
+        .into_iter()
+        .map(|base| {
+            let package = join(&base, "__init__.py");
+            if paths.contains_key(&package) {
+                package
+            } else {
+                format!("{base}.py")
+            }
+        })
+        .collect();
+    vec![candidates]
 }
 
 fn rust_dependencies(
