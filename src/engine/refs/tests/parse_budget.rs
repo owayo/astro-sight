@@ -119,3 +119,58 @@ fn budgeted_counts_match_unbudgeted_counts() {
         }
     }
 }
+
+#[test]
+fn public_search_limits_large_files() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let files: Vec<_> = (0..12)
+        .map(|i| {
+            let path = dir.path().join(format!("{i}.rs"));
+            std::fs::write(&path, if i % 2 == 0 { "large" } else { "s" }).unwrap();
+            path
+        })
+        .collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    // 大きい入力は 1 本ずつ。小さい入力同士は並列に走れる。
+    for limit in [0, 4] {
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let small = Mutex::new(0);
+        let ready = Condvar::new();
+        let result = pool.install(|| {
+            scan_reference_files(
+                &files,
+                ParseBudget::new(5, limit),
+                || 0,
+                |_, source| {
+                    if source.len() == 5 {
+                        let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(n, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(2));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    } else {
+                        let mut count = small.lock().unwrap();
+                        *count += 1;
+                        ready.notify_all();
+                        let (count, _) = ready
+                            .wait_timeout_while(count, Duration::from_secs(10), |n| *n < 2)
+                            .unwrap();
+                        assert!(*count >= 2);
+                    }
+                    Ok((1, false))
+                },
+                |total, n| *total += n,
+            )
+        });
+        assert_eq!(result.unwrap(), (12, 0, 0));
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        assert_eq!(small.into_inner().unwrap(), 6);
+    }
+}

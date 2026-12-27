@@ -56,10 +56,8 @@ use walker::{
 
 /// `find_references` / `find_references_batch` 用の最大並列ワーカー数。
 ///
-/// 既定は available_parallelism (取得不能時 4)。旧実装は fold バケットと chunk 毎の
-/// AC trie のピーク RSS を抑えるため 4 固定だったが、AC を単一化してファイル走査を
-/// 1 回に集約した現構成では worker 毎の保持は fold バケットだけで、コア数分並列でも
-/// RSS は問題にならない。低メモリ環境向けに `ASTRO_SIGHT_BATCH_WORKERS` で上書き可能。
+/// 既定は available_parallelism (取得不能時 4)。低メモリ環境向けに
+/// `ASTRO_SIGHT_BATCH_WORKERS` で上書き可能。大きい入力には別途解析予算を適用する。
 fn bounded_worker_count() -> usize {
     std::env::var("ASTRO_SIGHT_BATCH_WORKERS")
         .ok()
@@ -340,6 +338,71 @@ fn scan_coverage(
     )
 }
 
+/// 小さい入力はワーカーごとに集約し、予算対象は予約後に開き直して結果だけを合流する。
+/// 全ファイル分の名前別バケットや、待ち行列にあるファイルの mmap は保持しない。
+fn scan_reference_files<T: Send>(
+    files: &[std::path::PathBuf],
+    budget: ParseBudget,
+    empty: impl Fn() -> T + Sync,
+    scan: impl Fn(&camino::Utf8Path, &[u8]) -> Result<(T, bool)> + Sync,
+    append: impl Fn(&mut T, T) + Sync,
+) -> Result<(T, usize, usize)> {
+    let open = |ix: usize| {
+        let path = camino::Utf8Path::from_path(&files[ix])?;
+        Some((path, parser::read_file(path).ok()?))
+    };
+    let init = || (empty(), 0usize, 0usize);
+    let record = |(refs, failed, errors): &mut (T, usize, usize), result: Option<(T, bool)>| {
+        if let Some((found, has_error)) = result {
+            append(refs, found);
+            *errors += usize::from(has_error);
+        } else {
+            *failed += 1;
+        }
+    };
+    let merge = |(mut a, af, ae): (T, usize, usize), (b, bf, be): (T, usize, usize)| {
+        append(&mut a, b);
+        (a, af + bf, ae + be)
+    };
+
+    let large = std::sync::Mutex::new(init());
+    let run = |ix: usize, reserved: u64| {
+        let result = match open(ix) {
+            // 待つ間にファイルが大きくなったら、新しい大きさで予約し直す。
+            Some((_, source)) if source.len() as u64 > reserved => {
+                return JobOutcome::Resubmit {
+                    size: source.len() as u64,
+                    job: ix,
+                };
+            }
+            Some((path, source)) => scan(path, &source).ok(),
+            None => None,
+        };
+        record(&mut large.lock().unwrap(), result);
+        JobOutcome::Done
+    };
+    let scheduler = BudgetScheduler::new(budget, &run);
+    let small = rayon::scope(|scope| {
+        (0..files.len())
+            .into_par_iter()
+            .fold(init, |mut local, ix| {
+                match open(ix) {
+                    Some((_, source)) if budget.is_large(source.len() as u64) => {
+                        let size = source.len() as u64;
+                        drop(source);
+                        scheduler.submit(scope, size, ix);
+                    }
+                    Some((path, source)) => record(&mut local, scan(path, &source).ok()),
+                    None => record(&mut local, None),
+                }
+                local
+            })
+            .reduce(init, merge)
+    });
+    scheduler.finish()?;
+    Ok(merge(small, large.into_inner().unwrap()))
+}
+
 /// 指定シンボルへの参照をディレクトリ内のファイルから検索する。
 /// glob パターン（例: "**/*.rs"）によるフィルタも可能。
 pub fn find_references(
@@ -374,35 +437,19 @@ pub fn find_references_with_scan(
     let generated_undetermined = collection.generated_undetermined_truncations(dir);
     let files = collection.files;
 
+    let budget = ParseBudget::from_env()?;
     let pool = build_bounded_pool()?;
-
-    // per-file Vec を全ファイル分保持せず、worker local の Vec へ直接統合する。
-    // 読み込み・parse に失敗したファイルは参照 0 件と区別できるよう件数だけ数える。
-    let (mut all_refs, failed_files): (Vec<SymbolReference>, usize) = pool.install(|| {
-        files
-            .into_par_iter()
-            .fold(
-                || (Vec::new(), 0usize),
-                |(mut local, mut failed), path| {
-                    let scanned = path.to_str().and_then(|path_str| {
-                        let utf8_path = camino::Utf8Path::new(path_str);
-                        find_refs_in_file(symbol_name, utf8_path, &prefilter).ok()
-                    });
-                    match scanned {
-                        Some(mut refs) => local.append(&mut refs),
-                        None => failed += 1,
-                    }
-                    (local, failed)
-                },
-            )
-            .reduce(
-                || (Vec::new(), 0usize),
-                |(mut acc, acc_failed), (mut local, local_failed)| {
-                    acc.append(&mut local);
-                    (acc, acc_failed + local_failed)
-                },
-            )
-    });
+    let (mut all_refs, failed_files, _) = pool.install(|| {
+        scan_reference_files(
+            &files,
+            budget,
+            Vec::new,
+            |path, source| {
+                find_refs_in_source(symbol_name, path, &prefilter, source).map(|refs| (refs, false))
+            },
+            |all, mut refs| all.append(&mut refs),
+        )
+    })?;
 
     // Angular template (`*.component.html` / inline `template:`) のバインディング式から
     // の参照を追加する。TS の AST 参照だけでは外部テンプレート経由の呼び出しを取りこぼす
@@ -452,17 +499,26 @@ fn search_source<const OCCURRENCES: bool>(source: &[u8]) -> &[u8] {
     }
 }
 
-/// 単一ファイル内でシンボル参照を検索する。
-///
-/// lexer-only 言語 (現状 Xojo) は手書き lexer で identifier 列挙する。
-/// tree-sitter 系は従来通り Query + AST 走査で確定検証する。
+#[cfg(test)]
 fn find_refs_in_file(
     symbol_name: &str,
     path: &camino::Utf8Path,
     prefilter: &SingleNamePrefilter<'_>,
 ) -> Result<Vec<SymbolReference>> {
-    let buffer = parser::read_file(path)?;
-    let source = search_source::<true>(&buffer);
+    find_refs_in_source(symbol_name, path, prefilter, &parser::read_file(path)?)
+}
+
+/// 単一ファイル内でシンボル参照を検索する。
+///
+/// lexer-only 言語 (現状 Xojo) は手書き lexer で identifier 列挙する。
+/// tree-sitter 系は従来通り Query + AST 走査で確定検証する。
+fn find_refs_in_source(
+    symbol_name: &str,
+    path: &camino::Utf8Path,
+    prefilter: &SingleNamePrefilter<'_>,
+    buffer: &[u8],
+) -> Result<Vec<SymbolReference>> {
+    let source = search_source::<true>(buffer);
 
     // ファイル言語を先読みし、CI 言語ではバイト事前フィルタを skip
     // (memchr は case-sensitive のため Xojo の `MyVar`/`myvar` 一致を取りこぼす)。
@@ -723,48 +779,23 @@ pub(crate) fn find_references_batch_with_scan_policy<const OCCURRENCES: bool>(
         });
     let generated_undetermined = collection.generated_undetermined_truncations(dir);
     let files = collection.files;
+    let budget = ParseBudget::from_env()?;
     let pool = build_bounded_pool()?;
-
-    // fold/reduce: ワーカーごとに Vec<Vec<SymbolReference>> を持ち、直接統合する。
-    // 読み込み・parse に失敗したファイルは参照 0 件と区別できるよう件数だけ数える
-    // (どの名前の参照が欠けたかは分からないので、全名前の入力が不完全になる)。
     let (mut buckets, failed_files, parse_error_files) = pool.install(|| {
-        files
-            .par_iter()
-            .fold(
-                || (vec![Vec::new(); symbol_names.len()], 0usize, 0usize),
-                |(mut local, mut failed, mut parse_errors), path| {
-                    let scanned = path.to_str().and_then(|path_str| {
-                        let utf8_path = camino::Utf8Path::new(path_str);
-                        find_refs_batch_with_syntax_status::<OCCURRENCES>(
-                            symbol_names,
-                            &acs,
-                            utf8_path,
-                        )
-                        .ok()
-                    });
-                    match scanned {
-                        Some((per_file, has_parse_error)) => {
-                            parse_errors += usize::from(has_parse_error);
-                            for (ix, mut refs) in per_file.into_iter().enumerate() {
-                                local[ix].append(&mut refs);
-                            }
-                        }
-                        None => failed += 1,
-                    }
-                    (local, failed, parse_errors)
-                },
-            )
-            .reduce(
-                || (vec![Vec::new(); symbol_names.len()], 0usize, 0usize),
-                |(mut acc, acc_failed, acc_errors), (mut local, local_failed, local_errors)| {
-                    for (acc_refs, local_refs) in acc.iter_mut().zip(local.iter_mut()) {
-                        acc_refs.append(local_refs);
-                    }
-                    (acc, acc_failed + local_failed, acc_errors + local_errors)
-                },
-            )
-    });
+        scan_reference_files(
+            &files,
+            budget,
+            || vec![Vec::new(); symbol_names.len()],
+            |path, source| {
+                find_refs_batch_with_syntax_status::<OCCURRENCES>(symbol_names, &acs, path, source)
+            },
+            |all, per_file| {
+                for (bucket, mut refs) in all.iter_mut().zip(per_file) {
+                    bucket.append(&mut refs);
+                }
+            },
+        )
+    })?;
 
     // Angular template バインディング式からの参照を全名まとめて統合する (GitLab #18)。
     if let Some(ctx) = angular_ctx.as_ref() {
@@ -1247,18 +1278,23 @@ pub(crate) fn find_refs_batch_in_file_indexed<const OCCURRENCES: bool>(
     acs: &[(usize, aho_corasick::AhoCorasick)],
     path: &camino::Utf8Path,
 ) -> Result<Vec<Vec<SymbolReference>>> {
-    find_refs_batch_with_syntax_status::<OCCURRENCES>(symbol_names, acs, path)
-        .map(|(references, _)| references)
+    find_refs_batch_with_syntax_status::<OCCURRENCES>(
+        symbol_names,
+        acs,
+        path,
+        &parser::read_file(path)?,
+    )
+    .map(|(references, _)| references)
 }
 
 fn find_refs_batch_with_syntax_status<const OCCURRENCES: bool>(
     symbol_names: &[String],
     acs: &[(usize, aho_corasick::AhoCorasick)],
     path: &camino::Utf8Path,
+    buffer: &[u8],
 ) -> Result<(Vec<Vec<SymbolReference>>, bool)> {
     let num = symbol_names.len();
-    let buffer = parser::read_file(path)?;
-    let source = search_source::<OCCURRENCES>(&buffer);
+    let source = search_source::<OCCURRENCES>(buffer);
 
     // マルチパターン事前フィルタ (AC は ASCII CI で構築済、超集合フィルタ)
     let mut present_indices = ac_present_indices_multi(acs, source, num);

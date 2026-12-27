@@ -1936,3 +1936,52 @@ fn refs_html_glob_counts_linked_angular_templates_as_searchable_input() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("error JSON");
     assert_eq!(json["error"]["code"], "UNSUPPORTED_LANGUAGE", "{json}");
 }
+
+#[test]
+fn refs_parse_budget_keeps_results_and_rejects_invalid_values() {
+    let repo = TestRepo::new();
+    repo.write("main.py", "value = 1\n");
+    repo.write("ignore.py", "# @generated\nprint(value)\n");
+    let large = format!("#{}\nprint(value)\n", "x".repeat(1024 * 1024));
+    for i in 0..2 {
+        repo.write(format!("large{i}.py"), &large);
+    }
+    std::fs::File::create(repo.path("too_big.py"))
+        .unwrap()
+        .set_len(100 * 1024 * 1024 + 1)
+        .unwrap();
+
+    for (query, index) in [(["--name", "value"], 0), (["--names", "missing,value"], 1)] {
+        let run = |budget: &str, workers: &str| {
+            cargo_bin()
+                .args(["refs", "--dir"])
+                .arg(repo.root())
+                .args(query)
+                .env("ASTRO_SIGHT_PARSE_BUDGET_MIB", budget)
+                .env("ASTRO_SIGHT_BATCH_WORKERS", workers)
+                .output()
+                .unwrap()
+        };
+        let baseline = run("32", "1");
+        assert!(baseline.status.success());
+        let records: Vec<serde_json::Value> = baseline
+            .stdout
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), index + 1);
+        assert_eq!(records[index]["refs"].as_array().unwrap().len(), 3);
+        assert_eq!(records[0]["failed_files"], 1);
+        assert_eq!(records[0]["skipped"]["generated"], 1);
+        for budget in ["0", "1", "32"] {
+            let result = run(budget, "4");
+            assert!(result.status.success());
+            assert_eq!(result.stdout, baseline.stdout, "{query:?} budget={budget}");
+        }
+        let invalid = run("invalid", "4");
+        assert!(!invalid.status.success());
+        let error: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
+        assert_eq!(error["error"]["code"], "INVALID_REQUEST");
+    }
+}
