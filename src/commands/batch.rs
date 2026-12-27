@@ -513,8 +513,11 @@ pub fn batch_calls(
     output: OutputOptions,
 ) -> Result<()> {
     let func = function.map(|s| s.to_string());
+    // auto の標本と形式確定後で構造が変わらないよう、元の指定で決める。
+    let full = output.is_pretty_json();
     batch_ndjson(paths, output, |p, output| {
         match service.extract_calls(p, func.as_deref()) {
+            Ok(result) if full => render_batch_record(&result, output),
             Ok(result) => render_batch_record(&result.to_compact(), output),
             Err(e) => render_batch_error(&e, output),
         }

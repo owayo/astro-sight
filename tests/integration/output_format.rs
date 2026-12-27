@@ -168,6 +168,65 @@ fn json_batch_stays_ndjson() {
 }
 
 #[test]
+fn calls_pretty_batches_match_single_file_json_line_by_line() {
+    let repo = sample_repo();
+    repo.write("paths.txt", "a.rs\nb.rs\n");
+    let expected = ["a.rs", "b.rs"].map(|path| {
+        let json = stdout_of(&run(&repo, &["calls", "--pretty", "--path", path]));
+        serde_json::from_str::<serde_json::Value>(&json).expect("valid pretty JSON")
+    });
+    let call = &expected[0]["calls"][0];
+    assert!(call["callee"]["range"].is_object());
+    assert!(call["call_site"].is_object());
+
+    for (flag, paths) in [("--paths", "a.rs,b.rs"), ("--paths-file", "paths.txt")] {
+        let json = stdout_of(&run(&repo, &["calls", "--pretty", flag, paths]));
+        let records: Vec<serde_json::Value> = json
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one JSON document per line"))
+            .collect();
+        assert_eq!(records, expected, "{flag}");
+    }
+}
+
+#[test]
+fn calls_batch_stays_compact_for_default_toon_and_auto() {
+    let repo = sample_repo();
+    let compact = stdout_of(&run(&repo, &["calls", "--paths", "a.rs"]));
+    let record: serde_json::Value = serde_json::from_str(&compact).expect("valid JSON");
+    assert_eq!(record["calls"][0]["callees"][0]["name"], "alpha");
+    assert!(record["calls"][0].get("call_site").is_none());
+
+    let toon = stdout_of(&run(
+        &repo,
+        &["calls", "--paths", "a.rs", "--format", "toon"],
+    ));
+    let pretty = stdout_of(&run(
+        &repo,
+        &["calls", "--paths", "a.rs", "--format", "toon", "--pretty"],
+    ));
+    assert!(toon.contains("callees["));
+    assert_eq!(pretty, toon);
+
+    // auto が先頭 32 件で JSON を選んだ後も、33 件目は compact のまま。
+    repo.write("many.txt", "a.rs\n".repeat(33));
+    let output = cargo_bin()
+        .env("ASTRO_SIGHT_BATCH_WORKERS", "1")
+        .current_dir(repo.root())
+        .args([
+            "calls",
+            "--paths-file",
+            "many.txt",
+            "--format",
+            "auto",
+            "--pretty",
+        ])
+        .output()
+        .expect("failed to run astro-sight");
+    assert_eq!(stdout_of(&output), compact.repeat(33));
+}
+
+#[test]
 fn toon_refs_batch_becomes_a_single_document() {
     let repo = sample_repo();
     let json = stdout_of(&run(
