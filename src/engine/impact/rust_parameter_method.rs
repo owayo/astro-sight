@@ -1,4 +1,4 @@
-//! 共有参照の型が明記された引数について、通常の inherent メソッドのシグネチャを旧新で確かめる。
+//! 引数やローカル変数の型から、呼び出される inherent メソッドを確かめる。
 
 use super::rust_owner_alias::{Names, items_with_attributes};
 use super::rust_path_owner::RustPathOwnerProjectProof;
@@ -153,6 +153,81 @@ fn qualified_parameter(
         }
     }
     Some(())
+}
+
+/// 型名が子モジュールに現れても、同じファイルで宣言した単位構造体の
+/// inherent メソッドなら、別ファイルで非公開にしたメソッドには届かない。
+pub(super) fn local_unit_calls(root: Node<'_>, source: &[u8], name: &str) -> HashSet<Point> {
+    let mut calls = HashSet::new();
+    let units: HashSet<_> = items_with_attributes(root.named_children(&mut root.walk()))
+        .filter(|(item, attributed)| {
+            !attributed
+                && item.kind() == "struct_item"
+                && item.child_by_field_name("body").is_none()
+        })
+        .filter_map(|(item, _)| field(item, "name", source))
+        .collect();
+    if units.is_empty() {
+        return calls;
+    }
+    let Some(names) = super::rust_std_origin::RustStdOriginIndex::from_source(root, source) else {
+        return calls;
+    };
+    let Some(locals) = RustScopeIndex::build(root, source) else {
+        return calls;
+    };
+    let mut path = Vec::<Node>::new();
+    let mut bindings = HashMap::new();
+    let mut methods = HashMap::new();
+    let _: ControlFlow<()> = walk_preorder(root, Children::Named, |node, depth| {
+        path.truncate(depth);
+        match node.kind() {
+            "mod_item" | "token_tree" | "attribute_item" => {
+                return ControlFlow::Continue(Walk::Skip);
+            }
+            "let_declaration" if node.child_by_field_name("type").is_none() => {
+                if let Some(pattern) = node.child_by_field_name("pattern")
+                    && pattern.kind() == "identifier"
+                    && let Some(value) = node.child_by_field_name("value")
+                    && value.kind() == "identifier"
+                    && let Ok(ty) = value.utf8_text(source)
+                    && units.contains(ty)
+                    && let Some(block) = path.last()
+                    && block.kind() == "block"
+                    && names.file_type(block.id(), root.id(), ty)
+                    && !locals.has_lexical_name(ty, value, &path)
+                {
+                    bindings.insert(node.id(), ty);
+                }
+            }
+            "field_expression" => {
+                if let Some(member) = node.child_by_field_name("field")
+                    && member.utf8_text(source) == Ok(name)
+                    && path.last().is_some_and(|p| {
+                        p.kind() == "call_expression"
+                            && p.child_by_field_name("function") == Some(node)
+                    })
+                    && let Some(value) = node.child_by_field_name("value")
+                    && value.kind() == "identifier"
+                    && let Ok(binding) = value.utf8_text(source)
+                    && let Some(id) = locals.receiver_binding(binding, value, &path)
+                    && let Some(&ty) = bindings.get(&id)
+                    && locals.blocks_without_imports(&path)
+                    && *methods.entry(ty).or_insert_with(|| {
+                        method(root, source, ty, name)
+                            .and_then(|decl| self_parameter(decl, source))
+                            .is_some()
+                    })
+                {
+                    calls.insert(member.start_position());
+                }
+            }
+            _ => {}
+        }
+        path.push(node);
+        ControlFlow::Continue(Walk::Descend)
+    });
+    calls
 }
 
 pub(super) fn sites(

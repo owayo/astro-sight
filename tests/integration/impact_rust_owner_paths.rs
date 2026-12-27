@@ -1657,6 +1657,98 @@ fn shadowed() {
 }
 
 #[test]
+fn rust_narrowed_method_distinguishes_local_receivers_beside_a_test_import() {
+    let music = r#"pub struct Bell;
+impl Bell {
+    pub fn ring(&self, pitch: u8) -> u8 { pitch }
+    pub fn tune(&self) -> u8 { self.ring(3) }
+}
+pub fn instrument() -> Bell { Bell }
+"#;
+    let office = r#"struct Phone;
+impl Phone {
+    fn ring(&self, tag: &str) -> usize { tag.len() }
+}
+pub fn dial() -> usize {
+    let phone = Phone;
+    phone.ring("abc")
+}
+#[cfg(test)]
+mod tests {
+    use crate::music::Bell;
+    #[test]
+    fn tune() { assert!(Bell.tune() > 0); }
+}
+"#;
+    let inferred = "fn inferred() -> u8 { crate::music::instrument().ring(3) }\n";
+    let callers = r#"fn direct() -> u8 { crate::music::Bell.ring(3) }
+fn shadowed() -> u8 {
+    let phone = Phone;
+    let phone = crate::music::instrument();
+    phone.ring(3)
+}
+fn imported() -> u8 {
+    use crate::music::Bell as Phone;
+    let phone = Phone;
+    phone.ring(3)
+}
+struct Remote;
+impl std::ops::Deref for Remote {
+    type Target = crate::music::Bell;
+    fn deref(&self) -> &Self::Target { &crate::music::Bell }
+}
+fn forwarded() -> u8 {
+    let remote = Remote;
+    remote.ring(3)
+}
+"#;
+    for (extra, expected) in [
+        ("", &[][..]),
+        (inferred, &[15]),
+        (callers, &[15, 19, 24, 33]),
+    ] {
+        let repo = TestRepo::new();
+        repo.write("lib.rs", "pub mod music;\npub mod office;\n");
+        repo.write("music.rs", music);
+        repo.write("office.rs", format!("{office}{extra}"));
+        repo.init_git();
+        repo.commit_all("base");
+        repo.write("music.rs", music.replace("pub fn ring", "fn ring"));
+
+        let refs = repo.run_json("refs", &["--name", "ring"]);
+        assert!(
+            refs["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|site| site["path"] == "office.rs" && site["ln"] == 6),
+            "{refs}"
+        );
+        for staged in [false, true] {
+            if staged {
+                repo.stage_all();
+            }
+            let output = cargo_bin()
+                .args(["impact", "--git", "--dir"])
+                .arg(repo.root())
+                .args(staged.then_some("--staged"))
+                .env("__CARGO_TEST_ROOT", repo.root().canonicalize().unwrap())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(!expected.is_empty())),
+                "staged={staged} {stderr}"
+            );
+            let reported = |line: u32| stderr.contains(&format!("office.rs:{line} [ring]"));
+            assert!(!reported(7), "{stderr}");
+            assert!(expected.iter().copied().all(reported), "{stderr}");
+        }
+    }
+}
+
+#[test]
 fn rust_method_change_ignores_only_path_qualifiers() {
     let lib = "mod detail;\nmod panel;\nstruct Screen;\nimpl Screen {\n    fn draw(&self) {\n        self.detail();\n    }\n}\n";
     let detail = "use super::*;\npub(super) fn visible() -> bool { true }\nimpl Screen {\n    pub(super) fn detail(&self) {}\n}\n";

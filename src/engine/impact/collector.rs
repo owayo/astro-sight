@@ -796,6 +796,27 @@ impl<'a> refs::RefVisitor for ImpactCollector<'a> {
         if lang == LangId::Python {
             self.mark_python_own_names(root, source);
         }
+        if lang == LangId::Rust
+            && let [ctx] = self.file_contexts
+            && let Some(edit) = ctx.narrowed_method()
+            && ctx.new_path != self.path_str
+            && let Some(&symbol) = self.changed_names.get(&edit.name)
+            && self
+                .ref_events
+                .iter()
+                .any(|e| e.rust_plain_dot_call && e.sym_ix as usize == symbol)
+            && self.binding_view(source).is_some_and(|view| {
+                !view
+                    .reexport_old_sources
+                    .contains_key(Path::new(self.path_str))
+            })
+        {
+            let local = super::rust_parameter_method::local_unit_calls(root, source, &edit.name);
+            for event in self.ref_events.iter_mut() {
+                let at = tree_sitter::Point::new(event.line as usize, event.column as usize);
+                event.rust_local_owner |= event.rust_plain_dot_call && local.contains(&at);
+            }
+        }
         // `module.exports = { convert }` で公開し直すだけの行は、`export { convert } from` と同じ扱いにする。
         if lang_is_ts_family(lang) && memchr::memmem::find(source, b"exports").is_some() {
             let sites = ModuleExports::collect(root, source).sites;
