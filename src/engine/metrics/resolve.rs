@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::rc::Rc;
 
 use tree_sitter::Node;
 
@@ -15,7 +16,7 @@ pub(super) struct ResolutionIndex {
 }
 
 pub(super) struct Dependency {
-    pub source: String,
+    pub source: Rc<str>,
     pub line: usize,
     pub tiers: Vec<Vec<String>>,
     pub kind: String,
@@ -81,7 +82,7 @@ pub(super) fn extract(
         return Ok(crate::engine::imports::extract_imports(root, source, lang)?
             .into_iter()
             .map(|import| Dependency {
-                source: import.source,
+                source: import.source.into(),
                 line: import.line,
                 tiers: Vec::new(),
                 kind: format!("{:?}", import.kind).to_lowercase(),
@@ -190,7 +191,7 @@ pub(super) fn extract(
             | LangId::Xojo => unreachable!(),
         };
         dependencies.push(Dependency {
-            source: import.source,
+            source: import.source.into(),
             line: import.line,
             tiers,
             kind: format!("{:?}", import.kind).to_lowercase(),
@@ -218,7 +219,7 @@ pub(super) fn extract(
                     // from の属性 import をモジュールの不明依存として二重申告しない。
                     if tiers.iter().flatten().any(|p| paths.contains_key(p)) {
                         dependencies.push(Dependency {
-                            source: target,
+                            source: target.into(),
                             line: node.start_position().row,
                             tiers,
                             kind: "import".into(),
@@ -344,7 +345,7 @@ fn rust_dependencies(
                     .map(|context| index.module(context, &target))
                     .unwrap_or_default();
                 out.push(Dependency {
-                    source: format!("mod {name}"),
+                    source: format!("mod {name}").into(),
                     line: node.start_position().row,
                     tiers: (!targets.is_empty())
                         .then_some(targets)
@@ -384,6 +385,7 @@ fn rust_dependencies(
                     text(node, source).into(),
                 ));
             }
+            let declaration = Rc::<str>::from(text(argument, source));
             for edge in edges {
                 let origin = edge.origin();
                 let (mut target, item) = match edge {
@@ -422,7 +424,7 @@ fn rust_dependencies(
                     None => (Vec::new(), "rust_module_context_unverified"),
                 };
                 out.push(Dependency {
-                    source: text(argument, source).into(),
+                    source: Rc::clone(&declaration),
                     line: node.start_position().row,
                     tiers: (!targets.is_empty())
                         .then_some(targets)
@@ -502,4 +504,25 @@ pub(super) fn diagnostic(
         reason: reason.into(),
         message,
     }
+}
+
+#[test]
+fn grouped_use_shares_the_original_text_within_one_declaration() {
+    let source = b"use crate::m::{A, B as Alias, nested::*};\nuse crate::m::C;";
+    let tree = crate::engine::parser::parse_source(source, LangId::Rust).unwrap();
+    let imports = rust_dependencies(
+        tree.root_node(),
+        source,
+        "lib.rs",
+        &Default::default(),
+        &mut Vec::new(),
+    );
+    assert_eq!(imports.len(), 4);
+    for item in &imports[..3] {
+        assert_eq!(item.source.as_ref(), "crate::m::{A, B as Alias, nested::*}");
+        assert_eq!(item.line, 0);
+        assert_eq!(item.source.as_ptr(), imports[0].source.as_ptr());
+    }
+    assert_eq!(imports[3].line, 1);
+    assert_eq!(imports[3].source.as_ref(), "crate::m::C");
 }
