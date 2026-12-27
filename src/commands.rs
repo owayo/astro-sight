@@ -63,44 +63,41 @@ pub struct CmdSymbolsDirOpts<'a> {
 }
 
 /// 単一ファイル系コマンド (ast / symbols) の共通キャッシュ機構。
-/// read_file → content_hash → cache_hash_for_path → use_cache 判定 → get →
-/// ヒット時 raw 書出 → miss 時 produce で serialize → TOCTOU ガード → put の流れを共通化する。
-///
-/// `produce` は cache miss 時のみ呼ばれ、`(改行付き serialize 済み出力, service が実際に解析した
-/// 内容の hash)` を返す。ast と symbols で response の借用期間が違うため serialize は produce 側に
-/// 閉じる。JSON compact 以外 (pretty / TOON) では get も put もしない
-/// (`use_cache = !no_cache && output.cacheable()`)。cache 初期化・
-/// get・put の失敗は解析失敗に昇格させず黙殺する。
+/// キャッシュ無効時は照会用の読み込みとキー生成を省く。
+/// `produce` は改行付き出力とサービスが解析した内容のハッシュを返す。
 fn run_cached_file_command<F>(
     command: &str,
     path: &str,
     no_cache: bool,
     output: OutputOptions,
-    cache_key: &str,
+    cache_key: impl FnOnce() -> String,
     produce: F,
 ) -> Result<()>
 where
     F: FnOnce() -> Result<(String, Option<String>)>,
 {
-    let utf8_path = camino::Utf8Path::new(path);
-    let source = parser::read_file(utf8_path)?;
-    let content_hash = CacheStore::hash(&source);
-    let hash = cache_hash_for_path(utf8_path, &content_hash);
-    let use_cache = !no_cache && output.cacheable();
-
-    if use_cache
-        && let Ok(cache) = CacheStore::new()
-        && let Some(cached) = cache.get(&hash, cache_key)
-    {
-        info!(
-            command = command,
-            path = path,
-            output_bytes = cached.len(),
-            cached = true,
-            "💾 cache hit"
-        );
-        return write_cli_output(cached);
-    }
+    let pending_write = if !no_cache && output.cacheable() {
+        let utf8_path = camino::Utf8Path::new(path);
+        let source = parser::read_file(utf8_path)?;
+        let content_hash = CacheStore::hash(&source);
+        let hash = cache_hash_for_path(utf8_path, &content_hash);
+        let key = cache_key();
+        if let Ok(cache) = CacheStore::new()
+            && let Some(cached) = cache.get(&hash, &key)
+        {
+            info!(
+                command = command,
+                path = path,
+                output_bytes = cached.len(),
+                cached = true,
+                "💾 cache hit"
+            );
+            return write_cli_output(cached);
+        }
+        Some((hash, key, content_hash))
+    } else {
+        None
+    };
 
     let (text, analyzed_hash) = produce()?;
 
@@ -111,15 +108,12 @@ where
         "command completed"
     );
 
-    // TOCTOU ガード: cache key の hash は最初の read の内容から計算しているが、service は
-    // 同じファイルを再 read して解析する。2 回の read の間に更新が入ると hash(旧内容) →
-    // output(新内容) の組で cache が汚染されるため、service が実際に解析した内容の hash
-    // (analyzed_hash) が最初の read 内容と一致する場合のみ put する。
-    if use_cache
-        && analyzed_hash.as_deref() == Some(content_hash.as_str())
+    // 照会後にファイルが変わった場合、古いキーで新しい解析結果を保存しない。
+    if let Some((hash, key, content_hash)) = pending_write
+        && analyzed_hash == Some(content_hash)
         && let Ok(cache) = CacheStore::new()
     {
-        let _ = cache.put(&hash, cache_key, text.as_bytes());
+        let _ = cache.put(&hash, &key, text.as_bytes());
     }
 
     write_cli_output(text)
@@ -132,24 +126,26 @@ pub fn cmd_ast(service: &AppService, opts: &CmdAstOpts<'_>) -> Result<()> {
             None => "N".to_string(),
         }
     }
-    let mode = if opts.full { "full" } else { "compact" };
-    let cache_key = format!(
-        "v4_ast_{}_{}_{}_{}_{}_{}_{}",
-        opt_key(opts.line),
-        opt_key(opts.col),
-        opt_key(opts.end_line),
-        opt_key(opts.end_col),
-        opts.depth,
-        opts.context_lines,
-        mode
-    );
+    let cache_key = || {
+        let mode = if opts.full { "full" } else { "compact" };
+        format!(
+            "v4_ast_{}_{}_{}_{}_{}_{}_{}",
+            opt_key(opts.line),
+            opt_key(opts.col),
+            opt_key(opts.end_line),
+            opt_key(opts.end_col),
+            opts.depth,
+            opts.context_lines,
+            mode
+        )
+    };
 
     run_cached_file_command(
         "ast",
         opts.path,
         opts.no_cache,
         opts.output,
-        &cache_key,
+        cache_key,
         || {
             let params = AstParams {
                 path: opts.path,
@@ -168,9 +164,7 @@ pub fn cmd_ast(service: &AppService, opts: &CmdAstOpts<'_>) -> Result<()> {
                 serialize_cli_document(&response.to_compact_ast(), opts.output)?
             };
 
-            // response の借用期間が symbols と異なるため、解析済み hash はここで clone して返す。
-            let analyzed_hash = response.hash.clone();
-            Ok((output, analyzed_hash))
+            Ok((output, response.hash))
         },
     )
 }
@@ -223,14 +217,13 @@ pub fn cmd_symbols(
     } else {
         "v5_symbols"
     };
-    let cache_key = match query {
+    let cache_key = || match query {
         Some(q) => format!("{base_key}_q{}", &CacheStore::hash(q.as_bytes())[..16]),
         None => base_key.to_string(),
     };
 
-    run_cached_file_command("symbols", path, no_cache, output, &cache_key, || {
+    run_cached_file_command("symbols", path, no_cache, output, cache_key, || {
         let response = service.extract_symbols_with_query(path, query)?;
-        let analyzed_hash = response.hash.clone();
 
         let text = if full {
             serialize_cli_document(&response, output)?
@@ -239,7 +232,7 @@ pub fn cmd_symbols(
             serialize_cli_document(&compact, output)?
         };
 
-        Ok((text, analyzed_hash))
+        Ok((text, response.hash))
     })
 }
 

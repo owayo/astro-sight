@@ -19,6 +19,40 @@ use std::io::Cursor;
 use std::process::Command;
 
 #[test]
+fn cached_file_command_only_opens_the_input_for_cacheable_output() {
+    use crate::output::JsonStyle;
+
+    // 存在しない入力なら、先にキャッシュ用に開いたときだけ produce まで到達しない。
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.rs");
+    for (no_cache, format, style, expect_produce) in [
+        (false, OutputFormat::Json, JsonStyle::Compact, false),
+        (true, OutputFormat::Json, JsonStyle::Compact, true),
+        (false, OutputFormat::Json, JsonStyle::Pretty, true),
+        (false, OutputFormat::Toon, JsonStyle::Compact, true),
+        (false, OutputFormat::Auto, JsonStyle::Compact, true),
+    ] {
+        let mut produced = false;
+        let result = run_cached_file_command(
+            "symbols",
+            missing.to_str().unwrap(),
+            no_cache,
+            OutputOptions::new(format, style),
+            || {
+                assert!(!expect_produce, "キャッシュ対象外のキーを生成した");
+                "test".into()
+            },
+            || {
+                produced = true;
+                anyhow::bail!("produce")
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(produced, expect_produce, "{no_cache} {format:?} {style:?}");
+    }
+}
+
+#[test]
 fn read_to_string_limited_accepts_small_input() {
     let text = read_to_string_limited(Cursor::new(b"ok".to_vec()), 4, "stdin").unwrap();
     assert_eq!(text, "ok");
