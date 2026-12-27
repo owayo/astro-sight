@@ -534,44 +534,6 @@ const _: () = assert!(
     !<PositionSink<'static, fn(usize, usize, usize, bool)> as RawRefSink>::NEEDS_LINE_INDEX
 );
 
-/// 非 Definition 参照の件数のみ index 別に加算する sink。context を作らないため
-/// NEEDS_LINE_INDEX=false で、呼び出し側の LineIndex 構築を省ける。
-pub(crate) struct CountSink<'a> {
-    pub(crate) counts: &'a mut [usize],
-    pub(crate) inline_counts: Option<&'a [std::sync::atomic::AtomicUsize]>,
-}
-
-impl RawRefSink for CountSink<'_> {
-    const NEEDS_LINE_INDEX: bool = false;
-    const PUBLIC_OCCURRENCES: bool = false;
-    // dead-code の参照カウント。フィールド名位置は同名関数への参照ではないと
-    // 構造的に確定するので数えない (shorthand は述語から外したのでここでも残る)。
-    const EXCLUDES_NON_CALLABLE_FIELDS: bool = true;
-
-    const DEAD_CODE: bool = true;
-
-    fn on_hit(&mut self, hit: RawRefHit<'_, '_>, env: &RefEnvironment<'_>) {
-        if hit.is_def {
-            return;
-        }
-        if env.inline_test
-            && let Some(tests) = self.inline_counts
-        {
-            hit.matches.for_each_index(|ix| {
-                tests[ix].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            });
-        } else {
-            hit.matches.for_each_index(|ix| self.counts[ix] += 1);
-        }
-    }
-}
-
-// count 経路 (CountSink) は context を作らないため LineIndex 不要 = false を
-// コンパイル時に固定する。`run_ref_walk` は NEEDS_LINE_INDEX=false のとき
-// `LineIndex::new` を呼ばない (`bool::then` の意味論) ので、この不変条件により
-// count 経路で LineIndex / context String が一切生成されないことが保証される。
-// 対照的に context を返す SymbolReferenceSink は LineIndex を必要とする。
-const _: () = assert!(!<CountSink<'static> as RawRefSink>::NEEDS_LINE_INDEX);
 const _: () = assert!(<SymbolReferenceSink<'static> as RawRefSink>::NEEDS_LINE_INDEX);
 
 /// synthetic 参照源 (文字列セグメント由来) 共通の hit 送出。segment が対象シンボルに

@@ -52,8 +52,8 @@ pub(crate) use walker::{RefVisitEvent, RefVisitor};
 use definition::definition_node_kinds;
 use lexer_path::{count_refs_in_file_via_lexer, find_refs_batch_via_lexer, find_refs_via_lexer};
 use walker::{
-    CountSink, IndexedMatcher, NamespaceReferenceSink, OccurrenceReferenceSink, PositionSink,
-    SingleMatcher, VisitorAdapter, build_name_index, run_ref_walk,
+    IndexedMatcher, NamespaceReferenceSink, OccurrenceReferenceSink, PositionSink, SingleMatcher,
+    VisitorAdapter, build_name_index, run_ref_walk,
 };
 
 /// `find_references` / `find_references_batch` 用の最大並列ワーカー数。
@@ -996,12 +996,72 @@ pub fn count_non_definition_refs_split_in_files<F>(
 where
     F: Fn(&Path) -> bool + Sync,
 {
+    Ok(count_refs_with_positions(symbol_names, files, is_test, budget, None)?.0)
+}
+
+pub(crate) const REF_SITE_LIMIT: usize = 32;
+
+#[derive(Default, Debug)]
+pub(crate) struct NameCount {
+    pub(crate) production: usize,
+    pub(crate) tests: usize,
+    pub(crate) sites: Vec<(std::sync::Arc<str>, usize, usize, bool)>,
+}
+
+impl NameCount {
+    // 先頭だけをソートして保持する。ファイル名は同じファイルの全位置で共有する。
+    fn keep_site(&mut self, file: &std::sync::Arc<str>, line: usize, column: usize, inline: bool) {
+        let at = self
+            .sites
+            .partition_point(|(f, l, c, t)| (f, *l, *c, *t) <= (file, line, column, inline));
+        if at < REF_SITE_LIMIT {
+            if self.sites.len() == REF_SITE_LIMIT {
+                self.sites.pop();
+            }
+            self.sites.insert(at, (file.clone(), line, column, inline));
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.production += other.production;
+        self.tests += other.tests;
+        for (file, line, column, inline) in other.sites {
+            self.keep_site(&file, line, column, inline);
+        }
+    }
+}
+
+/// 位置は参照のある名前だけに持つ。構文エラーなどは出力対象の名前が決まってから絞り込む。
+#[derive(Default, Debug)]
+pub(crate) struct RefPositions<'a> {
+    pub(crate) files: &'a [std::path::PathBuf],
+    pub(crate) names: &'a [String],
+    pub(crate) by_name: std::collections::HashMap<usize, NameCount>,
+    pub(crate) incomplete: std::collections::BTreeMap<std::path::PathBuf, Option<Vec<usize>>>,
+}
+
+pub(crate) fn count_refs_with_positions<'a, F>(
+    symbol_names: &'a [String],
+    files: &'a [std::path::PathBuf],
+    is_test: F,
+    budget: ParseBudget,
+    position_root: Option<&Path>,
+) -> Result<(RefCounts, RefPositions<'a>)>
+where
+    F: Fn(&Path) -> bool + Sync,
+{
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    let positions = RefPositions {
+        files,
+        names: symbol_names,
+        ..Default::default()
+    };
     if symbol_names.is_empty() {
-        return Ok(RefCounts::default());
+        return Ok((RefCounts::default(), positions));
     }
+    let positions = std::sync::Mutex::new(positions);
 
     let n = symbol_names.len();
     // shared atomic counters: rayon の fold バケットで `(vec![0; n], vec![0; n])` を
@@ -1015,26 +1075,62 @@ where
     // 全ファイルを再読込・再パースしており、dead-code の名前数に比例して全リポ走査が
     // 繰り返されていた。
     let acs = build_batch_acs_for::<true>(symbol_names)?;
-    // 失敗は稀なので Mutex で十分 (成功したファイルはロックを取らない)。
     let uncounted: std::sync::Mutex<Vec<UncountedFile>> = std::sync::Mutex::new(Vec::new());
 
     let record = |path: &std::path::PathBuf, per_file: FileRefCount| match per_file {
-        FileRefCount::Counted(per_file) => {
-            let bucket = if is_test(path) {
-                &test_counts
-            } else {
-                &prod_counts
-            };
-            for (ix, cnt) in per_file.into_iter().enumerate() {
-                if cnt != 0 {
-                    bucket[ix].fetch_add(cnt, Ordering::Relaxed);
+        FileRefCount::Counted(mut per_file, incomplete) => {
+            if per_file.is_empty() && incomplete.is_none() {
+                return;
+            }
+            let test_file = is_test(path);
+            for (&ix, count) in &mut per_file {
+                if test_file {
+                    count.tests += std::mem::take(&mut count.production);
+                }
+                if count.production != 0 {
+                    prod_counts[ix].fetch_add(count.production, Ordering::Relaxed);
+                }
+                if count.tests != 0 {
+                    test_counts[ix].fetch_add(count.tests, Ordering::Relaxed);
+                }
+            }
+            if position_root.is_some() {
+                let mut all = positions.lock().unwrap();
+                if let Some(names) = incomplete {
+                    all.incomplete.insert(path.clone(), Some(names));
+                }
+                for (ix, count) in per_file {
+                    // lexer 専用言語は件数だけを数え、位置は従来どおり取得不可とする。
+                    if !count.sites.is_empty() {
+                        match all.by_name.entry(ix) {
+                            std::collections::hash_map::Entry::Occupied(mut e) => {
+                                e.get_mut().merge(count)
+                            }
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert(count);
+                            }
+                        }
+                    }
                 }
             }
         }
         FileRefCount::Uncounted {
             cause,
             possible_names,
+            read_error,
         } => {
+            if position_root.is_some() {
+                let affected = if read_error {
+                    None
+                } else {
+                    possible_names.clone()
+                };
+                positions
+                    .lock()
+                    .unwrap()
+                    .incomplete
+                    .insert(path.clone(), affected);
+            }
             let file = UncountedFile {
                 path: path.clone(),
                 cause,
@@ -1063,7 +1159,7 @@ where
             }
             Ok((utf8, source)) => record(
                 path,
-                count_refs_in_source(symbol_names, &acs, utf8, &source, Some(&test_counts)),
+                count_refs_in_source(symbol_names, &acs, utf8, &source, position_root),
             ),
             Err(per_file) => record(path, per_file),
         }
@@ -1080,7 +1176,7 @@ where
                 }
                 Ok((utf8, source)) => record(
                     path,
-                    count_refs_in_source(symbol_names, &acs, utf8, &source, Some(&test_counts)),
+                    count_refs_in_source(symbol_names, &acs, utf8, &source, position_root),
                 ),
                 Err(per_file) => record(path, per_file),
             }
@@ -1103,10 +1199,13 @@ where
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // rayon の完了順に依らず決定論的にする。
     uncounted.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(RefCounts {
-        counts: out,
-        uncounted,
-    })
+    Ok((
+        RefCounts {
+            counts: out,
+            uncounted,
+        },
+        positions.into_inner().unwrap(),
+    ))
 }
 
 /// 読み込みに失敗したファイルの原因の説明 (出力の申告に載せる。絶対パスを含めない)。
@@ -1131,23 +1230,16 @@ pub(crate) const PARSE_FAILURE_CAUSE: &str =
 
 /// 1 ファイルの件数集計の結果。
 enum FileRefCount {
-    Counted(Vec<usize>),
+    Counted(
+        std::collections::HashMap<usize, NameCount>,
+        Option<Vec<usize>>,
+    ),
     /// 数えられなかった。`possible_names` は参照しうる名前 (`None` は全部)。
     Uncounted {
         cause: String,
         possible_names: Option<Vec<usize>>,
+        read_error: bool,
     },
-}
-
-#[cfg(test)]
-impl FileRefCount {
-    /// テスト用: 数えた件数を取り出す (数えられなかったら panic)。
-    fn unwrap(self) -> Vec<usize> {
-        match self {
-            FileRefCount::Counted(counts) => counts,
-            FileRefCount::Uncounted { cause, .. } => panic!("uncounted: {cause}"),
-        }
-    }
 }
 
 /// 読み込み上限を超えたファイルを、ストリームで走査するときのチャンクの大きさ。
@@ -1312,37 +1404,6 @@ pub(crate) fn visit_refs_and_defs_in_source_cb<V: RefVisitor>(
     Ok(())
 }
 
-/// 件数集計と同じフィルタで位置とテスト内かどうかを返し、エラーノードの有無を申告する。
-pub(crate) fn visit_ref_positions_in_file(
-    symbol_names: &[String],
-    ac: &aho_corasick::AhoCorasick,
-    path: &camino::Utf8Path,
-    callback: &mut impl FnMut(usize, usize, usize, bool),
-) -> Result<bool> {
-    let source = parser::read_file(path)?;
-    let mut present_indices = ac_present_indices(ac, source.as_bytes(), symbol_names.len());
-    extend_normalized_candidates(path, source.as_bytes(), symbol_names, &mut present_indices);
-    if present_indices.is_empty() {
-        return Ok(true);
-    }
-    let (tree, lang_id) = parser::parse_file(path, &source)?;
-    let root = tree.root_node();
-    let name_index = build_name_index(lang_id, symbol_names, &present_indices);
-    let matcher = IndexedMatcher {
-        name_index: &name_index,
-    };
-    let mut sink = PositionSink { callback };
-    run_ref_walk(
-        root,
-        &source,
-        lang_id,
-        definition_node_kinds(lang_id),
-        &matcher,
-        &mut sink,
-    );
-    Ok(!root.has_error())
-}
-
 /// 単一ファイル内で複数シンボルの参照を index ベースの Vec に格納する。
 /// find_references_batch の fold/reduce から呼ばれる。
 #[cfg(test)]
@@ -1429,6 +1490,7 @@ fn open_for_count<'p>(
     let Some(utf8) = camino::Utf8Path::from_path(path) else {
         return Err(FileRefCount::Uncounted {
             cause: "the path is not valid UTF-8".to_string(),
+            read_error: true,
             possible_names: None,
         });
     };
@@ -1437,6 +1499,7 @@ fn open_for_count<'p>(
         // 上限超過なら中身をストリームで走査して、参照しうる名前を絞る。
         .map_err(|_| FileRefCount::Uncounted {
             cause: read_failure_cause(path),
+            read_error: true,
             possible_names: stream_present_indices(acs, symbol_names, utf8),
         })
 }
@@ -1447,10 +1510,20 @@ fn count_refs_in_file(
     symbol_names: &[String],
     acs: &[(usize, aho_corasick::AhoCorasick)],
     path: &camino::Utf8Path,
-) -> FileRefCount {
-    match open_for_count(symbol_names, acs, path.as_std_path()) {
+) -> std::result::Result<Vec<usize>, String> {
+    let result = match open_for_count(symbol_names, acs, path.as_std_path()) {
         Ok((path, source)) => count_refs_in_source(symbol_names, acs, path, &source, None),
         Err(uncounted) => uncounted,
+    };
+    match result {
+        FileRefCount::Counted(counts, _) => {
+            let mut result = vec![0; symbol_names.len()];
+            for (ix, count) in counts {
+                result[ix] = count.production + count.tests;
+            }
+            Ok(result)
+        }
+        FileRefCount::Uncounted { cause, .. } => Err(cause),
     }
 }
 
@@ -1461,13 +1534,13 @@ fn count_refs_in_source(
     acs: &[(usize, aho_corasick::AhoCorasick)],
     path: &camino::Utf8Path,
     source: &[u8],
-    inline_counts: Option<&[std::sync::atomic::AtomicUsize]>,
+    position_root: Option<&Path>,
 ) -> FileRefCount {
     let num = symbol_names.len();
     let mut present_indices = ac_present_indices_multi(acs, source, num);
     extend_normalized_candidates(path, source, symbol_names, &mut present_indices);
     if present_indices.is_empty() {
-        return FileRefCount::Counted(vec![0; num]);
+        return FileRefCount::Counted(Default::default(), None);
     }
 
     // lexer-only 言語 (現状 Xojo) は tree-sitter parse を持たないため、lexer 経路で
@@ -1478,12 +1551,10 @@ fn count_refs_in_source(
     if let Ok(lang) = LangId::from_path(path)
         && let crate::language::DetectedLang::LexerOnly(lexer_lang) = lang.detected()
     {
-        return FileRefCount::Counted(count_refs_in_file_via_lexer(
-            symbol_names,
-            &present_indices,
-            source,
-            lexer_lang,
-        ));
+        return FileRefCount::Counted(
+            count_refs_in_file_via_lexer(symbol_names, &present_indices, source, lexer_lang),
+            position_root.map(|_| present_indices.into_iter().collect()),
+        );
     }
 
     let (tree, lang_id) = match parser::parse_file(path, source) {
@@ -1494,6 +1565,7 @@ fn count_refs_in_source(
             possible.sort_unstable();
             return FileRefCount::Uncounted {
                 cause: PARSE_FAILURE_CAUSE.to_string(),
+                read_error: false,
                 possible_names: Some(possible),
             };
         }
@@ -1505,17 +1577,32 @@ fn count_refs_in_source(
     // クラス系の case-insensitive 参照用に folded map を別途持つ)。
     let name_index = build_name_index(lang_id, symbol_names, &present_indices);
 
-    let mut counts = vec![0usize; num];
+    let file: Option<std::sync::Arc<str>> = position_root.map(|root| {
+        let path = path.as_std_path();
+        crate::git_support::normalize_workspace_separators(
+            &path.strip_prefix(root).unwrap_or(path).to_string_lossy(),
+        )
+        .into()
+    });
+    let mut counts = std::collections::HashMap::<usize, NameCount>::new();
     let matcher = IndexedMatcher {
         name_index: &name_index,
     };
-    let mut sink = CountSink {
-        inline_counts,
-        counts: &mut counts,
+    let mut sink = PositionSink {
+        callback: &mut |ix: usize, line: usize, column: usize, inline: bool| {
+            let count = counts.entry(ix).or_default();
+            if inline {
+                count.tests += 1;
+            } else {
+                count.production += 1;
+            }
+            if let Some(file) = &file {
+                count.keep_site(file, line, column, inline);
+            }
+        },
     };
-    // CountSink::NEEDS_LINE_INDEX = false のため run_ref_walk は LineIndex を構築せず、
-    // context 文字列も一切生成しない (軽量 count 経路)。
     run_ref_walk(root, source, lang_id, definition_kinds, &matcher, &mut sink);
-
-    FileRefCount::Counted(counts)
+    let incomplete = (position_root.is_some() && root.has_error())
+        .then(|| present_indices.into_iter().collect());
+    FileRefCount::Counted(counts, incomplete)
 }

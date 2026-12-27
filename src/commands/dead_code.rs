@@ -181,11 +181,12 @@ fn detect_dead_symbols_with_budget(
         build_dead_code_name_index(&candidates, &canonical_dir, files, &scan.files, &is_test);
     // production / test 別に refs カウント。test/ 配下のみで参照されるシンボルは
     // dead_symbols ではなく test_only_symbols として分離する (F5)。
-    let ref_counts = match crate::engine::refs::count_non_definition_refs_split_in_files(
+    let (ref_counts, positions) = match crate::engine::refs::count_refs_with_positions(
         &index.unique_names,
         &scan.files,
         is_test,
         parse_budget,
+        Some(&canonical_dir),
     ) {
         Ok(v) => v,
         Err(_) => return DeadCodeDetection::without_dead(generated.clone()),
@@ -287,7 +288,7 @@ fn detect_dead_symbols_with_budget(
         .collect();
     super::reference_evidence::attach_dead(
         dir,
-        &scan.files,
+        &positions,
         &mut classified.dead,
         &mut classified.test_only,
         &mut classified.unverified,

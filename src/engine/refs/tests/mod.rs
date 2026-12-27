@@ -114,9 +114,8 @@ fn count_refs_for_test(
         name_index: &name_index,
     };
     let mut counts = vec![0usize; num];
-    let mut sink = CountSink {
-        inline_counts: None,
-        counts: &mut counts,
+    let mut sink = PositionSink {
+        callback: &mut |ix: usize, _, _, _| counts[ix] += 1,
     };
     run_ref_walk(root, source, lang_id, definition_kinds, &matcher, &mut sink);
     counts

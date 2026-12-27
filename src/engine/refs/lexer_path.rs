@@ -62,19 +62,13 @@ pub(crate) fn find_refs_via_lexer(
     result
 }
 
-/// dead-code 用の count-only lexer fallback。`find_refs_batch_via_lexer` と異なり
-/// `SymbolReference` を作らず `Vec<usize>` だけ返すため、巨大リポでの per-symbol Vec
-/// 確保を避けてピーク RSS を抑える。
+/// lexer 専用の入力では、参照がある名前の件数だけを元の添字で返す。
 pub(crate) fn count_refs_in_file_via_lexer(
     symbol_names: &[String],
     present_indices: &std::collections::HashSet<usize>,
     source: &[u8],
     lexer_lang: crate::language::LexerLang,
-) -> Vec<usize> {
-    let num = symbol_names.len();
-    if present_indices.is_empty() {
-        return vec![0; num];
-    }
+) -> std::collections::HashMap<usize, super::NameCount> {
     // AC で hit した names だけを lexer 走査対象に絞る。
     let active_indices: Vec<usize> = present_indices.iter().copied().collect();
     let active_names: Vec<String> = active_indices
@@ -85,11 +79,20 @@ pub(crate) fn count_refs_in_file_via_lexer(
     let partial =
         crate::engine::lexer::count_non_definition_refs(source, &active_names, lexer_lang);
 
-    let mut counts = vec![0usize; num];
-    for (i, &orig_ix) in active_indices.iter().enumerate() {
-        counts[orig_ix] = partial[i];
-    }
-    counts
+    active_indices
+        .into_iter()
+        .zip(partial)
+        .filter(|(_, count)| *count != 0)
+        .map(|(ix, production)| {
+            (
+                ix,
+                super::NameCount {
+                    production,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
 }
 
 /// batch 経路向け lexer fallback。複数 symbol の参照を一度の走査で集める。
