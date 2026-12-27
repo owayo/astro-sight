@@ -1,5 +1,5 @@
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tracing::info;
 
 use crate::engine::parse_budget::ParseBudget;
@@ -94,6 +94,7 @@ pub(crate) fn detect_dead_symbols(
         &SwiftProtocolMethods::default(),
         ParseBudget::default(),
         None,
+        None,
     )
 }
 
@@ -104,6 +105,7 @@ pub(crate) fn detect_dead_symbols_with_swift_protocols(
     files: &[std::path::PathBuf],
     include_generated: bool,
     swift_protocols: &SwiftProtocolMethods,
+    touched: Option<&crate::engine::diff::DiffAnalysis<'_>>,
 ) -> Result<DeadCodeDetection> {
     let budget = ParseBudget::from_env()?;
     let entries = super::host_entries::HostEntries::build(dir, files)?;
@@ -114,6 +116,7 @@ pub(crate) fn detect_dead_symbols_with_swift_protocols(
         swift_protocols,
         budget,
         Some(&entries),
+        touched,
     ))
 }
 
@@ -124,6 +127,7 @@ fn detect_dead_symbols_with_budget(
     swift_protocols: &SwiftProtocolMethods,
     parse_budget: ParseBudget,
     host_entries: Option<&super::host_entries::HostEntries>,
+    touched: Option<&crate::engine::diff::DiffAnalysis<'_>>,
 ) -> DeadCodeDetection {
     let canonical_dir = match std::fs::canonicalize(dir) {
         Ok(d) => d,
@@ -272,8 +276,7 @@ fn detect_dead_symbols_with_budget(
             }
         }
     }
-    attach_declaration_lines(dir, &mut classified.dead, &mut classified.test_only);
-    attach_declaration_lines(dir, &mut classified.unverified, &mut []);
+    attach_declaration_lines(&candidates.headers, &mut classified);
     let uncounted = uncounted_truncations(
         &canonical_dir,
         &ref_counts.uncounted,
@@ -304,6 +307,11 @@ fn detect_dead_symbols_with_budget(
             )
         })
         .unwrap_or_default();
+    // 外部エントリへの振り分けが済んだ dead だけを、抽出時の見出しで絞る。
+    if let Some(analysis) = touched {
+        classified.dead =
+            filter_dead_by_touched_symbols(&candidates.headers, classified.dead, analysis);
+    }
     DeadCodeDetection {
         dead: classified.dead,
         external_entry,
@@ -663,20 +671,22 @@ pub(crate) fn collect_reference_scan(
     Ok(scan)
 }
 
-/// 検出済み dead / test-only シンボルに宣言行を付与する。
-///
-/// `file` だけの報告は結局利用者が対象を探し直すことになるため行まで返す。
-/// 行の表は per-file で 1 度だけ作り、対象ファイル数ぶんの parse に抑える
-/// (dead が 0 件のファイルは parse しない)。
-fn attach_declaration_lines(dir: &str, dead: &mut [DeadSymbol], test_only: &mut [DeadSymbol]) {
-    use std::collections::HashMap;
-    let mut cache: HashMap<String, DeclarationLines> = HashMap::new();
-    for sym in dead.iter_mut().chain(test_only.iter_mut()) {
+/// 候補に対応する見出しだけをファイル・報告名で保持する。
+type CandidateHeaders = HashMap<String, HashMap<String, DeclarationHeader>>;
+
+fn attach_declaration_lines(headers: &CandidateHeaders, classified: &mut ClassifiedDead) {
+    for sym in classified
+        .dead
+        .iter_mut()
+        .chain(&mut classified.test_only)
+        .chain(&mut classified.unverified)
+    {
+        // 無効な同名宣言を除いた Rust の関数や、署名で特定した Swift の行を優先する。
         if sym.line.is_none() {
-            let lines = cache
-                .entry(sym.file.clone())
-                .or_insert_with(|| DeclarationLines::load(dir, &sym.file));
-            sym.line = lines.line_of(&sym.name);
+            sym.line = headers
+                .get(&sym.file)
+                .and_then(|lines| lines.get(&sym.name))
+                .map(|header| header.line);
         }
     }
 }
@@ -703,9 +713,9 @@ struct DeclarationLines {
 }
 
 impl DeclarationLines {
-    fn load(dir: &str, file_path: &str) -> Self {
+    fn from_symbols(symbols: Vec<crate::models::symbol::Symbol>) -> Self {
         let mut lines = Self::default();
-        for symbol in extract_file_symbols(dir, file_path).unwrap_or_default() {
+        for symbol in symbols {
             // 宣言を共有する分割代入の束縛は、宣言の先頭ではなく名前の行を使う。
             let line = symbol.name_line();
             // 注釈・属性を含む宣言は、範囲の先頭から名前の行までを見出しとみなす。宣言を共有する
@@ -726,13 +736,7 @@ impl DeclarationLines {
         lines
     }
 
-    /// `name` (qualname または bare name) の宣言行。qualname で引けないときは、同名が
-    /// ファイルに 1 つだけの場合に限り末尾の名前で引く (複数あると別のシンボルの行になる)。
-    fn line_of(&self, name: &str) -> Option<usize> {
-        self.header_of(name).map(|header| header.line)
-    }
-
-    /// `name` の宣言の見出し (注釈・属性の先頭の行から名前の行まで)。引き方は `line_of` と同じ。
+    /// 所有者で引けないときは、候補以外も含めて同名の宣言が 1 つの場合だけ補う。
     fn header_of(&self, name: &str) -> Option<DeclarationHeader> {
         self.by_qualname
             .get(name)
@@ -744,22 +748,9 @@ impl DeclarationLines {
     }
 }
 
-/// `dir` 相対の `file_path` からシンボルを抽出する (container 付き)。
-/// 宣言行の表にしか使わないので、循環的複雑度は計算しない。
-fn extract_file_symbols(dir: &str, file_path: &str) -> Option<Vec<crate::models::symbol::Symbol>> {
-    let full = std::path::Path::new(dir).join(file_path);
-    let utf8 = camino::Utf8Path::new(full.to_str()?);
-    let source = parser::read_file(utf8).ok()?;
-    let lang_id = parser::detect_lang(utf8, &source).ok()?;
-    if let crate::language::DetectedLang::LexerOnly(lexer_lang) = lang_id.detected() {
-        return Some(crate::engine::lexer::extract_symbols(&source, lexer_lang));
-    }
-    let tree = parser::parse_source(&source, lang_id).ok()?;
-    crate::engine::symbols::extract_declarations(tree.root_node(), &source, lang_id).ok()
-}
-
 /// 候補収集の中間状態。dead-code 候補シンボルと C/C++ liveness 補助情報を保持する。
 struct DeadCodeCandidates {
+    headers: CandidateHeaders,
     runtime_uncertain: std::collections::HashMap<String, HashSet<String>>,
     exports: std::collections::HashMap<String, ExportNames>,
     /// 全ファイルのエクスポートシンボル (original_name, kind, file, lang_id)。
@@ -825,6 +816,7 @@ fn collect_dead_code_candidates(
     let mut liveness_raw: Vec<(String, String, Vec<String>, crate::language::LangId)> = Vec::new();
     let mut generated_skipped: Vec<String> = Vec::new();
     let mut generated_undetermined = Vec::new();
+    let mut headers = CandidateHeaders::new();
     let mut swift_signatures = Vec::new();
     let mut declaration_starts = Vec::new();
     let mut python_facts = std::collections::HashMap::new();
@@ -839,7 +831,7 @@ fn collect_dead_code_candidates(
                 let FileCandidates {
                     lang,
                     symbols,
-                    starts,
+                    positions,
                     cpp_liveness,
                     python,
                     module_exports,
@@ -852,15 +844,22 @@ fn collect_dead_code_candidates(
                     exports.insert(rel.clone(), module_exports);
                 }
                 let python_file = lang == crate::language::LangId::Python;
-                for (index, (name, kind, signature)) in symbols.into_iter().enumerate() {
+                let mut file_headers = HashMap::new();
+                for ((name, kind, signature), position) in symbols.into_iter().zip(positions) {
+                    if let Some(header) = position.header {
+                        file_headers.insert(name.clone(), header);
+                    }
                     swift_signatures
                         .push((lang == crate::language::LangId::Swift).then_some(signature));
                     declaration_starts.push(
-                        starts.get(index).copied().filter(|_| {
+                        position.start.filter(|_| {
                             python_file || (lang == LangId::Rust && kind == "function")
                         }),
                     );
                     all_syms.push((name, kind, rel.clone(), lang));
+                }
+                if !file_headers.is_empty() {
+                    headers.insert(rel.clone(), file_headers);
                 }
                 for (sym, extras) in cpp_liveness {
                     liveness_raw.push((rel.clone(), sym, extras, lang));
@@ -873,6 +872,7 @@ fn collect_dead_code_candidates(
     }
 
     DeadCodeCandidates {
+        headers,
         runtime_uncertain,
         exports,
         all_syms,
@@ -951,12 +951,37 @@ struct FileCandidates {
     /// エクスポートシンボル (name, kind, signature)。trait impl メソッドと
     /// フレームワークの実行時入口は除外済み。
     symbols: ExportedSymbols,
-    /// `symbols` と同じ順の、宣言の開始位置 (lexer-only の言語では空)。
-    starts: Vec<(usize, usize)>,
+    /// `symbols` と同じ順の、宣言の開始位置と報告に使う見出し。
+    positions: Vec<CandidatePosition>,
     /// C/C++ の liveness 補助情報 (シンボル名, 追加名リスト)。他の言語では空。
     cpp_liveness: Vec<(String, Vec<String>)>,
     /// Python のテストの判定に使ったファイル単位の facts。他の言語では `None`。
     python: Option<Box<crate::engine::symbols::PythonModuleFacts>>,
+}
+
+struct CandidatePosition {
+    start: Option<(usize, usize)>,
+    header: Option<DeclarationHeader>,
+}
+
+/// 構文木と全宣言の表はファイルを処理している間だけ使う。
+fn candidate_positions(
+    declarations: Vec<crate::models::symbol::Symbol>,
+    candidates: &ExportedSymbols,
+    starts: &[(usize, usize)],
+) -> Vec<CandidatePosition> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let lines = DeclarationLines::from_symbols(declarations);
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(index, (name, _, _))| CandidatePosition {
+            start: starts.get(index).copied(),
+            header: lines.header_of(name),
+        })
+        .collect()
 }
 
 /// `dir` 相対の `file_path` から dead-code の候補を抽出する。
@@ -982,12 +1007,15 @@ fn extract_file_candidates(dir: &str, file_path: &str) -> Option<FileCandidates>
     // lexer-only 言語 (現状 Xojo) は tree-sitter を持たないため、lexer 経由で
     // export 相当のシンボルを抽出する。
     if let crate::language::DetectedLang::LexerOnly(lexer_lang) = lang.detected() {
+        let declarations = crate::engine::lexer::extract_symbols(&source, lexer_lang);
+        let symbols =
+            crate::engine::lexer::filter_exported_symbols(&declarations, &source, lexer_lang, true);
         return Some(FileCandidates {
             uncertain: Vec::new(),
             module_exports: ExportNames::default(),
             lang,
-            symbols: crate::engine::lexer::extract_exported_symbols(&source, lexer_lang, true),
-            starts: Vec::new(),
+            positions: candidate_positions(declarations, &symbols, &[]),
+            symbols,
             cpp_liveness: Vec::new(),
             python: None,
         });
@@ -1009,8 +1037,8 @@ fn extract_file_candidates(dir: &str, file_path: &str) -> Option<FileCandidates>
         uncertain: candidates.uncertain,
         module_exports: ExportNames::collect(root, &source, file_path, lang, &candidates.symbols),
         lang,
+        positions: candidate_positions(syms, &candidates.symbols, &candidates.starts),
         symbols: candidates.symbols,
-        starts: candidates.starts,
         cpp_liveness,
         python: candidates.python.map(Box::new),
     })
@@ -1477,8 +1505,8 @@ pub(crate) fn extract_dead_code_candidates_from_file(
     extract_file_candidates(dir, file_path).map(|candidates| candidates.symbols)
 }
 
-pub(crate) fn filter_dead_by_touched_symbols(
-    dir: &str,
+fn filter_dead_by_touched_symbols(
+    headers: &CandidateHeaders,
     dead: Vec<crate::models::review::DeadSymbol>,
     analysis: &crate::engine::diff::DiffAnalysis<'_>,
 ) -> Vec<crate::models::review::DeadSymbol> {
@@ -1492,9 +1520,8 @@ pub(crate) fn filter_dead_by_touched_symbols(
         }
     }
 
-    // 「ファイル → 追加行 set (0-indexed)」「ファイル → シンボル名→宣言行」を per-file キャッシュ。
+    // 追加行の集合はファイルごとに一度だけ求める。
     let mut changed_lines_cache: HashMap<String, HashSet<usize>> = HashMap::new();
-    let mut sym_lines_cache: HashMap<String, DeclarationLines> = HashMap::new();
 
     dead.into_iter()
         .filter(|ds| {
@@ -1519,14 +1546,7 @@ pub(crate) fn filter_dead_by_touched_symbols(
             {
                 return changed_lines.contains(&line);
             }
-            let lines = sym_lines_cache
-                .entry(ds.file.clone())
-                .or_insert_with(|| DeclarationLines::load(dir, &ds.file));
-            // DeadSymbol.name は class member だと qualname (`Container.method`)。
-            // qualname で引き、同名が 1 つだけのときに限り末尾の名前でも引く
-            // (`DeclarationLines::line_of`)。同名の別メソッドの行で判定すると、
-            // 触った dead を落とし、触っていない dead を残す逆向きになる。
-            let Some(header) = lines.header_of(&ds.name) else {
+            let Some(header) = headers.get(&ds.file).and_then(|lines| lines.get(&ds.name)) else {
                 // 宣言行が引けない (lexer-only で取り漏れ等) は保守的に touched 扱いで残す。
                 return true;
             };
@@ -2350,21 +2370,21 @@ pub fn cmd_dead_code_with_swift_protocols(
     // `<script>` からしか使われていない TS 関数のように**生きているシンボルを dead と
     // 報告する** (最悪方向の誤り)。候補の絞り込み (`--glob` / `--git`) で申告を狭めると、
     // 数えていない範囲が申告から消える。
-    let detection =
-        detect_dead_symbols_with_swift_protocols(dir, &files, include_generated, swift_protocols)?;
+    let touched = if matches!(dead_scope, crate::cli::DeadScope::TouchedSymbols) {
+        analysis.as_ref()
+    } else {
+        None
+    };
+    let detection = detect_dead_symbols_with_swift_protocols(
+        dir,
+        &files,
+        include_generated,
+        swift_protocols,
+        touched,
+    )?;
     generated_skipped.extend(detection.generated_candidates_skipped);
     let dead_symbols = detection.dead;
     let test_only_symbols = detection.test_only;
-
-    // dead-scope=touched-symbols: --git/--diff 指定時のみ意味を持つ。
-    // diff の追加行情報が必要なので、has_diff のときだけ適用する。
-    let dead_symbols = if matches!(dead_scope, crate::cli::DeadScope::TouchedSymbols)
-        && let Some(analysis) = analysis.as_ref()
-    {
-        filter_dead_by_touched_symbols(dir, dead_symbols, analysis)
-    } else {
-        dead_symbols
-    };
 
     let mut truncations = resolved_diff.truncations;
     truncations.extend(detection.generated_undetermined);
@@ -2493,6 +2513,111 @@ mod candidate_tests {
     use crate::language::LangId;
 
     #[test]
+    fn declaration_lines_reuse_the_candidate_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.to_str().unwrap();
+        let path = root.join("api.cs");
+        std::fs::write(&path, "public class First {\n    [Log]\n    public void Notify() {}\n}\npublic class Second {\n    public void Notify() {}\n}\n").unwrap();
+        let candidates = collect_dead_code_candidates(
+            dir,
+            &root,
+            std::slice::from_ref(&path),
+            false,
+            ParseBudget::default(),
+        );
+        assert!(
+            candidates
+                .all_syms
+                .iter()
+                .any(|(name, ..)| name == "First.Notify")
+        );
+
+        // 抽出後にソースが変化しても、表示と touched の判定には抽出時の位置を使う。
+        std::fs::write(&path, "public class First {}\n").unwrap();
+        let report = |name: &str| DeadSymbol {
+            name: name.to_owned(),
+            kind: "method".into(),
+            file: "api.cs".into(),
+            line: None,
+            reference_evidence: None,
+        };
+        let mut classified = ClassifiedDead {
+            dead: vec![
+                report("First.Notify"),
+                report("Second.Notify"),
+                report("Missing.Notify"),
+            ],
+            test_only: vec![report("Second.Notify")],
+            unverified: vec![report("First.Notify")],
+        };
+        attach_declaration_lines(&candidates.headers, &mut classified);
+        assert_eq!(classified.dead[0].line, Some(2));
+        assert_eq!(classified.dead[1].line, Some(5));
+        assert_eq!(classified.dead[2].line, None);
+        assert_eq!(classified.test_only[0].line, Some(5));
+        assert_eq!(classified.unverified[0].line, Some(2));
+
+        let analysis = crate::engine::diff::DiffAnalysis::new(
+            "--- a/api.cs\n+++ b/api.cs\n@@ -2 +2 @@\n-    [Old]\n+    [Log]\n",
+        )
+        .unwrap();
+        let kept = filter_dead_by_touched_symbols(&candidates.headers, classified.dead, &analysis);
+        assert_eq!(
+            kept.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["First.Notify", "Missing.Notify"]
+        );
+    }
+
+    #[test]
+    fn declaration_headers_use_all_declarations_and_binding_name_lines() {
+        let source = b"export class Visible {\n  run() {}\n  other() {}\n}\nclass Internal {\n  run() {}\n}\nexport const {\n  a,\n  b: renamed,\n} = source();\n";
+        let lang = LangId::Typescript;
+        let tree = parser::parse_source(source, lang).unwrap();
+        let symbols =
+            crate::engine::symbols::extract_declarations(tree.root_node(), source, lang).unwrap();
+        let candidates = ["Alias.run", "Alias.other", "Visible.run", "renamed"]
+            .into_iter()
+            .map(|name| (name.to_owned(), String::new(), String::new()))
+            .collect();
+        let positions = candidate_positions(symbols, &candidates, &[]);
+        // 候補に無い Internal.run と曖昧な別名には行を付けない。
+        assert!(positions[0].header.is_none());
+        assert_eq!(positions[1].header.unwrap().line, 2);
+        assert_eq!(positions[2].header.unwrap().line, 1);
+        let renamed = positions[3].header.unwrap();
+        assert_eq!((renamed.start, renamed.line), (9, 9));
+    }
+
+    #[test]
+    fn declaration_headers_keep_the_selected_rust_function() {
+        let headers = CandidateHeaders::from([(
+            "api.rs".into(),
+            HashMap::from([("selected".into(), DeclarationHeader { start: 1, line: 1 })]),
+        )]);
+        // 先にある無効な同名関数ではなく、候補が特定した関数を使う。
+        let mut classified = ClassifiedDead {
+            dead: vec![DeadSymbol {
+                name: "selected".into(),
+                kind: "function".into(),
+                file: "api.rs".into(),
+                line: Some(2),
+                reference_evidence: None,
+            }],
+            ..ClassifiedDead::default()
+        };
+        attach_declaration_lines(&headers, &mut classified);
+        assert_eq!(classified.dead[0].line, Some(2));
+        let analysis = crate::engine::diff::DiffAnalysis::new(
+            "--- a/api.rs\n+++ b/api.rs\n@@ -3 +3 @@\n-pub fn selected() {}\n+pub fn selected() { work(); }\n",
+        ).unwrap();
+        assert_eq!(
+            filter_dead_by_touched_symbols(&headers, classified.dead, &analysis).len(),
+            1
+        );
+    }
+
+    #[test]
     fn touched_symbols_scan_only_the_selected_diff_sections() {
         use crate::engine::diff::{DIFF_INPUT_BYTES, DiffAnalysis};
         use std::fmt::Write;
@@ -2523,7 +2648,7 @@ mod candidate_tests {
 
             let analysis = DiffAnalysis::new(&diff).unwrap();
             DIFF_INPUT_BYTES.set(0);
-            let kept = filter_dead_by_touched_symbols(".", dead, &analysis);
+            let kept = filter_dead_by_touched_symbols(&CandidateHeaders::new(), dead, &analysis);
             assert_eq!(kept.len(), count + 1);
             assert!(kept[..count].iter().all(|s| s.line == Some(1)));
             assert_eq!(kept[count].line, Some(3));
