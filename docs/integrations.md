@@ -19,7 +19,7 @@ Once registered, the skill starts on questions such as "trace the call graph", "
 - To look at a whole PR or patch at once, mention `astro-sight review --dir . --git` in the instruction; the agent then tends to start with a single review
 - Right before calling `grep` / `rg`, check whether the search pattern contains even one identifier such as a function, type, or constant name. If it does, use `astro-sight refs --name <symbol> --dir .` or `refs --names` instead, to avoid accidental matches in comments and strings. Decide by the pattern itself, not by the file type or the task around it
 - To check imports, callees, or the call flow after reading the structure with `symbols`, put `symbols` and `imports` / `calls` / `sequence` into one `session` from the start. It starts fewer processes and keeps steps from being skipped
-- When call order matters, or the chain of callers and callees goes 3 or more levels deep, check the branches and hand-offs with `sequence --path <file> --function <name>` in addition to the `calls` list
+- To trace chains of three or more functions, use `sequence --path <file>` to show all calls in source order. Add `--function <name>` to show only calls made directly by `<name>`
 - Turn review points you use repeatedly into AST / text rules for `lint`. Check related files that were not changed with `missing_cochanges` in `review` or with `cochange --paths <file>` first
 
 ## Making Agents Use It Through AGENTS.md
@@ -74,7 +74,7 @@ This is a MANDATORY rule. astro-sight uses tree-sitter AST parsing — matches o
 - **Who calls this function?**: Run `astro-sight refs --name <name> --dir .` (`ctx` shows each call site, across files). `calls --function <name>` answers the opposite question — what `<name>` itself calls
 - **What does this file import?**: Run `astro-sight imports --path <file>`
 - **Files that change together**: Run `astro-sight cochange --dir . --paths <file>` (or `--git --base <rev>` to derive from a diff)
-- **Visualize call flow**: When execution order matters or the flow spans 3+ caller/callee interactions, run `astro-sight sequence --path <file> --function <name>`
+- **Visualize call flow**: Run `astro-sight sequence --path <file>` to trace chains of three or more functions in a file. Add `--function <name>` to show only calls made directly by `<name>`
 - **Find dead code**: Run `astro-sight dead-code --dir .` or `--git` for diff-scoped
 - **Enforce repeated structural rules**: Run `astro-sight lint --path <file> --rules rules.yaml`
 - **Multiple mixed queries in one run**: If `symbols` will be followed by `imports` / `calls` / `sequence`, start with NDJSON `astro-sight session`

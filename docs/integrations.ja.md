@@ -19,7 +19,7 @@ astro-sight skill-install codex
 - PR や patch 全体をまとめて見たい場合は、`astro-sight review --dir . --git` まで含めて指示すると一括レビューに入りやすい
 - `grep` / `rg` を呼ぶ直前に、検索パターン自体が関数名・型名・定数名などの識別子を 1 つでも含むかを確かめる。含むなら `astro-sight refs --name <symbol> --dir .` か `refs --names` に置き換え、コメントや文字列への偶然の一致を避ける。判断はファイル種別や周辺のタスクではなく、パターンそのもので行う
 - `symbols` で構造を読んだあとに import・呼び出し先・呼び出しの流れを確かめるなら、最初から `symbols` と `imports` / `calls` / `sequence` を `session` にまとめる。プロセスの起動を減らしつつ、手順の漏れを防げる
-- 呼び出し順序が重要な場合や、caller / callee の連鎖が 3 段以上になる場合は、`calls` の一覧に加えて `sequence --path <file> --function <name>` で分岐と受け渡しの順序を確認する
+- 3 段以上の連鎖を追うときは `sequence --path <file>` でファイル内のすべての呼び出しを記述順に表示する。`--function <name>` を付けると、`<name>` からの直接呼び出しだけを表示する
 - 同じレビュー観点を繰り返し使うなら、`lint` で AST / text のルールにする。関連ファイルの変更漏れは、`review` の `missing_cochanges` または `cochange --paths <file>` で先に確認する
 
 ## AGENTS.md に追記して確実に使わせる
@@ -74,7 +74,7 @@ This is a MANDATORY rule. astro-sight uses tree-sitter AST parsing — matches o
 - **Who calls this function?**: Run `astro-sight refs --name <name> --dir .` (`ctx` shows each call site, across files). `calls --function <name>` answers the opposite question — what `<name>` itself calls
 - **What does this file import?**: Run `astro-sight imports --path <file>`
 - **Files that change together**: Run `astro-sight cochange --dir . --paths <file>` (or `--git --base <rev>` to derive from a diff)
-- **Visualize call flow**: When execution order matters or the flow spans 3+ caller/callee interactions, run `astro-sight sequence --path <file> --function <name>`
+- **Visualize call flow**: Run `astro-sight sequence --path <file>` to trace chains of three or more functions in a file. Add `--function <name>` to show only calls made directly by `<name>`
 - **Find dead code**: Run `astro-sight dead-code --dir .` or `--git` for diff-scoped
 - **Enforce repeated structural rules**: Run `astro-sight lint --path <file> --rules rules.yaml`
 - **Multiple mixed queries in one run**: If `symbols` will be followed by `imports` / `calls` / `sequence`, start with NDJSON `astro-sight session`

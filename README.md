@@ -152,8 +152,11 @@ astro-sight refs --name "AppService" --dir src/
 # 4. Use ast only to pin down an exact syntax node
 astro-sight ast --path src/main.rs --line 10 --col 0
 
-# 5. Put structural rules you check repeatedly in lint, and use sequence when call order matters or calls go 3 or more levels deep
+# 5. Use lint for recurring structural checks
 astro-sight lint --path src/main.rs --rules rules.yaml
+# Show all calls in source order to trace chains of three or more functions within a file
+astro-sight sequence --path src/main.rs
+# Show only calls made directly by main
 astro-sight sequence --path src/main.rs --function main
 
 # 6. Batch two or more different queries into one session

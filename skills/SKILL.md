@@ -41,7 +41,7 @@ TODO comments, and filename discovery.
 | Directory inventory | `astro-sight symbols --dir <dir>` |
 | Calls made by a function | `astro-sight calls --path <file> --function <name>` |
 | Imports and exports | `astro-sight imports --path <file>` |
-| Ordered call flow | `astro-sight sequence --path <file> --function <name>` |
+| Call order across a file | `astro-sight sequence --path <file>` |
 | Historical co-change candidates | `astro-sight cochange --dir . --paths <file>` |
 | Exact syntax node | `astro-sight ast --path <file> --line <n> --col <n>` |
 | Repeated AST/text rules | `astro-sight lint --path <file> --rules rules.yaml` |
@@ -49,7 +49,8 @@ TODO comments, and filename discovery.
 `calls --function X` lists X's **callees**, not its callers. Use `refs --name X
 --dir .` for callers, then inspect the occurrence: definitions, imports, and other
 uses also appear in `refs`. Same-name matches do not establish binding identity.
-Use `sequence` when order or a chain of three or more interactions matters.
+Use `sequence --path <file>` to trace chains of three or more functions in a file.
+Add `--function <name>` to show only calls made directly by `<name>`.
 
 For two or more structural queries, use `session` from the start; use `refs
 --names` when only searching several names. See the examples below.
