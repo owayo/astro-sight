@@ -3,6 +3,36 @@ use std::collections::HashSet;
 
 use crate::models::impact::{DiffFile, HunkInfo};
 
+/// 差分を取得するたびにヘッダーを検証し、区間索引は必要な場合だけ作る。
+pub(crate) struct DiffAnalysis<'a> {
+    input: &'a str,
+    files: Vec<DiffFile>,
+    sections: std::cell::OnceCell<FileSections<'a>>,
+}
+
+impl<'a> DiffAnalysis<'a> {
+    pub(crate) fn new(input: &'a str) -> anyhow::Result<Self> {
+        Ok(Self {
+            input,
+            files: parse_unified_diff_checked(input)?,
+            sections: Default::default(),
+        })
+    }
+
+    pub(crate) fn input(&self) -> &'a str {
+        self.input
+    }
+
+    pub(crate) fn files(&self) -> &[DiffFile] {
+        &self.files
+    }
+
+    pub(crate) fn sections(&self) -> &FileSections<'a> {
+        self.sections
+            .get_or_init(|| FileSections::split(self.input))
+    }
+}
+
 /// hunk 本体の 1 行を分類した結果。
 pub(crate) enum HunkBodyLine<'a> {
     /// 追加行 (`+`)。先頭の `+` を除いた内容を保持する。
@@ -100,8 +130,17 @@ pub(crate) struct DiffLines<'a> {
     malformed_body: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FILE_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SECTION_INDEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DIFF_INPUT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> DiffLines<'a> {
     pub(crate) fn new(input: &'a str) -> Self {
+        #[cfg(test)]
+        DIFF_INPUT_BYTES.set(DIFF_INPUT_BYTES.get() + input.len());
         Self {
             rest: input.split_inclusive('\n'),
             offset: 0,
@@ -237,6 +276,8 @@ pub(crate) struct FileSections<'a> {
 
 impl<'a> FileSections<'a> {
     pub(crate) fn split(input: &'a str) -> Self {
+        #[cfg(test)]
+        SECTION_INDEXES.set(SECTION_INDEXES.get() + 1);
         let mut ranges_by_path: std::collections::HashMap<
             Cow<'a, str>,
             Vec<std::ops::Range<usize>>,
@@ -536,6 +577,8 @@ pub(crate) fn parse_unified_diff_checked(input: &str) -> anyhow::Result<Vec<Diff
 }
 
 fn parse_diff_files(input: &str) -> (Vec<DiffFile>, Option<usize>) {
+    #[cfg(test)]
+    FILE_LISTS.set(FILE_LISTS.get() + 1);
     let mut files = Vec::new();
     let mut invalid_line = None;
     let mut current_old_path: Option<String> = None;

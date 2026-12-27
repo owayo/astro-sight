@@ -159,7 +159,8 @@ pub(crate) struct DetectionState<'a> {
     pub(crate) python_inherited: super::python_inherited_members::InheritedMembers,
     /// base/worktree を同じライフタイムへ閉じた Rust 公開面解析コンテキスト。
     pub(crate) rust_public: &'a mut RustPublicApiContext,
-    pub(crate) closure_caches: &'a mut crate::commands::api_changes::ref_index::ApiClosureCaches,
+    pub(crate) closure_caches:
+        &'a mut crate::commands::api_changes::ref_index::ApiClosureCaches<'a>,
 }
 
 /// 新規ファイル 1 件について Phase 0 で先取り済みの事実。

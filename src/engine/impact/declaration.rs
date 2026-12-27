@@ -28,7 +28,7 @@ use crate::engine::rust_signature::RustFileItems;
 use crate::engine::type_contract::{self, HeaderChange, TypeHeader};
 use crate::engine::{diff, parser, symbols};
 use crate::language::LangId;
-use crate::models::impact::{AffectedSymbol, HunkInfo, SignatureChange};
+use crate::models::impact::{AffectedSymbol, SignatureChange};
 use crate::models::symbol::{Symbol, SymbolKind};
 
 use super::signature::SignatureLines;
@@ -386,7 +386,7 @@ pub(super) struct DeclarationChangeInput<'a> {
     pub(super) file_path: &'a str,
     pub(super) old_file_path: &'a str,
     pub(super) syms: &'a [Symbol],
-    pub(super) hunks: &'a [HunkInfo],
+    pub(super) hunks: super::HunkIndex<'a>,
     pub(super) root: Node<'a>,
     /// new 側のソース (`--staged` では index の内容)。
     pub(super) source: &'a [u8],
@@ -1851,8 +1851,7 @@ pub(super) fn reconcile_declaration_changes(
         let change_type = symbol_change.change_type.as_str();
         let candidates = input.syms.iter().filter(|s| {
             s.name == symbol_change.name
-                && super::classify_symbol_change(s, input.hunks, Some(input.facts))
-                    == Some(change_type)
+                && super::classify_symbol_change(s, &input.hunks) == Some(change_type)
         });
         let mut found: Option<SignatureChange> = None;
         for symbol in candidates {
@@ -2331,8 +2330,7 @@ fn js_modified_direct_function_names(
             .iter()
             .filter(|symbol| {
                 symbol.name == name
-                    && super::classify_symbol_change(symbol, input.hunks, Some(input.facts))
-                        == Some("modified")
+                    && super::classify_symbol_change(symbol, &input.hunks) == Some("modified")
             })
             .collect();
         if originals.is_empty()
@@ -2700,7 +2698,7 @@ mod tests {
                     file_path: path,
                     old_file_path: old_path,
                     syms: &syms,
-                    hunks: &hunks,
+                    hunks: super::super::HunkIndex::new(&hunks, Some(&facts)),
                     root,
                     source: new.as_bytes(),
                     lang_id: LangId::Rust,
@@ -2749,7 +2747,7 @@ mod tests {
                     file_path: path,
                     old_file_path: path,
                     syms: &syms,
-                    hunks: &hunks,
+                    hunks: super::super::HunkIndex::new(&hunks, Some(&facts)),
                     root,
                     source: new.as_bytes(),
                     lang_id: lang,
@@ -3084,7 +3082,7 @@ mod tests {
                 file_path: path,
                 old_file_path: path,
                 syms: &syms,
-                hunks: &hunks,
+                hunks: super::super::HunkIndex::new(&hunks, Some(&facts)),
                 root,
                 source,
                 lang_id: LangId::Rust,
@@ -3226,7 +3224,7 @@ mod tests {
                     file_path: "api.rs",
                     old_file_path: "api.rs",
                     syms: &syms,
-                    hunks: &hunks,
+                    hunks: super::super::HunkIndex::new(&hunks, Some(&facts)),
                     root,
                     source: new.as_bytes(),
                     lang_id: LangId::Rust,
@@ -3484,7 +3482,7 @@ mod tests {
                     file_path: path,
                     old_file_path: path,
                     syms: &syms,
-                    hunks: &hunks,
+                    hunks: super::super::HunkIndex::new(&hunks, Some(&facts)),
                     root,
                     source: new.as_bytes(),
                     lang_id,
@@ -4084,7 +4082,7 @@ mod tests {
                     file_path: path,
                     old_file_path: old_path,
                     syms: &syms,
-                    hunks: &hunks,
+                    hunks: super::super::HunkIndex::new(&hunks, Some(&facts)),
                     root,
                     source: new.as_bytes(),
                     lang_id: LangId::Rust,

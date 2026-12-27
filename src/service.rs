@@ -817,13 +817,18 @@ impl AppService {
         dir: &str,
         options: &crate::models::impact::ContextAnalysisOptions,
     ) -> Result<ContextResult> {
-        self.analyze_context_at_checkout(diff, dir, options, dir)
-            .map(|(context, _)| context)
+        self.analyze_context_at_checkout(
+            &crate::engine::diff::DiffAnalysis::new(diff)?,
+            dir,
+            options,
+            dir,
+        )
+        .map(|(context, _)| context)
     }
 
     pub(crate) fn analyze_context_at_checkout(
         &self,
-        diff: &str,
+        diff: &crate::engine::diff::DiffAnalysis<'_>,
         dir: &str,
         options: &crate::models::impact::ContextAnalysisOptions,
         checkout: &str,
@@ -880,13 +885,19 @@ impl AppService {
     where
         F: FnMut(crate::models::impact::FileImpact) -> Result<()>,
     {
-        self.analyze_context_streaming_at_checkout(diff, dir, options, dir, on_file_impact)?
-            .ensure_complete()
+        self.analyze_context_streaming_at_checkout(
+            &crate::engine::diff::DiffAnalysis::new(diff)?,
+            dir,
+            options,
+            dir,
+            on_file_impact,
+        )?
+        .ensure_complete()
     }
 
     pub(crate) fn analyze_context_streaming_at_checkout<F>(
         &self,
-        diff: &str,
+        diff: &crate::engine::diff::DiffAnalysis<'_>,
         dir: &str,
         options: &crate::models::impact::ContextAnalysisOptions,
         checkout: &str,
@@ -897,13 +908,13 @@ impl AppService {
     {
         debug!(
             dir = dir,
-            diff_bytes = diff.len(),
+            diff_bytes = diff.input().len(),
             extra_exclude_dirs = options.exclude_dirs.len(),
             extra_exclude_globs = options.exclude_globs.len(),
             "analyze_context_streaming called"
         );
         let canonical_dir = self.validate_dir(dir)?;
-        self.validate_input_size(diff)?;
+        self.validate_input_size(diff.input())?;
         validate_exclude_globs(&options.exclude_globs)?;
 
         let mut changes_count = 0usize;

@@ -60,7 +60,7 @@ struct Pass1Inputs<'a> {
     /// ファイルごとの判定 (変更行の抽出・シグネチャ検出・cross-file フィルタ) は対象ファイルの
     /// 区間しか読まないので、diff 全体ではなく区間だけを渡す。diff 全体を渡すとファイル数 ×
     /// diff 長の 2 乗になる (`FileSections` の doc 参照)。結果は diff 全体を渡した場合と同一。
-    file_sections: diff::FileSections<'a>,
+    file_sections: &'a diff::FileSections<'a>,
     /// hunk を持つ変更が同一パスの 1 ファイルだけ。単一ファイル用の宣言の証明に使う。
     single_in_place_file: bool,
     /// JS 系の旧側監査は、追加候補を見つけたときに一度だけ実行する。
@@ -145,22 +145,22 @@ impl CrossFileSymbolRegistry {
 
 /// Pass 1: 変更ファイルをパースし、シンボルを抽出し、cross-file 参照検索が必要なシンボル名を決定する。
 pub(super) fn collect<'a>(
-    diff_input: &'a str,
-    diff_files: &'a [DiffFile],
+    analysis: &'a diff::DiffAnalysis<'_>,
     dir: &'a Path,
     new_side_source: &'a NewSideSource,
     reexport_moves: &'a ReexportMoveIndex,
     derived_contract_changes: &'a BTreeMap<String, BTreeSet<String>>,
     receiver_layout: &'a dyn Fn() -> Option<&'a super::rust_path_owner::RustPathOwnerProjectProof>,
 ) -> AffectedSymbolCollection {
+    let diff_files = analysis.files();
     let inputs = Pass1Inputs {
         dir,
-        diff_input,
+        diff_input: analysis.input(),
         diff_files,
         new_side_source,
         reexport_moves,
         derived_contract_changes,
-        file_sections: diff::FileSections::split(diff_input),
+        file_sections: analysis.sections(),
         single_in_place_file: matches!(diff_files, [only] if only.old_path == only.new_path),
         old_js_declarations: OnceCell::new(),
         complete_diff: OnceCell::new(),
@@ -223,7 +223,7 @@ pub(super) fn collect<'a>(
         registry.register(analyzed.registrations);
         file_contexts.push(analyzed.context);
     }
-    let versions = removed::Versions::new(dir, new_side_source, diff_files, &inputs.file_sections);
+    let versions = removed::Versions::new(dir, new_side_source, diff_files, inputs.file_sections);
     let (mut removals, moves) = removed::settle(deltas, &versions);
     for moved in moves {
         let mut contexts = file_contexts.iter_mut();
@@ -234,7 +234,7 @@ pub(super) fn collect<'a>(
     contested_names::settle(&mut file_contexts, diff_files, &versions, is_opaque);
     if matches!(new_side_source, NewSideSource::WorkingTree) {
         let mut callers =
-            const_exports.rebound_callers(dir, diff_files, &inputs.file_sections, |path| {
+            const_exports.rebound_callers(dir, diff_files, inputs.file_sections, |path| {
                 new_side_source.read_checked(dir, path)
             });
         for context in &mut file_contexts {
@@ -576,7 +576,7 @@ fn analyze_changed_file(
         new_side_source,
         reexport_moves,
         derived_contract_changes,
-        ref file_sections,
+        file_sections,
         single_in_place_file,
         ..
     } = inputs;
@@ -627,7 +627,7 @@ fn analyze_changed_file(
         file_path: &df.new_path,
         old_file_path: &df.old_path,
         syms: &syms,
-        hunks: &df.hunks,
+        hunks: super::HunkIndex::new(&df.hunks, Some(&changed_line_facts)),
         root,
         source: &source,
         lang_id,
@@ -659,7 +659,7 @@ fn analyze_changed_file(
         Cow::Owned(
             syms.iter()
                 .filter(|sym| {
-                    !classify_symbol_change(sym, &df.hunks, Some(&changed_line_facts)).is_some_and(
+                    !classify_symbol_change(sym, &declaration_input.hunks).is_some_and(
                         |change_type| {
                             rust_impl_owner::is_member_only_change(
                                 root,
@@ -689,7 +689,7 @@ fn analyze_changed_file(
             {
                 None
             } else {
-                classify_symbol_change(sym, &df.hunks, Some(&changed_line_facts))
+                classify_symbol_change(sym, &declaration_input.hunks)
             };
             classification.map(|change_type| {
                 (

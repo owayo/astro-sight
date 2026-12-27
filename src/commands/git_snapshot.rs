@@ -932,11 +932,9 @@ fn prepare_commit_snapshot_with_budget(
 /// 明示 diff の hunk を、offset の移動を許さず new 側のソースと照合する。
 pub(super) fn verify_explicit_new_side(
     dir: &str,
-    diff: &str,
-    files: &[crate::models::impact::DiffFile],
+    analysis: &crate::engine::diff::DiffAnalysis<'_>,
 ) -> Result<()> {
-    let sections = crate::engine::diff::FileSections::split(diff);
-    for file in files {
+    for file in analysis.files() {
         let path = if file.new_path == "/dev/null" {
             &file.old_path
         } else {
@@ -972,8 +970,12 @@ pub(super) fn verify_explicit_new_side(
             continue;
         }
         if !file.hunks.is_empty()
-            && crate::engine::diff::reconstruct_old_source(&sections.get(path), path, &source)
-                .is_none()
+            && crate::engine::diff::reconstruct_old_source(
+                &analysis.sections().get(path),
+                path,
+                &source,
+            )
+            .is_none()
         {
             return Err(failure(format!(
                 "Explicit diff does not match the source at its declared line offsets: {path}"

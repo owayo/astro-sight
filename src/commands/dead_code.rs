@@ -1479,14 +1479,13 @@ pub(crate) fn extract_dead_code_candidates_from_file(
 pub(crate) fn filter_dead_by_touched_symbols(
     dir: &str,
     dead: Vec<crate::models::review::DeadSymbol>,
-    diff_input: &str,
-    diff_files: &[crate::models::impact::DiffFile],
+    analysis: &crate::engine::diff::DiffAnalysis<'_>,
 ) -> Vec<crate::models::review::DeadSymbol> {
     use std::collections::{HashMap, HashSet};
 
     // changed file 集合 (削除ファイルは含めない)。
     let mut changed_files: HashSet<&str> = HashSet::new();
-    for df in diff_files {
+    for df in analysis.files() {
         if df.new_path != "/dev/null" {
             changed_files.insert(df.new_path.as_str());
         }
@@ -1505,7 +1504,10 @@ pub(crate) fn filter_dead_by_touched_symbols(
             let changed_lines = changed_lines_cache
                 .entry(ds.file.clone())
                 .or_insert_with(|| {
-                    crate::engine::diff::extract_changed_new_lines(diff_input, &ds.file)
+                    crate::engine::diff::extract_changed_new_lines(
+                        &analysis.sections().get(&ds.file),
+                        &ds.file,
+                    )
                 });
             if ds.kind == "function"
                 && matches!(
@@ -1855,7 +1857,14 @@ fn should_visit_framework_scan_entry(entry: &ignore::DirEntry) -> bool {
             .any(|name| entry.file_name() == *name)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FRAMEWORK_SCAN_DIRS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(crate) fn auto_detect_framework_roots(dir: &str) -> Vec<std::path::PathBuf> {
+    #[cfg(test)]
+    FRAMEWORK_SCAN_DIRS.with_borrow_mut(|dirs| dirs.push(dir.to_owned()));
     let root = std::path::Path::new(dir);
     let mut builder = ignore::WalkBuilder::new(root);
     builder
@@ -2162,7 +2171,6 @@ pub struct CmdDeadCodeOpts<'a> {
 
 struct ResolvedDeadCodeDiff {
     input: Option<String>,
-    files: Option<Vec<crate::models::impact::DiffFile>>,
     truncations: Vec<crate::models::truncation::TruncationInfo>,
 }
 
@@ -2244,10 +2252,8 @@ pub fn cmd_dead_code_with_swift_protocols(
                 return write_cli_output(serialize_cli_document(&result, output)?);
             }
 
-            let parsed = crate::engine::diff::parse_unified_diff_checked(&diff)?;
             ResolvedDeadCodeDiff {
                 input: Some(diff),
-                files: Some(parsed),
                 truncations,
             }
         }
@@ -2268,17 +2274,25 @@ pub fn cmd_dead_code_with_swift_protocols(
         }
         DiffSourceResolution::NotRequested => ResolvedDeadCodeDiff {
             input: None,
-            files: None,
             truncations: Vec::new(),
         },
     };
+
+    let analysis = resolved_diff
+        .input
+        .as_deref()
+        .map(crate::engine::diff::DiffAnalysis::new)
+        .transpose()?;
+    let diff_files = analysis
+        .as_ref()
+        .map(crate::engine::diff::DiffAnalysis::files);
 
     // 候補・準拠・参照を同じ index の版で読む。公開先の dir は元のパスを保つ。
     let output_dir = canonical_dir.clone();
     let snapshot = if matches!(
         super::git_input::diff_new_side(diff, diff_file, git, staged),
         crate::models::impact::DiffNewSide::Index
-    ) && resolved_diff.files.as_ref().is_some_and(|files| {
+    ) && diff_files.is_some_and(|files| {
         files.iter().any(|file| {
             matches!(
                 LangId::from_path(camino::Utf8Path::new(&file.new_path)),
@@ -2304,7 +2318,7 @@ pub fn cmd_dead_code_with_swift_protocols(
     // 候補ファイルの収集。生成物として候補から外したファイルは申告用に控える
     // (ディレクトリ走査では名前 / ヘッダマーカーで走査の段階から外れる)。
     let (files, mut generated_skipped): (Vec<std::path::PathBuf>, Vec<String>) =
-        if let Some(diff_files) = resolved_diff.files.as_ref() {
+        if let Some(diff_files) = diff_files {
             let files = filter_diff_files_for_dead_code(
                 &canonical_dir,
                 diff_files,
@@ -2344,10 +2358,9 @@ pub fn cmd_dead_code_with_swift_protocols(
     // dead-scope=touched-symbols: --git/--diff 指定時のみ意味を持つ。
     // diff の追加行情報が必要なので、has_diff のときだけ適用する。
     let dead_symbols = if matches!(dead_scope, crate::cli::DeadScope::TouchedSymbols)
-        && let (Some(diff_input), Some(diff_files)) =
-            (resolved_diff.input.as_deref(), resolved_diff.files.as_ref())
+        && let Some(analysis) = analysis.as_ref()
     {
-        filter_dead_by_touched_symbols(dir, dead_symbols, diff_input, diff_files)
+        filter_dead_by_touched_symbols(dir, dead_symbols, analysis)
     } else {
         dead_symbols
     };
@@ -2477,6 +2490,46 @@ mod uncounted_tests {
 mod candidate_tests {
     use super::*;
     use crate::language::LangId;
+
+    #[test]
+    fn touched_symbols_scan_only_the_selected_diff_sections() {
+        use crate::engine::diff::{DIFF_INPUT_BYTES, DiffAnalysis};
+        use std::fmt::Write;
+
+        for count in [100, 200, 400] {
+            let mut diff = String::new();
+            let mut dead = Vec::new();
+            let candidate = |file: String, line| DeadSymbol {
+                name: format!("item_{line}"),
+                kind: "function".into(),
+                file,
+                line: Some(line),
+                reference_evidence: None,
+            };
+            for i in 0..count {
+                writeln!(
+                    diff,
+                    "--- a/{i}.rs\n+++ b/{i}.rs\n@@ -1 +1,2 @@\n context\n+++ b/other.rs\n\\ No newline at end of file"
+                )
+                .unwrap();
+                dead.push(candidate(format!("{i}.rs"), 0));
+                dead.push(candidate(format!("{i}.rs"), 1));
+            }
+            diff.push_str("--- a/0.rs\n+++ b/0.rs\n@@ -3,0 +4 @@\n+again\n");
+            diff.push_str("--- a/d.rs\n+++ b/d.rs\n@@ -1 +0,0 @@\n-gone\n");
+            dead.push(candidate("0.rs".into(), 3));
+            dead.push(candidate("d.rs".into(), 0));
+
+            let analysis = DiffAnalysis::new(&diff).unwrap();
+            DIFF_INPUT_BYTES.set(0);
+            let kept = filter_dead_by_touched_symbols(".", dead, &analysis);
+            assert_eq!(kept.len(), count + 1);
+            assert!(kept[..count].iter().all(|s| s.line == Some(1)));
+            assert_eq!(kept[count].line, Some(3));
+            let bytes = DIFF_INPUT_BYTES.get();
+            assert!(bytes <= 2 * diff.len(), "{bytes} bytes for {}", diff.len());
+        }
+    }
 
     /// 変更前の C/C++ liveness 収集 (候補抽出とは別に読み直して parse していた)。
     fn reference_cpp_liveness(dir: &str, rel: &str, lang: LangId) -> Vec<(String, Vec<String>)> {

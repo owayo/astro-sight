@@ -850,7 +850,7 @@ fn git_blob_accepts_leading_hyphens_only_in_workspace_paths() {
 #[test]
 fn api_git_queries_accept_directories_with_leading_hyphens() {
     use crate::commands::api_changes::{
-        RustSourceTree, changed_new_lines_for_file, collect_rust_rs_files,
+        RustSourceTree, changed_line_diff, collect_rust_rs_files,
         is_binary_only_rust_crate_at_base, read_rust_manifest,
     };
     use std::path::Path;
@@ -871,8 +871,9 @@ fn api_git_queries_accept_directories_with_leading_hyphens() {
     let dir = repo.path().to_str().unwrap();
     let path = "--app/src/main.rs";
     fs::write(repo.path().join(path), "fn main() { run(); }\n").unwrap();
+    let diff = changed_line_diff(dir, "HEAD", &[path], false).unwrap();
     assert_eq!(
-        changed_new_lines_for_file(dir, "HEAD", path, path),
+        crate::engine::diff::extract_changed_new_lines(&diff, path),
         HashSet::from([0])
     );
     let blobs = git_input::GitBlobBatch::new(dir, "HEAD");

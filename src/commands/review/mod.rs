@@ -14,7 +14,7 @@ use super::common::{MAX_INPUT_SIZE, log_phase, read_to_string_limited, timed, ti
 use super::dead_code::{
     detect_dead_symbols_with_swift_protocols, filter_dead_by_touched_symbols,
     filter_dead_by_wip_added, filter_diff_files_for_dead_code, resolve_dead_code_excludes,
-    resolve_framework_globs_with_auto_detect,
+    resolve_framework_globs, resolve_framework_globs_with_auto_detect,
 };
 use super::git_input::{DiffSourceResolution, GitDiffShortRead, resolve_diff_source, run_git_diff};
 use hook::review_hook_output;
@@ -188,9 +188,8 @@ fn review_attempt_with_swift_protocols(
     if hook {
         output.ensure_json_protocol("review --hook")?;
     }
-    // framework 指定は早期に検証して未知名はここで弾く (dead_symbols 検出に到達する前に)。
-    // 未指定時は package.json から next 依存を検出して nextjs プリセットを自動適用する。
-    let framework_globs = resolve_framework_globs_with_auto_detect(framework, dir)?;
+    // 空の差分でも明示指定の誤りは報告する。自動検出は解析先が決まってから行う。
+    let framework_globs = resolve_framework_globs(framework)?;
     // 1. diff 取得（context コマンドと同じ入力方式）
     let source = resolve_diff_source(dir, diff, diff_file, git, base, staged)?;
     let evidence = super::load_rust_type_evidence(rust_type_evidence, dir, &source, staged)?;
@@ -278,8 +277,9 @@ fn review_attempt_with_swift_protocols(
     // `ASTRO_SIGHT_FORCE_CI_LANG_IMPACT=1` で従来挙動に戻せる (デバッグ用)。
     // diff は CI 言語判定 / changed_file_set / api_changes / dead_code filter / touched-symbols
     // で繰り返し参照するため、ここで一度だけ parse して再利用する。
-    let diff_files = crate::engine::diff::parse_unified_diff_checked(&diff_input)?;
-    if crate::engine::impact::should_skip_ci_only_diff(&diff_files) {
+    let analysis = crate::engine::diff::DiffAnalysis::new(&diff_input)?;
+    let diff_files = analysis.files();
+    if crate::engine::impact::should_skip_ci_only_diff(diff_files) {
         ensure_review_diff_unchanged(
             dir,
             pinned_base.as_deref(),
@@ -311,7 +311,7 @@ fn review_attempt_with_swift_protocols(
 
     let new_side = super::git_input::diff_new_side(diff, diff_file, git, staged);
     if pinned_base.is_none() {
-        index_snapshot::verify_explicit_new_side(dir, &diff_input, &diff_files)?;
+        index_snapshot::verify_explicit_new_side(dir, &analysis)?;
     }
     let StagedSource {
         snapshot,
@@ -320,7 +320,7 @@ fn review_attempt_with_swift_protocols(
         keep_reference_downgrades_blocking,
     } = if matches!(new_side, crate::models::impact::DiffNewSide::Index) {
         timed_ok("staged_snapshot", || {
-            prepare_staged_source(dir, analysis_base, &diff_input, snapshot_budget)
+            prepare_staged_source(dir, analysis_base, &analysis, snapshot_budget)
         })?
     } else {
         StagedSource::default()
@@ -329,13 +329,13 @@ fn review_attempt_with_swift_protocols(
         Some(snapshot) => snapshot.dir()?,
         None => dir,
     };
-    let framework_globs = if snapshot.is_some() {
-        resolve_framework_globs_with_auto_detect(framework, analysis_dir)?
+    let framework_globs = if framework.is_none() {
+        resolve_framework_globs_with_auto_detect(None, analysis_dir)?
     } else {
         framework_globs
     };
 
-    let api_files = api_diff_files(&diff_files, &diff_input);
+    let api_files = api_diff_files(diff_files, &diff_input);
     let renames = crate::engine::diff::parse_hunkless_changes(&diff_input);
     let api_snapshot = over_budget
         .map(|over| {
@@ -363,6 +363,12 @@ fn review_attempt_with_swift_protocols(
                 &api_files,
                 &renames,
                 &base_blobs,
+                // 同じ基準コミットと作業ツリーを比較し、解析後に再照合する --git の差分だけを使う。
+                (pinned_base.is_some()
+                    && !staged
+                    && api_dir == dir
+                    && !crate::git_support::is_inside_index_snapshot(dir))
+                .then_some(&analysis),
             )
         });
         let rename_report = timed("rename_candidates", || {
@@ -371,8 +377,8 @@ fn review_attempt_with_swift_protocols(
             } else {
                 rename_candidates::collect_rename_candidates(
                     analysis_dir,
-                    &diff_files,
-                    &diff_input,
+                    diff_files,
+                    analysis.sections(),
                     &base_blobs,
                 )
             }
@@ -403,7 +409,7 @@ fn review_attempt_with_swift_protocols(
                 new_side
             },
         };
-        service.analyze_context_at_checkout(&diff_input, analysis_dir, &context_options, dir)
+        service.analyze_context_at_checkout(&analysis, analysis_dir, &context_options, dir)
     })?;
     let unverified_object_members = impact_evidence.unverified_object_members;
     for change in &mut api_changes.modified {
@@ -460,7 +466,7 @@ fn review_attempt_with_swift_protocols(
                 // 差分の取得で取った prefix は `dir` のもの。スナップショットでは使わない。
                 analysis_prefix: workspace_prefix.as_deref().filter(|_| snapshot.is_none()),
                 changed_files: &changed_file_set,
-                diff_files: &diff_files,
+                diff_files,
                 min_confidence,
                 min_samples: cochange_min_samples,
                 base: Some(analysis_base),
@@ -475,8 +481,7 @@ fn review_attempt_with_swift_protocols(
     // 6. dead symbol 検出
     let dead_opts = ReviewDeadSymbolsOpts {
         dir: analysis_dir,
-        diff_input: &diff_input,
-        diff_files: &diff_files,
+        analysis: &analysis,
         framework_globs: &framework_globs,
         extra_exclude_dirs,
         extra_exclude_globs,
@@ -532,7 +537,7 @@ fn review_attempt_with_swift_protocols(
         super::api_changes::compatible_impact_names_for_api(
             api_dir,
             analysis_base,
-            &diff_files,
+            diff_files,
             &result.api_changes,
         )
     } else {
@@ -554,8 +559,8 @@ fn review_attempt_with_swift_protocols(
             analysis_dir,
             strict_public_const_values,
             strict_public_type_annotations,
-            &diff_input,
-            &diff_files,
+            analysis.sections(),
+            diff_files,
             &hook::HookImpactEvidence {
                 compatible: compatible_impacts,
                 unverified_object_members,
@@ -629,18 +634,18 @@ struct StagedSource {
 fn prepare_staged_source(
     dir: &str,
     base: &str,
-    diff: &str,
+    analysis: &crate::engine::diff::DiffAnalysis<'_>,
     budget: index_snapshot::SnapshotBudget,
 ) -> Result<StagedSource> {
     Ok(
-        match index_snapshot::IndexSnapshot::prepare(dir, base, diff, budget)? {
+        match index_snapshot::IndexSnapshot::prepare(dir, base, analysis.input(), budget)? {
             index_snapshot::PreparedSnapshot::Ready(snapshot) => StagedSource {
                 snapshot: Some(snapshot),
                 ..StagedSource::default()
             },
             index_snapshot::PreparedSnapshot::OverBudget(over) => {
-                let changes = crate::engine::diff::parse_unified_diff(diff);
-                if changes
+                if analysis
+                    .files()
                     .iter()
                     .any(|file| file.new_path.to_ascii_lowercase().ends_with(".swift"))
                 {
@@ -1054,7 +1059,7 @@ mod snapshot_tests {
         let fallback = prepare_staged_source(
             dir,
             base,
-            &diff,
+            &crate::engine::diff::DiffAnalysis::new(&diff).unwrap(),
             index_snapshot::SnapshotBudget {
                 files: 1,
                 bytes: u64::MAX,
@@ -1104,8 +1109,12 @@ mod snapshot_tests {
             assert_eq!(proof.call_shape_unchanged, None);
         }
         let base_blobs = super::super::git_input::GitBlobBatch::new(dir, base);
-        let rename_report =
-            rename_candidates::collect_rename_candidates(dir, &files, &diff, &base_blobs);
+        let rename_report = rename_candidates::collect_rename_candidates(
+            dir,
+            &files,
+            &crate::engine::diff::FileSections::split(&diff),
+            &base_blobs,
+        );
         assert!(
             rename_report.candidates.iter().any(|candidate| {
                 candidate.old.name == "before" && candidate.new.name == "after"
@@ -1185,7 +1194,7 @@ mod snapshot_tests {
         let result = prepare_staged_source(
             dir,
             base.trim(),
-            &diff,
+            &crate::engine::diff::DiffAnalysis::new(&diff).unwrap(),
             index_snapshot::SnapshotBudget {
                 files: 1,
                 bytes: u64::MAX,
@@ -1291,7 +1300,7 @@ mod snapshot_tests {
         let prepared = prepare_staged_source(
             dir,
             &base,
-            &diff,
+            &crate::engine::diff::DiffAnalysis::new(&diff).unwrap(),
             index_snapshot::SnapshotBudget {
                 files: 1,
                 bytes: u64::MAX,
@@ -1363,7 +1372,13 @@ mod snapshot_tests {
             bytes: u64::MAX,
         };
 
-        let clean = prepare_staged_source(dir, base, &diff, tiny).expect("no hard error");
+        let clean = prepare_staged_source(
+            dir,
+            base,
+            &crate::engine::diff::DiffAnalysis::new(&diff).unwrap(),
+            tiny,
+        )
+        .expect("no hard error");
         assert!(clean.snapshot.is_none());
         assert!(!clean.keep_reference_downgrades_blocking);
         let notice = clean.notice.expect("fallback must be declared");
@@ -1380,7 +1395,13 @@ mod snapshot_tests {
 
         // 未ステージの変更があると、作業ツリーの参照は commit される内容と一致しない。
         fs::write(repo.join("b.py"), "def b():\n    return 3\n").expect("write");
-        let dirty = prepare_staged_source(dir, base, &diff, tiny).expect("no hard error");
+        let dirty = prepare_staged_source(
+            dir,
+            base,
+            &crate::engine::diff::DiffAnalysis::new(&diff).unwrap(),
+            tiny,
+        )
+        .expect("no hard error");
         assert!(dirty.snapshot.is_none());
         assert!(dirty.keep_reference_downgrades_blocking);
         assert!(
@@ -1392,9 +1413,13 @@ mod snapshot_tests {
         );
 
         // 対照: 上限内ならスナップショットを作り、申告も降格の取り消しもしない。
-        let ready =
-            prepare_staged_source(dir, base, &diff, index_snapshot::SnapshotBudget::DEFAULT)
-                .expect("snapshot");
+        let ready = prepare_staged_source(
+            dir,
+            base,
+            &crate::engine::diff::DiffAnalysis::new(&diff).unwrap(),
+            index_snapshot::SnapshotBudget::DEFAULT,
+        )
+        .expect("snapshot");
         assert!(ready.snapshot.is_some());
         assert!(ready.notice.is_none());
         assert!(!ready.keep_reference_downgrades_blocking);
@@ -1503,7 +1528,7 @@ mod snapshot_tests {
         let fallback = prepare_staged_source(
             dir,
             &base,
-            &diff,
+            &crate::engine::diff::DiffAnalysis::new(&diff).unwrap(),
             index_snapshot::SnapshotBudget {
                 files: 1,
                 bytes: u64::MAX,
@@ -1556,9 +1581,13 @@ mod snapshot_tests {
             result.test_only_symbols.len(),
         );
         let original = result.clone();
-        let ready =
-            prepare_staged_source(dir, &base, &diff, index_snapshot::SnapshotBudget::DEFAULT)
-                .unwrap();
+        let ready = prepare_staged_source(
+            dir,
+            &base,
+            &crate::engine::diff::DiffAnalysis::new(&diff).unwrap(),
+            index_snapshot::SnapshotBudget::DEFAULT,
+        )
+        .unwrap();
         assert!(ready.snapshot.is_some());
         super::super::reference_evidence::clear_staged_fallback(
             &mut result,
@@ -1772,7 +1801,7 @@ fn emit_review_short_circuit(
             dir,
             strict_const_values,
             strict_type_annotations,
-            "",
+            &crate::engine::diff::FileSections::split(""),
             &[],
             &Default::default(),
         )? {
@@ -1786,10 +1815,9 @@ fn emit_review_short_circuit(
 }
 
 /// dead symbol 検出フェーズの入力。引数が多いため `CmdAstOpts` と同じく struct にまとめる。
-struct ReviewDeadSymbolsOpts<'a> {
+struct ReviewDeadSymbolsOpts<'a, 'diff> {
     dir: &'a str,
-    diff_input: &'a str,
-    diff_files: &'a [crate::models::impact::DiffFile],
+    analysis: &'a crate::engine::diff::DiffAnalysis<'diff>,
     framework_globs: &'a [String],
     extra_exclude_dirs: &'a [String],
     extra_exclude_globs: &'a [String],
@@ -1817,7 +1845,7 @@ struct ReviewDeadSymbols {
     truncations: Vec<crate::models::truncation::TruncationInfo>,
 }
 
-fn review_dead_symbols(opts: &ReviewDeadSymbolsOpts<'_>) -> Result<ReviewDeadSymbols> {
+fn review_dead_symbols(opts: &ReviewDeadSymbolsOpts<'_, '_>) -> Result<ReviewDeadSymbols> {
     let Ok(canonical_dir) = std::fs::canonicalize(opts.dir) else {
         return Ok(ReviewDeadSymbols {
             dead: Vec::new(),
@@ -1839,7 +1867,7 @@ fn review_dead_symbols(opts: &ReviewDeadSymbolsOpts<'_>) -> Result<ReviewDeadSym
     }
     let files = filter_diff_files_for_dead_code(
         &canonical_dir,
-        opts.diff_files,
+        opts.analysis.files(),
         &excludes,
         &combined_globs,
         None,
@@ -1851,7 +1879,7 @@ fn review_dead_symbols(opts: &ReviewDeadSymbolsOpts<'_>) -> Result<ReviewDeadSym
     // `--hook` のデフォルトで「changed file 内の元から存在した dead」の
     // ノイズを抑える (Issue: zod-inferred-types-pre-existing-dead)。
     let dead_symbols = if matches!(opts.dead_scope, crate::cli::DeadScope::TouchedSymbols) {
-        filter_dead_by_touched_symbols(opts.dir, dead_symbols, opts.diff_input, opts.diff_files)
+        filter_dead_by_touched_symbols(opts.dir, dead_symbols, opts.analysis)
     } else {
         dead_symbols
     };
@@ -1934,8 +1962,7 @@ mod review_command_tests {
     fn dead_symbols_are_empty_when_dir_cannot_be_canonicalized() {
         let opts = ReviewDeadSymbolsOpts {
             dir: "/nonexistent/astro-sight/review/dir",
-            diff_input: "",
-            diff_files: &[],
+            analysis: &crate::engine::diff::DiffAnalysis::new("").unwrap(),
             framework_globs: &[],
             extra_exclude_dirs: &[],
             extra_exclude_globs: &[],

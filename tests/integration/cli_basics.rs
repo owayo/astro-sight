@@ -38,9 +38,20 @@ fn symbols_dir_reports_non_utf8_sources() {
     let repo = TestRepo::new();
     repo.write("good.py", "def visible(): pass\n");
     repo.write("generated.py", "# @generated\ndef ignored(): pass\n");
-    repo.write(script.with_extension("py"), "def hidden(): pass\n");
-    repo.write(&script, "#!/usr/bin/env python3\ndef script(): pass\n");
-    repo.write(script.with_extension("txt"), "not code\n");
+    let non_utf8_created = match std::fs::write(
+        repo.path(script.with_extension("py")),
+        "def hidden(): pass\n",
+    ) {
+        Ok(()) => true,
+        // APFS などでファイル名自体が拒否されたときだけ、通常名と生成物を検査する。
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => false,
+        Err(error) => panic!("failed to write non-UTF-8 fixture: {error}"),
+    };
+    if non_utf8_created {
+        repo.write(&script, "#!/usr/bin/env python3\ndef script(): pass\n");
+        repo.write(script.with_extension("txt"), "not code\n");
+    }
 
     let output = cargo_bin()
         .args(["symbols", "--dir"])
@@ -60,6 +71,10 @@ fn symbols_dir_reports_non_utf8_sources() {
         rows[1]["skipped"]["paths"],
         serde_json::json!(["generated.py"])
     );
+    if !non_utf8_created {
+        assert!(rows[1].get("truncations").is_none(), "{rows:?}");
+        return;
+    }
     let failures = &rows[1]["truncations"];
     assert_eq!(failures[0]["reason"], "source_analysis_failed", "{rows:?}");
     let message = failures[0]["message"].as_str().unwrap();
