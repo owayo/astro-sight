@@ -818,3 +818,57 @@ fn session_refs_reports_unsupported_language_scope_and_sources() {
     );
     assert!(lines[1].get("truncations").is_none(), "{}", lines[1]);
 }
+
+#[test]
+fn session_refs_validates_names_then_limits_before_search() {
+    use std::io::Write;
+
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("sample.rs"), "fn probe() {}").unwrap();
+    // 検索を始めると missing に対する FILE_NOT_FOUND が先に返る。
+    let requests = r#"{"command":"refs","dir":"missing","name":" ","token_budget":1}
+{"command":"refs","dir":"missing","names":[" "],"max_results":"bad"}
+{"command":"refs","dir":"missing","name":"probe","token_budget":1}
+{"command":"refs","dir":"missing","names":["probe","other"],"max_results":"bad","token_budget":1}
+{"command":"refs","dir":"missing","name":"probe","max_results":1}
+{"command":"refs","dir":"missing","names":["probe"],"token_budget":"unlimited"}
+{"command":"refs","dir":".","names":["probe"],"max_results":"unlimited","token_budget":256}
+"#;
+    let mut child = cargo_bin()
+        .arg("session")
+        .env("ASTRO_SIGHT_WORKSPACE", workspace.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(requests.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let replies: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 7, "{stdout}");
+
+    for (reply, field) in replies.iter().zip([
+        "name or names",
+        "name or names",
+        "token_budget",
+        "max_results",
+    ]) {
+        assert_eq!(reply["error"]["code"], "INVALID_REQUEST", "{reply}");
+        assert!(
+            reply["error"]["message"].as_str().unwrap().contains(field),
+            "{reply}"
+        );
+    }
+    assert_eq!(replies[4]["error"]["code"], "FILE_NOT_FOUND");
+    assert_eq!(replies[5]["error"]["code"], "FILE_NOT_FOUND");
+    assert_eq!(replies[6][0]["refs"].as_array().unwrap().len(), 1);
+}
