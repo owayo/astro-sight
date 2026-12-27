@@ -1,7 +1,5 @@
 //! Shared Rust use-tree expansion for API exposure and impact ownership.
 
-use std::rc::Rc;
-
 /// use path の起点 (書かれた path の先頭)。
 ///
 /// `target_module` はどの起点でもクレートルート起点の表現で持つ。`Bare` の path をどの
@@ -146,219 +144,234 @@ fn expand_edges(
     mut self_edges: Option<&mut Vec<usize>>,
     include_unnamed: bool,
 ) -> Option<()> {
-    let mut pending = vec![UseTreeFrame {
+    let mut prefixes = vec![(path_prefix.to_vec(), None)];
+    visit_use_tree(
         node,
-        path_prefix: Rc::from(path_prefix),
-        prefix_origin: None,
-        current_module,
+        source,
         alias_override,
-    }];
-    while let Some(frame) = pending.pop() {
-        let UseTreeFrame {
-            node,
-            path_prefix,
-            prefix_origin,
-            current_module,
-            alias_override,
-        } = frame;
+        include_unnamed,
+        |step, alias| {
+            step.resolve(
+                current_module,
+                &mut prefixes,
+                |target_module, item, origin, marks_self| {
+                    if let Some(item) = item {
+                        let exported_name = alias
+                            .map(|name| {
+                                unicode_normalization::UnicodeNormalization::nfc(name).collect()
+                            })
+                            .unwrap_or_else(|| item.clone());
+                        if marks_self && let Some(marks) = self_edges.as_deref_mut() {
+                            marks.push(out.len());
+                        }
+                        out.push(RustPubUseEdge::Named {
+                            source_module: source_module.to_vec(),
+                            exported_name,
+                            target_module,
+                            target_item: item,
+                            origin,
+                        });
+                    } else {
+                        out.push(RustPubUseEdge::Wildcard {
+                            source_module: source_module.to_vec(),
+                            target_module,
+                            origin,
+                        });
+                    }
+                },
+            )
+        },
+    )
+}
+
+/// 所属モジュールが後から決まる場合は、木を解放する前にパスとグループの深さだけを取り出す。
+pub(crate) struct PendingUse {
+    steps: Vec<UseStep>,
+    complete: bool,
+}
+
+impl PendingUse {
+    pub(crate) fn collect(node: tree_sitter::Node<'_>, source: &[u8]) -> Self {
+        let mut steps = Vec::new();
+        let complete = visit_use_tree(node, source, None, false, |step, _| {
+            steps.push(step);
+            Some(())
+        })
+        .is_some();
+        Self { steps, complete }
+    }
+
+    /// 解決に失敗しても、失敗した要素より前の依存先は残す。
+    pub(crate) fn targets(
+        self,
+        module: &[String],
+        out: &mut Vec<(UsePathOrigin, Vec<String>)>,
+    ) -> Option<()> {
+        let mut prefixes = vec![(Vec::new(), None)];
+        for step in self.steps {
+            step.resolve(module, &mut prefixes, |mut path, item, origin, _| {
+                path.extend(item);
+                out.push((origin, path));
+            })?;
+        }
+        self.complete.then_some(())
+    }
+}
+
+struct UseStep {
+    depth: usize,
+    kind: UseKind,
+    segments: Vec<UsePathSegment>,
+}
+
+enum UseKind {
+    Group { keep_parent: bool },
+    Wildcard,
+    Named { is_self: bool, trailing_self: bool },
+}
+
+impl UseStep {
+    fn resolve(
+        self,
+        module: &[String],
+        prefixes: &mut Vec<(Vec<String>, Option<UsePathOrigin>)>,
+        emit: impl FnOnce(Vec<String>, Option<String>, UsePathOrigin, bool),
+    ) -> Option<()> {
+        prefixes.truncate(self.depth + 1);
+        let (prefix, prefix_origin) = prefixes.last_mut()?;
+        // prefix 付き group の self は group 自身、prefix なしなら字句的な module を指す。
+        let current = if self.depth == 0 { module } else { &[] };
+        let (mut target, item, own_origin) = if self.segments.is_empty() {
+            // パスの無い group は ::{...}、単独の * は group 内だけで有効。
+            let origin = if matches!(self.kind, UseKind::Wildcard) {
+                if prefix.is_empty() && prefix_origin.is_none() {
+                    return None;
+                }
+                UsePathOrigin::Bare
+            } else {
+                UsePathOrigin::Global
+            };
+            (prefix.clone(), None, origin)
+        } else {
+            resolve_segments(&self.segments, prefix, current)?
+        };
+        let origin = prefix_origin.unwrap_or(own_origin);
+        match self.kind {
+            UseKind::Group { keep_parent } => {
+                // 兄弟がなければ深い入れ子でも親のパスを積み上げない。
+                if !keep_parent {
+                    *prefix = Vec::new();
+                }
+                target.extend(item);
+                prefixes.push((target, Some(origin)));
+            }
+            UseKind::Wildcard => {
+                target.extend(item);
+                emit(target, None, origin, false);
+            }
+            UseKind::Named {
+                is_self,
+                trailing_self,
+            } => {
+                if item.is_some() {
+                    emit(
+                        target,
+                        item,
+                        origin,
+                        (is_self && !prefix.is_empty()) || trailing_self,
+                    );
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+fn visit_use_tree<'a>(
+    node: tree_sitter::Node<'_>,
+    source: &'a [u8],
+    alias_override: Option<&'a str>,
+    include_unnamed: bool,
+    mut visit: impl FnMut(UseStep, Option<&'a str>) -> Option<()>,
+) -> Option<()> {
+    let mut pending = vec![(node, 0usize, alias_override)];
+    while let Some((node, depth, alias)) = pending.pop() {
+        let mut emit = |kind, path: Option<tree_sitter::Node<'_>>| {
+            let mut segments = Vec::new();
+            if let Some(path) = path {
+                flatten_use_path(path, source, &mut segments)?;
+                if segments.is_empty() {
+                    return None;
+                }
+            }
+            visit(
+                UseStep {
+                    depth,
+                    kind,
+                    segments,
+                },
+                alias,
+            )
+        };
+        let mut cursor = node.walk();
+        let mut children = node
+            .named_children(&mut cursor)
+            .filter(|child| !matches!(child.kind(), "line_comment" | "block_comment"));
         match node.kind() {
             "scoped_use_list" => {
-                let mut path_node: Option<tree_sitter::Node<'_>> = None;
-                let mut list_node: Option<tree_sitter::Node<'_>> = None;
-                let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
-                    match child.kind() {
-                        "use_list" => {
-                            list_node = Some(child);
-                            break;
-                        }
-                        "line_comment" | "block_comment" => {}
-                        _ => path_node = Some(child),
+                let mut path = None;
+                let list = loop {
+                    let child = children.next()?;
+                    if child.kind() == "use_list" {
+                        break child;
                     }
-                }
-                let list = list_node?;
-                let (resolved_prefix, origin) = match path_node {
-                    Some(pn) => {
-                        let (prefix, leaf, own_origin) =
-                            resolve_use_path_node(pn, source, &path_prefix, current_module)?;
-                        let mut p = prefix;
-                        if let Some(name) = leaf {
-                            p.push(name);
-                        }
-                        (Rc::from(p), prefix_origin.unwrap_or(own_origin))
-                    }
-                    // path の無い scoped_use_list は `::{a, b}` (先頭が `::`)。
-                    None => (path_prefix, prefix_origin.unwrap_or(UsePathOrigin::Global)),
+                    path = Some(child);
                 };
-                // prefix 付き group の要素の `self` は prefix 自身を指すので、要素には
-                // current_module を渡さない (`self` を module anchor として読ませない)。
-                push_use_list_items(&mut pending, list, &resolved_prefix, Some(origin), &[]);
-            }
-            "use_list" => {
-                // prefix の無い group (`{a::b, self::c}`) の要素は、それぞれが use の引数と
-                // 同じく字句的な module で解決する (`{self::x}` の `self` は現在の module)。
-                // prefix 付き group の中の入れ子 (`a::{{b}}`) では current_module は既に空。
-                push_use_list_items(
-                    &mut pending,
-                    node,
-                    &path_prefix,
-                    prefix_origin,
-                    current_module,
-                );
+                let keep_parent = pending.last().is_some_and(|&(_, d, _)| d == depth);
+                emit(UseKind::Group { keep_parent }, path)?;
+                pending.push((list, depth + 1, None));
             }
             "use_as_clause" => {
-                // [path, alias] 順。公開名を集める呼び出し側では匿名の取り込みを除く。
-                let mut named: Vec<tree_sitter::Node<'_>> = Vec::new();
-                let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
-                    // コメントは path でも alias でもない (`a as /* c */ b`)。
-                    if matches!(child.kind(), "line_comment" | "block_comment") {
-                        continue;
-                    }
-                    named.push(child);
-                }
-                if named.len() != 2 {
+                let (Some(path), Some(name), None) =
+                    (children.next(), children.next(), children.next())
+                else {
                     continue;
-                }
-                let alias_text = named[1].utf8_text(source).ok()?.trim();
-                if alias_text == "_" && !include_unnamed {
-                    continue;
-                }
-                // use_as_clause の内側 path には alias がさらに適用されるケースは無いので alias_override
-                // をここで指定して下流の `scoped_identifier` 経路で edge 化する。
-                pending.push(UseTreeFrame {
-                    node: named[0],
-                    path_prefix,
-                    prefix_origin,
-                    current_module,
-                    alias_override: Some(alias_text),
-                });
-            }
-            "use_wildcard" => {
-                // named child = [path]
-                let mut cursor = node.walk();
-                let path_node = node
-                    .named_children(&mut cursor)
-                    .find(|child| !matches!(child.kind(), "line_comment" | "block_comment"));
-                let (target_module, origin) = if let Some(path_node) = path_node {
-                    let (resolved_prefix, leaf_name, own_origin) =
-                        resolve_use_path_node(path_node, source, &path_prefix, current_module)?;
-                    let mut target_module = resolved_prefix;
-                    if let Some(name) = leaf_name {
-                        target_module.push(name);
-                    }
-                    (target_module, prefix_origin.unwrap_or(own_origin))
-                } else {
-                    if path_prefix.is_empty() && prefix_origin.is_none() {
-                        return None;
-                    }
-                    (
-                        path_prefix.to_vec(),
-                        prefix_origin.unwrap_or(UsePathOrigin::Bare),
-                    )
                 };
-                // 空の経路も crate root への有効な glob なので落とさない。
-                out.push(RustPubUseEdge::Wildcard {
-                    source_module: source_module.to_vec(),
-                    target_module,
-                    origin,
-                });
-            }
-            "scoped_identifier" | "identifier" | "crate" | "self" | "super" => {
-                // path::name 形式の単純 re-export、または anchor 単体。
-                let (resolved_prefix, leaf_name, own_origin) =
-                    resolve_use_path_node(node, source, &path_prefix, current_module)?;
-                if let Some(item) = leaf_name {
-                    // resolved_prefix が空 (crate root 直下の item / module) でも edge を
-                    // 生成する。旧実装は silent drop しており、`pub use self::wifi as api;`
-                    // のような root 直下モジュールの再エクスポートが API 面判定から漏れて
-                    // pub fn の削除・変更が無音になっていた (モジュール到達性は
-                    // compute_reexport_reachable_modules 側で固定点計算する)。
-                    let exported_name = alias_override
-                        .map(|name| {
-                            unicode_normalization::UnicodeNormalization::nfc(name)
-                                .collect::<String>()
-                        })
-                        .unwrap_or_else(|| item.clone());
-                    // group の中の `self` (`a::b::{self}`) と末尾の `::self` (`a::b::self`) は、経路の
-                    // module 自身を取り込む。
-                    let trailing_self = node.kind() == "scoped_identifier"
-                        && node
-                            .child_by_field_name("name")
-                            .and_then(|name| name.utf8_text(source).ok())
-                            .map(str::trim)
-                            == Some("self");
-                    if ((node.kind() == "self" && !path_prefix.is_empty()) || trailing_self)
-                        && let Some(marks) = self_edges.as_deref_mut()
-                    {
-                        marks.push(out.len());
-                    }
-                    out.push(RustPubUseEdge::Named {
-                        source_module: source_module.to_vec(),
-                        exported_name,
-                        target_module: resolved_prefix,
-                        target_item: item,
-                        origin: prefix_origin.unwrap_or(own_origin),
-                    });
+                let name = name.utf8_text(source).ok()?.trim();
+                if name != "_" || include_unnamed {
+                    pending.push((path, depth, Some(name)));
                 }
+            }
+            "use_wildcard" => emit(UseKind::Wildcard, children.next())?,
+            "scoped_identifier" | "identifier" | "crate" | "self" | "super" => {
+                let is_self = node.kind() == "self";
+                let trailing_self = node.kind() == "scoped_identifier"
+                    && node
+                        .child_by_field_name("name")
+                        .and_then(|name| name.utf8_text(source).ok())
+                        .map(str::trim)
+                        == Some("self");
+                emit(
+                    UseKind::Named {
+                        is_self,
+                        trailing_self,
+                    },
+                    Some(node),
+                )?;
             }
             _ => {
-                // 知らない kind は子供を walk (将来の grammar 変更に保守的に対応)。
-                let mut cursor = node.walk();
-                let children: Vec<_> = node
-                    .children(&mut cursor)
-                    .filter(|child| child.is_named())
-                    .collect();
-                for child in children.into_iter().rev() {
-                    pending.push(UseTreeFrame {
-                        node: child,
-                        path_prefix: Rc::clone(&path_prefix),
-                        prefix_origin,
-                        current_module,
-                        alias_override,
-                    });
-                }
+                let alias = if node.kind() == "use_list" {
+                    None
+                } else {
+                    alias
+                };
+                let start = pending.len();
+                pending.extend(children.map(|child| (child, depth, alias)));
+                pending[start..].reverse();
             }
         }
     }
     Some(())
-}
-
-/// `expand_rust_use_tree_edges_ast` の展開待ちの 1 要素。
-struct UseTreeFrame<'tree, 'a> {
-    node: tree_sitter::Node<'tree>,
-    path_prefix: Rc<[String]>,
-    /// `path_prefix` を作った group の path の起点。`None` はまだ path が無い (use の引数
-    /// そのもの、または prefix の無い group の要素)。`path_prefix` が空でも `crate::{..}` の
-    /// 要素は `Anchored` なので、prefix の有無とは別に持つ。
-    prefix_origin: Option<UsePathOrigin>,
-    current_module: &'a [String],
-    alias_override: Option<&'a str>,
-}
-
-/// `use_list` ノード (`{ ... }`) の各要素 (`,` 区切り) を展開待ちに積む。
-/// 要素は group の path の起点 (`prefix_origin`) を引き継ぎ、`current_module` で解決する。
-fn push_use_list_items<'tree, 'a>(
-    pending: &mut Vec<UseTreeFrame<'tree, 'a>>,
-    list: tree_sitter::Node<'tree>,
-    path_prefix: &Rc<[String]>,
-    prefix_origin: Option<UsePathOrigin>,
-    current_module: &'a [String],
-) {
-    let mut cursor = list.walk();
-    let items: Vec<_> = list
-        .children(&mut cursor)
-        .filter(|child| child.is_named())
-        .collect();
-    for item in items.into_iter().rev() {
-        pending.push(UseTreeFrame {
-            node: item,
-            path_prefix: Rc::clone(path_prefix),
-            prefix_origin,
-            current_module,
-            alias_override: None,
-        });
-    }
 }
 
 /// use path の 1 セグメント。先頭から順に平坦化して保持する。
@@ -528,6 +541,14 @@ pub(crate) fn resolve_use_path_node(
 ) -> Option<(Vec<String>, Option<String>, UsePathOrigin)> {
     let mut segments = Vec::new();
     flatten_use_path(node, source, &mut segments)?;
+    resolve_segments(&segments, path_prefix, current_module)
+}
+
+fn resolve_segments(
+    segments: &[UsePathSegment],
+    path_prefix: &[String],
+    current_module: &[String],
+) -> Option<(Vec<String>, Option<String>, UsePathOrigin)> {
     let origin = match segments.first()? {
         UsePathSegment::Crate | UsePathSegment::SelfMod | UsePathSegment::Super => {
             UsePathOrigin::Anchored
@@ -585,10 +606,7 @@ pub(crate) fn resolve_use_path_node(
     //
     // path_prefix が空のとき (`use self::{a, b};` の path 位置に来る `self` など) は
     // module anchor としての `self` なので畳まない。
-    if names.is_empty()
-        && segments.as_slice() == [UsePathSegment::SelfMod]
-        && !path_prefix.is_empty()
-    {
+    if names.is_empty() && segments == [UsePathSegment::SelfMod] && !path_prefix.is_empty() {
         let item = prefix.pop()?;
         return Some((prefix, Some(item), origin));
     }
@@ -856,7 +874,7 @@ mod tests {
     /// 後の子で成功する、すべて失敗する) も通す。
     #[test]
     fn iterative_use_tree_walk_matches_recursive_version() {
-        let source = b"pub use crate::a::b;\npub use self::c as d;\npub use super::super::e::{self, f as _, g::{h, i::*}};\npub use j::{k::{l, m}, n as o, self};\npub use crate::self;\npub use ::std::fmt;\npub use a::b::c::{self};\npub use super::{x, y::z};\npub use super::super::super::too::far;\npub use a::super::b;\npub use {p, q::r};\npub use crate::*;\npub use ::{s, t::u};\npub use {self::v::w, super::x2, crate::y2::{z2}, a2::b2, ::c2::*};\npub use crate::{d2::e2, self};\npub use f2::{{g2, h2::i2}, self as j2};\nfn t() { let _ = [1, a]; let _ = (1, 2); let _ = a::b::c; }\n";
+        let source = b"pub use crate::a::b;\npub use self::c as d;\npub use super::super::e::{self, f as _, g::{h, i::*}};\npub use j::{k::{l, m}, n as o, self};\npub use crate::self;\npub use ::std::fmt;\npub use a::b::c::{self};\npub use super::{x, y::z};\npub use super::super::super::too::far;\npub use a::super::b;\npub use {p, q::r};\npub use crate::*;\npub use *;\npub use ::{s, t::u};\npub use {self::v::w, super::x2, crate::y2::{z2}, a2::b2, ::c2::*};\npub use crate::{d2::e2, self};\npub use f2::{{g2, h2::i2}, self as j2};\nfn t() { let _ = [1, a]; let _ = (1, 2); let _ = a::b::c; }\n";
         let tree = parser::parse_source(source, LangId::Rust).unwrap();
         let mut checked_edges = 0;
         for node in all_nodes(tree.root_node()) {
@@ -910,6 +928,30 @@ mod tests {
                         "expand {}",
                         node.utf8_text(source).unwrap()
                     );
+                    if prefix.is_empty() && alias.is_none() {
+                        let mut deferred = Vec::new();
+                        let status =
+                            PendingUse::collect(argument, source).targets(&current, &mut deferred);
+                        let direct = iterative
+                            .iter()
+                            .map(|edge| {
+                                let target = match edge {
+                                    RustPubUseEdge::Named {
+                                        target_module,
+                                        target_item,
+                                        ..
+                                    } => {
+                                        target_module.iter().chain([target_item]).cloned().collect()
+                                    }
+                                    RustPubUseEdge::Wildcard { target_module, .. } => {
+                                        target_module.clone()
+                                    }
+                                };
+                                (edge.origin(), target)
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!((status, deferred), (left, direct));
+                    }
                     checked_edges += iterative.len();
                 }
             }
