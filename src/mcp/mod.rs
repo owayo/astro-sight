@@ -74,7 +74,7 @@ pub struct RefsSearchParams {
     pub glob: Option<String>,
     /// Include files detected as generated
     #[serde(default)]
-    pub include_generated: bool,
+    pub include_generated: Option<bool>,
     /// Max references to return (number, or "unlimited"). Default 100.
     /// When results are omitted, `result_summary` reports the exact total and
     /// which files hold the omitted references.
@@ -96,7 +96,7 @@ pub struct RefsBatchSearchParams {
     pub glob: Option<String>,
     /// Include files detected as generated
     #[serde(default)]
-    pub include_generated: bool,
+    pub include_generated: Option<bool>,
     /// Max references to return across the whole call (number, or "unlimited"). Default 100.
     /// The budget is shared by all names and allocated round-robin so one hot name
     /// cannot starve the others.
@@ -211,6 +211,7 @@ pub struct AstroSightServer {
     /// ツール結果の text content をどの形式で返すか。JSON-RPC transport 自体は
     /// 常に JSON で、ここは payload の表現だけを決める。
     output: OutputOptions,
+    refs_include_generated: bool,
 }
 
 impl Default for AstroSightServer {
@@ -233,6 +234,10 @@ impl AstroSightServer {
     }
 
     pub fn new(output: OutputOptions) -> Self {
+        Self::with_generated(output, false)
+    }
+
+    pub(crate) fn with_generated(output: OutputOptions, refs_include_generated: bool) -> Self {
         // cwd 取得またはサンドボックス生成に失敗した場合は制限なしにフォールバックせず即座にパニック（fail-closed）
         let cwd = std::env::current_dir().expect("MCP server requires a valid current directory");
         let service = AppService::sandboxed(cwd)
@@ -240,6 +245,7 @@ impl AstroSightServer {
         Self {
             service: std::sync::Arc::new(service),
             output,
+            refs_include_generated,
         }
     }
 
@@ -314,7 +320,12 @@ impl AstroSightServer {
         };
         let result = self
             .service
-            .find_references_with_generated(name, &p.dir, p.glob.as_deref(), p.include_generated)
+            .find_references_with_generated(
+                name,
+                &p.dir,
+                p.glob.as_deref(),
+                p.include_generated.unwrap_or(self.refs_include_generated),
+            )
             .and_then(|mut r| {
                 // 出力件数の上限は表現層の責務。MCP はエージェントが直接消費する面なので
                 // CLI と同じ既定値を適用する。予算は tool result と同じ描画で採寸する
@@ -358,7 +369,7 @@ impl AstroSightServer {
                 &filtered,
                 &p.dir,
                 p.glob.as_deref(),
-                p.include_generated,
+                p.include_generated.unwrap_or(self.refs_include_generated),
             )
             .and_then(|mut r| {
                 crate::output::limit::apply_refs_batch_limits(&mut r, limits, |capped| {

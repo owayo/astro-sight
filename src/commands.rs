@@ -185,12 +185,23 @@ pub fn cmd_symbols_dir(service: &AppService, opts: &CmdSymbolsDirOpts<'_>) -> Re
         },
     )?;
     let skipped = collection.skipped(&canonical_dir);
-    let truncations = collection.generated_undetermined_truncations(&canonical_dir);
-    let file_paths: Vec<String> = collection
-        .files
-        .iter()
-        .filter_map(|p| p.to_str().map(|s| s.to_string()))
-        .collect();
+    let mut truncations = collection.generated_undetermined_truncations(&canonical_dir);
+    let mut file_paths = Vec::with_capacity(collection.files.len());
+    let mut non_utf8 = 0usize;
+    for path in collection.files {
+        match path.into_os_string().into_string() {
+            Ok(path) => file_paths.push(path),
+            Err(_) => non_utf8 += 1,
+        }
+    }
+    if non_utf8 > 0 {
+        use crate::models::truncation::{TruncationInfo, TruncationReason};
+        truncations.push(TruncationInfo::new(
+            None,
+            TruncationReason::SourceAnalysisFailed,
+            format!("could not extract symbols from {non_utf8} file(s) with non-UTF-8 paths"),
+        ));
+    }
     batch_symbols(
         service,
         &file_paths,
@@ -931,14 +942,27 @@ pub fn cmd_doctor(output: OutputOptions) -> Result<()> {
 }
 
 pub fn cmd_session(output: OutputOptions) -> Result<()> {
+    cmd_session_with_generated(output, false)
+}
+
+pub fn cmd_session_with_generated(output: OutputOptions, include_generated: bool) -> Result<()> {
     // session は「1 行 = 1 リクエスト / 1 レスポンス」の NDJSON プロトコル。
     // 複数行になる TOON は載せられないため JSON 固定。
     output.ensure_json_protocol("session")?;
     let service = AppService::from_env()?;
-    crate::session::run_session(|req| handle_request(&service, req))
+    crate::session::run_session(|mut req| {
+        if req.command == crate::models::request::Command::Refs {
+            req.include_generated.get_or_insert(include_generated);
+        }
+        handle_request(&service, req)
+    })
 }
 
 pub fn cmd_mcp(output: OutputOptions) -> Result<()> {
+    cmd_mcp_with_generated(output, false)
+}
+
+pub fn cmd_mcp_with_generated(output: OutputOptions, include_generated: bool) -> Result<()> {
     use rmcp::ServiceExt;
     // ツールの処理は tokio のワーカースレッドで走る。スタックは既定 (2 MiB) ではなく
     // main・rayon のワーカーと同じ 8 MiB にそろえる (`Runtime::new()` と同じ構成)。
@@ -949,7 +973,7 @@ pub fn cmd_mcp(output: OutputOptions) -> Result<()> {
     rt.block_on(async {
         // JSON-RPC transport 自体は常に JSON。`output` はツール結果の
         // text content をどちらで返すかだけを決める。
-        let server = crate::mcp::AstroSightServer::new(output);
+        let server = crate::mcp::AstroSightServer::with_generated(output, include_generated);
         let router = server.into_router();
         let transport = rmcp::transport::io::stdio();
         let service = router

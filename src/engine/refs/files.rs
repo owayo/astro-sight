@@ -505,10 +505,10 @@ fn classify_candidate(
         Extensionless { head: Vec<u8>, shebang: bool },
         Other,
     }
-    let kind = if LangId::from_path(camino::Utf8Path::new(path.to_str().unwrap_or(""))).is_ok() {
-        Kind::Parseable
-    } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if is_unanalyzable_source_ext(ext) {
+    let kind = if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if LangId::from_extension(ext).is_ok() {
+            Kind::Parseable
+        } else if is_unanalyzable_source_ext(ext) {
             Kind::Unanalyzable
         } else {
             Kind::Other

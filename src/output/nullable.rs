@@ -512,14 +512,12 @@ mod tests {
         );
     }
 
-    /// TOON で描画されない DTO (JSON 固定のプロトコル面 / 入力 DTO) の省略フィールド。
+    /// TOON で描画されない DTO の省略フィールド。
     /// 登録表の対象外だが、登録キーとの衝突判定には参加する。
     const NEVER_RENDERED_AS_TOON: &[(&str, &str)] = &[
         // `review --hook` の出力は JSON 固定
         ("HookAddedSymbol", "ri"),
         ("HookModifiedSymbol", "no_callers"),
-        // session の入力 DTO
-        ("AstgenRequest", "include_generated"),
     ];
 
     /// `derive(Serialize)` な struct のフィールド 1 件。

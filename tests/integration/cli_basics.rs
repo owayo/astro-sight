@@ -18,6 +18,70 @@ fn refs_and_symbols_help_explain_zero_based_positions() {
     }
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn symbols_dir_reports_non_utf8_sources() {
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt;
+
+    #[cfg(unix)]
+    let invalid = OsString::from_vec(vec![0xff]);
+    #[cfg(windows)]
+    let invalid = OsString::from_wide(&[0xdcff]);
+    let mut name = OsString::from("bad-");
+    name.push(invalid);
+    let script = std::path::PathBuf::from(name);
+
+    let repo = TestRepo::new();
+    repo.write("good.py", "def visible(): pass\n");
+    repo.write("generated.py", "# @generated\ndef ignored(): pass\n");
+    repo.write(script.with_extension("py"), "def hidden(): pass\n");
+    repo.write(&script, "#!/usr/bin/env python3\ndef script(): pass\n");
+    repo.write(script.with_extension("txt"), "not code\n");
+
+    let output = cargo_bin()
+        .args(["symbols", "--dir"])
+        .arg(repo.root())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let rows: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["path"], "good.py");
+    assert_eq!(rows[0]["symbols"][0]["name"], "visible");
+    assert_eq!(
+        rows[1]["skipped"]["paths"],
+        serde_json::json!(["generated.py"])
+    );
+    let failures = &rows[1]["truncations"];
+    assert_eq!(failures[0]["reason"], "source_analysis_failed", "{rows:?}");
+    let message = failures[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("2 file") && message.contains("non-UTF-8"),
+        "{message}"
+    );
+
+    // 通常名も生成物も残っていないときは、未解析の申告だけを出す。
+    repo.remove_file("good.py");
+    repo.remove_file("generated.py");
+    repo.remove_file(script.with_extension("py"));
+    let trailer = repo.run_json("symbols", &[]);
+    assert!(
+        trailer["truncations"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("1 file"),
+        "{trailer}"
+    );
+}
+
 #[test]
 fn cli_suppresses_broken_pipe_when_stdout_reader_drops() {
     let mut child = cargo_bin()

@@ -9,8 +9,8 @@ use astro_sight::commands::{
     CmdImpactOpts, CmdReviewOpts, CmdSymbolsDirOpts, batch_ast_with_selection, batch_calls,
     batch_imports, batch_lint, batch_sequence, batch_symbols, cmd_ast, cmd_calls, cmd_cochange,
     cmd_context, cmd_dead_code_with_swift_protocols, cmd_doctor, cmd_impact, cmd_imports, cmd_lint,
-    cmd_mcp, cmd_refs, cmd_refs_batch, cmd_review_with_swift_protocols, cmd_sequence, cmd_session,
-    cmd_symbols, cmd_symbols_dir,
+    cmd_mcp_with_generated, cmd_refs, cmd_refs_batch, cmd_review_with_swift_protocols,
+    cmd_sequence, cmd_session_with_generated, cmd_symbols, cmd_symbols_dir,
 };
 use astro_sight::config::ConfigService;
 use astro_sight::error::{AstroError, ErrorCode};
@@ -614,8 +614,8 @@ fn dispatch_command(
             swift_protocols,
         ),
         Commands::Doctor => cmd_doctor(output),
-        Commands::Session => cmd_session(output),
-        Commands::Mcp => cmd_mcp(output),
+        Commands::Session => cmd_session_with_generated(output, include_generated),
+        Commands::Mcp => cmd_mcp_with_generated(output, include_generated),
         Commands::Init { .. } | Commands::SkillInstall { .. } => unreachable!("handled above"),
     }
 }
