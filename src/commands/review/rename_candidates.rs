@@ -77,7 +77,7 @@ struct Reexport {
 pub(super) fn collect_rename_candidates(
     dir: &str,
     diff: &[DiffFile],
-    diff_text: &str,
+    sections: &FileSections<'_>,
     blobs: &GitBlobBatch,
 ) -> RenameReport {
     let mut report = RenameReport::default();
@@ -86,7 +86,6 @@ pub(super) fn collect_rename_candidates(
     let mut total_bytes = 0;
     let mut files: Vec<_> = diff.iter().collect();
     files.sort_by(|a, b| (&a.old_path, &a.new_path).cmp(&(&b.old_path, &b.new_path)));
-    let sections = FileSections::split(diff_text);
     for file in files {
         let old_start = old.len();
         let new_start = new.len();

@@ -78,7 +78,15 @@ pub(crate) fn detect_api_changes_with_renames(
     renames: &[crate::models::impact::DiffFile],
 ) -> ApiChanges {
     let base_blobs = crate::commands::git_input::GitBlobBatch::new(dir, base);
-    detect_api_changes_with_renames_and_blobs(dir, dir, base, diff_files, renames, &base_blobs)
+    detect_api_changes_with_renames_and_blobs(
+        dir,
+        dir,
+        base,
+        diff_files,
+        renames,
+        &base_blobs,
+        None,
+    )
 }
 
 /// 同じ review の base 読み手を、API 差分と改名候補の解析で共有する。
@@ -89,6 +97,7 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
     diff_files: &[crate::models::impact::DiffFile],
     renames: &[crate::models::impact::DiffFile],
     base_blobs: &crate::commands::git_input::GitBlobBatch,
+    worktree_diff: Option<&crate::engine::diff::DiffAnalysis<'_>>,
 ) -> ApiChanges {
     let mut buckets = ApiChangeBuckets::default();
     let mut rust_public = RustPublicApiContext::default();
@@ -170,11 +179,8 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
     let ref_index = ApiRefIndex::build(dir, &index_names);
     let old_ref_index = std::cell::OnceCell::new();
 
-    // process_modified_file → classify_signature_change → is_modified_closed_in_diff の per-file
-    // キャッシュ (import 行集合 / 変更行集合) を detect_api_changes スコープで 1 度確保し、
-    // 全 modified シンボル横断で共有する。per-symbol の git diff 起動 + tree-sitter parse を
-    // unique file 単位に削減 (#perf N+1 改善)。
-    let mut closure_caches = crate::commands::api_changes::ref_index::ApiClosureCaches::default();
+    // 変更行と構文木を同じ検出の全シンボルで共有する。
+    let mut closure_caches = ref_index::ApiClosureCaches::new(worktree_diff);
     // 走査で見つからない差分のファイルも、Python のモジュールの候補に数える (Issue #827)。
     closure_caches.python_imports = crate::engine::impact::PythonImportCache::with_changed_files(
         diff_files
@@ -510,7 +516,7 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
         .chain(reexport_added.into_iter().map(|c| (c, None)))
         .map(|(c, cfg_availability)| {
             let refs_internal =
-                count_internal_refs(&ref_index, dir, &c.file, &c.name, &mut closure_caches);
+                count_internal_refs(&ref_index, dir, &c.file, &c.name, state.closure_caches);
             ApiSymbol {
                 cfg_availability,
                 ..c.into_added_api_symbol(refs_internal)
@@ -518,6 +524,8 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
         })
         .collect();
 
+    let unresolved_modified_callers =
+        std::mem::take(&mut state.closure_caches.unresolved_modified_callers);
     let dependencies = type_dependency_symbols::by_path(&inputs);
     let type_dependency_symbols = type_dependency_symbols::collect(
         &dependencies,
@@ -549,7 +557,7 @@ pub(crate) fn detect_api_changes_with_renames_and_blobs(
         implementations: Vec::new(),
         added_reference_summary,
         type_dependency_symbols,
-        unresolved_modified_callers: closure_caches.unresolved_modified_callers,
+        unresolved_modified_callers,
         removed_unresolved,
         uncertain_removals: buckets.uncertain_removals,
         parse_truncations: buckets.parse_truncations,

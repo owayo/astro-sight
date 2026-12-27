@@ -99,9 +99,8 @@ fn rust_cargo_graph_unchanged(
     scan: &diff::BlockScan,
     diff_files: &[DiffFile],
     dir: &Path,
-    input: &str,
+    sections: &diff::FileSections<'_>,
 ) -> bool {
-    let sections = std::cell::LazyCell::new(|| diff::FileSections::split(input));
     scan.complete
         && scan.blocks.iter().all(|block| {
             block_keeps_rust_cargo_inputs(block, diff_files, false, |path| {
@@ -394,7 +393,14 @@ pub fn analyze_impact_streaming<F>(
 where
     F: FnMut(FileImpact) -> Result<()>,
 {
-    analyze_impact_at_checkout(diff_input, dir, options, dir, on_file_impact)?.ensure_complete()
+    analyze_impact_at_checkout(
+        &diff::DiffAnalysis::new(diff_input)?,
+        dir,
+        options,
+        dir,
+        on_file_impact,
+    )?
+    .ensure_complete()
 }
 
 pub(crate) type UnverifiedObjectMembers = HashMap<String, HashSet<String>>;
@@ -432,7 +438,7 @@ impl ReviewImpactEvidence {
 }
 
 pub(crate) fn analyze_impact_at_checkout<F>(
-    diff_input: &str,
+    analysis: &diff::DiffAnalysis<'_>,
     dir: &Path,
     options: &crate::models::impact::ContextAnalysisOptions,
     checkout: &Path,
@@ -442,7 +448,8 @@ where
     F: FnMut(FileImpact) -> Result<()>,
 {
     use crate::commands::log_phase;
-    let diff_files = diff::parse_unified_diff_checked(diff_input)?;
+    let diff_input = analysis.input();
+    let diff_files = analysis.files();
     // 全 changed file が lexer-only 言語 (Xojo) の場合は cross-file impact 解析を skip。
     // 理由: lexer 経路の cross-file refs は汎用名 noise が多く実用精度が出ない (本格対応は将来 PR)。
     // env 名は後方互換のため v26.5 系 `ASTRO_SIGHT_FORCE_CI_LANG_IMPACT` を維持。
@@ -450,7 +457,7 @@ where
     // Pass 2 は `all_file_contexts_case_insensitive` で同じ趣旨の判定を **別の入力集合**
     // (Pass 1 の存在/境界/parse フィルタ通過後の FileContext) に対して再度行う。
     // 判定対象が違うので片方に寄せて統合しないこと (多層防御)。
-    if should_skip_ci_only_diff(&diff_files) {
+    if should_skip_ci_only_diff(diff_files) {
         log_phase("context.skip_ci_only", "applied", 0);
         return Ok(ReviewImpactEvidence::default());
     }
@@ -460,25 +467,26 @@ where
     // 再輸出の移動と削除済み宣言・use の索引を diff 全体から一度だけ構築する。
     let mut reexport_moves = ReexportMoveIndex::build(diff_input);
     // 「純粋な移動」の証拠として、移動元の旧宣言と移動先の新宣言の全体を AST で照合する。
-    reexport_moves.verify_declarations(diff_input, |path| new_side_source.read_checked(dir, path));
+    let sections = analysis.sections();
+    reexport_moves.verify_declarations(sections, |path| new_side_source.read_checked(dir, path));
     let diff_blocks = std::cell::LazyCell::new(|| diff::scan_blocks(diff_input));
     let cargo_layout_unchanged = std::cell::LazyCell::new(|| {
         options.new_side == crate::models::impact::DiffNewSide::WorkingTree
-            && rust_cargo_inputs_unchanged(&diff_blocks, &diff_files, false)
+            && rust_cargo_inputs_unchanged(&diff_blocks, diff_files, false)
     });
     let cargo_inputs_known =
-        std::cell::LazyCell::new(|| rust_cargo_inputs_unchanged(&diff_blocks, &diff_files, true));
+        std::cell::LazyCell::new(|| rust_cargo_inputs_unchanged(&diff_blocks, diff_files, true));
     let rust_project = std::cell::OnceCell::new();
     let build_project = || {
         let mut project = rust_path_owner::RustPathOwnerProjectProof::new(
             dir,
             *cargo_layout_unchanged
-                && rust_path_owner::module_wiring_unchanged(dir, &diff_files, diff_input),
+                && rust_path_owner::module_wiring_unchanged(dir, diff_files, diff_input),
             *cargo_layout_unchanged
-                && rust_path_owner::private_scope_wiring_unchanged(dir, &diff_files, diff_input),
+                && rust_path_owner::private_scope_wiring_unchanged(dir, diff_files, diff_input),
             options.new_side == crate::models::impact::DiffNewSide::WorkingTree
                 && *cargo_inputs_known,
-            &diff_files,
+            diff_files,
             diff_input,
         );
         project.layout_checkout = checkout.to_owned();
@@ -509,8 +517,7 @@ where
         contracts,
         included_count,
     } = pass1::collect(
-        diff_input,
-        &diff_files,
+        analysis,
         dir,
         &new_side_source,
         &reexport_moves,
@@ -529,13 +536,12 @@ where
         0,
     );
 
-    let sections = diff::FileSections::split(diff_input);
-    let versions = removed::Versions::new(dir, &new_side_source, &diff_files, &sections);
+    let versions = removed::Versions::new(dir, &new_side_source, diff_files, sections);
     let mut bindings = Vec::new();
     let (field_removals, field_leftovers) = removed::fields::leftovers(
         dir,
         &fields,
-        &diff_files,
+        diff_files,
         &versions,
         removals.len(),
         &mut bindings,
@@ -551,12 +557,12 @@ where
             rejected_calls: &[],
             narrowed: &[],
             uses: &[],
-            diff_files: &diff_files,
+            diff_files,
             versions: &versions,
-            sections: &sections,
+            sections,
         };
         let mut stale = stale_calls::StaleCalls::find(&stale, |_, _, _, _| false);
-        let mut removed_impacts = removed::Impacts::new(&removals, field_leftovers, &diff_files);
+        let mut removed_impacts = removed::Impacts::new(&removals, field_leftovers, diff_files);
         for (index, mut change) in assemble_without_cross_file(file_contexts)
             .into_iter()
             .enumerate()
@@ -597,7 +603,7 @@ where
     let cargo_graph_enabled = *cargo_layout_unchanged
         || (matches!(new_side_source, NewSideSource::WorkingTree)
             && file_contexts.iter().any(|ctx| ctx.lang_id == LangId::Rust)
-            && rust_cargo_graph_unchanged(&diff_blocks, &diff_files, dir, diff_input));
+            && rust_cargo_graph_unchanged(&diff_blocks, diff_files, dir, sections));
     let pass2_maps = stream_caller_maps(
         &mut file_contexts,
         &all_symbol_names,
@@ -614,8 +620,7 @@ where
             reexport_moves: &reexport_moves,
             cargo_graph_enabled,
             rust_project: rust_project.into_inner().unwrap_or_else(build_project),
-            rust_diff_files: &diff_files,
-            rust_diff_input: diff_input,
+            analysis,
         },
     )?;
     log_phase("context.pass2", "end", t.elapsed().as_millis());
@@ -637,16 +642,16 @@ where
         removals.leftovers(removed_uses, &versions)
     };
     leftovers.extend(field_leftovers);
-    let mut removed_impacts = removed::Impacts::new(&removals, leftovers, &diff_files);
+    let mut removed_impacts = removed::Impacts::new(&removals, leftovers, diff_files);
     let stale = stale_calls::Input {
         dir,
         changes: &callables,
         rejected_calls: &rejected_calls,
         narrowed: &narrowed,
         uses: &narrowed_uses,
-        diff_files: &diff_files,
+        diff_files,
         versions: &versions,
-        sections: &sections,
+        sections,
     };
     let mut stale_calls = stale_calls::StaleCalls::find(&stale, |context, path, line, name| {
         let callers = string_pool
@@ -834,23 +839,64 @@ fn symbol_lines_all_added(
     (sym_start..=sym_end).all(|l| changed_new_lines.contains(&l))
 }
 
-/// hunk に削除行 (`-` 行) が含まれるかを old/new の行数整合から算術的に導出する。
-/// 純追加 hunk では `new_count == old_count(=context 行数) + added_in_hunk` が成立する。
-/// 削除があると old_count に new 側へ現れない行が含まれ、この等式が崩れる。これにより
-/// 削除本文を持たない `HunkInfo` でも (old 側 parse 不要で) 削除有無を判定できる。
-fn hunk_has_removed_lines(
-    hunk: &HunkInfo,
-    hunk_start: usize,
-    hunk_end: usize,
-    changed_new_lines: &std::collections::HashSet<usize>,
-) -> bool {
-    let added_in_hunk = (hunk_start..hunk_end)
-        .filter(|l| changed_new_lines.contains(l))
-        .count();
-    // old_count は外部 diff 入力 (context --diff / --diff-file / session) では巨大値に
-    // なり得るため saturating_add で overflow を防ぐ。wrap すると削除を見逃して "added" に
-    // 倒れる fail-open になるが、saturate すれば usize::MAX != new_count = 削除あり扱いの
-    // "modified" に倒れて fail-closed になる。
+/// 変更ファイル単位で作り、impl の選別・影響抽出・宣言の再照合で共有する。
+struct HunkIndex<'a> {
+    hunks: &'a [HunkInfo],
+    facts: Option<&'a diff::ChangedLineFacts>,
+    has_removals: Vec<bool>,
+    ordered: bool,
+}
+
+fn hunk_range(hunk: &HunkInfo) -> std::ops::Range<usize> {
+    let start = hunk.new_start.saturating_sub(1);
+    start..start.saturating_add(hunk.new_count)
+}
+
+impl<'a> HunkIndex<'a> {
+    fn new(hunks: &'a [HunkInfo], facts: Option<&'a diff::ChangedLineFacts>) -> Self {
+        // 外部 diff の行数は極端に大きいことがある。実際に出現した追加行だけを数える。
+        let mut added: Vec<_> = facts
+            .into_iter()
+            .flat_map(|f| f.added_lines.iter().copied())
+            .collect();
+        added.sort_unstable();
+        let has_removals = hunks
+            .iter()
+            .map(|hunk| hunk_has_removed_lines(hunk, &added))
+            .collect();
+        let ordered = hunks.is_sorted_by(|a, b| hunk_range(a).end <= hunk_range(b).start);
+        Self {
+            hunks,
+            facts,
+            has_removals,
+            ordered,
+        }
+    }
+
+    fn candidates(&self, start: usize, end: usize) -> impl Iterator<Item = (&HunkInfo, bool)> {
+        // 区間が重なる・前後する入力は、先に一致した hunk を優先するため並べ替えない。
+        let mut indices = 0..self.hunks.len();
+        if self.ordered {
+            // 純削除は幅が 0 なので、開始行と終端が一致する区間も候補に含める。
+            indices.start = self.hunks.partition_point(|h| hunk_range(h).end < start);
+            indices.end = self.hunks.partition_point(|h| hunk_range(h).start <= end);
+        }
+        indices.map(|i| (&self.hunks[i], self.has_removals[i]))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static HUNK_COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 純追加なら、旧側の行数（文脈行）と追加行数の和が新側の行数に一致する。
+fn hunk_has_removed_lines(hunk: &HunkInfo, added: &[usize]) -> bool {
+    #[cfg(test)]
+    HUNK_COUNTS.set(HUNK_COUNTS.get() + 1);
+    let range = hunk_range(hunk);
+    let added_in_hunk = added.partition_point(|&line| line < range.end)
+        - added.partition_point(|&line| line < range.start);
     hunk.old_count.saturating_add(added_in_hunk) != hunk.new_count
 }
 
@@ -885,9 +931,10 @@ fn find_affected_symbols(
     hunks: &[HunkInfo],
     facts: Option<&crate::engine::diff::ChangedLineFacts>,
 ) -> Vec<AffectedSymbol> {
+    let index = HunkIndex::new(hunks, facts);
     syms.iter()
         .filter_map(|sym| {
-            classify_symbol_change(sym, hunks, facts).map(|change_type| AffectedSymbol {
+            classify_symbol_change(sym, &index).map(|change_type| AffectedSymbol {
                 qualified_name: None,
                 change_evidence: None,
                 name: sym.name.clone(),
@@ -905,15 +952,16 @@ fn find_affected_symbols(
 /// 1 件がどのシンボルを指すかを後段 (`declaration`) が引き直すときにも使う。
 fn classify_symbol_change(
     sym: &crate::models::symbol::Symbol,
-    hunks: &[HunkInfo],
-    facts: Option<&crate::engine::diff::ChangedLineFacts>,
+    index: &HunkIndex<'_>,
 ) -> Option<&'static str> {
+    let facts = index.facts;
     let changed_new_lines = facts.map(|f| &f.added_lines);
-    for hunk in hunks {
-        let hunk_start = hunk.new_start.saturating_sub(1); // 1-indexed to 0-indexed
-        let hunk_end = hunk_start.saturating_add(hunk.new_count);
-        let sym_start = sym.range.start.line;
-        let sym_end = sym.range.end.line;
+    let sym_start = sym.range.start.line;
+    let sym_end = sym.range.end.line;
+    for (hunk, has_removals) in index.candidates(sym_start, sym_end) {
+        let range = hunk_range(hunk);
+        let hunk_start = range.start;
+        let hunk_end = range.end;
 
         // オーバーラップチェック。
         // tree-sitter の range.end.line は包含的（シンボル最終バイトが乗る行）
@@ -956,10 +1004,8 @@ fn classify_symbol_change(
             // - hunk old_count==0: シンボル全体を hunk が覆う場合のみ "added"。hunk が
             //   部分的にしか覆わない場合は既存シンボル内への行追加なので "modified"。
             // - それ以外: "modified"。
-            let all_added_no_removal = changed_new_lines.is_some_and(|cl| {
-                symbol_lines_all_added(sym_start, sym_end, cl)
-                    && !hunk_has_removed_lines(hunk, hunk_start, hunk_end, cl)
-            });
+            let all_added_no_removal = changed_new_lines
+                .is_some_and(|cl| !has_removals && symbol_lines_all_added(sym_start, sym_end, cl));
             let change_type = if hunk.new_count == 0 {
                 "modified"
             } else if all_added_no_removal {
@@ -1260,7 +1306,7 @@ mod tests {
                 &diff::scan_blocks(&input),
                 &diff::parse_unified_diff(&input),
                 dir.path(),
-                &input,
+                &diff::FileSections::split(&input),
             )
         };
         let package = "[package]\nname = 'a'\n";
@@ -1618,6 +1664,84 @@ mod tests {
         assert_eq!(
             result[0].change_type, "modified",
             "既存シンボル内への部分追加 (hunk が symbol を覆わない) は modified"
+        );
+    }
+
+    #[test]
+    fn find_affected_counts_additions_once_per_hunk() {
+        let syms: Vec<_> = (1..=128).map(|line| make_sym("f", line, line)).collect();
+        let facts = added_only(&(1..=128).collect());
+        let mut hunk = HunkInfo {
+            old_start: 1,
+            old_count: 1,
+            new_start: 1,
+            new_count: 129,
+        };
+        for expected in ["added", "modified"] {
+            HUNK_COUNTS.set(0);
+            let result = find_affected_symbols(&syms, std::slice::from_ref(&hunk), Some(&facts));
+            assert_eq!(result.len(), syms.len());
+            assert!(result.iter().all(|sym| sym.change_type == expected));
+            assert_eq!(HUNK_COUNTS.get(), 1);
+            hunk.old_count += 1;
+        }
+    }
+
+    #[test]
+    fn find_affected_preserves_first_overlapping_hunk_in_input_order() {
+        let syms = [make_sym("f", 4, 4)];
+        let facts = added_only(&[4].into_iter().collect());
+        let pure = HunkInfo {
+            old_start: 1,
+            old_count: 4,
+            new_start: 1,
+            new_count: 5,
+        };
+        let mixed = HunkInfo {
+            old_start: 5,
+            old_count: 2,
+            new_start: 5,
+            new_count: 2,
+        };
+        let mut hunks = [mixed, pure];
+        assert_eq!(
+            find_affected_symbols(&syms, &hunks, Some(&facts))[0].change_type,
+            "modified"
+        );
+        hunks.reverse();
+        assert_eq!(
+            find_affected_symbols(&syms, &hunks, Some(&facts))[0].change_type,
+            "added"
+        );
+    }
+
+    #[test]
+    fn find_affected_limits_huge_counts_to_actual_added_lines() {
+        let syms = [make_sym("f", 8, 8)];
+        let facts = added_only(&[8].into_iter().collect());
+        let mut hunks = [
+            HunkInfo {
+                old_start: 1,
+                old_count: 2,
+                new_start: 1,
+                new_count: 2,
+            },
+            HunkInfo {
+                old_start: 3,
+                old_count: 1,
+                new_start: 3,
+                new_count: usize::MAX,
+            },
+        ];
+        assert_eq!(
+            find_affected_symbols(&syms, &hunks, Some(&facts))[0].change_type,
+            "modified"
+        );
+        hunks[1].old_count = usize::MAX;
+        hunks[1].new_count = 7;
+        assert_eq!(
+            find_affected_symbols(&syms, &hunks, Some(&facts))[0].change_type,
+            "modified"
         );
     }
 

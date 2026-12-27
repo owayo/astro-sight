@@ -321,13 +321,12 @@ impl DiffCallerResolution {
     pub(crate) fn build<'a, I>(
         dir: &str,
         affected_paths: I,
-        diff_input: &str,
+        sections: &crate::engine::diff::FileSections<'_>,
         diff_files: &[crate::models::impact::DiffFile],
     ) -> Self
     where
         I: IntoIterator<Item = &'a str>,
     {
-        let sections = crate::engine::diff::FileSections::split(diff_input);
         let mut changed_lines_canonical: std::collections::HashMap<
             std::path::PathBuf,
             HashSet<usize>,
@@ -490,7 +489,12 @@ mod common_tests {
             " print(helper(3))\n",
         );
         let diff_files = crate::engine::diff::parse_unified_diff(diff);
-        let resolution = DiffCallerResolution::build(dir_str, ["util.py"], diff, &diff_files);
+        let resolution = DiffCallerResolution::build(
+            dir_str,
+            ["util.py"],
+            &crate::engine::diff::FileSections::split(diff),
+            &diff_files,
+        );
 
         assert!(
             resolution.is_resolved(dir_str, "script.py", 3),

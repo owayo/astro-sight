@@ -979,7 +979,7 @@ pub(crate) fn build_review_hook_json_for_diff(
         dir,
         strict_const_values,
         strict_type_annotations,
-        diff_input,
+        &crate::engine::diff::FileSections::split(diff_input),
         diff_files,
         &HookImpactEvidence::default(),
     )
@@ -990,7 +990,7 @@ fn build_review_hook_json_with_compatibility(
     dir: &str,
     strict_const_values: bool,
     strict_type_annotations: bool,
-    diff_input: &str,
+    sections: &crate::engine::diff::FileSections<'_>,
     diff_files: &[crate::models::impact::DiffFile],
     evidence: &HookImpactEvidence,
 ) -> HookJsonBuild {
@@ -1012,7 +1012,7 @@ fn build_review_hook_json_with_compatibility(
         dir,
         DiffCallerResolution::affected_paths(&result.impact.changes)
             .filter(|p| !constructor_files.contains(p)),
-        diff_input,
+        sections,
         diff_files,
     );
     let groups = collect_hook_impact_groups(result, &policy, &resolution, dir);
@@ -1274,7 +1274,7 @@ pub(super) fn review_hook_output(
     dir: &str,
     strict_const_values: bool,
     strict_type_annotations: bool,
-    diff_input: &str,
+    sections: &crate::engine::diff::FileSections<'_>,
     diff_files: &[crate::models::impact::DiffFile],
     evidence: &HookImpactEvidence,
 ) -> Result<bool> {
@@ -1283,7 +1283,7 @@ pub(super) fn review_hook_output(
         dir,
         strict_const_values,
         strict_type_annotations,
-        diff_input,
+        sections,
         diff_files,
         evidence,
     );

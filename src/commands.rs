@@ -632,7 +632,7 @@ pub fn cmd_context(service: &AppService, opts: &CmdContextOpts<'_>) -> Result<()
     let mut opened = false;
     let mut changes_count = 0usize;
     let queried = service.analyze_context_streaming_at_checkout(
-        &diff_input,
+        &crate::engine::diff::DiffAnalysis::new(&diff_input)?,
         dir,
         &options,
         dir,
@@ -741,19 +741,20 @@ pub fn cmd_impact(service: &AppService, opts: &CmdImpactOpts<'_>) -> Result<()> 
         rust_type_evidence: evidence,
         ..Default::default()
     };
-    let result = service.analyze_context(&diff_input, dir, &options)?;
+    let analysis = crate::engine::diff::DiffAnalysis::new(&diff_input)?;
+    let (result, _) = service.analyze_context_at_checkout(&analysis, dir, &options, dir)?;
 
     // 呼び出し側が diff 内で解決済みかの判定 (`DiffCallerResolution` の doc 参照)。
     // `result.changes` は affected シンボルを持つファイルしか含まないため、それだけで判定すると
     // トップレベルの呼び出しだけを更新したファイル (Python / JS のスクリプト等) が diff 外扱いに
     // なり、更新済みの呼び出し側で "Unresolved impacts found" と誤ってブロックする。
     // 変更ファイルのパスは事前に canonicalize してキャッシュする (O(M) syscall)。
-    let diff_files = crate::engine::diff::parse_unified_diff(&diff_input);
+    let diff_files = analysis.files();
     let resolution = DiffCallerResolution::build(
         dir,
         DiffCallerResolution::affected_paths(&result.changes),
-        &diff_input,
-        &diff_files,
+        analysis.sections(),
+        diff_files,
     );
     // 未解決 caller がある場合だけ API 互換証拠を確認する。関数ヘッダ差分は要求しない。
     let compatible_symbols = if result.changes.iter().any(|change| {
@@ -767,7 +768,7 @@ pub fn cmd_impact(service: &AppService, opts: &CmdImpactOpts<'_>) -> Result<()> 
             base.unwrap_or(crate::git_support::DEFAULT_GIT_BASE),
             git,
             staged,
-            &diff_files,
+            diff_files,
         )
     } else {
         std::collections::BTreeMap::new()

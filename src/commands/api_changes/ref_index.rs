@@ -668,8 +668,7 @@ pub(crate) fn is_modified_closed_in_diff(
     // AST ベースの import 行集合でも除外する。import/use 文内の参照は signature 変更に
     // 追随する必要がない (api.mod 誤検出 2026-05-31: grouped use 継続行を未更新 caller と
     // 誤判定して blocking していた問題への対応)。
-    // 2 つのキャッシュは detect_api_changes スコープで生成して全 modified シンボルで共有する。
-    // per-symbol の git diff サブプロセス起動と tree-sitter parse を unique file 単位に削減する。
+    // 変更行と構文木は、同じ検出の全 modified シンボルで共有する。
     let call_refs = collect_call_refs(&target.refs, input.dir, target.bare, caches);
     if call_refs.is_empty() && target.aliases.uses.is_empty() {
         return false;
@@ -1108,9 +1107,7 @@ fn prepare_closure_target<'a>(
                 return false;
             };
             caches
-                .changed_new_lines
-                .entry(df.new_path.clone())
-                .or_insert_with(|| std::rc::Rc::new(changed_new_lines_for_diff_file(dir, base, df)))
+                .changed_lines(dir, base, df, diff_files.diff_files)
                 .contains(&r.line)
         });
     let is_go_function = target_lang == Some(crate::language::LangId::Go)
@@ -1476,12 +1473,7 @@ fn prove_reference_updated(
     };
     // HunkInfo の new 範囲は context 行を含むため、git diff から実 `+` 行集合を取得して照合する
     // (codex 指摘: context 行に古い呼び出しが入ると未更新 caller を誤って closed 判定してしまう)。
-    let mut changed = std::rc::Rc::clone(
-        caches
-            .changed_new_lines
-            .entry(df.new_path.clone())
-            .or_insert_with(|| std::rc::Rc::new(changed_new_lines_for_diff_file(dir, base, df))),
-    );
+    let mut changed = caches.changed_lines(dir, base, df, diff_files.diff_files);
     if let Some(moved_from) = input.moved_from
         && caches.path_ids.matches(target_new_path, &r.path, dir)
     {
@@ -2006,12 +1998,9 @@ fn closed_via_local_const_argument(
 
 /// `is_modified_closed_in_diff` で `detect_api_changes` 呼び出し 1 回の間だけ生かす per-file
 /// キャッシュをまとめた構造体。
-///
-/// modified シンボル 1 件毎に再生成すると、refs が走る `unique_file` 数分の `git diff` 起動と
-/// tree-sitter parse が M×F 回走る。`detect_api_changes` で 1 度だけ確保して使い回すことで
-/// unique file 単位の F 回に圧縮する。
 #[derive(Default)]
-pub(crate) struct ApiClosureCaches {
+pub(crate) struct ApiClosureCaches<'a> {
+    worktree_sections: Option<&'a crate::engine::diff::FileSections<'a>>,
     path_ids: std::rc::Rc<PathIds>,
     java_calls: HashMap<String, HashMap<(usize, usize), String>>,
     /// (参照ファイル, 名前) → 同じ名前のメソッドの宣言と呼び出し。
@@ -2039,7 +2028,7 @@ pub(crate) struct ApiClosureCaches {
     pub(super) python_optional_removal: super::python_optional_removal::RemovalCache,
     /// `import_statement_lines_for_ref` の (ref path → import 行集合) キャッシュ。
     pub(crate) import_lines: std::collections::HashMap<String, std::collections::HashSet<usize>>,
-    /// `changed_new_lines_for_file` の (new_path → 実際に変更/追加された new 行集合) キャッシュ。
+    /// new_path → 実際に変更・追加された行の集合。
     /// 呼び出し参照の証明の途中で他のキャッシュと同時に使うため、集合は共有で持つ。
     pub(crate) changed_new_lines:
         std::collections::HashMap<String, std::rc::Rc<std::collections::HashSet<usize>>>,
@@ -2224,18 +2213,113 @@ pub(crate) fn import_statement_lines_for_ref(
     crate::engine::imports::import_statement_lines(tree.root_node())
 }
 
-/// diff ファイル 1 件について、new 側で実際に追加/変更された 0-indexed 行集合を返す。
-///
-/// `--git` が diff に合成した未追跡ファイルは `git diff <base>` に現れないため、git から
-/// 取り直すと常に空集合になり、追随済みの呼び出し側まで未更新と誤判定していた
-/// (`git add -N` しただけで結果が変わる)。
-///
-/// - 新規ファイル (`old_path == /dev/null`) は new 側の全行が追加行なので、hunk の new 範囲を
-///   そのまま使う。context 行を含まない hunk (`old_count == 0`) だけを使うので、`+` 行以外を
-///   追加行と数えることはない。
-/// - 既存ファイルの hunk は context 行を含み、`HunkInfo` からは `+` 行を区別できないため
-///   従来どおり git diff から実 `+` 行を取る。未追跡ファイルへの rename (削除 + 未追跡の
-///   合成) だけは git diff に new 側が現れないので `untracked_rename_added_lines` で補う。
+impl<'a> ApiClosureCaches<'a> {
+    pub(super) fn new(worktree_diff: Option<&'a crate::engine::diff::DiffAnalysis<'_>>) -> Self {
+        // index から外したファイルを同じパスに作り直すと、合成 rename でも旧名と新名が
+        // 一致する。合成 hunk を Git の追加行とみなさず、rename があればまとめて取り直す。
+        let worktree_sections = worktree_diff
+            .filter(|diff| !diff.input().contains("\nrename from "))
+            .map(crate::engine::diff::DiffAnalysis::sections);
+        Self {
+            worktree_sections,
+            ..Self::default()
+        }
+    }
+
+    fn changed_lines(
+        &mut self,
+        dir: &str,
+        base: &str,
+        df: &crate::models::impact::DiffFile,
+        files: &[crate::models::impact::DiffFile],
+    ) -> std::rc::Rc<HashSet<usize>> {
+        let path = &df.new_path;
+        if let Some(lines) = self.changed_new_lines.get(path) {
+            return std::rc::Rc::clone(lines);
+        }
+        let lines = if df.old_path != *path {
+            changed_new_lines_for_diff_file(dir, base, df)
+        } else if !valid_diff_path(path) || validate_git_revision(base, "--base").is_err() {
+            HashSet::new()
+        } else if let Some(sections) = self.worktree_sections {
+            added_lines(sections, path)
+        } else {
+            self.load_modified_lines(dir, base, files);
+            return self
+                .changed_new_lines
+                .get(path)
+                .cloned()
+                .unwrap_or_default();
+        };
+        let lines = std::rc::Rc::new(lines);
+        self.changed_new_lines
+            .insert(path.clone(), std::rc::Rc::clone(&lines));
+        lines
+    }
+
+    /// 明示 diff や index の解析では、必要になった時点で同名の変更をまとめて照合する。
+    /// Windows のコマンド行の長さに余裕を持たせ、引数が長いときは分ける。
+    fn load_modified_lines(
+        &mut self,
+        dir: &str,
+        base: &str,
+        files: &[crate::models::impact::DiffFile],
+    ) {
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        let mut length = 0;
+        for df in files {
+            let path = df.new_path.as_str();
+            if !seen.insert(path)
+                || df.old_path != path
+                || !valid_diff_path(path)
+                || self.changed_new_lines.contains_key(path)
+            {
+                continue;
+            }
+            let cost = path.encode_utf16().count() + 3;
+            if !paths.is_empty() && length + cost > 16 * 1024 {
+                self.load_batch(dir, base, &paths);
+                paths.clear();
+                length = 0;
+            }
+            paths.push(path);
+            length += cost;
+        }
+        if !paths.is_empty() {
+            self.load_batch(dir, base, &paths);
+        }
+    }
+
+    fn load_batch(&mut self, dir: &str, base: &str, paths: &[&str]) {
+        // 失敗した比較は空集合を覚え、同じ検出中に再試行しない。
+        let diff = changed_line_diff(dir, base, paths, false).unwrap_or_default();
+        let sections = crate::engine::diff::FileSections::split(&diff);
+        for &path in paths {
+            self.changed_new_lines.insert(
+                path.to_owned(),
+                std::rc::Rc::new(added_lines(&sections, path)),
+            );
+        }
+    }
+}
+
+fn valid_diff_path(path: &str) -> bool {
+    crate::engine::impact::is_safe_diff_path(path) && is_valid_git_path(path)
+}
+
+fn added_lines(sections: &crate::engine::diff::FileSections<'_>, path: &str) -> HashSet<usize> {
+    // 同じパスに複数の区間がある場合は、どの変更の追加行か証明できない。
+    match sections.get(path) {
+        std::borrow::Cow::Borrowed(section) => {
+            crate::engine::diff::extract_changed_new_lines(section, path)
+        }
+        std::borrow::Cow::Owned(_) => HashSet::new(),
+    }
+}
+
+/// 未追跡を含む新規ファイルでは旧側が空の hunk に限り、全行を追加と数える。
+/// 改名では旧名も Git に渡し、持ち越した呼び出しを新規の呼び出しと区別する。
 fn changed_new_lines_for_diff_file(
     dir: &str,
     base: &str,
@@ -2252,19 +2336,17 @@ fn changed_new_lines_for_diff_file(
             })
             .collect();
     }
-    let changed = changed_new_lines_for_file(dir, base, &df.old_path, &df.new_path);
-    if !changed.is_empty()
-        || df.hunks.is_empty()
-        || df.old_path == df.new_path
-        || !is_untracked_path(dir, &df.new_path)
-    {
+    let Some(diff) = changed_line_diff(dir, base, &[&df.old_path, &df.new_path], true) else {
+        return HashSet::new();
+    };
+    let changed = crate::engine::diff::extract_changed_new_lines(&diff, &df.new_path);
+    if !changed.is_empty() || df.hunks.is_empty() || !is_untracked_path(dir, &df.new_path) {
         return changed;
     }
     untracked_rename_added_lines(dir, base, &df.old_path, &df.new_path).unwrap_or(changed)
 }
 
 /// 参照のあるファイル `ref_path` の実変更行 (0-indexed)。diff に無いファイルは None。
-/// 1 回の検出の中ではファイルごとに 1 回だけ git diff を取る。
 pub(super) fn changed_lines_for_ref_path(
     dir: &str,
     base: &str,
@@ -2273,12 +2355,7 @@ pub(super) fn changed_lines_for_ref_path(
     caches: &mut ApiClosureCaches,
 ) -> Option<std::rc::Rc<std::collections::HashSet<usize>>> {
     let df = diff_files.find(ref_path)?;
-    Some(std::rc::Rc::clone(
-        caches
-            .changed_new_lines
-            .entry(df.new_path.clone())
-            .or_insert_with(|| std::rc::Rc::new(changed_new_lines_for_diff_file(dir, base, df))),
-    ))
+    Some(caches.changed_lines(dir, base, df, diff_files.diff_files))
 }
 
 /// `path` (dir 相対) が git の index に無い (= 未追跡) か。判定できなければ false
@@ -2326,56 +2403,60 @@ fn untracked_rename_added_lines(
     )
 }
 
-/// `git diff <base> -M -- <old_path> <new_path>` を解析し、new 側で実際に追加/変更された
-/// 0-indexed 行集合を返す。取得・解析に失敗した場合は空集合 (= どの参照も追随済みと見なさず
-/// blocking 維持) を返す。
-pub(crate) fn changed_new_lines_for_file(
+pub(crate) fn changed_line_diff(
     dir: &str,
     base: &str,
-    old_path: &str,
-    new_path: &str,
-) -> std::collections::HashSet<usize> {
-    use std::collections::HashSet;
-    if validate_git_revision(base, "--base").is_err() || !is_valid_git_path(new_path) {
-        return HashSet::new();
+    paths: &[&str],
+    rename: bool,
+) -> Option<String> {
+    use std::process::Stdio;
+
+    if validate_git_revision(base, "--base").is_err()
+        || !paths.iter().all(|path| valid_diff_path(path))
+    {
+        return None;
     }
-    // rename 検出を有効化 (-M)。rename された caller を new_path だけの pathspec で diff すると
-    // Git は「新規ファイル全行追加」として返し、未更新の古い呼び出しまで changed に見えてしまう
-    // (codex 指摘)。old_path も pathspec に含めて rename-aware な diff にする。
-    // core.quotepath=off で非 ASCII 名の 8 進クォートを避け、通常の差分と同じ形式で受け取る。
-    // --relative: `old_path` / `new_path` は `dir` 相対 (pathspec も cwd 基準) なので、
-    // 出力ヘッダも `dir` 相対に揃えないと `extract_changed_new_lines` の new_path 照合が
-    // サブディレクトリ実行で外れる。`--dir` = リポジトリルートでは無変化。
-    // GIT_DIFF_PARSEABLE_OUTPUT_ARGS: 利用者の git 設定 (`diff.mnemonicPrefix` / `color.diff` /
-    // `diff.external` 等) で出力形式が変わると new_path 照合が外れ、追随済みの参照まで
-    // blocking に残る (`GIT_DIFF_PARSEABLE_OUTPUT_ARGS` の doc 参照)。
-    let mut args: Vec<&str> = vec!["-c", "core.quotepath=off", "diff"];
-    args.extend(crate::git_support::GIT_DIFF_PARSEABLE_OUTPUT_ARGS);
-    args.extend(["--relative", base]);
-    let snapshot_tree = crate::git_support::index_snapshot_tree(dir);
-    if let Some(tree) = snapshot_tree.as_deref() {
-        args.push(tree);
+    let mut command = crate::git_support::git_command_for_dir(dir);
+    command
+        .args([
+            "--literal-pathspecs",
+            "-c",
+            "core.quotepath=off",
+            "diff",
+            "--relative",
+        ])
+        .args(crate::git_support::GIT_DIFF_PARSEABLE_OUTPUT_ARGS);
+    if rename {
+        command.arg("--find-renames");
+    } else {
+        // 別々の変更を改名として結び付けず、比較元にないファイルの全行追加も使わない。
+        command.args(["--no-renames", "--diff-filter=M"]);
     }
-    args.extend(["-M", "--"]);
-    if old_path != "/dev/null" && old_path != new_path {
-        if !is_valid_git_path(old_path) {
-            return HashSet::new();
-        }
-        args.push(old_path);
+    command.arg(base);
+    if let Some(tree) = crate::git_support::index_snapshot_tree(dir) {
+        command.arg(tree);
     }
-    args.push(new_path);
-    let output = crate::git_support::git_command_for_dir(dir)
-        .args(&args)
+    #[cfg(test)]
+    tests::CHANGE_DIFFS.set(tests::CHANGE_DIFFS.get() + 1);
+    let mut child = command
+        .arg("--")
+        .args(paths)
         .current_dir(dir)
-        .output();
-    let Ok(output) = output else {
-        return HashSet::new();
-    };
-    if !output.status.success() {
-        return HashSet::new();
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let output = crate::commands::common::read_bytes_limited_and_drain(
+        child.stdout.take()?,
+        crate::commands::common::MAX_INPUT_SIZE,
+        "git diff output",
+    );
+    if !child.wait().ok()?.success() {
+        return None;
     }
-    let diff = String::from_utf8_lossy(&output.stdout);
-    crate::engine::diff::extract_changed_new_lines(&diff, new_path)
+    String::from_utf8(output.ok()?).ok()
 }
 
 /// diff の new_path (dir 相対) と参照 path (dir 相対 or 絶対) が同一ファイルを指すか判定する。
@@ -2486,6 +2567,118 @@ mod tests {
     use super::*;
     use crate::engine::parser;
     use crate::language::LangId;
+
+    thread_local! {
+        pub(super) static CHANGE_DIFFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn changed_lines_batch_excludes_context_and_reuses_git_results() {
+        for count in [1, 10, 100] {
+            assert_changed_callers(count);
+        }
+    }
+
+    fn assert_changed_callers(count: usize) {
+        use crate::commands::tests::common::{
+            git_commit_files, init_git_repo_for_test, resolve_git_diff_parts,
+        };
+
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path().to_str().unwrap();
+        init_git_repo_for_test(repo.path());
+        let before = "import { foo } from './foo';\nfoo(1);\n";
+        let after = "import { foo } from './foo';\nfoo(1, 2);\n";
+        let callers: Vec<_> = (0..count).map(|i| format!("call [{i}].ts")).collect();
+        let mut sources = vec![("foo.ts", "export function foo(a: number) {}\n")];
+        sources.extend(callers.iter().map(|name| (name.as_str(), before)));
+        git_commit_files(repo.path(), &sources, "base");
+        std::fs::write(
+            repo.path().join("foo.ts"),
+            "export function foo(a: number, b: number) {}\n",
+        )
+        .unwrap();
+        for caller in &callers {
+            std::fs::write(repo.path().join(caller), after).unwrap();
+        }
+        let diff = resolve_git_diff_parts(repo.path()).0;
+        let files = crate::engine::diff::parse_unified_diff(&diff);
+        let detect = || super::super::detect_api_changes(dir, "HEAD", &files);
+        CHANGE_DIFFS.set(0);
+        let updated = detect();
+        assert!(
+            updated
+                .modified_closed_in_diff
+                .iter()
+                .any(|c| c.name == "foo"),
+            "{updated:?}"
+        );
+        assert_eq!(CHANGE_DIFFS.get(), 1);
+
+        let blobs = crate::commands::git_input::GitBlobBatch::new(dir, "HEAD");
+        CHANGE_DIFFS.set(0);
+        let shared = super::super::detect_api_changes_with_renames_and_blobs(
+            dir,
+            dir,
+            "HEAD",
+            &files,
+            &[],
+            &blobs,
+            Some(&crate::engine::diff::DiffAnalysis::new(&diff).unwrap()),
+        );
+        assert!(
+            shared
+                .modified_closed_in_diff
+                .iter()
+                .any(|c| c.name == "foo")
+        );
+        assert_eq!(CHANGE_DIFFS.get(), 0);
+
+        // 明示 diff には変更行として載せたまま、実際の呼び出しを同じ行に戻す。
+        std::fs::write(
+            repo.path().join(&callers[count - 1]),
+            format!("{before}// edit\n"),
+        )
+        .unwrap();
+        assert!(detect().modified.iter().any(|c| c.name == "foo"));
+        assert!(CHANGE_DIFFS.get() <= 1);
+        CHANGE_DIFFS.set(0);
+        let current = resolve_git_diff_parts(repo.path()).0;
+        let files = crate::engine::diff::parse_unified_diff(&current);
+        let analysis = crate::engine::diff::DiffAnalysis::new(&current).unwrap();
+        let mut caches = ApiClosureCaches::new(Some(&analysis));
+        let mut lookup = DiffFileLookup::new(&files, dir, &caches);
+        for (i, path) in callers.iter().enumerate() {
+            let changed =
+                changed_lines_for_ref_path(dir, "HEAD", path, &mut lookup, &mut caches).unwrap();
+            assert_eq!(
+                *changed,
+                HashSet::from([if i == count - 1 { 2 } else { 1 }])
+            );
+        }
+        assert_eq!(caches.changed_new_lines.len(), count);
+        assert_eq!(CHANGE_DIFFS.get(), 0);
+    }
+
+    #[test]
+    fn synthesized_same_path_rename_cannot_prove_a_call_was_changed() {
+        use crate::commands::tests::common::{git_commit_files, init_git_repo_for_test};
+
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path().to_str().unwrap();
+        init_git_repo_for_test(repo.path());
+        git_commit_files(repo.path(), &[("caller.ts", "foo(1);\n")], "base");
+        let synthetic = "diff --git a/caller.ts b/caller.ts\nrename from caller.ts\nrename to caller.ts\n--- a/caller.ts\n+++ b/caller.ts\n@@ -1 +1 @@\n-foo(1);\n+foo(1);\n";
+        let files = crate::engine::diff::parse_unified_diff(synthetic);
+        let analysis = crate::engine::diff::DiffAnalysis::new(synthetic).unwrap();
+        let mut caches = ApiClosureCaches::new(Some(&analysis));
+        let mut lookup = DiffFileLookup::new(&files, dir, &caches);
+        CHANGE_DIFFS.set(0);
+        let lines =
+            changed_lines_for_ref_path(dir, "HEAD", "caller.ts", &mut lookup, &mut caches).unwrap();
+        assert!(lines.is_empty());
+        assert_eq!(CHANGE_DIFFS.get(), 1);
+    }
 
     /// パスごとに覚えた実体での照合は、組ごとに canonicalize する照合と同じ答えを返す。
     #[test]

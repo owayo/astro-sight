@@ -107,7 +107,7 @@ struct Pass2Scan {
     pool: rayon::ThreadPool,
 }
 
-pub(super) struct Pass2Evidence<'a> {
+pub(super) struct Pass2Evidence<'a, 'diff> {
     pub(super) contracts: &'a [super::contracts::Change],
     pub(super) options: &'a crate::models::impact::ContextAnalysisOptions,
     pub(super) reexport_moves: &'a super::reexport_move::ReexportMoveIndex,
@@ -118,8 +118,7 @@ pub(super) struct Pass2Evidence<'a> {
     pub(super) removals: &'a super::removed::Removals,
     pub(super) swift_targets: super::swift_targets::Targets<'a>,
     pub(super) rust_project: super::rust_path_owner::RustPathOwnerProjectProof,
-    pub(super) rust_diff_files: &'a [crate::models::impact::DiffFile],
-    pub(super) rust_diff_input: &'a str,
+    pub(super) analysis: &'a crate::engine::diff::DiffAnalysis<'diff>,
 }
 
 /// Pass 2 の入力 `file_contexts` が全て case-insensitive 言語 (Xojo 等) かを判定する。
@@ -369,7 +368,7 @@ pub(super) fn stream_caller_maps(
     all_symbol_names: &[String],
     sym_ix: &HashMap<String, usize>,
     dir: &Path,
-    evidence: Pass2Evidence<'_>,
+    evidence: Pass2Evidence<'_, '_>,
 ) -> Result<StreamCallerMaps> {
     let Pass2Evidence {
         contracts,
@@ -382,9 +381,10 @@ pub(super) fn stream_caller_maps(
         removals,
         swift_targets,
         rust_project: mut rust_path_owner_project,
-        rust_diff_files,
-        rust_diff_input,
+        analysis,
     } = evidence;
+    let rust_diff_files = analysis.files();
+    let rust_diff_input = analysis.input();
     let n_sym = all_symbol_names.len();
     let n_fc = file_contexts.len();
 
@@ -493,7 +493,7 @@ pub(super) fn stream_caller_maps(
         &ts_barrels,
         index_modules.as_ref(),
         options.new_side,
-        (rust_diff_input, rust_diff_files),
+        (analysis.sections(), rust_diff_files),
     );
     if let Some(index) = &index_modules {
         files.extend(

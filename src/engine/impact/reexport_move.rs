@@ -253,7 +253,7 @@ impl ReexportMoveIndex {
     /// `covers` は移動と証明できない (= blocking のまま) 側に倒れる。
     pub(super) fn verify_declarations<B: AsRef<[u8]>>(
         &mut self,
-        diff_input: &str,
+        sections: &diff::FileSections<'_>,
         mut read_new_source: impl FnMut(&str) -> Option<B>,
     ) {
         if self.moves.is_empty() {
@@ -281,7 +281,6 @@ impl ReexportMoveIndex {
         if targets.is_empty() {
             return;
         }
-        let sections = diff::FileSections::split(diff_input);
 
         let mut removed_decls: HashMap<String, HashMap<String, Vec<DeclToken>>> = HashMap::new();
         for (ref_path, by_symbol) in &self.moves {
@@ -966,7 +965,9 @@ mod tests {
     fn build_verified(diff: &str) -> ReexportMoveIndex {
         let sources = new_sources_from_diff(diff);
         let mut index = ReexportMoveIndex::build(diff);
-        index.verify_declarations(diff, |path| sources.get(path).cloned());
+        index.verify_declarations(&crate::engine::diff::FileSections::split(diff), |path| {
+            sources.get(path).cloned()
+        });
         index
     }
 
@@ -1561,12 +1562,14 @@ mod tests {
         assert!(!covers(&ReexportMoveIndex::build(&diff)));
         // new 側を読めない。
         let mut index = ReexportMoveIndex::build(&diff);
-        index.verify_declarations(&diff, |_| None::<String>);
+        index.verify_declarations(&crate::engine::diff::FileSections::split(&diff), |_| {
+            None::<String>
+        });
         assert!(!covers(&index));
         // new 側の内容が diff と食い違い、旧ソースを復元できない。
         let mut index = ReexportMoveIndex::build(&diff);
         let sources = new_sources_from_diff(&diff);
-        index.verify_declarations(&diff, |path| {
+        index.verify_declarations(&crate::engine::diff::FileSections::split(&diff), |path| {
             sources
                 .get(path)
                 .map(|source| format!("// 食い違う先頭行\n{source}"))

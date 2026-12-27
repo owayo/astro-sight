@@ -26,7 +26,7 @@ pub(in crate::engine::impact) fn check(
     barrels: &TsBarrelIndex,
     index: Option<&TsBarrelIndex>,
     side: DiffNewSide,
-    (diff_input, changes): (&str, &[DiffFile]),
+    (sections, changes): (&diff::FileSections<'_>, &[DiffFile]),
 ) {
     let mut candidates: Vec<_> = contexts
         .iter_mut()
@@ -47,7 +47,6 @@ pub(in crate::engine::impact) fn check(
     }
     let inputs = NewSideSource::open(side, dir);
     let changed: HashMap<_, _> = changes.iter().map(|f| (f.new_path.as_str(), f)).collect();
-    let sections = diff::FileSections::split(diff_input);
     let mut origins = WriteOrigins::new(index.unwrap_or(barrels));
     for df in changes {
         let path = if df.new_path == "/dev/null" {

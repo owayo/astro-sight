@@ -1,4 +1,5 @@
 use super::*;
+use crate::commands::dead_code::FRAMEWORK_SCAN_DIRS;
 use std::path::Path;
 use std::process::Command;
 
@@ -59,6 +60,61 @@ fn options(dir: &str, staged: bool) -> CmdReviewOpts<'_> {
         include_wip_dead: false,
         include_generated: false,
     }
+}
+
+#[test]
+fn review_framework_scan_skips_empty_diff_but_rejects_unknown_presets() {
+    let temporary = repository(false);
+    let mut opts = options(temporary.path().to_str().unwrap(), true);
+    opts.hook = true;
+    let service = AppService::new();
+    cmd_review(&service, &opts).unwrap();
+    assert!(FRAMEWORK_SCAN_DIRS.take().is_empty());
+
+    opts.framework = Some("unknown");
+    let error = cmd_review(&service, &opts).unwrap_err();
+    assert!(error.to_string().contains("Unknown framework preset"));
+    assert!(FRAMEWORK_SCAN_DIRS.take().is_empty());
+}
+
+#[test]
+fn review_framework_scan_uses_only_the_analysis_directory() {
+    let temporary = repository(false);
+    let repo = temporary.path();
+    std::fs::write(repo.join("cold.dat"), "padding").unwrap();
+    git(repo, &["add", "cold.dat"]);
+    git(repo, &["commit", "-qm", "padding"]);
+    git(repo, &["add", "api.ts"]);
+    let dir = repo.to_str().unwrap();
+    let service = AppService::new();
+    let default = index_snapshot::SnapshotBudget::DEFAULT;
+    let limited = index_snapshot::SnapshotBudget {
+        files: 1,
+        ..default
+    };
+    for (staged, budget, snapshot) in [
+        (false, default, false),
+        (true, default, true),
+        (true, limited, false),
+    ] {
+        let mut analyzed = None;
+        review_attempt_with_swift_protocols(
+            &service,
+            &options(dir, staged),
+            &SwiftProtocolMethods::default(),
+            budget,
+            |_, analysis_dir| analyzed = Some(analysis_dir.to_owned()),
+        )
+        .unwrap();
+        let analyzed = analyzed.expect("review completed");
+        assert_eq!(analyzed != dir, snapshot);
+        assert_eq!(FRAMEWORK_SCAN_DIRS.take(), [analyzed]);
+    }
+
+    let mut opts = options(dir, true);
+    opts.framework = Some("nextjs");
+    cmd_review(&service, &opts).unwrap();
+    assert!(FRAMEWORK_SCAN_DIRS.take().is_empty());
 }
 
 #[test]
@@ -212,13 +268,19 @@ fn review_input_retry_snapshot_diff_mismatch_is_transient_but_other_failures_are
     let diff = run_git_diff(dir, base, true).unwrap();
     std::fs::write(repo.join("api.ts"), source(1)).unwrap();
     git(repo, &["add", "api.ts"]);
-    let result = prepare_staged_source(dir, base, &diff, index_snapshot::SnapshotBudget::DEFAULT);
+    let analysis = crate::engine::diff::DiffAnalysis::new(&diff).unwrap();
+    let result = prepare_staged_source(
+        dir,
+        base,
+        &analysis,
+        index_snapshot::SnapshotBudget::DEFAULT,
+    );
     let error = result.err().expect("snapshot must reject an outdated diff");
     assert!(review_input_changed(&error), "{error:#}");
     let error = prepare_staged_source(
         dir,
         "missing-base",
-        &diff,
+        &analysis,
         index_snapshot::SnapshotBudget::DEFAULT,
     )
     .err()
@@ -521,5 +583,32 @@ fn over_budget_staged_strip_internal_reads_the_index_extends_target() {
             },
         )
         .unwrap();
+    }
+}
+
+#[test]
+fn review_builds_diff_indexes_once_per_attempt() {
+    use crate::engine::diff::{FILE_LISTS, SECTION_INDEXES};
+
+    let temporary = repository(false);
+    let repo = temporary.path();
+    let dir = repo.to_str().unwrap();
+    let service = AppService::new();
+    for files in [1, 8] {
+        for i in 1..files {
+            std::fs::write(repo.join(format!("module{i}.ts")), source(i)).unwrap();
+            git(repo, &["add", &format!("module{i}.ts")]);
+        }
+        let diff = run_git_diff(dir, "HEAD", false).unwrap();
+        let mut opts = options(dir, false);
+        opts.git = false;
+        opts.diff = Some(&diff);
+        FILE_LISTS.set(0);
+        SECTION_INDEXES.set(0);
+        review_attempt(&service, &opts, |result, _| {
+            assert_eq!(result.impact.changes.len(), files);
+        })
+        .unwrap();
+        assert_eq!((FILE_LISTS.get(), SECTION_INDEXES.get()), (1, 1));
     }
 }
