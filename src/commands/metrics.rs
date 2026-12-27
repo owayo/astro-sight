@@ -5,10 +5,10 @@ use anyhow::Result;
 use crate::models::metrics::{MetricsOptions, MetricsResult};
 use crate::service::AppService;
 
-pub(crate) fn attach_baseline(
+pub(crate) fn attach_baseline<E: crate::engine::metrics::EdgeStorage>(
     dir: &Path,
     opts: &MetricsOptions,
-    result: &mut MetricsResult,
+    result: &mut MetricsResult<E>,
 ) -> Result<()> {
     let Some(base) = &opts.base else {
         return Ok(());
@@ -20,7 +20,7 @@ pub(crate) fn attach_baseline(
         ..opts.clone()
     };
     let sandbox = AppService::sandboxed(Path::new(snapshot.dir()?).to_path_buf())?;
-    let mut baseline = sandbox.analyze_metrics(&baseline_options)?;
+    let mut baseline = sandbox.analyze_metrics_with_edges(&baseline_options)?;
     if !omissions.is_empty() {
         baseline.resolution_summary.all_static_imports_resolved = false;
         baseline.diagnostics.extend(omissions);

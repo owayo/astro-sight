@@ -47,7 +47,7 @@ pub fn handle_request(
                 serde_json::json!({"parts":names.iter().map(|s|crate::vocabulary::split_identifier(s)).collect::<Vec<_>>()}),
             )
         }
-        Command::Metrics => Ok(serde_json::to_value(service.analyze_metrics(
+        Command::Metrics => Ok(serde_json::to_value(service.analyze_metrics_for_output(
             &crate::models::metrics::MetricsOptions {
                 dir: req.dir.unwrap_or_else(|| ".".into()),
                 glob: req.glob,

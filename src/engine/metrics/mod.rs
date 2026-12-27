@@ -13,11 +13,18 @@ mod js_config;
 mod resolve;
 mod rust_modules;
 
-pub(crate) fn analyze(
+pub(crate) trait EdgeStorage:
+    AsRef<[DependencyEdge]> + From<Vec<DependencyEdge>> + Clone
+{
+}
+impl EdgeStorage for Vec<DependencyEdge> {}
+impl EdgeStorage for std::sync::Arc<[DependencyEdge]> {}
+
+pub(crate) fn analyze<E: EdgeStorage>(
     dir: &Path,
     opts: &MetricsOptions,
     validate_path: impl Fn(&Path) -> Result<()>,
-) -> Result<MetricsResult> {
+) -> Result<MetricsResult<E>> {
     let mut collection = refs::collect_files_scan(
         dir,
         opts.glob.as_deref(),
@@ -235,25 +242,38 @@ pub(crate) fn analyze(
         };
     }
     let files = components;
-    let (mut components, owners) = group_components(&files, opts);
-    let component_edges: BTreeSet<_> = edges
-        .iter()
-        .filter_map(|&(a, b)| (owners[a] != owners[b]).then_some((owners[a], owners[b])))
-        .collect();
-    let mut grouped_evidence: BTreeMap<(usize, usize), BTreeSet<DependencyEvidence>> =
-        BTreeMap::new();
-    for (&(a, b), proof) in &evidence {
-        if owners[a] != owners[b] {
-            grouped_evidence
-                .entry((owners[a], owners[b]))
-                .or_default()
-                .extend(proof.iter().cloned());
-        }
-    }
-    let grouped = if opts.component == ComponentUnit::File {
-        graph
+    let (mut components, component_edges, grouped, grouped_evidence) = if opts.component
+        == ComponentUnit::File
+    {
+        // ファイル ID はすでにパス順。ディレクトリへのまとめ直しは不要。
+        let components = files
+            .iter()
+            .map(|file| ComponentMetrics {
+                path: file.path.clone(),
+                files: vec![file.path.clone()],
+                complexity: file.complexity.clone(),
+                fan_in: file.fan_in,
+                fan_out: file.fan_out,
+                depends_on: file.depends_on,
+                used_by: file.used_by,
+                instability: file.instability,
+            })
+            .collect();
+        (components, edges, graph, None)
     } else {
-        graph::analyze(components.len(), &component_edges)
+        let (components, owners) = group_components(&files, opts);
+        let mut grouped: BTreeMap<(usize, usize), BTreeSet<DependencyEvidence>> = BTreeMap::new();
+        for (&(a, b), proof) in &evidence {
+            if owners[a] != owners[b] {
+                grouped
+                    .entry((owners[a], owners[b]))
+                    .or_default()
+                    .extend(proof.iter().cloned());
+            }
+        }
+        let edges = grouped.keys().copied().collect();
+        let graph = graph::analyze(components.len(), &edges);
+        (components, edges, graph, Some(grouped))
     };
     for (id, component) in components.iter_mut().enumerate() {
         component.fan_in = grouped.fan_in[id];
@@ -278,13 +298,11 @@ pub(crate) fn analyze(
     let component_edge = |(a, b): (usize, usize)| DependencyEdge {
         from: components[a].path.clone(),
         to: components[b].path.clone(),
-        evidence: grouped_evidence[&(a, b)].iter().cloned().collect(),
+        evidence: grouped_evidence.as_ref().unwrap_or(&evidence)[&(a, b)]
+            .iter()
+            .cloned()
+            .collect(),
     };
-    let edge_output = component_edges
-        .iter()
-        .copied()
-        .map(component_edge)
-        .collect();
     let cycle_paths = graph::representative_cycles(count, &grouped.cycles, &component_edges)?;
     let cycle_evidence = grouped
         .cycles
@@ -298,6 +316,29 @@ pub(crate) fn analyze(
             steps: path.into_iter().map(component_edge).collect(),
         })
         .collect();
+    let file_edges = E::from(
+        evidence
+            .into_iter()
+            .map(|((a, b), proof)| DependencyEdge {
+                from: files[a].path.clone(),
+                to: files[b].path.clone(),
+                evidence: proof.into_iter().collect(),
+            })
+            .collect::<Vec<_>>(),
+    );
+    let edge_output = match grouped_evidence {
+        None => file_edges.clone(),
+        Some(grouped) => E::from(
+            grouped
+                .into_iter()
+                .map(|((a, b), proof)| DependencyEdge {
+                    from: components[a].path.clone(),
+                    to: components[b].path.clone(),
+                    evidence: proof.into_iter().collect(),
+                })
+                .collect::<Vec<_>>(),
+        ),
+    };
     summary.dynamic_imports = diagnostics
         .iter()
         .filter(|d| d.reason == "dynamic_import")
@@ -359,14 +400,7 @@ pub(crate) fn analyze(
             })
             .collect(),
         components,
-        file_edges: edges
-            .into_iter()
-            .map(|(a, b)| DependencyEdge {
-                from: files[a].path.clone(),
-                to: files[b].path.clone(),
-                evidence: evidence[&(a, b)].iter().cloned().collect(),
-            })
-            .collect(),
+        file_edges,
         files,
         unresolved_dependencies: unresolved,
         diagnostics,
@@ -407,9 +441,6 @@ fn group_components(
     let names: Vec<String> = files
         .iter()
         .map(|file| {
-            if opts.component == ComponentUnit::File {
-                return file.path.clone();
-            }
             let parent = file.path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             let group = parent
                 .split('/')
@@ -455,4 +486,45 @@ fn group_components(
 
 fn relative(dir: &Path, path: &Path) -> String {
     normalize_workspace_separators(&path.strip_prefix(dir).unwrap_or(path).to_string_lossy())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_shares_only_identical_edge_lists() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join("lib")).unwrap();
+        std::fs::write(repo.path().join("main.ts"), "import './lib/a';").unwrap();
+        std::fs::write(repo.path().join("lib/a.ts"), "import './b';").unwrap();
+        std::fs::write(repo.path().join("lib/b.ts"), "import './a';").unwrap();
+        let service = crate::service::AppService::new();
+        for component in [ComponentUnit::File, ComponentUnit::Directory] {
+            let opts = MetricsOptions {
+                dir: repo.path().to_str().unwrap().into(),
+                component,
+                ..Default::default()
+            };
+            let output = service.analyze_metrics_for_output(&opts).unwrap();
+            let owned = service.analyze_metrics(&opts).unwrap();
+            assert_eq!(output.file_edges.len(), 3);
+            assert_eq!(
+                output.edges.len(),
+                if component == ComponentUnit::File {
+                    3
+                } else {
+                    1
+                }
+            );
+            assert_eq!(
+                std::sync::Arc::ptr_eq(&output.edges, &output.file_edges),
+                component == ComponentUnit::File
+            );
+            assert_eq!(
+                serde_json::to_vec(&output).unwrap(),
+                serde_json::to_vec(&owned).unwrap()
+            );
+        }
+    }
 }
