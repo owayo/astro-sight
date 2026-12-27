@@ -325,7 +325,7 @@ fn collect_file_uses(
         matches!(lang, LangId::Typescript | LangId::Tsx).then_some(TS_IMPORT_REQUIRE_QUERY),
     ];
     for query_source in queries.into_iter().flatten() {
-        let Ok(query) = query_cache::cached_query(lang, query_source) else {
+        let Ok(query) = query_cache::builtin_query(lang, query_source) else {
             continue;
         };
         let mut cursor = QueryCursor::new();
@@ -537,10 +537,10 @@ mod tests {
     #[test]
     fn default_use_query_compiles_for_all_js_ts_grammars() {
         for lang in [LangId::Javascript, LangId::Typescript, LangId::Tsx] {
-            query_cache::cached_query(lang, DEFAULT_USE_QUERY).unwrap();
+            query_cache::builtin_query(lang, DEFAULT_USE_QUERY).unwrap();
         }
         for lang in [LangId::Typescript, LangId::Tsx] {
-            query_cache::cached_query(lang, TS_IMPORT_REQUIRE_QUERY).unwrap();
+            query_cache::builtin_query(lang, TS_IMPORT_REQUIRE_QUERY).unwrap();
         }
     }
 

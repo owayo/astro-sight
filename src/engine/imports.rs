@@ -14,7 +14,7 @@ pub fn extract_imports(root: Node<'_>, source: &[u8], lang_id: LangId) -> Result
         return Ok(Vec::new());
     }
 
-    let query = crate::engine::query_cache::cached_query(lang_id, query_src)?;
+    let query = crate::engine::query_cache::builtin_query(lang_id, query_src)?;
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&query, root, source);
 

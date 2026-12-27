@@ -3,8 +3,9 @@ use std::ops::ControlFlow;
 
 use anyhow::Result;
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{Node, QueryCursor};
+use tree_sitter::{Node, Query, QueryCursor};
 
+use crate::engine::query_cache::builtin_query;
 use crate::engine::tree_walk::{Children, Walk, ancestors, walk_preorder};
 use crate::language::LangId;
 use crate::models::location::Range;
@@ -184,9 +185,9 @@ pub fn list_symbols(root: Node<'_>, source: &[u8], lang_id: LangId) -> Result<Ve
     let mut symbols = if listed.is_empty() {
         extract_symbols(root, source, lang_id)?
     } else {
-        let query = format!("{}{listed}", symbol_query(lang_id));
+        let query = builtin_query(lang_id, &format!("{}{listed}", symbol_query(lang_id)))?;
         let functions = exported_functions(root, source, lang_id);
-        run_symbol_query(root, source, lang_id, &query, functions, true)?
+        run_symbol_query(root, source, lang_id, &query, functions, true)
     };
     let bindings = file_scope::read(root, source, lang_id);
     if !bindings.is_empty() {
@@ -232,7 +233,15 @@ pub(crate) fn extract_declarations(
     if query.is_empty() {
         return Ok(fallback_symbols(root, source));
     }
-    run_symbol_query(root, source, lang_id, query, Vec::new(), false)
+    let query = builtin_query(lang_id, query)?;
+    Ok(run_symbol_query(
+        root,
+        source,
+        lang_id,
+        &query,
+        Vec::new(),
+        false,
+    ))
 }
 
 fn exported_functions<'tree>(
@@ -259,7 +268,15 @@ fn extract_builtin_symbols(
         return Ok(fallback_symbols(root, source));
     }
     let functions = exported_functions(root, source, lang_id);
-    run_symbol_query(root, source, lang_id, query_src, functions, with_complexity)
+    let query = builtin_query(lang_id, query_src)?;
+    Ok(run_symbol_query(
+        root,
+        source,
+        lang_id,
+        &query,
+        functions,
+        with_complexity,
+    ))
 }
 
 /// カスタム tree-sitter クエリでシンボルを抽出する (`symbols --query`)。
@@ -304,7 +321,14 @@ pub fn extract_symbols_with_custom_query(
         )
         .into());
     }
-    run_symbol_query(root, source, lang_id, custom_query, Vec::new(), true)
+    Ok(run_symbol_query(
+        root,
+        source,
+        lang_id,
+        &query,
+        Vec::new(),
+        true,
+    ))
 }
 
 /// symbol クエリ本体の実行 (built-in / custom 共通)。`functions` は、クエリのほかに足す関数で、位置の順に並ぶ。
@@ -313,13 +337,12 @@ fn run_symbol_query<'tree>(
     root: Node<'tree>,
     source: &[u8],
     lang_id: LangId,
-    query_src: &str,
+    query: &Query,
     functions: Vec<ExportedFunction<'tree>>,
     with_complexity: bool,
-) -> Result<Vec<Symbol>> {
-    let query = crate::engine::query_cache::cached_query(lang_id, query_src)?;
+) -> Vec<Symbol> {
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, root, source);
+    let mut matches = cursor.matches(query, root, source);
     let mut captures = Vec::new();
     let mut functions = functions.into_iter().peekable();
     while let Some(m) = matches.next() {
@@ -451,7 +474,7 @@ fn run_symbol_query<'tree>(
     for index in anonymous {
         symbols[index].container = None;
     }
-    Ok(symbols)
+    symbols
 }
 
 /// メンバーを使うときの名前。`"quoted"() {}` と `["computed"]() {}` は、識別子として書ける名前なら引用符を除く。
