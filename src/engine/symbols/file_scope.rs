@@ -103,7 +103,11 @@ fn containers(lang: LangId) -> &'static [&'static str] {
         ],
         LangId::Python => &["expression_statement"],
         LangId::Java => &["annotation_type_declaration", "annotation_type_body"],
-        LangId::CSharp => &["namespace_declaration", "declaration_list"],
+        LangId::CSharp => &[
+            "namespace_declaration",
+            "file_scoped_namespace_declaration",
+            "declaration_list",
+        ],
         LangId::Php => &[
             "namespace_definition",
             "compound_statement",
@@ -400,6 +404,15 @@ pub(crate) fn read<'t>(root: Node<'t>, source: &[u8], lang: LangId) -> Vec<Bindi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csharp_file_scoped_namespace_only_exposes_top_level_delegates() {
+        let source = b"namespace Shop;\npublic delegate int Compute(int n);\nclass Outer { public delegate void Nested(); }";
+        let tree = crate::engine::parser::parse_source(source, LangId::CSharp).unwrap();
+        let bindings = read(tree.root_node(), source, LangId::CSharp);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(text(bindings[0].name, source), "Compute");
+    }
 
     #[test]
     fn wrappers_exist_in_each_grammar() {

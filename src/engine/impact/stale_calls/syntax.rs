@@ -672,6 +672,7 @@ pub(super) fn call_kinds(lang: LangId) -> &'static [&'static str] {
 pub(in crate::engine::impact) fn callee<'t>(
     lang: LangId,
     call: Node<'t>,
+    ancestors: &[Node<'t>],
     source: &[u8],
 ) -> Option<Callee<'t>> {
     if !call_kinds(lang).contains(&call.kind()) {
@@ -733,7 +734,7 @@ pub(in crate::engine::impact) fn callee<'t>(
             while let Some(right) = function.child_by_field_name("rhs") {
                 function = right;
             }
-            member(lang, function, source)
+            member(lang, function, ancestors, source)
         }
         _ => {
             let mut function = field("function")?;
@@ -743,13 +744,38 @@ pub(in crate::engine::impact) fn callee<'t>(
                     .child_by_field_name("function")
                     .or_else(|| function.named_child(0))?;
             }
-            member(lang, function, source)
+            member(lang, function, ancestors, source)
         }
     }
 }
 
+/// `rates?.Convert(1)` の受け手は呼び出しを囲む条件付きアクセスにある。
+pub(in crate::engine::impact) fn csharp_receiver<'t>(
+    method: Node<'t>,
+    ancestors: &[Node<'t>],
+) -> Option<Node<'t>> {
+    match method.kind() {
+        "member_access_expression" => method.child_by_field_name("expression"),
+        "member_binding_expression" => {
+            // `log?.Put(1)?.Trim()` では `.Put(1)` から始まる内側の節を飛ばす。
+            ancestors
+                .iter()
+                .rev()
+                .find(|node| node.start_byte() < method.start_byte())
+                .filter(|node| node.kind() == "conditional_access_expression")?
+                .child_by_field_name("condition")
+        }
+        _ => None,
+    }
+}
+
 /// `rates.convert` の、`convert` と受け手。
-fn member<'t>(lang: LangId, function: Node<'t>, source: &[u8]) -> Option<Callee<'t>> {
+fn member<'t>(
+    lang: LangId,
+    function: Node<'t>,
+    ancestors: &[Node<'t>],
+    source: &[u8],
+) -> Option<Callee<'t>> {
     let field = |name| function.child_by_field_name(name);
     let (object, name) = match function.kind() {
         "identifier" | "simple_identifier" => {
@@ -765,11 +791,8 @@ fn member<'t>(lang: LangId, function: Node<'t>, source: &[u8]) -> Option<Callee<
         "field_expression" if lang == LangId::Zig => (field("object"), field("member")?),
         "field_expression" => (field("value"), field("field")?),
         "scoped_identifier" => (field("path"), field("name")?),
-        "member_access_expression" => (field("expression"), field("name")?),
-        // `rates?.Convert(1)`
-        "conditional_access_expression" => {
-            let member = child_of(function, &["member_binding_expression"])?;
-            (field("condition"), member.child_by_field_name("name")?)
+        "member_access_expression" | "member_binding_expression" => {
+            (csharp_receiver(function, ancestors), field("name")?)
         }
         "navigation_expression" => {
             let parts = children(function);

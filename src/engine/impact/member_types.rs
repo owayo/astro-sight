@@ -437,7 +437,7 @@ impl<'t> Reader<'_, 't> {
             };
             self.found.called.insert(at, called);
         }
-        if let Some(callee) = syntax::callee(self.lang, node, self.source)
+        if let Some(callee) = syntax::callee(self.lang, node, ancestors, self.source)
             && node.kind() != "object_creation_expression"
             && let Some(name) = self.wanted(callee.name)
         {

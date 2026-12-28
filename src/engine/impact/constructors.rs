@@ -685,6 +685,7 @@ impl Index {
 /// 作り方の変わった型 1 つの、生成の呼び出しの確かめ方。API の差分が使う。
 pub(crate) struct ConstructorCheck {
     index: Index,
+    preserved_deconstruction: Option<usize>,
 }
 
 impl ConstructorCheck {
@@ -698,12 +699,36 @@ impl ConstructorCheck {
         callers: &[PathBuf],
     ) -> Option<Self> {
         let read = class_reader(lang)?;
-        let mut changes = changed_classes(lang, file, &read(old.0, old.1), &read(new.0, new.1));
+        let before = read(old.0, old.1);
+        let after = read(new.0, new.1);
+        let mut changes = changed_classes(lang, file, &before, &after);
         changes.retain(|change| change.name() == name);
+        let preserved_deconstruction = if lang == LangId::CSharp {
+            let record = |classes: Vec<Class>| {
+                let mut matching = classes.into_iter().filter(|class| class.name == name);
+                let first = matching.next()?.record?;
+                matching.next().is_none().then_some(first)
+            };
+            record(before)
+                .zip(record(after))
+                .and_then(|(old, new)| old.preserved_arity(&new))
+        } else {
+            None
+        };
         (!changes.is_empty()).then(|| Self {
+            preserved_deconstruction,
             // 呼び出し側で見える拡張メソッドは、公開型自体の互換性を保証しない。
             index: Index::for_changes(dir, callers, changes, [file]),
         })
+    }
+
+    /// 名前付きの位置パターンには出力型に加えて引数名の一致も必要。
+    pub(crate) fn preserves_pattern(&self, clause: Node<'_>) -> bool {
+        let Some(count) = self.preserved_deconstruction else {
+            return false;
+        };
+        let parts = children(clause);
+        parts.len() == count && parts.iter().all(|part| !has_token(*part, ":"))
     }
 
     /// 引数の合わなくなった呼び出しの、始まりと終わりの行と、変えた後のどのコンストラクターも受け付けないか。

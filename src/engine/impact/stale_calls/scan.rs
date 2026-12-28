@@ -230,7 +230,7 @@ impl<'s> Reader<'s, '_> {
         if syntax::is_function_scope(self.lang, kind) {
             self.open_function(depth, node, parent);
         }
-        if let Some(callee) = syntax::callee(self.lang, node, self.source) {
+        if let Some(callee) = syntax::callee(self.lang, node, ancestors, self.source) {
             self.call(node, callee, parent);
         }
         if let Some(name) = syntax::declared_name(self.lang, node, ancestors, self.source)

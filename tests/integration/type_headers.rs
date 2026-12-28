@@ -395,13 +395,26 @@ public class Canvas {
     check(&["--staged"], stale);
     check(&[], &[]);
     repo.write("Canvas.cs", caller);
-    repo.write(
-        "Rect.cs",
-        format!(
-            "{header}\n{{\n    public void Deconstruct(out int w, out int h) => (w, h) = (W, H);\n}}\n"
-        ),
+    let with_deconstruct = format!(
+        "{header}\n{{\n    public void Deconstruct(out int w, out int h) => (w, h) = (W, H);\n}}\n"
     );
+    repo.write("Rect.cs", &with_deconstruct);
     check(&[], &[]);
+
+    // 旧引数名 W・H は、追加したメソッドの w・h とは一致しない。
+    repo.write("Rect.cs", "public record Rect(int W, int H);\n");
+    repo.write(
+        "Canvas.cs",
+        caller.replace("Rect(var w, var h)", "Rect(W: var w, H: var h)"),
+    );
+    repo.commit_all("named pattern");
+    repo.write("Rect.cs", with_deconstruct);
+    let (code, json) = hook(&repo, &[]);
+    assert_eq!(code, Some(1), "{json}");
+    assert!(
+        array(&json["api"]["mod"]).any(|one| one["n"] == "Rect"),
+        "{json}"
+    );
 }
 
 #[test]

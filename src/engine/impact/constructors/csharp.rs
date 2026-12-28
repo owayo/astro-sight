@@ -5,6 +5,7 @@ use std::ops::ControlFlow;
 
 use tree_sitter::Node;
 
+use super::super::stale_calls::syntax;
 use super::contract::{Arguments, Contract, Kind, Parameter, Rules};
 use super::{
     Call, CallerFile, Class, Constructor, Index, Meaning, Operation, Otherwise, Product, Scope,
@@ -161,6 +162,19 @@ impl Record {
             declared,
             property_names,
         }
+    }
+
+    /// 元の分解と同じ出力型を持つ公開メソッドが一意なら、位置パターンでも使える。
+    pub(super) fn preserved_arity(&self, new: &Self) -> Option<usize> {
+        let count = self.generated.len();
+        let mut methods = new.declared.iter().filter(|types| types.len() == count);
+        (count > 0
+            && self.property_names.as_ref()?.len() == count
+            && new.property_names.is_some()
+            && new.generated.len() != count
+            && methods.next()? == &self.generated
+            && methods.next().is_none())
+        .then_some(count)
     }
 
     pub(super) fn lost_deconstruction(&self, new: &Self) -> Option<Deconstruction> {
@@ -566,45 +580,34 @@ impl<'t, 's> Locals<'t, 's> {
                 return None;
             }
             "variable_declarator" => {
-                let parts = children(node);
-                let first = *parts.first()?;
-                if first.kind() != "tuple_pattern" {
-                    let [.., outer, statement, declaration] = ancestors else {
-                        return None;
-                    };
-                    if statement.kind() == "field_declaration" {
-                        return None;
+                let [.., outer, statement, declaration] = ancestors else {
+                    return None;
+                };
+                if statement.kind() == "field_declaration" {
+                    return None;
+                }
+                let name = plain_name(field("name")?, source);
+                let ty = declaration.child_by_field_name("type")?;
+                let ty = if ty.kind() == "implicit_type" {
+                    self.value_type(*children(node).get(1)?, source)
+                } else {
+                    Some(ty)
+                };
+                let end = match statement.kind() {
+                    "local_declaration_statement" if outer.kind() == "global_statement" => {
+                        ancestors.first()?.end_byte()
                     }
-                    let name = plain_name(field("name")?, source);
-                    let ty = declaration.child_by_field_name("type")?;
-                    let ty = if ty.kind() == "implicit_type" {
-                        self.value_type(*parts.get(1)?, source)
-                    } else {
-                        Some(ty)
-                    };
-                    let end = match statement.kind() {
-                        "local_declaration_statement" if outer.kind() == "global_statement" => {
-                            ancestors.first()?.end_byte()
-                        }
-                        "local_declaration_statement" => outer.end_byte(),
-                        _ => statement.end_byte(),
-                    };
-                    self.bindings
-                        .entry(name)
-                        .or_default()
-                        .push(Binding { end, ty });
-                    return None;
-                }
-                (*parts.get(1)?, children(first).len())
+                    "local_declaration_statement" => outer.end_byte(),
+                    _ => statement.end_byte(),
+                };
+                self.bindings
+                    .entry(name)
+                    .or_default()
+                    .push(Binding { end, ty });
+                return None;
             }
-            "assignment_expression" => {
-                let left = field("left")?;
-                if left.kind() != "tuple_expression" {
-                    return None;
-                }
-                (field("right")?, children(left).len())
-            }
-            "tuple_pattern" | "tuple_expression" => {
+            "assignment_expression" => (field("right")?, deconstruction_arity(field("left")?)?),
+            "declaration_expression" | "tuple_expression" => {
                 // foreach の本体を呼び出しの範囲に含めない。
                 let statement = ancestors.last()?;
                 if statement.kind() != "foreach_statement"
@@ -612,6 +615,7 @@ impl<'t, 's> Locals<'t, 's> {
                 {
                     return None;
                 }
+                let count = deconstruction_arity(node)?;
                 let collection = statement.child_by_field_name("right")?;
                 let mut array = self.value_type(collection, source)?;
                 if array.kind() == "nullable_type" {
@@ -621,7 +625,7 @@ impl<'t, 's> Locals<'t, 's> {
                     return None;
                 }
                 let element = array.child_by_field_name("type")?;
-                return Some((TypeName::read(element, source)?, children(node).len()));
+                return Some((TypeName::read(element, source)?, count));
             }
             "recursive_pattern" | "declaration_pattern" => {
                 let positions = children(node).into_iter().find(|part| {
@@ -647,7 +651,10 @@ impl<'t, 's> Locals<'t, 's> {
                     };
                     return Some((TypeName::read(ty, source)?, children(arguments).len()));
                 }
-                let receiver = deconstruct_receiver(method, source)?;
+                if plain_name(method.child_by_field_name("name")?, source) != "Deconstruct" {
+                    return None;
+                }
+                let receiver = syntax::csharp_receiver(method, ancestors)?;
                 let args = children(arguments);
                 if !args.iter().all(|arg| has_token(*arg, "out")) {
                     return None;
@@ -659,6 +666,18 @@ impl<'t, 's> Locals<'t, 's> {
         let ty = self.value_type(value, source)?;
         Some((TypeName::read(ty, source)?, count))
     }
+}
+
+/// 代入と foreach の左辺に書く `(x, y)` と `var (x, y)` の要素数。
+fn deconstruction_arity(left: Node<'_>) -> Option<usize> {
+    let tuple = match left.kind() {
+        "tuple_expression" => left,
+        "declaration_expression" => children(left)
+            .into_iter()
+            .find(|part| part.kind() == "parenthesized_variable_designation")?,
+        _ => return None,
+    };
+    Some(children(tuple).len())
 }
 
 /// 型を書かなかった位置パターンが直接照合する値。
@@ -710,20 +729,6 @@ fn invocation_pattern<'t>(
         }
         _ => None,
     }
-}
-
-fn deconstruct_receiver<'t>(method: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
-    let (value, member) = match method.kind() {
-        "member_access_expression" => (method.child_by_field_name("expression")?, method),
-        "conditional_access_expression" => {
-            let member = children(method)
-                .into_iter()
-                .find(|part| part.kind() == "member_binding_expression")?;
-            (method.child_by_field_name("condition")?, member)
-        }
-        _ => return None,
-    };
-    (plain_name(member.child_by_field_name("name")?, source) == "Deconstruct").then_some(value)
 }
 
 struct Request<'t> {

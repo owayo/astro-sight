@@ -104,7 +104,7 @@ impl<'t> Reader<'_, 't> {
     fn step(&self, object: Node<'t>) -> Option<(Option<Node<'t>>, String)> {
         let field = |name| object.child_by_field_name(name);
         let name = |name: Node<'_>| spelling(self.lang, name, self.source).to_owned();
-        if let Some(callee) = syntax::callee(self.lang, object, self.source) {
+        if let Some(callee) = syntax::callee(self.lang, object, &[], self.source) {
             let is_bare = matches!(callee.receiver, syntax::Receiver::None);
             let is_known = callee.object.is_some() || is_bare;
             return is_known.then(|| (callee.object, format!("{}()", name(callee.name))));

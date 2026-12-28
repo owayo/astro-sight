@@ -163,7 +163,7 @@ impl ChangedSignatureFiles<'_> {
             for one in own.filter(|one| one.kind != Some(RefKind::Definition)) {
                 let node = ref_name_node(&file, name, one.line, one.column);
                 let is_foreign = file.lang_id != lang;
-                if node.is_none_or(|node| names_constructor(node, is_foreign))
+                if node.is_none_or(|node| names_constructor(node, is_foreign, check.as_ref()))
                     && !is_updated(one.line, one.line)
                 {
                     return Constructions::Unresolved;
@@ -205,20 +205,31 @@ impl ChangedSignatureFiles<'_> {
 
 /// 型の名前 `node` が、引数を渡さずにコンストラクターを指すか、成分を並べて受けるか。`is_foreign` は、引数を
 /// 読み比べない別の言語のファイルか (Kotlin のクラスを作る Java)。
-fn names_constructor(node: tree_sitter::Node<'_>, is_foreign: bool) -> bool {
+fn names_constructor(
+    node: tree_sitter::Node<'_>,
+    is_foreign: bool,
+    check: Option<&ConstructorCheck>,
+) -> bool {
     let mut outer = node.parent();
     for _ in 0..3 {
         let Some(one) = outer else {
             return false;
         };
-        let has = |kind: &str| {
-            let mut cursor = one.walk();
-            one.children(&mut cursor).any(|child| child.kind() == kind)
-        };
         match one.kind() {
             "callable_reference" | "record_pattern" => return true,
             "object_creation_expression" | "superclass" => return is_foreign,
-            "recursive_pattern" => return has("positional_pattern_clause"),
+            "recursive_pattern" => {
+                let mut cursor = one.walk();
+                return one
+                    .named_children(&mut cursor)
+                    .find(|part| part.kind() == "positional_pattern_clause")
+                    .is_some_and(|clause| {
+                        is_foreign
+                            || one.has_error()
+                            || one.child_by_field_name("type") != Some(node)
+                            || !check.is_some_and(|check| check.preserves_pattern(clause))
+                    });
+            }
             _ => outer = one.parent(),
         }
     }

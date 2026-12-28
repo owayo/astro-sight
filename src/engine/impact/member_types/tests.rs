@@ -187,7 +187,9 @@ class Audit {
         typed.Put(1); // Log
         other!.Put(1); // Log
         any.Put(1); // ?
+        any?.Put(1); // ?
         journal.Put(1); // Cache
+        journal?.Put(1)?.Trim(); // Cache
         var made = new Log(); made.Put(1); // =Log
         Log implied = new(); implied.Put(1); // Log
         foreach (var item in list) item.Put(1); // ?
