@@ -62,6 +62,67 @@ fn has_no_caller(context: &serde_json::Value, path: &str) -> bool {
     })
 }
 
+#[test]
+fn impact_rust_format_receiver_without_manifest() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("src");
+    repo.write(
+        "src/value.rs",
+        "pub fn label(x: usize) -> String { x.to_string() }\n",
+    );
+    repo.write(
+        "change.diff",
+        "--- a/src/value.rs\n+++ b/src/value.rs\n@@ -1 +1 @@\n\
+         -pub fn label(x: u32) -> String { x.to_string() }\n\
+         +pub fn label(x: usize) -> String { x.to_string() }\n",
+    );
+    let source = r#"mod value;
+fn render() -> String {
+    let label = "sample";
+    format!("{}", label.repeat(3))
+}
+fn main() { println!("{}", render()); }
+"#;
+    let check = |input: &str, blocked: bool| {
+        repo.write("src/main.rs", input);
+        let diff = repo.path("change.diff");
+        let review = repo.run_json("review", &["--diff-file", diff.to_str().unwrap()]);
+        let impact = &review["impact"];
+        assert_eq!(impact["changes"][0]["affected_symbols"][0]["name"], "label");
+        if blocked {
+            assert_eq!(
+                callers(impact, "impacted_callers"),
+                ["src/main.rs:4"],
+                "{review}"
+            );
+        } else {
+            assert!(callers(impact, "impacted_callers").is_empty(), "{review}");
+        }
+        let result = cargo_bin()
+            .args(["impact", "--dir"])
+            .arg(repo.root())
+            .stdin(std::fs::File::open(diff).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(i32::from(blocked)), "{input}");
+    };
+    check(
+        &source.replace("label.repeat(3)", "value::label(3u32)"),
+        true,
+    );
+    check(&source.replace("format!", "custom!"), true);
+    check(
+        &source.replace("mod value;", "mod value; macro_rules! format { ($fmt:literal, $name:ident . $method:ident ($n:literal)) => { value::$name($n) }; }"),
+        true,
+    );
+    check(source, false);
+    repo.write(
+        "Cargo.toml",
+        format!("{CARGO}\n[dependencies]\ncore = {{ package = \"fake-core\", version = \"1\" }}\n"),
+    );
+    check(source, true);
+}
+
 const SUBSYSTEM: &str = r#"#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]"#;
 const VIEW: &str = r#"pub struct Run { pub added: u32 }
 pub fn label(last: Option<&Run>) -> String {

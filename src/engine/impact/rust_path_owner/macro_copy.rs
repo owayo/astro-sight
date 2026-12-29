@@ -343,6 +343,8 @@ struct Rewrite {
 
 /// 標準のマクロの写し。
 pub(in crate::engine::impact) struct MacroCopy {
+    /// Cargo の配置を証明できない単独のソースでは、format! の局所束縛だけを確かめる。
+    local_format_only: bool,
     source: Vec<u8>,
     tree: Tree,
     index: RustPathOwnerIndex,
@@ -397,10 +399,25 @@ impl MacroCopy {
         if root.kind() != "source_file" || root.has_error() {
             return None;
         }
-        let base = original
-            .standard_macro_base(dir, ref_path, project)?
-            .clone();
-        Self::rewrite_file(root, source, base, project)
+        if let Some(base) = original.standard_macro_base(dir, ref_path, project) {
+            return Self::rewrite_file(root, source, base.clone(), project);
+        }
+        // manifest がない場合だけ、単独の引数と同じく全ソースでマクロの差し替えを調べる。
+        // 読めない manifest や依存関係の判定失敗には適用しない。
+        if !matches!(
+            ref_path,
+            "src/main.rs" | "src/lib.rs" | "main.rs" | "lib.rs"
+        ) || !project.module_wiring_unchanged
+            || memchr::memmem::find(source, b"format").is_none()
+            || dir.join("Cargo.toml").try_exists().ok()?
+            || !project.allows_macro_value_bindings()
+        {
+            return None;
+        }
+        let base = environment(root, source, None, true)?;
+        let mut copy = Self::rewrite_file(root, source, base, project)?;
+        copy.local_format_only = true;
+        Some(copy)
     }
 
     /// 構文エラーの無いファイル `root` の写しを、参照ファイルと祖先の環境 `base` から作る。
@@ -476,6 +493,7 @@ impl MacroCopy {
         let uncertain = uncertain_scopes(tree.root_node(), &source, &base);
         callees.sort_by_key(|callee| callee.start);
         Some(Self {
+            local_format_only: false,
             source,
             tree,
             index,
@@ -494,6 +512,9 @@ impl MacroCopy {
         &'c self,
         node: Node<'_>,
     ) -> Option<(Node<'c>, bool)> {
+        if self.local_format_only {
+            return None;
+        }
         self.locate(node.byte_range(), |kind| {
             matches!(
                 kind,
@@ -503,6 +524,34 @@ impl MacroCopy {
                     | "shorthand_field_identifier"
             )
         })
+    }
+
+    /// format! の直下にあるメソッド呼び出しのレシーバーだけを写しで確かめる。
+    pub(in crate::engine::impact) fn local_format_receiver(
+        &self,
+        node: Node<'_>,
+        source: &[u8],
+    ) -> bool {
+        self.local_format_only
+            && node.parent().is_some_and(|tokens| {
+                tokens.kind() == "token_tree"
+                    && tokens.parent().is_some_and(|call| {
+                        call.kind() == "macro_invocation"
+                            && macro_name(call, source) == Some("format")
+                    })
+            })
+            && self
+                .locate(node.byte_range(), |kind| kind == "identifier")
+                .is_some_and(|(site, _)| {
+                    site.parent().is_some_and(|field| {
+                        field.kind() == "field_expression"
+                            && field.child_by_field_name("value") == Some(site)
+                            && field.parent().is_some_and(|call| {
+                                call.kind() == "call_expression"
+                                    && call.child_by_field_name("function") == Some(field)
+                            })
+                    }) && self.local_binding(site)
+                })
     }
 
     /// 元のソースの区間に当たる写しの葉 (種類が `accepts` に合うもの) と、それが `use` の宣言の中か。
