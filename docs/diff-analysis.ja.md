@@ -1549,6 +1549,8 @@ module の宣言の条件も数える (#305)。lib crate の module のファイ
 
 Rust 2018 以降のライブラリで、別ファイルのモジュールにある単独の `lazy_static::lazy_static!` 宣言の `vec![…]` に要素を加えても、そのモジュールの private import は変わりません (#678)。単独の Cargo パッケージが crates.io の `lazy_static` 1.5 に直接依存していれば、`review` は変更前後のマクロのパス・宣言・取得元を確かめ、初期値だけの変更を理由とする import の `api.mod` を省きます。path 依存や同名の別名がある場合は判定を保留します。
 
+クレートルート直下のモジュールでは、ルートの先頭で `#[macro_use] extern crate lazy_static;` として取り込んだ `lazy_static!` も対象です。ルートにも非公開の `static ref` 宣言が 1 件ある場合、その宣言にだけ現れる `ref` やメソッド名などを公開 API の変更として報告しません。同名のマクロ定義がある場合や公開名の変更を伴う場合は従来どおり検査します (#1047)。
+
 対象外: 識別子の Unicode の正規化 (別の正規化の形で書いた名前は別の名前とする)、別の API 項目にしない `impl Trait for Type` のメソッドと関連型、Cargo の feature の間の関係 (feature はそれぞれ独立の原子とする)。
 
 ### Rust の契約が名指す名前の束縛
