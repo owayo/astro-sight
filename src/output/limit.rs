@@ -120,7 +120,12 @@ where
         plan.capped_by_count,
         limits.token_budget,
         |slots| {
-            let alloc = round_robin_allocate(&plan.counts, slots);
+            // 枠を減らすときも、件数上限までに配った順の先頭だけを使う。
+            let alloc = if slots == plan.capped_by_count {
+                plan.count_only.clone()
+            } else {
+                round_robin_allocate(&plan.count_only, slots)
+            };
             let summaries = plan.summaries(groups, &alloc, limits, complete_input);
             (alloc, summaries)
         },
@@ -398,7 +403,6 @@ fn count_capped(total: usize, limits: ResultLimits) -> usize {
 /// [`apply_grouped_limits`] と [`fit_batch_declaration_samples`] で同じ計算を使う。
 struct GroupedCountPlan<'a> {
     omitted: &'a [Option<&'a RollupCounts>],
-    counts: Vec<usize>,
     capped_by_count: usize,
     /// 件数上限だけを適用したときの配分。各グループのサマリで「件数上限で切れたのか、
     /// 呼び出し全体の予算でさらに切れたのか」を区別する基準線に使う。
@@ -419,14 +423,18 @@ impl<'a> GroupedCountPlan<'a> {
             .enumerate()
             .map(|(i, g)| g.len() + omitted.get(i).copied().flatten().map_or(0, |c| c.total))
             .collect();
-        let capped_by_count = count_capped(counts.iter().sum(), limits);
-        let count_only = round_robin_allocate(&counts, capped_by_count);
+        let total = counts.iter().sum();
+        let capped_by_count = count_capped(total, limits);
+        let count_only = if capped_by_count == total {
+            counts
+        } else {
+            round_robin_allocate(&counts, capped_by_count)
+        };
         let per_group_rollup_budget = limits
             .token_budget
             .map(|b| (b / groups.len().max(1)).max(1));
         Self {
             omitted,
-            counts,
             capped_by_count,
             count_only,
             per_group_rollup_budget,
@@ -459,27 +467,36 @@ impl<'a> GroupedCountPlan<'a> {
     }
 }
 
-/// 各グループへ 1 件ずつ順に配りながら `budget` スロットを使い切る。
-///
-/// 決定的 (入力順にしか依存しない) で、余りが出れば使い切るまで周回する。
+/// 残りのあるグループへ複数周分をまとめて配り、最後の端数は入力順に配る。
 fn round_robin_allocate(counts: &[usize], budget: usize) -> Vec<usize> {
+    allocate_rounds(counts, budget, |_| {})
+}
+
+fn allocate_rounds(counts: &[usize], budget: usize, mut on_round: impl FnMut(usize)) -> Vec<usize> {
     let mut alloc = vec![0usize; counts.len()];
+    // 最初の 1 周で枠が尽きるなら、その先のグループは配分に参加しない。
+    let mut active: Vec<_> = counts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &count)| (count > 0).then_some(i))
+        .take(budget)
+        .collect();
     let mut remaining = budget;
-    while remaining > 0 {
-        let mut progressed = false;
-        for (slot, &available) in alloc.iter_mut().zip(counts) {
-            if remaining == 0 {
-                break;
+    while remaining > 0 && !active.is_empty() {
+        on_round(active.len());
+        let rounds = remaining / active.len();
+        if rounds == 0 {
+            for &i in &active[..remaining] {
+                alloc[i] += 1;
             }
-            if *slot < available {
-                *slot += 1;
-                remaining -= 1;
-                progressed = true;
-            }
-        }
-        if !progressed {
             break;
         }
+        active.retain(|&i| {
+            let added = rounds.min(counts[i] - alloc[i]);
+            alloc[i] += added;
+            remaining -= added;
+            alloc[i] < counts[i]
+        });
     }
     alloc
 }
@@ -544,6 +561,81 @@ fn build_summary<T: RollupRecord>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_round_robin_does_not_rescan_empty_groups() {
+        let mut counts = vec![0; 4000];
+        counts[3999] = 1_000_000;
+        for budget in [999_999, 1_000_000] {
+            let mut visits = 0;
+            let alloc = allocate_rounds(&counts, budget, |groups| {
+                visits += groups;
+                assert!(visits <= counts.len() + 1, "配分時の訪問数: {visits}");
+            });
+            assert_eq!(alloc[3999], budget);
+            assert_eq!(alloc.iter().sum::<usize>(), budget);
+        }
+    }
+
+    #[test]
+    fn round_robin_matches_one_at_a_time() {
+        // 5 グループそれぞれ 0〜3 件の全組み合わせで、1 枠ずつ配った結果と比べる。
+        for code in 0..4usize.pow(5) {
+            let counts: [usize; 5] = std::array::from_fn(|i| (code >> (2 * i)) & 3);
+            let mut expected = [0; 5];
+            let mut budget = 0;
+            for round in 0..3 {
+                for (i, &count) in counts.iter().enumerate() {
+                    if count > round {
+                        assert_eq!(round_robin_allocate(&counts, budget), expected);
+                        expected[i] += 1;
+                        budget += 1;
+                    }
+                }
+            }
+            assert_eq!(round_robin_allocate(&counts, budget), counts);
+            assert_eq!(round_robin_allocate(&counts, budget + 1), counts);
+        }
+    }
+
+    #[test]
+    fn round_robin_remainder_preserves_omitted_counts() {
+        let records = [9, 0, 2, 9, 1].map(recs);
+        let groups = records.each_ref().map(Vec::as_slice);
+        let limits = ResultLimits {
+            max_results: Some(8),
+            token_budget: None,
+        };
+        let (alloc, summaries) =
+            apply_grouped_limits(&groups, limits, true, render_grouped_fixed).unwrap();
+        assert_eq!(alloc, [3, 0, 2, 2, 1]);
+        let omitted: Vec<_> = summaries
+            .iter()
+            .map(|s| s.as_ref().map(|summary| summary.omitted))
+            .collect();
+        assert_eq!(omitted, [Some(6), None, None, Some(7), None]);
+
+        // 1 件 40 トークンで 7 件に縮めると、端数を受け取った先頭だけが 1 件減る。
+        let limits = ResultLimits {
+            token_budget: Some(280),
+            ..limits
+        };
+        let (alloc, summaries) = apply_grouped_limits(&groups, limits, true, |shown, _| {
+            Ok("x".repeat(shown.iter().sum::<usize>() * 120))
+        })
+        .unwrap();
+        assert_eq!(alloc, [2, 0, 2, 2, 1]);
+        let first = summaries[0].as_ref().unwrap();
+        assert_eq!(first.omitted, 7);
+        assert_eq!(
+            first.limited_by,
+            [ResultLimitKind::MaxResults, ResultLimitKind::TokenBudget]
+        );
+        assert_eq!(
+            summaries[3].as_ref().unwrap().limited_by,
+            [ResultLimitKind::MaxResults]
+        );
+    }
 
     pub(super) struct Rec {
         pub(super) path: String,
