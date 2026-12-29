@@ -157,13 +157,15 @@ impl RustMemberLiveness {
                     "macro_invocation" | "macro_definition" | "attribute_item"
                 ) {
                     let contents = &source[node.byte_range()];
-                    ambiguous.extend(
-                        matching
-                            .iter()
-                            .copied()
-                            .filter(|name| contains_identifier(contents, name))
-                            .map(str::to_owned),
-                    );
+                    // 短い候補が長い名前の先頭にも一致するため、境界の判定前に重なりを捨てない。
+                    for hit in matcher.find_overlapping_iter(contents) {
+                        let name = patterns[hit.pattern().as_usize()];
+                        if has_identifier_boundaries(contents, hit.start(), hit.end())
+                            && !ambiguous.contains(name)
+                        {
+                            ambiguous.insert(name.to_owned());
+                        }
+                    }
                 }
                 if matches!(node.kind(), "identifier" | "field_identifier")
                     && let Ok(raw_name) = node.utf8_text(&source)
@@ -493,11 +495,15 @@ fn has_dynamic_rust_macro(source: &[u8], root: Node<'_>) -> bool {
 }
 
 fn contains_identifier(source: &[u8], name: &str) -> bool {
-    memchr::memmem::find_iter(source, name.as_bytes()).any(|start| {
-        let end = start + name.len();
-        (start == 0 || !is_identifier_byte(source[start - 1]))
-            && (end == source.len() || !is_identifier_byte(source[end]))
-    })
+    #[cfg(test)]
+    SINGLE_NAME_SEARCHES.with(|count| count.set(count.get() + 1));
+    memchr::memmem::find_iter(source, name.as_bytes())
+        .any(|start| has_identifier_boundaries(source, start, start + name.len()))
+}
+
+fn has_identifier_boundaries(source: &[u8], start: usize, end: usize) -> bool {
+    (start == 0 || !is_identifier_byte(source[start - 1]))
+        && (end == source.len() || !is_identifier_byte(source[end]))
 }
 
 fn is_identifier_byte(byte: u8) -> bool {
@@ -920,6 +926,7 @@ fn resolve_receiver<'a>(
 thread_local! {
     /// テスト用: `candidate_has_unambiguous_unit_value` が候補ファイルを読んだ回数。
     static UNIT_VALUE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SINGLE_NAME_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn candidate_has_unambiguous_unit_value(root: &Path, candidate: &Candidate) -> bool {
@@ -1029,7 +1036,74 @@ fn candidate_has_unambiguous_unit_value(root: &Path, candidate: &Candidate) -> b
 
 #[cfg(test)]
 mod tests {
-    use super::{RustMemberLiveness, UNIT_VALUE_CHECKS, has_dynamic_rust_macro};
+    use super::{
+        RustMemberLiveness, SINGLE_NAME_SEARCHES, UNIT_VALUE_CHECKS, has_dynamic_rust_macro,
+    };
+
+    #[test]
+    fn macro_member_matches_keep_boundaries_without_repeating_single_name_searches() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().canonicalize().expect("canonical root");
+        std::fs::create_dir(dir.join("src")).expect("src");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("manifest");
+        let file = "src/lib.rs";
+        let names = [
+            "called",
+            "in_attr",
+            "in_def",
+            "task",
+            "task_long",
+            "part",
+            "edge",
+        ];
+        let mut source = String::from("pub struct Entity;\nimpl Entity {\n");
+        let mut candidates = Vec::new();
+        for name in names {
+            source.push_str(&format!("pub fn {name}() {{}}\n"));
+            candidates.push((
+                format!("Entity.{name}"),
+                "function".to_owned(),
+                file.to_owned(),
+                LangId::Rust,
+            ));
+        }
+        source.push_str(
+            r#"}
+macro_rules! label { () => { "in_def" } }
+#[doc = "in_attr"]
+fn verify() {
+    assert_eq!(Entity::called(), ());
+    assert!(true, "task_long _part part_ part1 2part 前edge edge後");
+"#,
+        );
+        let path = dir.join(file);
+        let check = |extra: usize| {
+            let assertions = "    assert!(true);\n".repeat(extra);
+            std::fs::write(&path, format!("{source}{assertions}}}\n")).expect("lib");
+            SINGLE_NAME_SEARCHES.with(|count| count.set(0));
+            let result =
+                RustMemberLiveness::build(&candidates, &dir, std::slice::from_ref(&path), |_| {
+                    false
+                });
+            for name in names {
+                let expected = match name {
+                    "task" | "part" | "edge" => MemberStatus::Dead,
+                    _ => MemberStatus::Ambiguous,
+                };
+                assert_eq!(
+                    result.status_for("Entity", name, file),
+                    Some(expected),
+                    "{name}"
+                );
+            }
+            SINGLE_NAME_SEARCHES.with(std::cell::Cell::get)
+        };
+        assert_eq!(check(0), check(32), "無関係なマクロで単一名検索が増えた");
+    }
 
     /// `let x = Owner; x.method();` の受け手の解決は、候補ファイルを読んで単位構造体の値が
     /// 一意かを確かめる。この判定は参照ごとに変わらないので候補ごとに 1 度だけ行い、参照
