@@ -1144,6 +1144,9 @@ impl ImpactCollector<'_> {
         let rust_macro_site =
             copied_site.filter(|_| self.rust_path_owner_enabled && macro_argument);
         let copied_binding = copied_site.is_some_and(|(copy, site, _)| {
+            if macro_argument && rust_expression_is_called(site) {
+                return copy.local_closure_call(site);
+            }
             (!macro_argument
                 || site.parent().is_some_and(|p| {
                     p.kind() == "field_expression" && p.child_by_field_name("value") == Some(site)

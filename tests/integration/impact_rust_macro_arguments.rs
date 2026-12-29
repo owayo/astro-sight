@@ -359,6 +359,69 @@ fn impact_rust_standard_macro_arguments_prove_local_functions() {
     assert!(has_no_caller(&context, "src/user.rs"), "{context}");
 }
 
+#[test]
+fn impact_rust_macro_calls_distinguish_same_named_bindings() {
+    let user = r#"fn local() {
+    let helper = |n: u8| n + 1;
+    assert_eq!(helper(3), 4);
+}
+mod child {
+    pub fn helper() -> u8 { 9 }
+}
+fn other() {
+    assert_eq!(child::helper(), 9);
+}
+"#;
+    let changed = |source: &str| {
+        context(
+            &[
+                ("src/lib.rs", "mod internal;\nmod user;\n"),
+                (
+                    "src/internal.rs",
+                    "pub(crate) fn helper(n: u8) -> u8 { n }\n",
+                ),
+                ("src/user.rs", source),
+            ],
+            &[(
+                "src/internal.rs",
+                "pub(crate) fn helper(n: u8, k: u8) -> u8 { n + k }\n",
+            )],
+        )
+    };
+    let unrelated = changed(user);
+    assert!(has_no_caller(&unrelated, "src/user.rs"), "{unrelated}");
+
+    let mixed = changed(&format!(
+        "{user}fn actual() {{ assert_eq!(crate::internal::helper(3), 3); }}\n"
+    ));
+    assert_eq!(
+        callers(&mixed, "impacted_callers"),
+        ["src/user.rs:11"],
+        "{mixed}"
+    );
+
+    // 変更元を指す別名をローカル変数に入れた呼び出しと、子の名前を隠す use は残す。
+    let redirected = changed(
+        r#"use crate::internal::helper as alias;
+mod child {
+    pub fn helper() -> u8 { 9 }
+}
+fn local() {
+    let helper = alias;
+    assert_eq!(helper(3), 3);
+}
+fn other() {
+    use crate::internal as child;
+    assert_eq!(child::helper(3), 3);
+}
+"#,
+    );
+    let sites = callers(&redirected, "impacted_callers");
+    for line in ["src/user.rs:7", "src/user.rs:11"] {
+        assert!(sites.iter().any(|site| site == line), "{redirected}");
+    }
+}
+
 /// 変えたものそのものを標準のマクロの引数で使う参照は残す。
 #[test]
 fn impact_rust_standard_macro_arguments_keep_real_references() {

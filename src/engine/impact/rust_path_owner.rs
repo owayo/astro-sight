@@ -2937,7 +2937,8 @@ impl RustPathOwnerIndex {
                     .inline_child_functions
                     .get(child)
                     .is_some_and(|functions| functions.contains(function))
-                    && ordinary
+                    // 標準マクロのあるソースでも、モジュールの配置とマクロ名の束縛を確かめる。
+                    && (ordinary || project.module_wiring_unchanged && project.allows_reexport_paths())
                     && project.ordinary_private_module(ref_file).is_some()
                 {
                     return Some(ref_file.to_owned());
