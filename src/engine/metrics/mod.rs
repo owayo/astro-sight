@@ -221,8 +221,11 @@ pub(crate) fn analyze<E: EdgeStorage>(
                     Ok(_) => {
                         summary.resolved_local_imports += 1;
                     }
-                    Err("external") => {
+                    Err(reason @ "external") => {
                         summary.external_imports += 1;
+                        if group.len() > 1 && !emitted.insert(Err(reason)) {
+                            continue;
+                        }
                         external.push(UnresolvedDependency {
                             path: name.clone(),
                             line: import.line,

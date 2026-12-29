@@ -455,7 +455,9 @@ astro-sight metrics --dir . --component directory --component-depth 2 --base HEA
 
 Rust の別名・glob による未確認の束縛、ブロック内の import、extern crate の束縛、複数のモジュールから共有されるファイル、条件付き `path`、不明な edition は保守的に未解決へ残す。JS/TS のパッケージ指定や複数指定の `extends`、`rootDirs`・`moduleSuffixes` は診断を返す。不正な設定やスコープ外・symlink の設定ファイルはエラーにする。Go・Java・Kotlin・Swift・C#・PHP は複雑度を測定し、依存解決は `dependency_resolution_unsupported` として申告する。Bash の `source` などの実行時パス、import を伴わない完全修飾名、ビルドの有効な cfg は評価しない。条件付き宣言は構文上の候補を含む。C/C++ のヘッダーと実装は file モードでは別コンポーネント。
 
-確認できる非ローカルの Cargo / package.json 依存と標準ライブラリ指定は `external_dependencies` に分ける。path・workspace 依存やローカルの上書きは外部と断定しない。`resolution_summary` は観測した静的 import のローカル解決・外部・未解決・曖昧の件数、動的 import、未対応・失敗ファイル数を返す。Rust のグループ展開後の指定を数えるため、重複をまとめたグラフの辺数とは異なる。`ambiguous_imports` は `unresolved_imports` の内数。`all_static_imports_resolved` は選択範囲で未解決や診断がなかったことを表し、実行時を含む完全性の保証ではない。
+確認できる非ローカルの Cargo / package.json 依存と標準ライブラリ指定は `external_dependencies` に分ける。path・workspace 依存やローカルの上書きは外部と断定しない。`resolution_summary` は観測した静的 import のローカル解決・外部・未解決・曖昧の件数、動的 import、未対応・失敗ファイル数を返す。Rust のグループ展開後の指定を数えるため、グラフの辺数や根拠の件数と異なることがある。`ambiguous_imports` は `unresolved_imports` の内数。`all_static_imports_resolved` は選択範囲で未解決や診断がなかったことを表し、実行時を含む完全性の保証ではない。
+
+例えば `use std::fs::{File, OpenOptions};` は `resolution_summary.external_imports` で 2 件と数える。`external_dependencies` には同じ宣言の根拠を 1 件にまとめ、別の `use` 宣言の根拠は個別に残す。
 
 JavaScript と TypeScript の相対 import では、ファイル名にドットがあっても拡張子を省略できる。たとえば `./user.model` は `user.model.ts`、`./task.content` は `task.content.tsx` に解決できる。`user.model.ts` と `user.model.tsx` が同じ順位で見つかった場合は、依存先を一つに決めず `ambiguous` と報告する。
 
