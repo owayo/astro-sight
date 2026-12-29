@@ -1,5 +1,37 @@
 use super::*;
 
+#[test]
+fn php_chain_matches_from_walk_ancestors_in_single_batch_and_count() {
+    let calls = 128;
+    let source = format!(
+        "<?php\nuse const App\\where;\n\\App\\where();\n$q\n{};\n$where; $q->where; C::where; $test;\n",
+        "->where(1)\n".repeat(calls)
+    );
+    let lang = LangId::Php;
+    let tree = parser::parse_source(source.as_bytes(), lang).unwrap();
+    assert!(!tree.root_node().has_error());
+    let kinds = definition_node_kinds(lang);
+    let names = ["Where", "where", "test"].map(String::from);
+    let expected = [calls + 1, calls + 5, 1];
+
+    // 開始位置をずらすと元の木の根から親を探し直せない。走査中の祖先なら同じ判定になる。
+    for offset in [0, source.len()] {
+        let padded = format!("{}{source}", " ".repeat(offset));
+        let bytes = padded.as_bytes();
+        let root = tree.root_node_with_offset(offset, tree_sitter::Point::new(0, offset));
+        let batch = collect_batch_refs_for_test(root, bytes, &names, "a.php", kinds, lang);
+        for (i, name) in names.iter().enumerate() {
+            let single = collect_single_refs_for_test(root, bytes, name, "a.php", kinds, lang);
+            assert_eq!(single.len(), expected[i], "offset={offset}, name={name}");
+            assert_eq!(ref_fingerprints(&single), ref_fingerprints(&batch[i]));
+        }
+        assert_eq!(
+            count_refs_for_test(root, bytes, &names, kinds, lang, names.len()),
+            expected
+        );
+    }
+}
+
 /// PHP の callable array `[Class::class, 'method']` で string ノードの中身が
 /// method ref として返されることを検証 (N3 unit-level)。
 #[test]

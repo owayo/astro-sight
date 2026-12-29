@@ -47,8 +47,8 @@ pub(crate) enum RefKeyDomain {
 
 /// identifier ノードの照合ドメインを決める。PHP の関数/メソッド/クラス系の名前だけ
 /// case-insensitive で、変数・プロパティ・定数名は case-sensitive (PHP の言語仕様)。
-fn node_ref_domain(lang_id: LangId, node: Node<'_>) -> RefKeyDomain {
-    if lang_id == LangId::Php && php_name_is_case_insensitive(node) {
+fn node_ref_domain(lang_id: LangId, node: Node<'_>, ancestors: &[Node<'_>]) -> RefKeyDomain {
+    if lang_id == LangId::Php && php_name_is_case_insensitive(node, ancestors) {
         RefKeyDomain::AsciiCaseInsensitive
     } else {
         RefKeyDomain::Exact
@@ -125,24 +125,6 @@ pub(crate) fn build_name_index<'a>(
         lang_id,
         exact,
         folded,
-    }
-}
-
-/// 単一参照検索で identifier ノードのテキストが target に一致するか判定する。
-/// PHP の case-insensitive 文脈では大小無視で比較する。`target` は呼び出し側で
-/// `normalize_identifier` 済み (PHP では原文のまま) を前提とする。
-fn ident_ref_matches(lang_id: LangId, node: Node<'_>, text: &str, target: &str) -> bool {
-    match node_ref_domain(lang_id, node) {
-        RefKeyDomain::AsciiCaseInsensitive => text.eq_ignore_ascii_case(target),
-        RefKeyDomain::Exact => normalize_identifier(lang_id, text).as_ref() == target,
-    }
-}
-
-/// 単一参照検索で文字列セグメント (PHP method 名等) が target に一致するか判定する。
-fn seg_ref_matches(lang_id: LangId, seg: &str, target: &str) -> bool {
-    match seg_ref_domain(lang_id) {
-        RefKeyDomain::AsciiCaseInsensitive => seg.eq_ignore_ascii_case(target),
-        RefKeyDomain::Exact => normalize_identifier(lang_id, seg).as_ref() == target,
     }
 }
 
@@ -294,8 +276,7 @@ impl<'a> RefEnvironment<'a> {
 /// identifier / segment を対象シンボルに照合する戦略。単一名検索 (テキスト比較) と
 /// batch 検索 (name_to_ix lookup) の差をここに閉じ込める。
 pub(crate) trait RefMatcher {
-    fn identifier_matches(&self, node: Node<'_>, text: &str) -> Option<MatchSet<'_>>;
-    fn segment_matches(&self, segment: &str) -> Option<MatchSet<'_>>;
+    fn match_text(&self, domain: RefKeyDomain, text: &str) -> Option<MatchSet<'_>>;
 }
 
 /// 単一名検索用 matcher。`refs --name` の小規模検索で HashMap を作らずテキスト比較で
@@ -307,21 +288,12 @@ pub(crate) struct SingleMatcher<'a> {
 
 impl RefMatcher for SingleMatcher<'_> {
     #[inline]
-    fn identifier_matches(&self, node: Node<'_>, text: &str) -> Option<MatchSet<'_>> {
-        if ident_ref_matches(self.lang_id, node, text, self.target) {
-            Some(MatchSet::One(0))
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn segment_matches(&self, segment: &str) -> Option<MatchSet<'_>> {
-        if seg_ref_matches(self.lang_id, segment, self.target) {
-            Some(MatchSet::One(0))
-        } else {
-            None
-        }
+    fn match_text(&self, domain: RefKeyDomain, text: &str) -> Option<MatchSet<'_>> {
+        let matches = match domain {
+            RefKeyDomain::AsciiCaseInsensitive => text.eq_ignore_ascii_case(self.target),
+            RefKeyDomain::Exact => normalize_identifier(self.lang_id, text).as_ref() == self.target,
+        };
+        matches.then_some(MatchSet::One(0))
     }
 }
 
@@ -333,17 +305,8 @@ pub(crate) struct IndexedMatcher<'map, 'name> {
 
 impl RefMatcher for IndexedMatcher<'_, '_> {
     #[inline]
-    fn identifier_matches(&self, node: Node<'_>, text: &str) -> Option<MatchSet<'_>> {
-        self.name_index
-            .lookup(node_ref_domain(self.name_index.lang_id, node), text)
-            .map(MatchSet::Many)
-    }
-
-    #[inline]
-    fn segment_matches(&self, segment: &str) -> Option<MatchSet<'_>> {
-        self.name_index
-            .lookup(seg_ref_domain(self.name_index.lang_id), segment)
-            .map(MatchSet::Many)
+    fn match_text(&self, domain: RefKeyDomain, text: &str) -> Option<MatchSet<'_>> {
+        self.name_index.lookup(domain, text).map(MatchSet::Many)
     }
 }
 
@@ -579,7 +542,7 @@ fn emit_segment_hit<M: RefMatcher, S: RawRefSink>(
     sink: &mut S,
     env: &RefEnvironment<'_>,
 ) {
-    if let Some(matches) = matcher.segment_matches(segment) {
+    if let Some(matches) = matcher.match_text(seg_ref_domain(env.lang_id), segment) {
         sink.on_hit(
             RawRefHit {
                 matches,
@@ -624,7 +587,7 @@ fn visit_ref_node<M: RefMatcher, S: RawRefSink>(
         || (S::PUBLIC_OCCURRENCES && occurrence::additional_identifier(lang_id, node, ancestors))
         || (lang_id == LangId::Bash && node.kind() == "variable_name"))
         && let Some(text) = recovered_name.or_else(|| node.utf8_text(source).ok())
-        && let Some(matches) = matcher.identifier_matches(node, text)
+        && let Some(matches) = matcher.match_text(node_ref_domain(lang_id, node, ancestors), text)
         && !(S::EXCLUDES_NON_CALLABLE_FIELDS
             && lang_id == LangId::Rust
             && is_rust_struct_field_non_callable(node))
