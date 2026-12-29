@@ -615,8 +615,7 @@ impl MacroCopy {
         &self.source
     }
 
-    pub(in crate::engine::impact) fn local_binding(&self, site: Node<'_>) -> bool {
-        use crate::engine::lexical_binding::LexicalBinding;
+    fn local_bindings(&self) -> Option<&crate::engine::rust_scope::RustScopeIndex> {
         self.local_bindings
             .get_or_init(|| {
                 crate::engine::rust_scope::RustScopeIndex::build(
@@ -625,12 +624,21 @@ impl MacroCopy {
                 )
             })
             .as_ref()
-            .is_some_and(|index| {
-                matches!(
-                    index.impact_binding(site, &self.source),
-                    LexicalBinding::RustValueBinding | LexicalBinding::RustScopedValue
-                )
-            })
+    }
+
+    pub(in crate::engine::impact) fn local_closure_call(&self, site: Node<'_>) -> bool {
+        self.local_bindings()
+            .is_some_and(|index| index.is_immutable_closure_call(site, &self.source))
+    }
+
+    pub(in crate::engine::impact) fn local_binding(&self, site: Node<'_>) -> bool {
+        use crate::engine::lexical_binding::LexicalBinding;
+        self.local_bindings().is_some_and(|index| {
+            matches!(
+                index.impact_binding(site, &self.source),
+                LexicalBinding::RustValueBinding | LexicalBinding::RustScopedValue
+            )
+        })
     }
 
     pub(in crate::engine::impact) fn index(&self) -> &RustPathOwnerIndex {

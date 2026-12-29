@@ -625,6 +625,14 @@ impl RustScopeIndex {
         self.impact_binding_in(node, source, Ancestry::Tree, ClosureUse::Data)
     }
 
+    /// 標準マクロの写しで、通常の局所束縛と証明でき、初期値も不変のクロージャと分かる呼び出し。
+    /// 変更した関数を別名で受け取った変数は、名前の束縛だけでは除外できない。
+    pub(crate) fn is_immutable_closure_call(&self, node: Node<'_>, source: &[u8]) -> bool {
+        self.resolve_inner(node, source, true, Ancestry::Tree, ClosureUse::Data)
+            == LexicalBinding::RustCapturedClosure
+            && self.resolve(node, source) == LexicalBinding::RustValueBinding
+    }
+
     /// 識別子 `node` がどの束縛を指すか (Issue #698)。[`Self::impact_binding`] と同じ規則で、クロージャの引数の
     /// 本体での出現と、局所の束縛の呼び出し (`f()`) も、位置によらず局所の束縛と証明する。impact の規則は、
     /// 型の推論で変化の届き得る位置を影響先に残すために、それらを値の束縛と証明しない。走査中の祖先の列
