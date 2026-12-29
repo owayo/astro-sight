@@ -655,6 +655,67 @@ fn removed_members_are_dead_only_without_uses_of_related_types() {
     assert_verdicts(REMOVED, ["rm_dead", "rm"]);
 }
 
+#[test]
+fn swift_closure_cases_are_not_instance_method_calls() {
+    let repo = TestRepo::new();
+    let records = |parameter: &str| {
+        format!("final class Records {{\n  func archive({parameter}) async throws {{}}\n}}\n")
+    };
+    repo.write("Records.swift", records("name: String"));
+    repo.write(
+        "Choice.swift",
+        "enum Choice {\n  case archive(item: Int)\n}\n",
+    );
+    let options = "\
+func makeRecords() -> Records { Records() }
+func options() -> [() -> Choice] {
+  let actions: [() -> Choice] = [
+    { .archive(item: 1) }
+  ]
+  return actions
+}
+";
+    repo.write("Options.swift", options);
+    repo.init_git();
+    repo.commit_all("before");
+    repo.write("Records.swift", records("item: Int"));
+    let impact = || {
+        cargo_bin()
+            .args(["impact", "--git", "--dir"])
+            .arg(repo.root())
+            .output()
+            .unwrap()
+    };
+    let review = repo.run_json("review", &["--git"]);
+    let change = &review["impact"]["changes"][0];
+    assert_eq!(change["signature_changes"][0]["name"], "archive");
+    assert!(change["impacted_callers"].is_null(), "{change}");
+    assert_eq!(impact().status.code(), Some(0));
+
+    // 呼び出し元は未変更のまま、列挙ケースのラベルが合わなければ除外しない。
+    repo.write(
+        "Choice.swift",
+        "enum Choice {\n  case archive(id: Int)\n}\n",
+    );
+    repo.write(
+        "Options.swift",
+        format!("{options}func update(_ r: Records) async throws {{ try await r.archive(name: \"a\") }}\n"),
+    );
+    repo.write("Records.swift", records("name: String"));
+    repo.commit_all("add callers");
+    repo.write("Records.swift", records("item: Int"));
+    let context = repo.run_json("context", &["--git"]);
+    let callers = context["changes"][0]["impacted_callers"]
+        .as_array()
+        .unwrap();
+    let lines: Vec<_> = callers
+        .iter()
+        .map(|one| one["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [3, options.lines().count() as u64]);
+    assert_eq!(impact().status.code(), Some(1));
+}
+
 /// 省略できる引数の削除は、同じ名前の関数を自分で定義して使うだけのファイルがあっても、互換とみなせる。
 #[test]
 fn optional_parameter_removals_ignore_files_with_their_own_function() {
