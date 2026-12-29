@@ -40,30 +40,33 @@ pub(crate) fn is_php_definition_context(node: Node<'_>, parent: Option<Node<'_>>
 /// PHP は関数名・メソッド名・クラス/interface/trait/enum 名が case-insensitive だが、
 /// 変数・プロパティ・定数は case-sensitive。誤って定数・プロパティ・変数を case-fold
 /// しないよう、ホワイトリスト方式で「関数/メソッド/クラス系の名前」だけ true を返す。
-pub(crate) fn php_name_is_case_insensitive(node: Node<'_>) -> bool {
-    // 定義側 (method/function/class/interface/trait/enum の name フィールド)
-    let parent = node.parent();
-    if is_php_definition_context(node, parent) {
-        return true;
-    }
-    let Some(parent) = parent else {
+pub(crate) fn php_name_is_case_insensitive(node: Node<'_>, ancestors: &[Node<'_>]) -> bool {
+    let Some((&parent, outer)) = ancestors.split_last() else {
         return false;
     };
+    // 定義側 (method/function/class/interface/trait/enum の name フィールド)
+    if is_php_definition_context(node, Some(parent)) {
+        return true;
+    }
     // qualified_name (`\App\Foo` 等) の末尾 name は、namespace prefix (namespace_name 配下)
     // を除き qualified_name 全体を実効ノードとして、その親文脈で判定する。
     // namespace_name 配下の name (App / Repository) は namespace セグメントなので _ に落ちて exact。
     if parent.kind() == "qualified_name" {
-        return match parent.parent() {
-            Some(grand) => php_ref_context_is_case_insensitive(grand, parent),
+        return match outer.split_last() {
+            Some((&grand, above)) => php_ref_context_is_case_insensitive(grand, parent, above),
             None => false,
         };
     }
-    php_ref_context_is_case_insensitive(parent, node)
+    php_ref_context_is_case_insensitive(parent, node, outer)
 }
 
 /// 参照ノード `effective` (name または qualified_name) が親 `parent` の文脈で
 /// case-insensitive 照合対象 (関数/メソッド/クラス系の名前) かを判定する。
-fn php_ref_context_is_case_insensitive(parent: Node<'_>, effective: Node<'_>) -> bool {
+fn php_ref_context_is_case_insensitive(
+    parent: Node<'_>,
+    effective: Node<'_>,
+    outer: &[Node<'_>],
+) -> bool {
     let is_field = |field: &str| {
         parent
             .child_by_field_name(field)
@@ -99,7 +102,7 @@ fn php_ref_context_is_case_insensitive(parent: Node<'_>, effective: Node<'_>) ->
                 true
             } else {
                 matches!(
-                    parent.parent().map(|g| g.kind()),
+                    outer.last().map(|g| g.kind()),
                     Some("use_instead_of_clause") | Some("use_as_clause")
                 )
             }
@@ -114,7 +117,7 @@ fn php_ref_context_is_case_insensitive(parent: Node<'_>, effective: Node<'_>) ->
         | "use_declaration" => true,
         // 名前空間 use: クラス / 関数 import は case-insensitive、定数 import (`use const`) は
         // PHP 定数が case-sensitive なため exact のままにする。
-        "namespace_use_clause" => !php_namespace_use_is_const(parent),
+        "namespace_use_clause" => !php_namespace_use_is_const(parent, outer),
         // 型ヒント `Foo $x` の named_type 内 (variable_name 内の name は _ に落ちて exact)
         "named_type" => true,
         // trait adaptation の trait 名 / 別名 (`use A, B { B::foo insteadof A; A::bar as baz; }`)
@@ -145,7 +148,7 @@ fn php_binary_is_instanceof(binary: Node<'_>) -> bool {
 /// (関数 import) は case-insensitive。group use (`use App\{const FOO, Bar, function baz}`) の
 /// 個別修飾子と、`use const App\{...}` のグループ全体修飾子の両方に対応する。
 /// `const` / `function` は anonymous keyword node として現れる。
-fn php_namespace_use_is_const(clause: Node<'_>) -> bool {
+fn php_namespace_use_is_const(clause: Node<'_>, outer: &[Node<'_>]) -> bool {
     // group use の各 clause は自身の先頭に const / function キーワードを持つ場合がある。
     let mut cursor = clause.walk();
     for child in clause.children(&mut cursor) {
@@ -156,8 +159,7 @@ fn php_namespace_use_is_const(clause: Node<'_>) -> bool {
         }
     }
     // 単純 use / group 全体の修飾子は namespace_use_declaration 直下にある。
-    let mut current = clause.parent();
-    while let Some(n) = current {
+    for n in outer.iter().rev() {
         if n.kind() == "namespace_use_declaration" {
             let mut decl_cursor = n.walk();
             for child in n.children(&mut decl_cursor) {
@@ -171,7 +173,6 @@ fn php_namespace_use_is_const(clause: Node<'_>) -> bool {
             }
             return false;
         }
-        current = n.parent();
     }
     false
 }

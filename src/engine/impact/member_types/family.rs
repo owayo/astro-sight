@@ -10,9 +10,12 @@ use std::rc::Rc;
 use aho_corasick::AhoCorasick;
 use camino::Utf8Path;
 
+use super::super::swift_targets::share_a_target;
 use super::links::{self, Form, TypeLink};
+use super::swift;
 use crate::engine::parse_budget::{ParseBudget, map_with_budget};
 use crate::engine::{parser, refs};
+use crate::git_support::normalize_workspace_separators;
 use crate::language::LangId;
 
 /// 1 回に読むファイルの数の上限。どこにでも現れる名前では、つながりを調べない。
@@ -71,6 +74,8 @@ struct Links {
     seen: HashSet<String>,
     /// 読み取れないファイルに書いてある名前。
     unreadable: HashSet<String>,
+    /// 列挙ケース → 宣言したファイルの番号。
+    swift_cases: HashMap<swift::Case, usize>,
 }
 
 impl Links {
@@ -190,7 +195,16 @@ impl TypeIndex {
             }
             let read = parser::parse_file(path, &source)
                 .ok()
-                .and_then(|(tree, lang)| links::links(tree.root_node(), &source, lang));
+                .and_then(|(tree, lang)| {
+                    let root = tree.root_node();
+                    let links = links::links(root, &source, lang)?;
+                    let cases = if lang == LangId::Swift {
+                        swift::declarations(root, &source)
+                    } else {
+                        Vec::new()
+                    };
+                    Some((links, cases))
+                });
             Some((*index, names, read))
         };
         let size = |(_, path, _): &(usize, &PathBuf, LangId)| {
@@ -211,9 +225,12 @@ impl TypeIndex {
                 .seen
                 .extend(seen.map(|(name, _)| wanted[*name].clone()));
             match read {
-                Some(read) => {
+                Some((read, cases)) => {
                     links.read.insert(index);
                     read.into_iter().for_each(|link| links.add(link));
+                    links
+                        .swift_cases
+                        .extend(cases.into_iter().map(|case| (case, index)));
                 }
                 None => {
                     let names = names.keys().map(|name| wanted[*name].clone());
@@ -226,6 +243,29 @@ impl TypeIndex {
             false => links.declared.extend(wanted),
         }
         Some(())
+    }
+
+    /// 同じターゲットの、同名の型や拡張のない列挙型のケースか。
+    pub(in crate::engine::impact) fn has_swift_case(
+        &self,
+        dir: &str,
+        path: &str,
+        case: &swift::Case,
+    ) -> bool {
+        let Some(links) = self.groups.get(&Group::Only(LangId::Swift)) else {
+            return false;
+        };
+        let Some(&index) = links.swift_cases.get(case) else {
+            return false;
+        };
+        let files = self.files.as_ref().and_then(Option::as_ref);
+        let Some((file, _)) = files.and_then(|files| files.get(index)) else {
+            return false;
+        };
+        let relative = file.strip_prefix(dir).ok().and_then(Path::to_str);
+        links.named(&case.ty).count() == 1
+            && relative
+                .is_some_and(|from| share_a_target(&normalize_workspace_separators(from), path))
     }
 
     /// 型 `owner` と、つながる型。読み取れない宣言があれば `None`。

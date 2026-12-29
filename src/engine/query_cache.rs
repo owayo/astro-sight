@@ -31,31 +31,84 @@ static CUSTOM: LazyLock<Mutex<CustomQueries>> = LazyLock::new(|| {
     Mutex::new(LruCache::new(capacity))
 });
 
+type PendingQuery = Arc<Mutex<Option<Arc<Query>>>>;
+type PendingQueries = HashMap<(LangId, String), PendingQuery>;
+static PENDING: LazyLock<Mutex<PendingQueries>> = LazyLock::new(Mutex::default);
+
+fn get_or_compile(
+    lang_id: LangId,
+    query_src: &str,
+    lookup: impl Fn() -> Option<Arc<Query>>,
+    store: impl FnOnce(&Arc<Query>),
+) -> Result<Arc<Query>, tree_sitter::QueryError> {
+    if let Some(query) = lookup() {
+        return Ok(query);
+    }
+    #[cfg(test)]
+    tests::after_miss();
+
+    // コンパイル中のキーだけを共有する。失敗しても LRU の既存エントリを追い出さない。
+    let key = (lang_id, query_src.to_owned());
+    let slot = {
+        let mut pending = PENDING.lock().expect("query cache poisoned");
+        Arc::clone(pending.entry(key.clone()).or_default())
+    };
+    let result = {
+        let mut current = slot.lock().expect("query slot poisoned");
+        // 初回の検索とスロットの確保の間に登録済みになった場合も拾う。
+        if let Some(query) = lookup() {
+            Ok(query)
+        } else {
+            let query = current.clone().map_or_else(
+                || {
+                    #[cfg(test)]
+                    tests::COMPILES.set(tests::COMPILES.get() + 1);
+                    Query::new(&lang_id.ts_language(), query_src).map(Arc::new)
+                },
+                Ok,
+            );
+            if let Ok(query) = &query {
+                store(query);
+                *current = Some(Arc::clone(query));
+            }
+            query
+        }
+    };
+    // この呼び出しと表のほかに待ち手がなければ、スロットを解放する。
+    let mut pending = PENDING.lock().expect("query cache poisoned");
+    if Arc::strong_count(&slot) == 2 {
+        pending.remove(&key);
+    }
+    drop(slot);
+    result
+}
+
 /// 固定の組み込みクエリは、並列走査中も読み取りロックだけで再利用する。
 pub(crate) fn builtin_query(
     lang_id: LangId,
     query_src: &str,
 ) -> Result<Arc<Query>, tree_sitter::QueryError> {
-    if let Some(query) = BUILTINS
-        .read()
-        .expect("query cache poisoned")
-        .get(&lang_id)
-        .and_then(|per_lang| per_lang.get(query_src))
-    {
-        return Ok(Arc::clone(query));
-    }
-
-    let query = Arc::new(Query::new(&lang_id.ts_language(), query_src)?);
-
-    let mut cache = BUILTINS.write().expect("query cache poisoned");
-    let total: usize = cache.values().map(HashMap::len).sum();
-    if total >= BUILTIN_CAPACITY {
-        return Ok(query);
-    }
-    let entry = cache.entry(lang_id).or_default();
-    Ok(Arc::clone(
-        entry.entry(query_src.to_owned()).or_insert(query),
-    ))
+    get_or_compile(
+        lang_id,
+        query_src,
+        || {
+            BUILTINS
+                .read()
+                .expect("query cache poisoned")
+                .get(&lang_id)?
+                .get(query_src)
+                .cloned()
+        },
+        |query| {
+            let mut cache = BUILTINS.write().expect("query cache poisoned");
+            if cache.values().map(HashMap::len).sum::<usize>() < BUILTIN_CAPACITY {
+                cache
+                    .entry(lang_id)
+                    .or_default()
+                    .insert(query_src.to_owned(), Arc::clone(query));
+            }
+        },
+    )
 }
 
 /// `symbols --query` と lint のカスタムクエリを言語ごとに区別し、最近使ったものを残す。
@@ -73,19 +126,43 @@ fn custom_query(
     query_src: &str,
 ) -> Result<Arc<Query>, tree_sitter::QueryError> {
     let key = (lang_id, query_src.to_owned());
-    if let Some(query) = cache.lock().expect("query cache poisoned").get(&key) {
-        return Ok(Arc::clone(query));
-    }
-
-    // 重いコンパイルはロック外で行い、並行して登録された場合は先着の結果を共有する。
-    let query = Arc::new(Query::new(&lang_id.ts_language(), query_src)?);
-    let mut cache = cache.lock().expect("query cache poisoned");
-    Ok(Arc::clone(cache.get_or_insert(key, || query)))
+    get_or_compile(
+        lang_id,
+        query_src,
+        || {
+            cache
+                .lock()
+                .expect("query cache poisoned")
+                .get(&key)
+                .cloned()
+        },
+        |query| {
+            cache
+                .lock()
+                .expect("query cache poisoned")
+                .put(key.clone(), Arc::clone(query));
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, OnceCell};
+    use std::sync::Barrier;
+
+    thread_local! {
+        static MISS_BARRIER: OnceCell<Arc<Barrier>> = const { OnceCell::new() };
+        pub(super) static COMPILES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn after_miss() {
+        MISS_BARRIER.with(|slot| {
+            if let Some(barrier) = slot.get() {
+                barrier.wait();
+            }
+        });
+    }
 
     /// 同一 (lang, query) は同一 Arc を返し、再コンパイルしない。
     #[test]
@@ -108,7 +185,13 @@ mod tests {
     /// 不正クエリはキャッシュされずエラーを返す。
     #[test]
     fn cached_query_propagates_compile_errors() {
-        assert!(cached_query(LangId::Rust, "(nonexistent_node_kind) @x").is_err());
+        for get in [builtin_query, cached_query] {
+            let before = COMPILES.get();
+            for _ in 0..2 {
+                assert!(get(LangId::Rust, "(nonexistent_node_kind) @x").is_err());
+            }
+            assert_eq!(COMPILES.get() - before, 2);
+        }
     }
 
     #[test]
@@ -117,6 +200,7 @@ mod tests {
         let get = |src| custom_query(&cache, LangId::Python, src).unwrap();
         let frequent = get("(identifier) @frequent");
         let old = get("(identifier) @old");
+        assert!(custom_query(&cache, LangId::Python, "(nonexistent_node_kind) @x").is_err());
         assert!(Arc::ptr_eq(&frequent, &get("(identifier) @frequent")));
         let new = get("(identifier) @new");
         assert!(Arc::ptr_eq(&new, &get("(identifier) @new")));
@@ -140,21 +224,22 @@ mod tests {
 
     #[test]
     fn concurrent_queries_share_the_first_compilation() {
-        let barrier = std::sync::Barrier::new(5);
-        std::thread::scope(|scope| {
+        for get in [builtin_query, cached_query] {
+            // 全員が初回の検索を終えるまでコンパイルを始めない。
+            let barrier = Arc::new(Barrier::new(4));
             let workers = (0..4)
                 .map(|_| {
-                    scope.spawn(|| {
-                        barrier.wait();
-                        cached_query(LangId::Python, "(identifier) @concurrent").unwrap()
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        MISS_BARRIER.with(|slot| slot.set(barrier).unwrap());
+                        let query = get(LangId::Python, "(identifier) @concurrent").unwrap();
+                        (query, COMPILES.get())
                     })
                 })
                 .collect::<Vec<_>>();
-            barrier.wait();
-            let expected = cached_query(LangId::Python, "(identifier) @concurrent").unwrap();
-            for worker in workers {
-                assert!(Arc::ptr_eq(&expected, &worker.join().unwrap()));
-            }
-        });
+            let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            assert_eq!(results.iter().map(|r| r.1).sum::<usize>(), 1);
+            assert!(results.iter().all(|r| Arc::ptr_eq(&r.0, &results[0].0)));
+        }
     }
 }

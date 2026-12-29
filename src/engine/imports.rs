@@ -19,15 +19,35 @@ pub fn extract_imports(root: Node<'_>, source: &[u8], lang_id: LangId) -> Result
     let mut matches = cursor.matches(&query, root, source);
 
     let mut edges = Vec::new();
+    // Zig の @import を囲む通常の呼び出しと、TS の import_require_clause を囲む文。
+    // 子を条件にせず、入った時点で捕捉する。範囲を出たら外側の文に戻る。
+    let mut enclosing: Vec<Node<'_>> = Vec::new();
     while let Some(m) = matches.next() {
+        let mut statement = None;
         for capture in m.captures() {
             let node = capture.node;
-            let capture_name = &query.capture_names()[capture.index as usize];
-            if *capture_name != "import.source" {
-                continue;
+            let name = query.capture_names()[capture.index as usize];
+            match name {
+                "import.statement" => {
+                    statement = Some(node);
+                    continue;
+                }
+                "import.enclosing" | "import.source" => {
+                    while enclosing
+                        .last()
+                        .is_some_and(|outer| outer.end_byte() <= node.start_byte())
+                    {
+                        enclosing.pop();
+                    }
+                    if name == "import.enclosing" {
+                        enclosing.push(node);
+                        continue;
+                    }
+                }
+                _ => continue,
             }
 
-            let source_text = node.utf8_text(source).unwrap_or("").to_string();
+            let source_text = node.utf8_text(source).unwrap_or("");
             if source_text.is_empty() {
                 continue;
             }
@@ -45,20 +65,18 @@ pub fn extract_imports(root: Node<'_>, source: &[u8], lang_id: LangId) -> Result
                 .trim_matches(|c| c == '"' || c == '\'' || c == '`')
                 .to_string();
 
-            // PHP grouped use: `use App\Services\{Mailer, Logger};` の clause は宣言側の
-            // namespace prefix を含まないため、単独 use (`App\Services\Mailer`) と同じ
-            // 完全修飾形式に合成する。
-            // require・include の文字列は、祖先を辿らない。
+            // Bash の source 引数や、呼び出しの外にある Zig の @import は文字列自体を使う。
+            let import_node = statement
+                .or_else(|| enclosing.last().copied())
+                .unwrap_or(node);
+            // PHP のパターン 1 は grouped use。宣言側の名前空間を各要素に補う。
             if lang_id == LangId::Php
-                && matches!(node.kind(), "qualified_name" | "name")
-                && let Some(prefix) = php_group_use_prefix(node, source)
+                && m.pattern_index == 1
+                && let Some(prefix) = php_group_use_prefix(import_node, source)
             {
                 clean_source = format!("{prefix}\\{clean_source}");
             }
 
-            // コンテキスト: import 文の全テキストを取得
-            // import 文ノードまで上方走査
-            let import_node = find_import_statement(node);
             let context = import_node.utf8_text(source).unwrap_or("").to_string();
 
             // クエリのパターン番号から実際の import 種別を決定する。
@@ -140,60 +158,13 @@ fn collect_import_statement_lines(root: Node<'_>, lines: &mut HashSet<usize>) {
     });
 }
 
-/// PHP grouped use の clause 内 capture に対し、宣言側の namespace prefix を返す。
-/// 親 chain に `namespace_use_group` が無い (単独 use) 場合は `None`。
-fn php_group_use_prefix(node: Node<'_>, source: &[u8]) -> Option<String> {
-    let mut in_group = false;
-    let mut cur = node.parent()?;
-    loop {
-        match cur.kind() {
-            "namespace_use_group" => in_group = true,
-            "namespace_use_declaration" => break,
-            _ => {}
-        }
-        cur = cur.parent()?;
-    }
-    if !in_group {
-        return None;
-    }
-    let mut cursor = cur.walk();
-    for child in cur.named_children(&mut cursor) {
-        if child.kind() == "namespace_name" {
-            return child.utf8_text(source).ok().map(str::to_string);
-        }
-    }
-    None
-}
-
-/// import/use/include 文ノードまで上方走査する。
-fn find_import_statement(node: Node<'_>) -> Node<'_> {
-    let import_kinds = [
-        "use_declaration",
-        "import_statement",
-        "import_from_statement",
-        "import_spec",
-        "import_declaration",
-        "preproc_include",
-        "namespace_use_declaration",
-        "using_directive",
-        "import_header",
-        "call_expression",    // require() 呼び出し用
-        "call",               // Ruby の require/require_relative 用
-        "export_statement",   // JS・TS の `export … from`
-        "require_expression", // PHP の require / include
-        "require_once_expression",
-        "include_expression",
-        "include_once_expression",
-        "extern_crate_declaration",
-    ];
-    let mut current = Some(node);
-    while let Some(n) = current {
-        if import_kinds.contains(&n.kind()) {
-            return n;
-        }
-        current = n.parent();
-    }
-    node
+fn php_group_use_prefix<'a>(declaration: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
+    let mut cursor = declaration.walk();
+    declaration
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "namespace_name")?
+        .utf8_text(source)
+        .ok()
 }
 
 /// 言語とパターンに基づき実際の ImportKind を決定する。
@@ -222,69 +193,73 @@ fn import_query(lang_id: LangId) -> (&'static str, ImportKind) {
     match lang_id {
         LangId::Rust => (
             r#"
-            (use_declaration argument: (_) @import.source)
-            (extern_crate_declaration name: (identifier) @import.source)
+            (use_declaration argument: (_) @import.source) @import.statement
+            (extern_crate_declaration name: (identifier) @import.source) @import.statement
             "#,
             ImportKind::Use,
         ),
         LangId::Python => (
             r#"
-            (import_statement name: (dotted_name) @import.source)
-            (import_statement name: (aliased_import name: (dotted_name) @import.source))
-            (import_from_statement module_name: (dotted_name) @import.source)
-            (import_from_statement module_name: (relative_import) @import.source)
+            (import_statement name: (dotted_name) @import.source) @import.statement
+            (import_statement name: (aliased_import name: (dotted_name) @import.source)) @import.statement
+            (import_from_statement module_name: (dotted_name) @import.source) @import.statement
+            (import_from_statement module_name: (relative_import) @import.source) @import.statement
             "#,
             ImportKind::Import,
         ),
         LangId::Javascript => (
             r#"
-            (import_statement source: (string) @import.source)
+            (import_statement source: (string) @import.source) @import.statement
             (call_expression
               function: (identifier) @fn_name
               arguments: (arguments . (string) @import.source)
-              (#eq? @fn_name "require"))
+              (#eq? @fn_name "require")) @import.statement
             (call_expression
               function: (import)
               arguments: [
                 (arguments . [(string) (template_string)] @import.source)
-                (arguments . (comment)+ . [(string) (template_string)] @import.source)])
-            (export_statement source: (string) @import.source)
+                (arguments . (comment)+ . [(string) (template_string)] @import.source)]) @import.statement
+            (export_statement source: (string) @import.source) @import.statement
             "#,
             ImportKind::Import,
         ),
         LangId::Typescript | LangId::Tsx => (
             r#"
-            (import_statement source: (string) @import.source)
+            (import_statement source: (string) @import.source) @import.statement
             (call_expression
               function: (identifier) @fn_name
               arguments: (arguments . (string) @import.source)
-              (#eq? @fn_name "require"))
+              (#eq? @fn_name "require")) @import.statement
             (call_expression
               function: (import)
               arguments: [
                 (arguments . [(string) (template_string)] @import.source)
-                (arguments . (comment)+ . [(string) (template_string)] @import.source)])
-            (export_statement source: (string) @import.source)
+                (arguments . (comment)+ . [(string) (template_string)] @import.source)]) @import.statement
+            (export_statement source: (string) @import.source) @import.statement
             (import_require_clause source: (string) @import.source)
+            (import_statement) @import.enclosing
             "#,
             ImportKind::Import,
         ),
         LangId::Go => (
-            r#"(import_spec path: (interpreted_string_literal) @import.source)"#,
+            r#"(import_spec path: (interpreted_string_literal) @import.source) @import.statement"#,
             ImportKind::Import,
         ),
         LangId::Java => (
-            r#"(import_declaration (scoped_identifier) @import.source)"#,
+            r#"(import_declaration (scoped_identifier) @import.source) @import.statement"#,
             ImportKind::Import,
         ),
         LangId::C | LangId::Cpp => (
-            r#"(preproc_include path: (_) @import.source)"#,
+            r#"(preproc_include path: (_) @import.source) @import.statement"#,
             ImportKind::Include,
         ),
         // 末尾アンカー `.` で **最後の子だけ**を捕捉する。アンカー無しだと
         // `using Alias = System.Text.StringBuilder;` の alias 名 `Alias` も import 元として
         // 出てしまい、実在しない依存先が 1 件増える。
-        LangId::CSharp => (r#"(using_directive (_) @import.source .)"#, ImportKind::Use),
+        LangId::CSharp => (
+            r#"(using_directive (_) @import.source .) @import.statement"#,
+            ImportKind::Use,
+        ),
         // 先頭アンカー `.` で clause の **最初の要素だけ**を捕捉する。アンカー無しだと
         // `use App\Services\Mailer as M;` の alias `M` や、grouped の
         // `use App\Services\{Mailer as M2};` の `App\Services\M2` (実在しない FQN) が
@@ -295,28 +270,28 @@ fn import_query(lang_id: LangId) -> (&'static str, ImportKind) {
             r#"
             (namespace_use_declaration
               (namespace_use_clause
-                . [(qualified_name) (name)] @import.source))
+                . [(qualified_name) (name)] @import.source)) @import.statement
             (namespace_use_declaration
               (namespace_use_group
                 (namespace_use_clause
-                  . [(qualified_name) (name)] @import.source)))
+                  . [(qualified_name) (name)] @import.source))) @import.statement
             [(require_expression [(string) (encapsed_string)] @import.source)
-             (require_once_expression [(string) (encapsed_string)] @import.source)]
+             (require_once_expression [(string) (encapsed_string)] @import.source)] @import.statement
             [(require_expression (parenthesized_expression [(string) (encapsed_string)] @import.source))
-             (require_once_expression (parenthesized_expression [(string) (encapsed_string)] @import.source))]
+             (require_once_expression (parenthesized_expression [(string) (encapsed_string)] @import.source))] @import.statement
             [(include_expression [(string) (encapsed_string)] @import.source)
-             (include_once_expression [(string) (encapsed_string)] @import.source)]
+             (include_once_expression [(string) (encapsed_string)] @import.source)] @import.statement
             [(include_expression (parenthesized_expression [(string) (encapsed_string)] @import.source))
-             (include_once_expression (parenthesized_expression [(string) (encapsed_string)] @import.source))]
+             (include_once_expression (parenthesized_expression [(string) (encapsed_string)] @import.source))] @import.statement
             "#,
             ImportKind::Use,
         ),
         LangId::Kotlin => (
-            r#"(import_header (identifier) @import.source)"#,
+            r#"(import_header (identifier) @import.source) @import.statement"#,
             ImportKind::Import,
         ),
         LangId::Swift => (
-            r#"(import_declaration (identifier) @import.source)"#,
+            r#"(import_declaration (identifier) @import.source) @import.statement"#,
             ImportKind::Import,
         ),
         LangId::Bash => (
@@ -337,6 +312,7 @@ fn import_query(lang_id: LangId) -> (&'static str, ImportKind) {
               (builtin_identifier) @fn_name
               (arguments (string) @import.source)
               (#eq? @fn_name "@import"))
+            (call_expression) @import.enclosing
             "#,
             ImportKind::Import,
         ),
@@ -345,7 +321,7 @@ fn import_query(lang_id: LangId) -> (&'static str, ImportKind) {
             (call
               method: (identifier) @fn_name
               arguments: (argument_list (string) @import.source)
-              (#match? @fn_name "^(require|require_relative)$"))
+              (#match? @fn_name "^(require|require_relative)$")) @import.statement
             "#,
             ImportKind::Require,
         ),
@@ -360,6 +336,120 @@ mod tests {
     use super::*;
     use crate::engine::parser;
     use tree_sitter::Query;
+
+    #[test]
+    fn require_chains_capture_each_call_with_its_source() {
+        let terms: Vec<_> = (0..128).map(|i| format!("require('./m{i}')")).collect();
+        for lang in [LangId::Javascript, LangId::Typescript, LangId::Tsx] {
+            let (query_src, _) = import_query(lang);
+            let query = crate::engine::query_cache::builtin_query(lang, query_src).unwrap();
+            for separator in [" +\n", ",\n"] {
+                let source = format!("const msg = [\n{}\n];", terms.join(separator));
+                let bytes = source.as_bytes();
+                let tree = parser::parse_source(bytes, lang).unwrap();
+                let root = tree.root_node();
+                let edges = extract_imports(root, bytes, lang).unwrap();
+                assert_eq!(edges.len(), terms.len());
+                for (i, edge) in edges.iter().enumerate() {
+                    assert_eq!(edge.context, terms[i]);
+                    assert_eq!(edge.source, format!("./m{i}"));
+                    assert_eq!(edge.line, i + 1);
+                    assert_eq!(edge.kind, ImportKind::Require);
+                }
+
+                // 名前から親を探し直さず、その場で呼び出し式を取得できること。
+                let mut cursor = QueryCursor::new();
+                let mut matches = cursor.matches(&query, root, bytes);
+                let mut count = 0;
+                while let Some(m) = matches.next() {
+                    let statement = m
+                        .captures()
+                        .iter()
+                        .find(|c| query.capture_names()[c.index as usize] == "import.statement");
+                    let call = statement.expect("require の呼び出し式").node;
+                    assert_eq!(call.utf8_text(bytes).unwrap(), terms[count]);
+                    count += 1;
+                }
+                assert_eq!(count, terms.len());
+            }
+        }
+    }
+
+    #[test]
+    fn imports_preserve_statement_context_and_source_fallback() {
+        let cases: &[(LangId, &str, &str, usize, &str)] = &[
+            (
+                LangId::Rust,
+                "use crate::a;",
+                "crate::a",
+                0,
+                "use crate::a;",
+            ),
+            (
+                LangId::Typescript,
+                "import x = require('m');",
+                "m",
+                0,
+                "import x = require('m');",
+            ),
+            (
+                LangId::Javascript,
+                "f(import(\n'pkg'))",
+                "pkg",
+                0,
+                "import(\n'pkg')",
+            ),
+            (
+                LangId::Php,
+                "<?php\nuse A\\{B as C};",
+                "A\\B",
+                1,
+                "use A\\{B as C};",
+            ),
+            (
+                LangId::Php,
+                "<?php\ninclude_once(\n'a.php');",
+                "a.php",
+                1,
+                "include_once(\n'a.php')",
+            ),
+            (
+                LangId::Ruby,
+                "f(require_relative 'x')",
+                "x",
+                0,
+                "require_relative 'x'",
+            ),
+            (LangId::Bash, "source 'init.sh'", "init.sh", 0, "'init.sh'"),
+        ];
+        for &(lang, source, name, line, context) in cases {
+            let source = source.as_bytes();
+            let tree = parser::parse_source(source, lang).unwrap();
+            let edges = extract_imports(tree.root_node(), source, lang).unwrap();
+            assert_eq!(edges.len(), 1, "{lang:?}");
+            assert_eq!(edges[0].source, name, "{lang:?}");
+            assert_eq!(edges[0].line, line, "{lang:?}");
+            assert_eq!(edges[0].context, context, "{lang:?}");
+        }
+
+        let zig = br#"const x = f(
+    g(@import("a")),
+    @import("b"),
+);
+const y = @import("c");"#;
+        let tree = parser::parse_source(zig, LangId::Zig).unwrap();
+        let edges = extract_imports(tree.root_node(), zig, LangId::Zig).unwrap();
+        assert_eq!(edges.len(), 3);
+        assert_eq!(edges[0].line, 1);
+        assert_eq!(edges[0].context, r#"g(@import("a"))"#);
+        assert_eq!(edges[1].line, 0);
+        assert_eq!(
+            edges[1].context,
+            "f(\n    g(@import(\"a\")),\n    @import(\"b\"),\n)"
+        );
+        assert_eq!(edges[2].line, 4);
+        assert_eq!(edges[2].context, r#""c""#);
+    }
 
     fn sources_kinds_lines(source: &[u8], lang: LangId) -> Vec<(String, ImportKind, usize)> {
         let tree = parser::parse_source(source, lang).unwrap();

@@ -225,6 +225,30 @@ fn metrics_rust_modules_grouped_imports_and_inline_scopes() {
 }
 
 #[test]
+fn metrics_rust_grouped_external_evidence_per_declaration() {
+    let repo = TestRepo::new();
+    let mixed = "{std::fs::File as A, foo::X, std::fs::File as B}";
+    let other = "std::fs::{File, OpenOptions}";
+    repo.write("lib.rs", format!("use {mixed};\nuse {other};\n"));
+
+    let result = repo.run_json("metrics", &[]);
+    let summary = &result["resolution_summary"];
+    assert_eq!(summary["static_imports"], 5);
+    assert_eq!(summary["external_imports"], 4);
+    assert_eq!(summary["unresolved_imports"], 1);
+    let unresolved = result["unresolved_dependencies"].as_array().unwrap();
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0]["source"], mixed);
+    assert_eq!(
+        result["external_dependencies"],
+        serde_json::json!([
+            {"path": "lib.rs", "line": 0, "source": mixed, "reason": "declared_external"},
+            {"path": "lib.rs", "line": 1, "source": other, "reason": "declared_external"}
+        ])
+    );
+}
+
+#[test]
 fn metrics_prefers_python_packages_within_one_search_root() {
     let repo = TestRepo::new();
     repo.write("main.py", "import both\nimport module\nimport pkg\n");

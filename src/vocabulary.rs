@@ -427,12 +427,46 @@ fn is_policy_file(parts: &[OsString]) -> bool {
         || matches!(parts, [git, info, exclude] if git == ".git" && info == "info" && exclude == "exclude")
 }
 
+struct DirectoryListing {
+    exact: HashSet<OsString>,
+    folded: Option<HashMap<String, Option<OsString>>>,
+}
+
+impl FromIterator<OsString> for DirectoryListing {
+    fn from_iter<I: IntoIterator<Item = OsString>>(names: I) -> Self {
+        Self {
+            exact: names.into_iter().collect(),
+            folded: None,
+        }
+    }
+}
+
+impl DirectoryListing {
+    fn spelling(&mut self, part: &OsStr) -> Option<OsString> {
+        if self.exact.contains(part) {
+            return Some(part.to_owned());
+        }
+        // 完全一致しなかったときだけ索引を作る。正規化後に衝突した名前は選ばない。
+        let folded = self.folded.get_or_insert_with(|| {
+            let mut index = HashMap::with_capacity(self.exact.len());
+            for name in &self.exact {
+                index
+                    .entry(fold(name))
+                    .and_modify(|entry| *entry = None)
+                    .or_insert_with(|| Some(name.clone()));
+            }
+            index
+        });
+        folded.get(&fold(part))?.clone()
+    }
+}
+
 /// 要求のパスを根から 1 段ずつたどり、実際の綴りに直す。大文字小文字を区別しないファイルシステムでは綴りの違う
 /// 要求も開けるので、そのときは親の一覧から、大文字小文字と Unicode の正規化を無視して一致するただ 1 つの名前を探す。
 fn resolve(
     root: &Path,
     parts: &[OsString],
-    listings: &mut HashMap<PathBuf, Option<Vec<OsString>>>,
+    listings: &mut HashMap<PathBuf, Option<DirectoryListing>>,
 ) -> std::io::Result<Resolved> {
     let mut current = root.to_path_buf();
     let mut actual = Vec::with_capacity(parts.len());
@@ -456,18 +490,8 @@ fn resolve(
                     .collect()
             })
         });
-        let Some(listing) = listing else {
+        let Some(name) = listing.as_mut().and_then(|listing| listing.spelling(part)) else {
             return Ok(Resolved::Unresolved);
-        };
-        let name = if listing.contains(part) {
-            part.clone()
-        } else {
-            let folded = fold(part);
-            let mut matching = listing.iter().filter(|name| fold(name) == folded);
-            match (matching.next(), matching.next()) {
-                (Some(name), None) => name.clone(),
-                _ => return Ok(Resolved::Unresolved),
-            }
         };
         current.push(&name);
         actual.push(name);
@@ -487,6 +511,8 @@ fn resolve(
 /// 大文字小文字と Unicode の正規化を無視して比べるための形。
 fn fold(name: &OsStr) -> String {
     use unicode_normalization::UnicodeNormalization;
+    #[cfg(test)]
+    tests::FOLDS.set(tests::FOLDS.get() + 1);
     name.to_string_lossy()
         .nfc()
         .collect::<String>()
@@ -756,20 +782,53 @@ mod tests {
         );
     }
 
-    /// 大文字小文字を区別しないファイルシステムでは、綴りの違う要求を実際の綴りで読み、要求の綴りを `removed` に
-    /// 入れる (名前の大文字小文字だけを変えた rename の旧名も消える。Issue #395)。区別するファイルシステムでは調べない。
+    thread_local! {
+        pub(super) static FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn incremental_scan_reuses_folded_directory_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // 大小を区別する環境でも別の綴りで開けるよう、実名の一覧だけを差し替える。
+        for name in [
+            "Exact.rs",
+            "other.rs",
+            "MIXED.rs",
+            "Mixed.rs",
+            "a\u{30a}.rs",
+        ] {
+            write(root, name, "");
+        }
+        let names = ["Exact.rs", "Other.rs", "Mixed.rs", "mIxed.rs", "Å.rs"];
+        let listing = names.into_iter().map(OsString::from).collect();
+        let mut listings = HashMap::from([(root.to_owned(), Some(listing))]);
+        let mut lookup = |name: &str| resolve(root, &[name.into()], &mut listings).unwrap();
+        FOLDS.set(0);
+        assert!(matches!(lookup("Exact.rs"), Resolved::Entry(s) if s == "Exact.rs"));
+        assert_eq!(FOLDS.get(), 0);
+        assert!(matches!(lookup("other.rs"), Resolved::Entry(s) if s == "Other.rs"));
+        assert!(matches!(lookup("MIXED.rs"), Resolved::Unresolved));
+        assert!(matches!(lookup("Mixed.rs"), Resolved::Entry(s) if s == "Mixed.rs"));
+        assert!(matches!(lookup("a\u{30a}.rs"), Resolved::Entry(s) if s == "Å.rs"));
+        assert_eq!(FOLDS.get(), names.len() + 3);
+    }
+
+    /// 開ける場合だけ実際の綴りで読み、要求の綴りは辞書から消す (Issue #395)。
     #[test]
     fn incremental_scan_uses_the_actual_spelling() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir(root.join(".git")).unwrap();
         write(root, "src/Keep.rs", "pub struct Keep;\n");
+        let report = scan(root, Some(&["SRC/keep.rs"]));
+        assert!(report.complete && !report.full_scan);
+        assert_eq!(report.removed, ["SRC/keep.rs"]);
         if !root.join("SRC/keep.rs").exists() {
+            assert!(report.files.is_empty());
             return;
         }
-        let report = scan(root, Some(&["SRC/keep.rs"]));
         assert_eq!(paths(&report), ["src/Keep.rs"]);
-        assert_eq!(report.removed, ["SRC/keep.rs"]);
         let report = scan(root, Some(&["src/keep.rs", "src/Keep.rs"]));
         assert_eq!(paths(&report), ["src/Keep.rs"]);
         assert_eq!(report.removed, ["src/keep.rs"]);

@@ -1149,7 +1149,16 @@ impl ImpactCollector<'_> {
                     p.kind() == "field_expression" && p.child_by_field_name("value") == Some(site)
                 }))
                 && copy.local_binding(site)
-        });
+        }) || macro_argument
+            && copied_site.is_none()
+            && changed_free_function()
+            && self
+                .rust_macro_copy
+                .get()
+                .and_then(Option::as_ref)
+                .is_some_and(|copy| {
+                    node.is_some_and(|node| copy.local_format_receiver(node, source))
+                });
         // 所有元の証明に使う識別子・ソース・索引。写しに対応できた参照は写しのものを使う。
         let (owner_node, owner_source, owner_index) = match rust_macro_site {
             Some((copy, site, _)) => (Some(site), copy.source(), Some(copy.index())),

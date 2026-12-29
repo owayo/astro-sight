@@ -20,6 +20,7 @@ mod family;
 mod links;
 mod ruby;
 mod steps;
+pub(super) mod swift;
 #[cfg(test)]
 mod tests;
 mod variables;
@@ -132,6 +133,8 @@ pub(crate) struct Accessed {
 pub(crate) struct Members {
     pub(crate) declared: HashMap<Point, Declared>,
     pub(crate) called: HashMap<Point, Called>,
+    /// 戻り値の型から分かる列挙ケースの候補。宣言との照合は impact だけで行う。
+    pub(super) swift_cases: Vec<(Point, swift::Case)>,
     /// [`members_and_values`] だけが読む。
     pub(crate) accessed: HashMap<Point, Accessed>,
 }
@@ -442,6 +445,15 @@ impl<'t> Reader<'_, 't> {
             && let Some(name) = self.wanted(callee.name)
         {
             self.call(node, &callee, name, ancestors);
+        }
+        if self.lang == LangId::Swift
+            && !self.reads_values
+            && node.kind() == "call_expression"
+            && let Some((at, case)) = swift::closure_case(node, ancestors, self.source)
+            && (self.is_wanted)(&case.name)
+            && self.resolve(&case.ty).as_ref() == Some(&case.ty)
+        {
+            self.found.swift_cases.push((at, case));
         }
         if self.reads_values {
             for (name, object) in accesses(self.lang, node, ancestors, self.source) {

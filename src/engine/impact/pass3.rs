@@ -6,10 +6,11 @@
 //! を実行してすぐ callback に渡す。中間 `Vec<CallerMap>` を保持しないため RSS が節約される。
 use std::collections::{HashMap, HashSet};
 
+use crate::language::normalize_identifier;
 use crate::models::impact::{FileImpact, ImpactedCaller};
 
+use super::FileContext;
 use super::types::{CallerMap, StringPool, TypedCallerMap};
-use super::{FileContext, ci_key};
 
 /// Pass 3 (per-fc): 1 つの `TypedCallerMap` の ID を剥がして `CallerMap` を返す。
 /// 呼び出し側で 1 fc_ix ずつ処理し、完了後
@@ -33,6 +34,71 @@ pub(super) fn decode_caller_map(typed_map: TypedCallerMap, pool: &StringPool) ->
     out
 }
 
+fn merge_same_file_calls(
+    ctx: &FileContext,
+    callers: &mut CallerMap,
+    informational: &mut CallerMap,
+) {
+    if ctx.affected.is_empty() || ctx.call_edges.is_empty() {
+        return;
+    }
+
+    let signatures: HashSet<_> = ctx.sig_changes.iter().map(|sc| sc.name.as_str()).collect();
+    let mut affected = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut by_callee: HashMap<_, Vec<_>> = HashMap::new();
+    let mut targets = Vec::new();
+    for sym in &ctx.affected {
+        let key = normalize_identifier(ctx.lang_id, &sym.name);
+        // 呼び出し元の除外には、シグネチャが変わらなかった関数も含める。
+        affected.insert(key.clone());
+        if matches!(sym.kind.as_str(), "function" | "method")
+            && !signatures.contains(sym.name.as_str())
+        {
+            continue;
+        }
+        // 同じ呼び出し先でも、出力する名前は変更元の表記ごとに残す。
+        if seen.insert(&sym.name) {
+            by_callee.entry(key.clone()).or_default();
+            targets.push((key, &sym.name));
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+
+    for edge in &ctx.call_edges {
+        #[cfg(test)]
+        tests::visit_edge();
+        let callee = normalize_identifier(ctx.lang_id, &edge.callee.name);
+        let Some(edges) = by_callee.get_mut(callee.as_ref()) else {
+            continue;
+        };
+        if !affected.contains(normalize_identifier(ctx.lang_id, &edge.caller.name).as_ref()) {
+            edges.push(edge);
+        }
+    }
+
+    // 同じ行に複数の呼び出し元があれば、従来どおり変更元の順、次に辺の順で先勝ち。
+    for (key, name) in targets {
+        let target = if ctx.compatible_signature_keys.contains(key.as_ref()) {
+            &mut *informational
+        } else {
+            &mut *callers
+        };
+        for edge in &by_callee[&key] {
+            #[cfg(test)]
+            tests::visit_edge();
+            let (_, symbols) = target
+                .entry((ctx.new_path.clone(), edge.call_site.line))
+                .or_insert_with(|| (edge.caller.name.clone(), Vec::new()));
+            if !symbols.contains(name) {
+                symbols.push(name.clone());
+            }
+        }
+    }
+}
+
 /// Pass 4 (per-fc): 1 ファイル分の `CallerMap` と `FileContext` から `FileImpact` を組み立てる。
 /// 同一ファイル内の `call_edges` もここでマージする。
 ///
@@ -45,43 +111,7 @@ pub(super) fn build_file_impact(
     low_caller_map: CallerMap,
     mut informational_caller_map: CallerMap,
 ) -> FileImpact {
-    // 同一ファイル内の call_edges をマージ
-    for sym in &ctx.affected {
-        // 本体だけが変わった関数・メソッド、および新しく足した関数・メソッドは、呼び出し側を
-        // 直す必要がない。同一ファイルの call_edges は callee の名前だけで突き合わせるので、
-        // これらを対象に残すと `len` / `push` / `new` のような名前のメソッドを足しただけで、
-        // 標準の型に対する同名の呼び出しが impacted_callers に並ぶ。
-        // cross-file 探索の filter 3 と同じ基準で、シグネチャ変更のあるものだけを対象にする。
-        if matches!(sym.kind.as_str(), "function" | "method")
-            && !ctx.sig_changes.iter().any(|sc| sc.name == sym.name)
-        {
-            continue;
-        }
-        let sym_key = ci_key(ctx.lang_id, &sym.name);
-        for edge in &ctx.call_edges {
-            if ci_key(ctx.lang_id, &edge.callee.name) == sym_key {
-                let caller_line = edge.call_site.line;
-                if !ctx
-                    .affected
-                    .iter()
-                    .any(|a| ci_key(ctx.lang_id, &a.name) == ci_key(ctx.lang_id, &edge.caller.name))
-                {
-                    let key = (ctx.new_path.clone(), caller_line);
-                    let target_map = if ctx.compatible_signature_keys.contains(&sym_key) {
-                        &mut informational_caller_map
-                    } else {
-                        &mut caller_map
-                    };
-                    let entry = target_map
-                        .entry(key)
-                        .or_insert_with(|| (edge.caller.name.clone(), Vec::new()));
-                    if !entry.1.contains(&sym.name) {
-                        entry.1.push(sym.name.clone());
-                    }
-                }
-            }
-        }
-    }
+    merge_same_file_calls(&ctx, &mut caller_map, &mut informational_caller_map);
 
     let mut impacted_callers: Vec<ImpactedCaller> = caller_map
         .into_iter()
@@ -195,6 +225,131 @@ pub(super) fn build_file_impact(
 mod tests {
     use super::*;
     use crate::language::LangId;
+    use crate::models::call::{CallEdge, CallEndpoint, CallSite};
+    use crate::models::impact::{AffectedSymbol, SignatureChange};
+    use crate::models::location::{Point, Range};
+
+    thread_local! {
+        static EDGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn visit_edge() {
+        EDGE_VISITS.set(EDGE_VISITS.get() + 1);
+    }
+
+    fn affected(name: &str, kind: &str) -> AffectedSymbol {
+        AffectedSymbol {
+            qualified_name: None,
+            change_evidence: None,
+            name: name.into(),
+            kind: kind.into(),
+            change_type: "modified".into(),
+        }
+    }
+
+    fn signature(name: &str) -> SignatureChange {
+        SignatureChange {
+            name: name.into(),
+            old_signature: format!("{name}(a)"),
+            new_signature: format!("{name}(a, b)"),
+        }
+    }
+
+    fn call(caller: &str, callee: &str, line: usize) -> CallEdge {
+        let point = Point { line, column: 0 };
+        let endpoint = |name: &str| CallEndpoint {
+            name: name.into(),
+            range: Range {
+                start: point,
+                end: point,
+            },
+        };
+        CallEdge {
+            caller: endpoint(caller),
+            callee: endpoint(callee),
+            call_site: CallSite { line, column: 0 },
+        }
+    }
+
+    #[test]
+    fn same_file_calls_visit_only_matching_edges_per_distinct_name() {
+        for repeated in [false, true] {
+            let mut ctx = empty_ctx("app.ts");
+            ctx.lang_id = LangId::Typescript;
+            for i in 0..32 {
+                let name = if repeated {
+                    "f".into()
+                } else {
+                    format!("f{i}")
+                };
+                ctx.affected.push(affected(&name, "method"));
+                ctx.sig_changes.push(signature(&name));
+                ctx.call_edges.push(call("run", "other", i));
+                ctx.call_edges.push(call("run", &name, i));
+            }
+            let edges = ctx.call_edges.len();
+            EDGE_VISITS.set(0);
+            let imp = build_file_impact(ctx, HashMap::new(), HashMap::new(), HashMap::new());
+            assert_eq!(imp.impacted_callers.len(), 32);
+            for (i, caller) in imp.impacted_callers.iter().enumerate() {
+                let name = if repeated {
+                    "f".into()
+                } else {
+                    format!("f{i}")
+                };
+                assert_eq!(caller.line, i);
+                assert_eq!(caller.symbols, [name]);
+            }
+            assert!(
+                EDGE_VISITS.get() <= edges * 2,
+                "{} visits",
+                EDGE_VISITS.get()
+            );
+        }
+    }
+
+    #[test]
+    fn same_file_calls_keep_original_spellings_and_first_caller() {
+        let mut ctx = empty_ctx("app.xojo_code");
+        ctx.lang_id = LangId::Xojo;
+        ctx.affected = vec![
+            affected("Write", "method"),
+            affected("WRITE", "method"),
+            affected("Read", "function"),
+            affected("read", "function"),
+            affected("Body", "method"),
+            affected("Flag", "function"),
+            affected("Flag", "constant"),
+            affected("Safe", "method"),
+        ];
+        ctx.sig_changes = ["Write", "Read", "read", "Safe"].map(signature).into();
+        ctx.compatible_signature_keys.insert("safe".into());
+        ctx.call_edges = vec![
+            call("second", "READ", 8),
+            call("first", "write", 8),
+            call("again", "Write", 8),
+            call("later", "Read", 9),
+            call("BODY", "Write", 10),
+            call("other", "Body", 11),
+            call("other", "FLAG", 12),
+            call("other", "SAFE", 13),
+        ];
+        let existing = caller_map(vec![("app.xojo_code", 9, "existing", vec!["Read"])]);
+        let imp = build_file_impact(ctx, existing, HashMap::new(), HashMap::new());
+        let high = &imp.impacted_callers;
+        assert_eq!(high.len(), 3);
+        assert_eq!(high[0].line, 8);
+        assert_eq!(high[0].name, "first");
+        assert_eq!(high[0].symbols, ["Read", "Write", "read"]);
+        assert_eq!(high[1].line, 9);
+        assert_eq!(high[1].name, "existing");
+        assert_eq!(high[1].symbols, ["Read", "read"]);
+        assert_eq!(high[2].line, 12);
+        assert_eq!(high[2].symbols, ["Flag"]);
+        assert_eq!(imp.informational_callers.len(), 1);
+        assert_eq!(imp.informational_callers[0].line, 13);
+        assert_eq!(imp.informational_callers[0].symbols, ["Safe"]);
+    }
 
     fn empty_ctx(path: &str) -> FileContext {
         FileContext {
