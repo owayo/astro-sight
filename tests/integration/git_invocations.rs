@@ -271,3 +271,34 @@ fn impact_and_context_git_start_three_git_processes() {
         );
     }
 }
+
+#[test]
+fn cochange_lists_the_base_tree_only_for_candidates() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    for i in 0..2 {
+        repo.write("a.rs", format!("fn a() -> i32 {{ {i} }}\n"));
+        repo.commit_all(&format!("only a {i}"));
+    }
+    let run = || traced_run(&repo, &["cochange", "--paths", "a.rs"]);
+    let alone = run();
+    assert_eq!(alone.exit, Some(0), "{}", alone.stderr);
+    assert_eq!(alone.counts().get("diff-tree --stdin"), Some(&1));
+    assert!(
+        !alone.counts().contains_key("ls-tree -r"),
+        "{}",
+        alone.listing()
+    );
+
+    repo.write("a.rs", "fn a() -> i32 { 2 }\n");
+    repo.write("関連.rs", "fn b() {}\n");
+    repo.commit_all("change both");
+    let pair = run();
+    assert_eq!(pair.exit, Some(0), "{}", pair.stderr);
+    assert_eq!(
+        pair.counts().get("ls-tree -r"),
+        Some(&1),
+        "{}",
+        pair.listing()
+    );
+}

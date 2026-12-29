@@ -160,7 +160,7 @@ pub fn analyze_cochange(dir: &str, opts: &CoChangeOptions) -> Result<CoChangeRes
 
     // base リビジョンの棚卸しを 1 回だけ行い、削除済みパスの候補を落とす。
     // 失敗したら None = フィルタ無効 (従来どおりの出力) に倒す。
-    let base_tree_paths = collect_base_tree_paths(dir, base_rev);
+    let base_tree_paths = collect_base_tree_paths(dir, base_rev, &stats.co_counts);
     let candidate_policy = resolve_candidate_generated_policy(dir, opts, &stats);
     if candidate_policy.attr_lookup_failed() {
         diag.add_reason(CoChangeDiagnosticReason::GeneratedAttrLookupFailed);
@@ -729,7 +729,7 @@ fn assemble_entries(
     entries
 }
 
-/// base リビジョンに存在するパス集合を 1 度だけ列挙する。
+/// base リビジョンに存在する共変更候補だけを残す。
 ///
 /// 共変更の候補は git 履歴から集めるため、**過去に削除済みのファイルも候補になる**。
 /// 「現在は開けるファイルが無いパス」を「一緒に変更すべき候補」として提案しても
@@ -743,23 +743,51 @@ fn assemble_entries(
 /// git の実行や revision 解決に失敗したら `None` を返し、**フィルタを適用しない**。
 /// 判定できないことを理由に候補を消すと、本物の共変更を黙って落とすことになる
 /// (この機能が消したいのは「削除済みと確定できた候補」だけ)。
-fn collect_base_tree_paths(dir: &str, base: &str) -> Option<HashSet<String>> {
-    let output = Command::new("git")
+fn collect_base_tree_paths(
+    dir: &str,
+    base: &str,
+    candidates: &HashMap<String, usize>,
+) -> Option<HashSet<String>> {
+    use std::process::Stdio;
+
+    if candidates.is_empty() {
+        return Some(HashSet::new());
+    }
+    let mut child = Command::new("git")
         .args(["ls-tree", "-r", "--name-only", "-z", base])
         .current_dir(dir)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+    // 読み取りに失敗してもパイプを閉じてから子を回収し、途中までの一覧は使わない。
+    let paths = child
+        .stdout
+        .take()
+        .and_then(|stdout| read_candidate_paths(std::io::BufReader::new(stdout), candidates));
+    if !child.wait().ok()?.success() {
         return None;
     }
-    Some(
-        output
-            .stdout
-            .split(|&b| b == 0)
-            .filter(|seg| !seg.is_empty())
-            .map(|seg| String::from_utf8_lossy(seg).into_owned())
-            .collect(),
-    )
+    paths
+}
+
+fn read_candidate_paths(
+    mut reader: impl std::io::BufRead,
+    candidates: &HashMap<String, usize>,
+) -> Option<HashSet<String>> {
+    let mut paths = HashSet::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(0, &mut buf).ok()? == 0 {
+            return Some(paths);
+        }
+        let path = String::from_utf8_lossy(buf.strip_suffix(&[0])?);
+        if candidates.contains_key(path.as_ref()) {
+            paths.insert(path.into_owned());
+        }
+    }
 }
 
 /// 起点 1 件分の候補を閾値でふるい、ランキングして `per_source_limit` で切り詰める。
@@ -1548,6 +1576,23 @@ fn build_exclude_matcher(user_globs: &[String]) -> Result<CoChangeExclude> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_tree_keeps_only_candidates_and_rejects_incomplete_listings() {
+        let candidates = HashMap::from([("src/関連.rs".to_owned(), 2), ("gone.rs".to_owned(), 1)]);
+        let listing = "other.rs\0src/関連.rs\0";
+        assert_eq!(
+            read_candidate_paths(listing.as_bytes(), &candidates),
+            Some(HashSet::from(["src/関連.rs".to_owned()]))
+        );
+        let partial = format!("{listing}gone");
+        assert!(read_candidate_paths(partial.as_bytes(), &candidates).is_none());
+        let repo = tempfile::tempdir().unwrap();
+        init_repo(repo.path());
+        assert!(
+            collect_base_tree_paths(repo.path().to_str().unwrap(), "HEAD", &candidates).is_none()
+        );
+    }
 
     /// テスト用のヘルパー。git リポジトリを初期化する。
     fn init_repo(repo: &std::path::Path) {
