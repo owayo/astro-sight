@@ -334,7 +334,7 @@ jobs:
   update-homebrew:
     name: Update the Homebrew tap
     environment:
-      name: homebrew
+      name: Homebrew
       url: ${{ github.server_url }}/${{ github.repository_owner }}/homebrew-astro-sight
     needs: [prepare-release, release]
     if: ${{ !inputs.dry_run }}
@@ -471,9 +471,9 @@ jobs:
   # winget-pkgs へ更新の PR を出す。トークンは classic PAT (public_repo) を Secrets の WINGET_TOKEN に置く。
   # winget-releaser は「既に winget-pkgs にある版の更新」しかできないので、初版は手で出す (distribution.md)
   publish-winget:
-    name: Publish to winget
+    name: Publish to WinGet
     environment:
-      name: winget
+      name: WinGet
       url: ${{ steps.registration.outputs.url }}
     needs: [prepare-release, release]
     if: ${{ !inputs.dry_run }}
