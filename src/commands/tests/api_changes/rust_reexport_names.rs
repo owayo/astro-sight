@@ -2989,6 +2989,65 @@ fn external_macro_arguments_that_are_not_macros_are_not_inputs() {
 }
 
 #[test]
+fn lazy_static_initializers_keep_parent_and_child_names_private() {
+    let manifest = "[package]\nname='sample'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlazy_static='1.5'\n";
+    let parent = r#"pub mod data;
+use std::fmt::*;
+impl Display for Tag { fn fmt(&self, f: &mut Formatter<'_>) -> Result { f.write_str(&LABEL) } }
+pub struct Tag;
+use std::concat;
+lazy_static! {
+    static ref LABEL: String = concat!("label").to_owned();
+}
+pub fn count() -> usize { data::VALUES.len() }
+"#;
+    let child = r#"use std::concat;
+lazy_static! {
+    pub static ref VALUES: Vec<String> = vec![concat!("one").to_owned()];
+}
+"#;
+    for imported in [true, false] {
+        let (lib, old) = if imported {
+            (
+                format!("#[macro_use]\nextern crate lazy_static;\n{parent}"),
+                child.to_owned(),
+            )
+        } else {
+            let qualify = |s: &str| s.replace("lazy_static!", "lazy_static::lazy_static!");
+            (qualify(parent), qualify(child))
+        };
+        let new = old.replace("];", ", concat!(\"two\").to_owned()];");
+        let compare = |lib: &str, old: &str, new: &str| {
+            api_changes_with(
+                manifest,
+                &[("src/lib.rs", lib), ("src/data.rs", old)],
+                &[("src/data.rs", new)],
+            )
+        };
+        let api = compare(&lib, &old, &new);
+        assert!(
+            api.modified.is_empty() && !incomplete(&api),
+            "{imported}: {api:?}"
+        );
+
+        let api = compare(&lib, &format!("pub fn visible() {{}}\n{old}"), &new);
+        assert!(
+            matches!(classify(&api, "visible").0, "rm" | "rm_dead"),
+            "{api:?}"
+        );
+
+        if imported {
+            let shadowed = lib.replace(
+                "pub mod data;",
+                "macro_rules! lazy_static { ($($t:tt)*) => { lazy_static::lazy_static!($($t)*); }; }\npub mod data;",
+            );
+            let api = compare(&shadowed, &old, &new);
+            assert!(unverified(&api, "concat"), "{api:?}");
+        }
+    }
+}
+
+#[test]
 fn private_import_in_lazy_static_initializer_is_not_a_public_reexport() {
     let manifest = "[package]\nname='sample'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlazy_static='1.5'\nobfstr='0.4'\n";
     let old = "use obfstr::obfstr;\nlazy_static::lazy_static! {\n    pub static ref VALUES: Vec<String> = vec![obfstr!(\"one\").to_owned()];\n}\n";

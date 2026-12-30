@@ -1545,6 +1545,8 @@ Adding a private helper module beside `commands::register!(window, [Raise, Lower
 
 In a Rust 2018 or later library, editing only the entries of a `vec![…]` initializer in a single `lazy_static::lazy_static!` declaration can leave private imports unchanged (#678). For an out-of-line module in a standalone package with a direct crates.io dependency on `lazy_static` 1.5, `review` checks the macro path, declaration and Cargo source in both snapshots. A path dependency or an alias that shadows the crate keeps the conservative result.
 
+For a direct child of the crate root, this check also covers `lazy_static!` imported by a leading `#[macro_use] extern crate lazy_static;`. If the root has a single private `static ref` declaration, names that appear only in that declaration, such as `ref` and method names, no longer count as public API changes. A competing macro definition or a change to a public name still triggers the usual checks (#1047).
+
 Not covered: Unicode normalization of identifiers (a name written in another normalization form is another name), `impl Trait for Type` methods and associated types, which are not separate API items, and relations between Cargo features (each feature is an independent atom).
 
 ### Rust signature dependencies
