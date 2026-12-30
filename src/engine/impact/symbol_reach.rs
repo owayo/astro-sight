@@ -235,6 +235,8 @@ pub(super) struct Reach {
     go: Option<GoReach>,
     /// 旧新とも、ソースに書いた C / C++ の `static` 関数だけの名前。
     c_statics: HashSet<String>,
+    /// 旧新とも基底クラスのない Python のメソッド名と、そのクラス名。
+    pub(super) python_methods: HashMap<String, String>,
     functions: ChangedFunctions,
     extended: ExtendedFunctions,
     swift: Option<SwiftReach>,
@@ -308,6 +310,11 @@ impl Reach {
             } else {
                 HashSet::new()
             },
+            python_methods: super::python_imports::self_calls::changed_methods(
+                input,
+                old_side,
+                included.iter().map(|(symbol, _)| symbol.name.as_str()),
+            ),
             functions: changed_functions(input, old_side, included),
             extended,
             swift,
@@ -318,6 +325,7 @@ impl Reach {
     pub(super) fn add_moved(&mut self, lang_id: LangId, path: &str, moved: &Moved) {
         self.extended.remove(&ci_key(lang_id, &moved.name));
         let key = ci_key(lang_id, &moved.name);
+        self.python_methods.remove(&key);
         if lang_id != LangId::Rust && !moved.is_public {
             let entry = self
                 .non_public

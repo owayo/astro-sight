@@ -704,6 +704,7 @@ pub(super) fn stream_caller_maps(
                             java_sites: Default::default(),
                             go_file: None,
                             own_bindings: Default::default(),
+                            python_self_calls: Default::default(),
                             extended_names: &extended_names,
                             optional_sites: Default::default(),
                             local_unaffected_maps,

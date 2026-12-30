@@ -492,6 +492,8 @@ pub(super) struct ImpactCollector<'a> {
     pub(super) go_file: Option<GoFile>,
     /// 参照ファイルの、変えた関数を指さないと構文だけで言い切れる位置。
     pub(super) own_bindings: OwnBindings,
+    /// 自クラスのメソッドを呼ぶ `self.method()` の名前の位置とクラス名。
+    pub(super) python_self_calls: HashMap<tree_sitter::Point, std::sync::Arc<str>>,
     /// 末尾に省略できる引数を足しただけの関数の名前。
     pub(super) extended_names: &'a std::collections::HashSet<&'a str>,
     /// 参照ファイルでの、`extended_names` の使い方。
@@ -907,18 +909,28 @@ impl ImpactCollector<'_> {
         self.optional_sites = sites;
     }
 
-    /// 変えたモジュール直下の関数と同じ名前の参照に、ファイル自身の変数か引数の名前かの印を付ける。
+    /// ファイル自身のメソッド呼び出し、変数、引数の名前を見分ける。
     fn mark_python_own_names(&mut self, root: tree_sitter::Node<'_>, source: &[u8]) {
-        let names_function = |event: &RefEventMini| {
-            let symbol = event.sym_ix as usize;
-            self.sym_to_fc[symbol].iter().any(|&fc| {
-                self.file_contexts[fc as usize]
-                    .python_modified_module_function_names
-                    .contains(&self.all_symbol_names[symbol])
+        // 直接の staged 解析は参照を作業ツリーから読むので、index の新しい証拠にしない。
+        if !self.new_side_is_worktree {
+            return;
+        }
+        let mentions = |matches: fn(&FileContext, &str) -> bool| {
+            self.ref_events.iter().any(|event| {
+                let symbol = event.sym_ix as usize;
+                self.sym_to_fc[symbol].iter().any(|&fc| {
+                    matches(
+                        &self.file_contexts[fc as usize],
+                        &self.all_symbol_names[symbol],
+                    )
+                })
             })
         };
-        // 直接の staged 解析は参照を作業ツリーから読むので、index の新しい証拠にしない。
-        if !self.new_side_is_worktree || !self.ref_events.iter().any(names_function) {
+        if mentions(|ctx, name| ctx.reach.python_methods.contains_key(name)) {
+            self.python_self_calls =
+                super::python_imports::self_calls::sites(root, source, self.changed_names);
+        }
+        if !mentions(|ctx, name| ctx.python_modified_module_function_names.contains(name)) {
             return;
         }
         let own =
@@ -3648,6 +3660,11 @@ impl<'a> ImpactCollector<'a> {
 
     /// `at` の `name` が、変えた関数ではなく、参照ファイル自身の変数・メンバー・関数を指すか。
     fn is_own_name(&self, ctx: &FileContext, name: &str, at: tree_sitter::Point) -> bool {
+        if let Some(owner) = ctx.reach.python_methods.get(name)
+            && let Some(local) = self.python_self_calls.get(&at)
+        {
+            return owner != local.as_ref();
+        }
         // Kotlin は、Java の `isReady()` を `row.isReady` と読む。
         let is_java_property = ctx.lang_id == LangId::Java
             && self.ref_lang == Some(LangId::Kotlin)

@@ -1148,8 +1148,8 @@ fn rows_of(files: &[(&str, &str, &[usize])]) -> Vec<String> {
     rows
 }
 
-/// `review --hook` の `impacts` に挙がったファイル。
-fn hook_impact_files(repo: &TestRepo, args: &[&str]) -> Vec<String> {
+/// `review --hook` の終了コードと `impacts` に挙がったファイル。
+fn hook_impacts(repo: &TestRepo, args: &[&str]) -> (Option<i32>, Vec<String>) {
     let output = cargo_bin()
         .args(["review", "--hook", "--dir"])
         .arg(repo.root())
@@ -1168,7 +1168,168 @@ fn hook_impact_files(repo: &TestRepo, args: &[&str]) -> Vec<String> {
         .collect();
     files.sort();
     files.dedup();
-    files
+    (output.status.code(), files)
+}
+
+fn hook_impact_files(repo: &TestRepo, args: &[&str]) -> Vec<String> {
+    hook_impacts(repo, args).1
+}
+
+const PAINT: &str =
+    "class Paint:\n    async def _draw(self, text, dark=False):\n        return text\n";
+const PREVIEW: &str = "class Preview:\n    async def _draw(self, size=2):\n        return size\n\n    async def run(self):\n        return await self._draw()\n";
+
+#[test]
+fn impact_python_self_calls_are_local_to_their_class() {
+    for stale in [false, true] {
+        let repo = TestRepo::new();
+        let mut paint = PAINT.to_owned();
+        if stale {
+            paint.push_str(
+                "\n    async def run(self):\n        return await self._draw('x', dark=True)\n",
+            );
+        }
+        repo.write("paint.py", &paint);
+        repo.write("preview.py", PREVIEW);
+        repo.init_git();
+        repo.commit_all("base");
+        repo.write("paint.py", paint.replace("dark=False", "light=False"));
+
+        let expected = if stale {
+            (Some(1), vec!["paint.py:6 [_draw]".to_owned()])
+        } else {
+            (Some(0), vec![])
+        };
+        assert_eq!(unresolved(&repo), expected);
+        let hook = if stale {
+            (Some(1), vec!["paint.py".to_owned()])
+        } else {
+            (Some(0), vec![])
+        };
+        assert_eq!(hook_impacts(&repo, &["--git"]), hook);
+        let refs = repo.run_json("refs", &["--name", "_draw"]);
+        assert!(
+            refs["refs"].as_array().unwrap().iter().any(|row| {
+                row["path"] == "preview.py" && row["ln"] == 5 && row["kind"] == "ref"
+            }),
+            "{refs}"
+        );
+
+        repo.stage_all();
+        repo.write(
+            "preview.py",
+            PREVIEW.replace("self._draw()", "other._draw()"),
+        );
+        assert_eq!(hook_impacts(&repo, &["--git", "--staged"]), hook);
+    }
+}
+
+#[test]
+fn impact_python_self_calls_keep_uncertain_owners() {
+    let repo = TestRepo::new();
+    repo.write("paint.py", PAINT);
+    let cases = [
+        (
+            "inherited",
+            "class Preview(Paint):",
+            "def run(self): return self._draw()",
+        ),
+        (
+            "decorated",
+            "@wrap\nclass Preview:",
+            "def run(self): return self._draw()",
+        ),
+        (
+            "static",
+            "class Preview:",
+            "@staticmethod\n    def run(self): return self._draw()",
+        ),
+        (
+            "rebound",
+            "class Preview:",
+            "def run(self, other): self = other; return self._draw()",
+        ),
+        (
+            "second",
+            "class Preview:",
+            "def run(obj, self): return self._draw()",
+        ),
+        (
+            "assigned",
+            "class Preview:",
+            "def run(self, f): self._draw = f; return self._draw()",
+        ),
+        (
+            "nested",
+            "class Preview:",
+            "def run(self):\n        def inner(): return self._draw()",
+        ),
+        (
+            "callback",
+            "class Preview:",
+            "def run(self): return self._draw",
+        ),
+        (
+            "duplicate",
+            "class Preview:",
+            "def _draw(self): pass\n    def run(self): return self._draw()",
+        ),
+        (
+            "dynamic",
+            "class Preview:",
+            "def __getattribute__(self, name): pass\n    def run(self): return self._draw()",
+        ),
+        (
+            "mixed",
+            "class Preview:",
+            "def run(self, other): return self._draw(), other._draw()",
+        ),
+    ];
+    for (file, class, body) in cases {
+        repo.write(
+            format!("{file}.py"),
+            format!("{class}\n    def _draw(self): pass\n    {body}\n"),
+        );
+    }
+    repo.write("plain.py", PREVIEW);
+    repo.write(
+        "sync.py",
+        "class Shape:\n    def run(self):\n        self.size = 2\n        return self._draw()\n    def _draw(self): return self.size\n",
+    );
+    repo.write(
+        "wrapped.py",
+        PREVIEW.replace("async def _draw", "@wrap\n    async def _draw"),
+    );
+    repo.write("missing.py", PREVIEW.replace("def _draw", "def _other"));
+    repo.init_git();
+    repo.commit_all("base");
+    repo.write("paint.py", PAINT.replace("dark=False", "light=False"));
+    let mut expected: Vec<_> = cases
+        .iter()
+        .map(|(file, _, _)| format!("{file}.py"))
+        .collect();
+    expected.extend(["wrapped.py".to_owned(), "missing.py".to_owned()]);
+    expected.sort();
+    assert_eq!(hook_impact_files(&repo, &["--git"]), expected);
+}
+
+/// 変更元が派生クラスなら、基底クラスから継承した run が派生側の _draw を呼びうる。
+#[test]
+fn impact_python_self_calls_keep_overrides_in_the_changed_class() {
+    let repo = TestRepo::new();
+    let derived = PAINT.replace(
+        "class Paint:",
+        "from preview import Preview\nclass Paint(Preview):",
+    );
+    repo.write("paint.py", &derived);
+    repo.write("preview.py", PREVIEW);
+    repo.init_git();
+    repo.commit_all("base");
+    repo.write("paint.py", derived.replace("dark=False", "light=False"));
+    assert_eq!(
+        unresolved(&repo),
+        (Some(1), vec!["preview.py:6 [_draw]".to_owned()])
+    );
 }
 
 #[test]

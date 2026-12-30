@@ -21,6 +21,7 @@ mod modules;
 pub(super) mod non_method;
 mod own_names;
 pub(super) mod reexports;
+pub(super) mod self_calls;
 
 /// ワークスペースの外のモジュールの名前を指す参照の、定義元の代わり。どのファイルの経路とも一致しない。
 const EXTERNAL_MODULE: &str = "<external module>";
