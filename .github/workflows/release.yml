@@ -333,6 +333,9 @@ jobs:
   # GITHUB_TOKEN で作った Release は on: release のワークフローを起動しないので、同じワークフローの後続にする
   update-homebrew:
     name: Update the Homebrew tap
+    environment:
+      name: homebrew
+      url: ${{ github.server_url }}/${{ github.repository_owner }}/homebrew-astro-sight
     needs: [prepare-release, release]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
@@ -469,6 +472,9 @@ jobs:
   # winget-releaser は「既に winget-pkgs にある版の更新」しかできないので、初版は手で出す (distribution.md)
   publish-winget:
     name: Publish to winget
+    environment:
+      name: winget
+      url: ${{ steps.registration.outputs.url }}
     needs: [prepare-release, release]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
@@ -513,6 +519,7 @@ jobs:
           # winget-releaser と同じ判定のパス: manifests/<頭文字の小文字>/<Publisher>/<Package>
           INITIAL=$(printf '%s' "${WINGET_IDENTIFIER}" | cut -c1 | tr '[:upper:]' '[:lower:]')
           MANIFEST_DIR="manifests/${INITIAL}/${WINGET_IDENTIFIER//.//}"
+          echo "url=https://github.com/microsoft/winget-pkgs/tree/master/${MANIFEST_DIR}" >> "$GITHUB_OUTPUT"
           # 接続の失敗でステップごと落ちないよう、HTTP の状態だけで判断する
           http_status() {
             curl --silent --output /dev/null --write-out '%{http_code}' "$@" || true
