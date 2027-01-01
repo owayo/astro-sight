@@ -2878,6 +2878,44 @@ impl RustPathOwnerIndex {
         if path.len() == 2 && self.field_types(node, source).contains(first) {
             return Some(QualifiedCallOwner::Type);
         }
+        self.cached_call_owner(file, path, project)
+    }
+
+    /// `module::Type::function()` の先頭名がローカルな宣言に隠されず、
+    /// 関数の直前の名前が旧新とも型に解決できるか。
+    pub(super) fn nested_associated_call(
+        &self,
+        path: Node<'_>,
+        source: &[u8],
+        file: &Path,
+        project: &RustPathOwnerProjectProof,
+    ) -> bool {
+        let mut head = path;
+        while let Some(inner) = head
+            .child_by_field_name("path")
+            .filter(|child| child.kind() == "scoped_identifier")
+        {
+            head = inner;
+        }
+        if head == path
+            || !self.unshadowed_qualified_paths.contains(&head.id())
+            || project.reexport_old_sources.contains_key(file)
+        {
+            return false;
+        }
+        matches!(
+            path_segments(path, source)
+                .and_then(|path| self.cached_call_owner(file, path, project)),
+            Some(QualifiedCallOwner::Type)
+        )
+    }
+
+    fn cached_call_owner(
+        &self,
+        file: &Path,
+        path: Vec<String>,
+        project: &RustPathOwnerProjectProof,
+    ) -> Option<QualifiedCallOwner> {
         if let Some(owner) = self.qualified_call_owners.borrow().get(&path) {
             return owner.clone();
         }
