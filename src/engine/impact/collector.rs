@@ -1763,6 +1763,28 @@ impl ImpactCollector<'_> {
                             .flatten()
                     })
                     .or_else(|| {
+                        if !original_site
+                            || is_import
+                            || node.kind() != "identifier"
+                            || !rust_expression_is_called(node)
+                            || !changed_free_function()
+                        {
+                            return None;
+                        }
+                        let (scope, ancestors) = rust_scope?;
+                        let name = &self.all_symbol_names[ix];
+                        if scope.has_lexical_name(name, node, ancestors) {
+                            return None;
+                        }
+                        index.imported_library_function(
+                            ancestors,
+                            name,
+                            source,
+                            Path::new(self.path_str),
+                            self.rust_path_owner_project,
+                        )
+                    })
+                    .or_else(|| {
                         // 標準マクロの引数内や同じブロックの呼び出しは、写しで
                         // 内側の use を確かめてから元のファイル直下の import を辿る。
                         if node.kind() != "identifier"

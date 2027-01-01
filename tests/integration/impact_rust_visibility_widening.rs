@@ -2,6 +2,124 @@
 
 use super::support::*;
 
+const PICK_BY_NAME: &str = "pub fn pick(name: &str) -> usize { name.len() }\n";
+
+fn reexported_function_repo(main: &str, order: &str, widen: bool) -> TestRepo {
+    let repo = TestRepo::new();
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = ['oven', 'menu']\nresolver = '3'\n",
+    );
+    for package in ["menu", "oven"] {
+        let dependency = if package == "menu" {
+            "[dependencies]\noven = { path = '../oven' }\n"
+        } else {
+            ""
+        };
+        repo.create_dir_all(format!("{package}/src"));
+        repo.write(
+            format!("{package}/Cargo.toml"),
+            format!(
+                "[package]\nname = '{package}'\nversion = '0.1.0'\nedition = '2024'\n{dependency}"
+            ),
+        );
+    }
+    repo.write("menu/src/lib.rs", "pub mod order;\n");
+    repo.write("menu/src/order.rs", order);
+    repo.write("menu/src/main.rs", main);
+    let origin = "fn pick(n: u32) -> u32 {\n    n / 10\n}\n";
+    let caller = "pub fn bake(n: u32) -> u32 {\n    pick(n) + n\n}\n\n";
+    let exports = "mod heat;\npub use heat::{bake, pick};\n";
+    repo.write(
+        "oven/src/lib.rs",
+        if widen {
+            "mod heat;\npub use heat::bake;\n"
+        } else {
+            exports
+        },
+    );
+    repo.write(
+        "oven/src/heat.rs",
+        format!("{caller}{}{origin}", if widen { "" } else { "pub " }),
+    );
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write("oven/src/lib.rs", exports);
+    repo.write(
+        "oven/src/heat.rs",
+        if widen {
+            format!("{caller}pub {origin}")
+        } else {
+            format!("{caller}pub fn pick(n: u32, divisor: u32) -> u32 {{ n / divisor }}\n")
+        },
+    );
+    repo
+}
+
+#[test]
+fn rust_reexport_with_own_library_import_preserves_independent_calls() {
+    let import = "use menu::order::pick;\n";
+    for (global, local, statement) in [
+        (import, "", ""),
+        ("", import, ""),
+        ("", import, "    pick(&name);\n"),
+    ] {
+        let main = format!(
+            "{global}fn main() {{ println!(\"{{}} {{}}\", oven::bake(5), serve()); }}\n\
+             fn serve() -> usize {{\n{local}    let name = String::from(\"rye\");\n{statement}    pick(&name)\n}}\n"
+        );
+        let repo = reexported_function_repo(&main, PICK_BY_NAME, true);
+        let context = repo.run_json("context", &["--git"]);
+        assert!(
+            !has_caller(&context, "impacted_callers", "menu/src/main.rs"),
+            "{context}"
+        );
+        for command in ["impact", "review"] {
+            let output = run_hook(&repo, command, &["--git"]);
+            assert!(output.status.success(), "{main} / {command}: {output:?}");
+        }
+    }
+}
+
+#[test]
+fn rust_reexport_with_own_library_import_keeps_changed_callee_in_other_scopes() {
+    for (main, order, widen) in [
+        (
+            "use oven::pick;\nfn main() { pick(20); }\n",
+            PICK_BY_NAME,
+            false,
+        ),
+        (
+            "use oven::pick;\nfn main() { pick(20); }\nfn serve() { use menu::order::pick; pick(\"rye\"); }\n",
+            PICK_BY_NAME,
+            false,
+        ),
+        (
+            "use menu::order::pick;\nfn main() { use oven::pick; pick(20); }\n",
+            PICK_BY_NAME,
+            false,
+        ),
+        (
+            "use menu::order::pick;\nfn serve() -> u32 { pick(20) }\nfn main() { serve(); }\n",
+            "pub use oven::pick;\n",
+            false,
+        ),
+        (
+            "use menu::order::*; use oven::*;\nfn main() { pick(\"rye\"); }\n",
+            PICK_BY_NAME,
+            true,
+        ),
+    ] {
+        let repo = reexported_function_repo(main, order, widen);
+        let output = run_hook(&repo, "impact", &["--git"]);
+        assert_eq!(output.status.code(), Some(1), "{main}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("menu/src/main.rs:2"),
+            "{main}: {output:?}"
+        );
+    }
+}
+
 #[test]
 fn rust_private_visibility_widening_parent_test_globs_keep_external_calls_independent() {
     let numeric =
