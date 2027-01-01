@@ -91,6 +91,9 @@ pub(super) fn static_layout(
     // `macro_rules!` の定義と同じく、配置は決めても、字句を組み立てる経路が無いとは言わない。
     let mut open = false;
     let mut external_macros = false;
+    let mut linked_target = false;
+    let mut external_packages = false;
+    let mut root_sources = Vec::new();
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(&directory).ok()? {
             let entry = entry.ok()?;
@@ -98,7 +101,24 @@ pub(super) fn static_layout(
             let file = entry.path();
             let entry_name = entry.file_name();
             if kind.is_symlink() {
-                if std::fs::metadata(&file).ok()?.is_file()
+                let metadata = std::fs::metadata(&file).ok()?;
+                // 直下の target は外部に置いたビルド出力でも走査しない。
+                // リンク先の Cargo 設定は layout_cargo_settings_known で確認済み。
+                if directory == root && entry_name == "target" && metadata.is_dir() {
+                    let target = file.canonicalize().ok()?;
+                    if target.starts_with(&root)
+                        || root.starts_with(&target)
+                        || project
+                            .changed_files
+                            .keys()
+                            .any(|path| under_root_git_or_target(path))
+                    {
+                        return None;
+                    }
+                    linked_target = true;
+                    continue;
+                }
+                if metadata.is_file()
                     && !file
                         .extension()
                         .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
@@ -141,8 +161,9 @@ pub(super) fn static_layout(
                 // 取り込み得る)。大文字小文字を区別して比べる。root の外の workspace に属す
                 // package (`package.workspace = "../../outer"`) は、継承する依存
                 // (`probe.workspace = true`) の先を読めない。
-                open |= super::path_dependencies_leave_root(&root, &manifest, package)?
-                    || super::package_workspace_outside_root(&root, &manifest, package);
+                external_packages |=
+                    super::path_dependencies_leave_root(&root, &manifest, package)?
+                        || super::package_workspace_outside_root(&root, &manifest, package);
                 let targets = RustTargets::from_manifest(&manifest, package)?;
                 if !targets.roots_complete {
                     return None;
@@ -169,6 +190,9 @@ pub(super) fn static_layout(
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
             {
                 let source = read_input_file(&file)?;
+                if directory == root {
+                    root_sources.push(file.clone());
+                }
                 // 先頭行の `#! [allow(dead_code)]` は rustc では内側の属性だが、同梱の文法は行全体を
                 // shebang にし、同じ行の `macro_rules!`・`#[path]` を読まない。
                 open |= hidden_inner_attribute(&source);
@@ -343,6 +367,11 @@ pub(super) fn static_layout(
             }
         }
     }
+    // path 依存の実体がリンク先にあると、解決後のパスからは target 配下だと分からない。
+    if linked_target && external_packages {
+        return None;
+    }
+    open |= external_packages;
     // `.rs` でない取り込み先は走査が読まないので、その中の入れ子の `include!` の先もここで保留する。
     if included_files.iter().any(|file| !rust_extension(file)) {
         for (includer, target) in project.verified_includes()?.placements() {
@@ -459,6 +488,14 @@ pub(super) fn static_layout(
     }
     if generates_macros || (aliases_in_macros && !capable.is_empty()) {
         capable.insert(ANY_MACRO.to_owned());
+    }
+    // build.rs など直下のソースの `mod target;` からリンク先を読み得る。
+    if linked_target
+        && root_sources
+            .iter()
+            .any(|file| may_declare_child_modules(file, &capable))
+    {
+        return None;
     }
     // 属性の角括弧の前でない `#` は、マクロの定義の中か、`quote!` 以外 (木の中のマクロ・名前を
     // 決められない `$m!`・木の外のマクロ) へ渡るなら、別のマクロで角括弧と `mod` に組み合わさって
@@ -1871,6 +1908,62 @@ pub(super) fn ancestor_files(dir: &Path, ref_path: &str) -> Option<Vec<PathBuf>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn static_layout_only_skips_external_cargo_output() {
+        use std::os::unix::fs::symlink;
+
+        let repo = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let manifest = "[package]\nname = 'colors'\nversion = '0.1.0'\nedition = '2024'\n";
+        std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let known = || {
+            let project = RustPathOwnerProjectProof::new(root, false, false, false, &[], "");
+            static_layout(root, &project, true).is_some()
+        };
+        let link = root.join("target");
+        symlink(output.path(), &link).unwrap();
+        assert!(known());
+
+        std::fs::write(root.join("build.rs"), "mod target;\nfn main() {}\n").unwrap();
+        std::fs::write(output.path().join("mod.rs"), "pub struct Pen;\n").unwrap();
+        assert!(!known());
+        std::fs::remove_file(root.join("build.rs")).unwrap();
+        assert!(known());
+
+        let change = DiffFile {
+            old_path: "target".into(),
+            new_path: "target".into(),
+            hunks: vec![],
+            deleted_old_source: None,
+        };
+        let project = RustPathOwnerProjectProof::new(root, false, false, false, &[change], "");
+        assert!(static_layout(root, &project, true).is_none());
+
+        // 実体を解決すると root の外に出る path 依存も、走査しない target の下にある。
+        std::fs::create_dir(output.path().join("palette")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!("{manifest}[dependencies]\npalette = {{ path = 'target/palette' }}\n"),
+        )
+        .unwrap();
+        assert!(!known());
+        std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        std::fs::remove_file(&link).unwrap();
+
+        for (path, destination) in [
+            (root.join("src/target"), output.path().to_owned()),
+            (link.clone(), root.join("src")),
+            (link, root.join("missing")),
+        ] {
+            symlink(&destination, &path).unwrap();
+            assert!(!known(), "{path:?} -> {destination:?}");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
 
     fn parse(source: &str) -> tree_sitter::Tree {
         parser::parse_source(source.as_bytes(), LangId::Rust).unwrap()
