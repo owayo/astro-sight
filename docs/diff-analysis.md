@@ -148,6 +148,8 @@ For Rust, an unqualified reference proven to bind a unique file-root function, c
 
 For a changed Rust free function, impact analysis checks which binding a bare name denotes. It recognizes tuple closure parameters used as method receivers or in comparisons, and local variables introduced before the reference. A call, a function value, or an argument to a macro of unknown origin can still refer to the changed function. In Cargo integration tests, a local receiver inside a standard assertion can also be distinguished when the test module and macro resolve unambiguously.
 
+Suppose `src/main.rs` imports `pick` with `use menu::order::pick;`. If `menu` is the library of the same Cargo package and the call resolves to the function defined in `order`, making a different `pick` public in another crate does not flag that call. A function-local `use` only applies within its scope. Calls remain candidates when a glob import or re-export leaves the target uncertain.
+
 When a private Rust free function `collect` changes its parameters, a same-file call to `collect(3)` remains in the impact report. Calls to `iter.collect()`, `other::collect()`, and `other::Batch::collect()` are excluded when they resolve to independent methods or functions. If `other` re-exports the changed function, `other::collect(3)` remains a caller.
 
 If a Rust source file declares `mod brush;` or an inline `mod brush { ... }`, a call to `brush::render()` can resolve to the function declared in that child module. Changes to a different module's `render` then have no impact on that call. A local import that shadows `brush` or a child module that re-exports the changed function can still make the call an impact.

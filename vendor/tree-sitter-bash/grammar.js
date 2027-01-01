@@ -856,7 +856,7 @@ module.exports = grammar({
 
     raw_string: _ => /'[^']*'/,
 
-    ansi_c_string: _ => /\$'([^']|\\')*'/,
+    ansi_c_string: _ => /\$'([^'\\]|\\[\s\S])*'/,
 
     number: $ => choice(
       /-?(0x)?[0-9]+(#[0-9A-Za-z@_]+)?/,

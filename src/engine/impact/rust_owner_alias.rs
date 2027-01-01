@@ -150,6 +150,12 @@ impl Names {
                         }
                     }
                 }
+                // ブロック直下の通常の呼び出し文は束縛を追加しない。文のマクロは保留する。
+                "expression_statement"
+                    if root.kind() == "block"
+                        && item
+                            .named_child(0)
+                            .is_some_and(|expr| expr.kind() == "call_expression") => {}
                 "expression_statement" | "macro_invocation" | "extern_crate_declaration" => {
                     return None;
                 }

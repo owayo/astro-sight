@@ -13,7 +13,7 @@ Standalone Rust tests use the CLI's tree-sitter 0.27 runtime (ABI 15).
 Upstream: <https://github.com/tree-sitter/tree-sitter-bash>.
 Local regression: <https://github.com/owayo/astro-sight/issues/59>.
 
-## Change
+## Parentheses in nested expansions
 
 In `echo "${label:+ (${label}) }"`, the scanner rejects concatenation at the
 closing parenthesis after the nested expansion. The existing expansion-word
@@ -35,6 +35,20 @@ operands. They also check all eight default/alternate/error/assignment operators
 declarations before and after the expression, identifier positions, Unicode byte
 columns, references and malformed-source diagnostics.
 The published and regenerated `node-types.json` files are byte-identical.
+
+## ANSI-C quoted strings
+
+In [#1052](https://github.com/owayo/astro-sight/issues/1052), the lexer
+matched `$'\\' && "$2" != "'` as one `ansi_c_string`. It could read the
+first backslash as ordinary text and the second as escaping the closing
+quote. The remaining double quote then hid subsequent function definitions.
+
+Exclude backslashes from ordinary text and consume each backslash together
+with the next character, including a newline. A quote after an even number
+of backslashes ends the string. A quote after an odd number is part of it.
+The scanner and node types are unchanged. The tests in
+`tests/integration/bash_grammar.rs` check token boundaries, function symbols
+and removal reports for both Bash and zsh.
 
 ## Regenerate
 

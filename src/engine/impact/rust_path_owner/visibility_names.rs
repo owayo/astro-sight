@@ -1,14 +1,130 @@
 //! 可視性だけを広げた自由関数が、参照位置の非修飾名に入る経路を確かめる。
 
+use super::super::rust_owner_alias::Names;
 use super::*;
+use crate::engine::rust_use_tree::UsePathOrigin;
 
 #[derive(Default)]
 pub(super) struct Imports {
     modules: RefCell<HashMap<PathBuf, Option<format_owner::Environment>>>,
     blocks: RefCell<HashMap<usize, Option<format_owner::Environment>>>,
+    names: RefCell<HashMap<usize, Option<Names>>>,
+    library_functions: RefCell<HashMap<Vec<String>, Option<PathBuf>>>,
 }
 
 impl RustPathOwnerIndex {
+    /// バイナリが同じパッケージのライブラリから明示的に取り込んだ関数を特定する。
+    pub(in crate::engine::impact) fn imported_library_function(
+        &self,
+        ancestors: &[Node<'_>],
+        name: &str,
+        source: &[u8],
+        file: &Path,
+        project: &RustPathOwnerProjectProof,
+    ) -> Option<PathBuf> {
+        if !file.ends_with("src/main.rs") || !self.same_source(source) {
+            return None;
+        }
+        let mut names = self.visibility_imports.names.borrow_mut();
+        let mut import = None;
+        for &scope in ancestors {
+            match scope.kind() {
+                "source_file" | "block" => {}
+                "mod_item" | "macro_definition" | "token_tree" | "attribute_item" | "match_arm"
+                | "const_parameter" => return None,
+                _ => continue,
+            }
+            let bindings = names
+                .entry(scope.id())
+                .or_insert_with(|| Names::collect(scope, source, &[]))
+                .as_ref()?;
+            if !bindings.globs.is_empty() || bindings.items.contains(name) {
+                return None;
+            }
+            if let Some(binding) = bindings.imports.get(name) {
+                let (UsePathOrigin::Bare, path) = binding.as_ref()? else {
+                    return None;
+                };
+                if import.replace(path.clone()).is_some() {
+                    return None;
+                }
+            }
+        }
+        let path = import?;
+        let library = path.first()?;
+        for scope in ancestors {
+            if let Some(bindings) = names.get(&scope.id()) {
+                let bindings = bindings.as_ref()?;
+                if bindings.items.contains(library) || bindings.imports.contains_key(library) {
+                    return None;
+                }
+            }
+        }
+        let mut owners = self.visibility_imports.library_functions.borrow_mut();
+        if let Some(owner) = owners.get(&path) {
+            return owner.clone();
+        }
+        let owner = self.library_declaration(file, &path, project);
+        owners.insert(path, owner.clone());
+        owner
+    }
+
+    fn library_declaration(
+        &self,
+        file: &Path,
+        path: &[String],
+        project: &RustPathOwnerProjectProof,
+    ) -> Option<PathBuf> {
+        let (library, rest) = path.split_first()?;
+        let (function, modules) = rest.split_last()?;
+        let dir = &project.root;
+        let (package, src, _) = self
+            .module_context
+            .get_or_init(|| source_module_path(dir, file))
+            .as_ref()?;
+        let manifest = project.alias_cache.manifest(dir, package)?;
+        let target = manifest
+            .get("lib")
+            .and_then(|lib| lib.get("name"))
+            .unwrap_or(manifest.get("package")?.get("name")?)
+            .as_str()?;
+        if *library != target.replace('-', "_")
+            || matches!(library.as_str(), "std" | "core" | "alloc")
+            || file != src.join("main.rs")
+            || project
+                .reexport_old_sources
+                .keys()
+                .any(|p| p.starts_with(src))
+            || !project.callable_layout_stable()
+            || !project.unrelocated(file)
+            || project.ordinary_private_module(file)?.library_only
+        {
+            return None;
+        }
+        for table in dependency_tables(&manifest)? {
+            if table
+                .as_table()?
+                .keys()
+                .any(|key| key.replace('-', "_") == *library)
+            {
+                return None;
+            }
+        }
+        // ファイル名だけでは再公開された同名の関数と区別できない。実際の宣言まで確かめる。
+        let owner = if modules.is_empty() {
+            src.join("lib.rs")
+        } else {
+            project.declared_module_file(src, modules)?
+        };
+        if !project.ordinary_private_module(&owner)?.library_only || !project.unrelocated(&owner) {
+            return None;
+        }
+        self.evidence(file, &owner, project)?
+            .free_functions
+            .contains(function)
+            .then_some(owner)
+    }
+
     pub(in crate::engine::impact) fn outside_widened_binding(
         &self,
         ancestors: &[Node<'_>],
