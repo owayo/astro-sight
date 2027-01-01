@@ -3,6 +3,61 @@
 use super::support::*;
 
 #[test]
+fn rust_private_child_added_preserves_sibling_associated_calls() {
+    let repo = TestRepo::new();
+    repo.create_dir_all("src/paints");
+    repo.create_dir_all("src/tiles");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = 'colors'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    repo.write("src/lib.rs", "mod paints;\nmod tiles;\n");
+    let original = "fn blend() -> u8 { 1 }\npub fn draw() -> u8 { blend() }\n";
+    let changed =
+        "mod tone;\nfn blend(n: u8) -> u8 { n }\npub fn draw() -> u8 { blend(tone::red()) }\n";
+    repo.write("src/tiles.rs", original);
+    repo.write(
+        "src/paints.rs",
+        "mod ink;\npub fn draw() -> u8 { ink::Pen::blend() }\n",
+    );
+    repo.write(
+        "src/paints/ink.rs",
+        "pub struct Pen;\nimpl Pen { pub fn blend() -> u8 { 2 } }\n",
+    );
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write("src/tiles.rs", changed);
+    repo.write("src/tiles/tone.rs", "pub fn red() -> u8 { 1 }\n");
+    let impact = |args: &[&str]| {
+        cargo_bin()
+            .env("__CARGO_TEST_ROOT", repo.root().canonicalize().unwrap())
+            .args(["impact", "--git", "--dir"])
+            .arg(repo.root())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = impact(&[]);
+    assert!(output.status.success(), "{output:?}");
+    repo.stage_all();
+    let staged = impact(&["--staged"]);
+    assert!(staged.status.success(), "{staged:?}");
+    // 呼び出しが差分外に残るよう、子のファイルだけ先に追跡しておく。
+    repo.write("src/tiles.rs", original);
+    repo.write(
+        "src/tiles/tone.rs",
+        "pub fn red() -> u8 { super::blend() }\n",
+    );
+    repo.commit_all("track the caller before declaring the module");
+    repo.write("src/tiles.rs", changed);
+    let stale = impact(&[]);
+    assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+    let stderr = String::from_utf8(stale.stderr).unwrap();
+    assert!(stderr.contains("src/tiles/tone.rs:1 [blend]"), "{stderr}");
+    assert!(!stderr.contains("src/paints.rs"), "{stderr}");
+}
+
+#[test]
 fn rust_private_function_in_nested_checkout_distinguishes_an_imported_module() {
     let outer = TestRepo::new();
     outer.init_git();

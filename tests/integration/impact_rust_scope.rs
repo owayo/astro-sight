@@ -1059,6 +1059,125 @@ fn rust_scope_repo(consumer: &str) -> TestRepo {
     repo
 }
 
+fn private_stamp_repo(child: &str, worker: &str) -> TestRepo {
+    let repo = TestRepo::new();
+    repo.create_dir_all("src/cleaner");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname='clocks'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    repo.write("src/lib.rs", "mod cleaner; mod worker;\n");
+    repo.write(
+        "src/cleaner.rs",
+        "mod child;\nfn stamp(id: &u8) -> u8 { *id }\npub fn clean() { let _ = stamp(&1); }\n",
+    );
+    repo.write("src/cleaner/child.rs", child);
+    repo.write("src/worker.rs", worker);
+    repo.init_git();
+    repo.commit_all("initial");
+    repo
+}
+
+const STAMP_WITH_EXTRA_ARG: &str = "mod child;\nfn stamp(id: &u8, _enabled: bool) -> u8 { *id }\npub fn clean() { let _ = stamp(&1, true); }\n";
+
+fn stamp_callers(context: &serde_json::Value, path: &str) -> Vec<u64> {
+    context["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|change| change["impacted_callers"].as_array().into_iter().flatten())
+        .filter(|site| site["path"] == path)
+        .map(|site| site["line"].as_u64().unwrap())
+        .collect()
+}
+
+#[test]
+fn impact_rust_scope_mutable_data_after_statement_macro_is_local() {
+    let repo = private_stamp_repo(
+        "pub fn child() {}\n",
+        r#"use super::*;
+use std::time::Instant;
+macro_rules! tick { () => { std::hint::spin_loop() }; }
+pub fn run(done: bool) {
+    let mut stamp: Option<Instant> = None;
+    tick!();
+    loop {
+        if done {
+            stamp = Some(Instant::now());
+        }
+        stamp.get_or_insert_with(Instant::now);
+        break;
+    }
+}
+"#,
+    );
+    for after in [
+        STAMP_WITH_EXTRA_ARG,
+        "mod child;\nfn stamp(id: &u8) -> u16 { u16::from(*id) }\npub fn clean() { let _value = stamp(&1); }\n",
+    ] {
+        repo.write("src/cleaner.rs", after);
+        let context = repo.run_json("context", &["--git"]);
+        assert!(
+            stamp_callers(&context, "src/worker.rs").is_empty(),
+            "{context}"
+        );
+        let output = cargo_bin()
+            .args(["impact", "--git", "--dir"])
+            .arg(repo.root())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let refs = repo.run_json("refs", &["--name", "stamp"]);
+    let lines: Vec<_> = refs["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|site| site["path"] == "src/worker.rs")
+        .map(|site| site["ln"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [4, 8, 10]);
+}
+
+#[test]
+fn impact_rust_scope_mutable_data_keeps_calls_and_macro_rebindings() {
+    let repo = private_stamp_repo(
+        "pub fn child() { super::stamp(&1); }\n",
+        r#"use super::*;
+macro_rules! tick { () => { std::hint::spin_loop() }; }
+macro_rules! replace { ($name:ident) => { let $name = [|| 1]; }; }
+fn uncertain(callback: fn(&u8) -> u8) {
+    let mut stamp = callback;
+    tick!();
+    stamp(&1);
+    let _alias = stamp;
+    stamp.clone()(&1);
+}
+fn shadow() {
+    let mut stamp: Option<u8> = None;
+    replace!(stamp);
+    stamp.len();
+}
+"#,
+    );
+    repo.write("src/cleaner.rs", STAMP_WITH_EXTRA_ARG);
+    let context = repo.run_json("context", &["--git"]);
+    assert_eq!(
+        stamp_callers(&context, "src/cleaner/child.rs"),
+        [0],
+        "{context}"
+    );
+    assert_eq!(
+        stamp_callers(&context, "src/worker.rs"),
+        [6, 7, 8, 12, 13],
+        "{context}"
+    );
+}
+
 #[test]
 fn impact_rust_scope_tracks_tuple_closures_and_ordered_let_bindings() {
     let consumer = r#"use crate::api::comments;

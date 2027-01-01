@@ -2061,6 +2061,29 @@ impl ImpactCollector<'_> {
             && self.binding_view(source).is_some();
         let rust_non_function_path = definite_type
             || tracing_field
+            || (rust_private_function_candidate
+                && rust_name_site == super::rust_macro_site::MacroSite::Plain
+                && node.zip(rust_scope).is_some_and(|(site, (_, ancestors))| {
+                    let [.., call, path] = ancestors else {
+                        return false;
+                    };
+                    call.kind() == "call_expression"
+                        && call.child_by_field_name("function") == Some(*path)
+                        && path.kind() == "scoped_identifier"
+                        && path.child_by_field_name("name") == Some(site)
+                        && self.binding_view(source).is_some_and(|view| {
+                            self.rust_path_owner
+                                .get_or_init(|| {
+                                    super::rust_path_owner::RustPathOwnerIndex::build(site, source)
+                                })
+                                .nested_associated_call(
+                                    *path,
+                                    source,
+                                    Path::new(self.path_str),
+                                    view,
+                                )
+                        })
+                }))
             || owner_index.zip(owner_node).is_some_and(|(index, node)| {
                 rust_path_qualifier
                     || index.is_local_associated_path(
