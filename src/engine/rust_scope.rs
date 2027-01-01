@@ -83,6 +83,7 @@ struct BlockFacts {
     non_expression_macro_barrier: bool,
     // 呼び出し位置で新しい let を生成し得る文。既に終わった文は後の let を隠さない。
     dynamic_statements: Vec<usize>,
+    has_dynamic_pattern: bool,
 }
 
 struct LetBinding {
@@ -90,6 +91,8 @@ struct LetBinding {
     declaration: usize,
     proven: bool,
     immutable_closure: bool,
+    /// 単純な let mut から、同名のトークンを文マクロに渡すまで。
+    mutable_until: Option<usize>,
     /// 初期化子が束縛と同じ名前のフィールドを読む (`let limit = h.limit;`)。フィールドに同じ名前の関数を
     /// 入れておけば (`Holder { limit }`)、束縛の呼び出しはその関数に着く (Issue #707)。
     field_carried: bool,
@@ -427,6 +430,7 @@ impl RustScopeIndex {
         let mut facts = BlockFacts::default();
         let mut cursor = block.walk();
         let mut attributed = false;
+        let mut has_mutable = false;
         for statement in block.named_children(&mut cursor) {
             if statement.kind() == "attribute_item" {
                 attributed = true;
@@ -455,6 +459,17 @@ impl RustScopeIndex {
             }
             if attributed || invocation.is_some() {
                 facts.dynamic_statements.push(statement.start_byte());
+            }
+            facts.has_dynamic_pattern |= attributed;
+            if has_mutable && let Some(invocation) = invocation {
+                visit_names(invocation, source, |_, name| {
+                    if let Some(binding) =
+                        facts.lets.get_mut(&name).and_then(|list| list.last_mut())
+                        && let Some(end) = &mut binding.mutable_until
+                    {
+                        *end = (*end).min(statement.start_byte());
+                    }
+                });
             }
             if !attributed
                 && statement.kind() == "use_declaration"
@@ -496,6 +511,7 @@ impl RustScopeIndex {
             {
                 let (_, pattern_has_macro) = subtree_names(pattern, source);
                 if attributed || pattern_has_macro {
+                    facts.has_dynamic_pattern = true;
                     facts.barrier = true;
                     facts.non_expression_macro_barrier = true;
                     if pattern_has_macro && !attributed {
@@ -509,12 +525,14 @@ impl RustScopeIndex {
                 let rhs = value
                     .map(|value| value_names(value, source))
                     .unwrap_or_default();
-                let immutable_closure = pattern.kind() == "identifier"
-                    && !rhs.has_macro
-                    && value.is_some_and(|v| parameter_only_closure(v, source))
-                    && !statement
+                let simple = pattern.kind() == "identifier" && !rhs.has_macro;
+                let mutable = simple
+                    && statement
                         .named_children(&mut statement.walk())
                         .any(|n| n.kind() == "mutable_specifier");
+                let immutable_closure =
+                    simple && !mutable && value.is_some_and(|v| parameter_only_closure(v, source));
+                has_mutable |= mutable;
                 for target in pattern_targets(pattern) {
                     if let Ok(name) = target.utf8_text(source) {
                         let name = binding_name(name);
@@ -529,6 +547,8 @@ impl RustScopeIndex {
                                 declaration: statement.id(),
                                 proven,
                                 immutable_closure,
+                                mutable_until: (mutable && proven && !field_carried)
+                                    .then_some(block.end_byte()),
                                 field_carried,
                             });
                         if proven {
@@ -869,7 +889,16 @@ impl RustScopeIndex {
                         let end = facts
                             .dynamic_statements
                             .partition_point(|&start| start < node.start_byte());
-                        end == 0 || facts.dynamic_statements[end - 1] < binding.start
+                        // 同じブロックの item は let より先に見える。文マクロを越える場合は
+                        // データの更新だけを認め、呼び出しや関数値を運ぶ位置は残す。
+                        end == 0
+                            || facts.dynamic_statements[end - 1] < binding.start
+                            || (data
+                                && !facts.has_dynamic_pattern
+                                && binding
+                                    .mutable_until
+                                    .is_some_and(|end| node.start_byte() < end)
+                                && direct_update(node, node_parent, ancestry))
                     });
                     // 名前を明示した use が巻き上げるのは、その import が束縛する名前だけ。
                     let import_barrier = !facts.named_imports.is_empty()
@@ -1122,6 +1151,30 @@ fn data_position<'tree>(
         parent = ancestry.parent(outer);
     }
     false
+}
+
+/// 直接の代入先と、戻り値を使わないメソッド呼び出しのレシーバーだけ。
+fn direct_update<'tree>(
+    node: Node<'tree>,
+    parent: Option<Node<'tree>>,
+    ancestry: Ancestry<'_, 'tree>,
+) -> bool {
+    let Some(parent) = parent else {
+        return false;
+    };
+    match parent.kind() {
+        "assignment_expression" => parent.child_by_field_name("left") == Some(node),
+        "field_expression" if parent.child_by_field_name("value") == Some(node) => {
+            ancestry.parent(parent).is_some_and(|call| {
+                call.kind() == "call_expression"
+                    && call.child_by_field_name("function") == Some(parent)
+                    && ancestry
+                        .parent(call)
+                        .is_some_and(|statement| statement.kind() == "expression_statement")
+            })
+        }
+        _ => false,
+    }
 }
 
 fn binding_name(name: &str) -> std::borrow::Cow<'_, str> {
