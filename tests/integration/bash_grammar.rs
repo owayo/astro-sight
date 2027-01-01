@@ -38,6 +38,81 @@ fn bash_cli_json(command: &str, path: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn bash_ansi_c_string_ends_only_at_an_unescaped_quote() {
+    for literal in [
+        r"$''",
+        r"$'\\'",
+        r"$'\\\\'",
+        r"$'it\'s'",
+        r"$'\\\''",
+        "$'a\\\nb'",
+    ] {
+        let source = format!("echo {literal} 'next'\n");
+        let tree = parse_bash(&source);
+        let root = tree.root_node();
+        assert!(!root.has_error(), "{source}: {}", root.to_sexp());
+        let arguments: Vec<_> = root
+            .named_child(0)
+            .unwrap()
+            .children_by_field_name("argument", &mut root.walk())
+            .map(|node| (node.kind(), node.utf8_text(source.as_bytes()).unwrap()))
+            .collect();
+        assert_eq!(
+            arguments,
+            [("ansi_c_string", literal), ("raw_string", "'next'")],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn bash_ansi_c_string_keeps_following_function_in_symbols_and_review() {
+    let source = r#"function classify() {
+    if [[ "$1" == $'\\' && "$2" != "'" ]]; then
+        echo match
+    fi
+}
+function keep() { echo stable; }
+"#;
+    for path in ["case.bash", "case.zsh"] {
+        let repo = TestRepo::new();
+        repo.init_git();
+        repo.write(path, source.replace(r#""$1" == $'\\' && "#, ""));
+        repo.write("caller.sh", format!("source ./{path}\nkeep\n"));
+        repo.commit_all("before");
+        repo.write(path, source);
+        let symbols = bash_cli_json("symbols", &repo.path(path), &["--no-cache"]);
+        let hook = || {
+            cargo_bin()
+                .args(["review", "--git", "--hook", "--dir"])
+                .arg(repo.root())
+                .output()
+                .unwrap()
+        };
+        let review = hook();
+        assert!(
+            review.status.success(),
+            "{path}: {}",
+            String::from_utf8_lossy(&review.stderr)
+        );
+        for (name, line) in [("classify", 0), ("keep", 5)] {
+            assert!(
+                symbols["symbols"].as_array().unwrap().iter().any(|symbol| {
+                    symbol["name"] == name && symbol["kind"] == "fn" && symbol["ln"] == line
+                }),
+                "{symbols}"
+            );
+        }
+        // 後続の関数を実際に削除した場合は、引き続き削除を報告する。
+        repo.write(path, source.split_once("function keep").unwrap().0);
+        let removed = hook();
+        assert_eq!(removed.status.code(), Some(1), "{removed:?}");
+        let report: Value = serde_json::from_slice(&removed.stderr).unwrap();
+        assert_eq!(report["api"]["rm"][0]["n"], "keep", "{report}");
+    }
+}
+
+#[test]
 fn bash_nested_parameter_expansion_keeps_parentheses_and_identifiers() {
     for operator in ["+", ":+", "-", ":-", "=", ":=", "?", ":?"] {
         let source = format!("echo \"${{label{operator} (${{label}}) }}\"\n");
