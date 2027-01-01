@@ -2,6 +2,69 @@
 
 use super::support::*;
 
+#[cfg(unix)]
+#[test]
+fn rust_private_async_function_with_linked_cargo_target() {
+    let repo = TestRepo::new();
+    let output = tempfile::tempdir().unwrap();
+    repo.create_dir_all("src/tools/draw");
+    repo.create_dir_all("src/frames");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = 'colors'\nversion = '0.1.0'\nedition = '2024'\n",
+    );
+    repo.write(".gitignore", "/target\n");
+    repo.write("src/main.rs", "mod frames;\nmod tools;\nfn main() {}\n");
+    repo.write("src/tools.rs", "mod draw;\n");
+    repo.write(
+        "src/tools/draw.rs",
+        "mod ink;\npub fn draw() { ink::Pen::blend(1, 2, 3); }\n",
+    );
+    repo.write(
+        "src/tools/draw/ink.rs",
+        "pub(super) struct Pen;\nimpl Pen { pub fn blend(_: u8, _: u8, _: u8) {} }\n",
+    );
+    let original = "async fn blend(_: u8, _: u8, _: u8, _: u8, _: u8) {}\n\
+                    pub async fn render() { blend(1, 2, 3, 4, 5u8).await; }\n";
+    let changed = "mod scale;\nasync fn blend(_: u8, _: u8, _: u8, _: u8, _: u16) {}\n\
+                   pub async fn render() { blend(1, 2, 3, 4, scale::red()).await; }\n";
+    repo.write("src/frames.rs", original);
+    repo.init_git();
+    repo.commit_all("initial");
+    repo.write("src/frames.rs", changed);
+    repo.write("src/frames/scale.rs", "pub fn red() -> u16 { 5 }\n");
+    repo.stage_all();
+    let impact = || {
+        cargo_bin()
+            .env("__CARGO_TEST_ROOT", repo.root().canonicalize().unwrap())
+            .args(["impact", "--git", "--dir"])
+            .arg(repo.root())
+            .output()
+            .unwrap()
+    };
+    assert!(impact().status.success());
+    std::os::unix::fs::symlink(output.path(), repo.path("target")).unwrap();
+    let linked = impact();
+    assert!(linked.status.success(), "{linked:?}");
+
+    // 子からの古い呼び出しだけが差分外に残る。
+    repo.write("src/frames.rs", format!("mod caller;\n{original}"));
+    repo.write(
+        "src/frames/caller.rs",
+        "pub async fn draw() { super::blend(1, 2, 3, 4, 5u8).await; }\n",
+    );
+    repo.commit_all("add a caller");
+    repo.write("src/frames.rs", format!("mod caller;\n{changed}"));
+    let stale = impact();
+    assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+    let stderr = String::from_utf8(stale.stderr).unwrap();
+    assert!(
+        stderr.contains("src/frames/caller.rs:1 [blend]"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("src/tools/draw.rs"), "{stderr}");
+}
+
 #[test]
 fn rust_private_child_added_preserves_sibling_associated_calls() {
     let repo = TestRepo::new();
