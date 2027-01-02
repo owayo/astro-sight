@@ -1,254 +1,229 @@
 ---
 name: astro-sight
 description: >-
-  Analyze source code with the astro-sight AST CLI. Use refs instead of grep/rg
-  for code identifiers, including definitions and callers; review for diffs and
-  PRs; context/impact during and after edits; and ast for syntax boundaries or
-  parse errors. Use metrics for complexity, dependency cycles, ACD and propagation
-  cost; symbols, calls, imports, sequence, cochange, dead-code, lint,
-  and session for related structural analysis.
+  Use the astro-sight AST CLI to find definitions and callers, trace calls and
+  imports, inspect syntax, measure complexity, ACD and propagation cost, find
+  dependency cycles, or review a diff or PR for affected callers, API changes,
+  dead exports and related files.
+  Use refs instead of grep/rg for code identifiers, context during edits and
+  impact after edits.
 allowed-tools: Bash(astro-sight:*)
 ---
 
 # astro-sight
 
-Use AST evidence to locate code, inspect dependencies, and assess changes. Results
-are static analysis within the selected scope, not a compiler check or proof of
-runtime behavior. Check the installed CLI with `astro-sight <command> --help`
-when an option or output field differs from this guide.
+Run from the project root. Substitute your own paths, identifiers and PR target
+branch in the examples. Verify findings against the source and tests before
+changing code. Static analysis can miss dynamic uses and external consumers.
 
-## Choose the query
+## Start with the question
 
-Before using grep/rg, inspect the search pattern itself. If it contains a code
-identifier, use `refs`, even for one file, a definition such as `fn parse`, or a
-search that needs surrounding lines. Use returned locations to read more context.
-Text search remains appropriate for error messages, configuration values, prose,
-TODO comments, and filename discovery.
+- **Review a diff or PR.** Start with `astro-sight review --dir . --git` for
+  local edits. For committed changes, [choose the base](#choose-the-diff)
+  first. A clean PR checkout can give an empty report without `--base`.
+- **Edit a function or type.** Find its uses with `refs` and check
+  [coverage and limits](#before-concluding-there-are-no-uses) before editing.
+  Run `astro-sight context --dir . --git` before moving to another file.
+  Finish with `astro-sight impact --dir . --git` and the relevant tests.
+- **Explore structure.** For two or more different structural queries, start
+  a [session](#batch-and-session-queries).
 
-| Need | Command |
+Before using Grep, grep or rg, check the pattern itself. If it contains a code
+identifier, use `refs`, even for a definition like `fn main`, a single file or a
+request for surrounding lines. Use text search for prose, error messages, TODOs,
+configuration values and file paths.
+
+| Question | Command |
 |---|---|
-| Definitions and uses of one identifier, including callers | `astro-sight refs --name <name> --dir .` |
-| Several identifiers | `astro-sight refs --names Foo,bar --dir .` |
-| One file's occurrences | `astro-sight refs --name <name> --dir . --glob 'src/file.rs'` |
-| Diff or PR review | `astro-sight review --dir . --git` |
-| Affected symbols, signatures, and callers | `astro-sight context --dir . --git` |
-| Unresolved caller impacts after editing | `astro-sight impact --dir . --git` |
-| Exported symbols with no observed uses | `astro-sight dead-code --dir . --git` |
-| Definitions and complexity | `astro-sight symbols --path <file>` |
-| Complexity, dependency cycles, CCD, ACD and propagation cost | `astro-sight metrics --dir .` |
-| Architecture metrics grouped by directory | `astro-sight metrics --dir . --component directory --component-depth 2` |
-| Metrics compared against a Git commit | `astro-sight metrics --dir . --base HEAD` |
-| Directory inventory | `astro-sight symbols --dir <dir>` |
-| Calls made by a function | `astro-sight calls --path <file> --function <name>` |
-| Imports and exports | `astro-sight imports --path <file>` |
-| Call order across a file | `astro-sight sequence --path <file>` |
-| Historical co-change candidates | `astro-sight cochange --dir . --paths <file>` |
-| Exact syntax node | `astro-sight ast --path <file> --line <n> --col <n>` |
-| Repeated AST/text rules | `astro-sight lint --path <file> --rules rules.yaml` |
+| Where is this defined or used? Who might call it? | `astro-sight refs --name main --dir .` |
+| Where do several names occur? | `astro-sight refs --names AppService,main --dir .` |
+| Where does it occur in one file? | `astro-sight refs --name main --dir . --glob 'src/main.rs'` |
+| What does this function call directly? | `astro-sight calls --path src/main.rs --function main` |
+| Which calls appear in source order? | `astro-sight sequence --path src/main.rs` |
+| What does this file import or re-export? | `astro-sight imports --path src/main.rs` |
+| What is defined here? How complex is it? | `astro-sight symbols --path src/main.rs` |
+| What is defined across a directory? | `astro-sight symbols --dir src --glob '**/*.rs'` |
+| Which syntax node covers this position? | `astro-sight ast --path src/main.rs --line 0 --col 0` |
+| Which structural rules match? | `astro-sight lint --path src/main.rs --rules rules.yaml` |
+| Which files have changed together? | `astro-sight cochange --dir . --paths src/main.rs` |
+| Which exports may be unused across the project? | `astro-sight dead-code --dir .` |
+| Which exports in changed files may be unused? | `astro-sight dead-code --dir . --git` |
+| Where are dependency cycles or high complexity? | `astro-sight metrics --dir .` |
 
-`calls --function X` lists X's **callees**, not its callers. Use `refs --name X
---dir .` for callers, then inspect the occurrence: definitions, imports, and other
-uses also appear in `refs`. Same-name matches do not establish binding identity.
-Use `sequence --path <file>` to trace chains of three or more functions in a file.
-Add `--function <name>` to show only calls made directly by `<name>`.
+Use `sequence` for chains of three or more functions in a file. Its Mermaid
+diagram follows source order. Adding `--function main` restricts it to direct
+callees of `main`. For callers across files, inspect the `refs` hits.
 
-For two or more structural queries, use `session` from the start; use `refs
---names` when only searching several names. See the examples below.
+## Read references and locations
 
-## Reference searches and coverage
+1. Inspect `kind` and `ctx` (the source line). A `def` marks a definition.
+   A `ref` may be a call, import, type use or value. An `unknown` can be a Bash
+   or zsh declaration inside a parse error. Check the owner and binding before
+   counting callers. Two classes can each define and call their own `draw`.
+   `refs` lists both sets of occurrences even when impact analysis can rule
+   out one class.
+2. Resolve each `refs` path relative to `--dir`. For example, with `--dir src` a hit
+   at `service.rs`, `ln=39`, `col=11` means `src/service.rs:40` in a citation.
+   Use `ln + 1` for one-based Read offsets in both `refs` and compact `symbols`.
+   In `symbols`, `cn` identifies the enclosing container and `cx` is cyclomatic
+   complexity.
+3. For syntax boundaries or parse errors, pass the original zero-based line and
+   UTF-8 byte column to `astro-sight ast --path src/service.rs --line 39 --col 11`.
+   Check `diagnostics` and read the file for surrounding code. Human-readable
+   `impact` locations on stderr already use one-based lines.
 
-`refs` matches identifier occurrences rather than arbitrary text substrings.
-Results contain `refs` with `path`, `ln`, `col`, `ctx`, and `kind`
-(`def`, `ref`, or `unknown`). `ctx` supplies the source line; read the file when
-surrounding logic is needed. `unknown` can retain a Bash/zsh declaration header
-inside a parse-error region and does not verify a definition or use.
+### Before concluding there are no uses
 
-Directory scans respect ignore rules and scope filters. Generated files are
-skipped by default and reported in `skipped`; use `--include-generated` when
-those files matter. Generated detection honors `.gitattributes`
-`linguist-generated` overrides before filename/header heuristics.
-
-Read coverage notices before interpreting an empty result. Public `refs` reports
-unsupported source types in `truncations` (`reason: unanalyzable_source`) when their
-contents may match a requested name. This filter is independent of AST hit counts:
-a zero-reference query still reports a matching unsupported source, while files
-without the requested name do not generate notices. Unreadable, oversized, or
-undecodable sources remain reported conservatively. These files were not parsed;
-inventory file types when scope-wide completeness matters. A nonempty scope with
-no searchable file returns
-`UNSUPPORTED_LANGUAGE`; a scope matching no files can return an empty result.
-An absent notice does not prove coverage of unknown extensions, ignored files,
-external consumers, or dynamic uses. Do not repeat a successful supported-source
-identifier search with grep/rg merely because it returned zero. For an unsupported
-or failed source, inspect the diagnostic and use text search where AST analysis
-cannot cover it, stating that limitation.
-
-### Output limits
-
-`refs` defaults to at most 100 displayed occurrences and an estimated 3,000-token
-budget. These limit output, not the search. When occurrences are omitted,
-`result_summary` gives `shown`, `total`, `omitted`, and `limited_by`. Its `by_lang`,
-`by_kind`, and `files` describe **omitted occurrences only**; use them to narrow
-`--glob` before requesting a much larger output. `total` counts the analyzed
-input, not necessarily the whole repository. When present, `complete_input:
-false` explicitly warns that input coverage is incomplete.
-
-To remove both output limits:
+**Check output limits first.** The defaults are 100 occurrences and an estimated
+3,000 tokens per invocation. `--names` shares both limits across names, so even
+`refs: []` can have a positive `result_summary.total`. Check each record's
+`shown`, `total`, `omitted` and `limited_by`. The `by_kind`, `by_lang` and `files`
+breakdowns describe omitted hits only. Narrow with `--glob`, split the names or
+remove both limits when you need every occurrence in scope.
 
 ```bash
-astro-sight refs --name <name> --dir . --max-results unlimited --token-budget unlimited
+astro-sight refs --name AppService --dir . --max-results unlimited --token-budget unlimited
 ```
 
-Setting only one limit to `unlimited` leaves the other in effect. A
-`budget_exceeded` summary means even the minimized output exceeded the estimate;
-raise the budget, reduce names, or narrow the scope. Sample paths may be shortened
-before occurrences are cut: `paths_limited_by` / `examples_limited_by` describe
-those samples, while their counts remain. No `result_summary` means no reference
-occurrences were omitted, not that every possible input was analyzed. With CLI
-`--names`, shared coverage notices appear only on the first result.
+`budget_exceeded` means even the minimized output exceeded the estimate. Raise
+the budget or reduce the query. If only sample paths were shortened, look for
+`paths_limited_by` or `examples_limited_by`. An absent `result_summary` means
+all observed hits were displayed.
 
-## Editing and reviewing code
+**Then check what was scanned.** For CLI `--names`, read the first record for
+shared coverage warnings even if you need only the last name.
 
-Before changing a function or type, enumerate its uses with `refs`. A clean
-working tree gives `context --git` no changes to analyze. Once edits exist, run
-`context` before moving to another file and `impact` after the changes. Begin a
-diff/PR review with `review`, which combines impact, API differences, dead-symbol
-candidates, and historical co-change evidence.
+- Inspect `failed_files`, `complete_input: false`, `skipped` and `truncations`.
+  Totals cover analyzed input. Ignore rules, `--dir` and `--glob` limit scope.
+- `refs` and `symbols --dir` skip generated files by default. Use
+  `--include-generated` to scan them. A glob naming a concrete file such as
+  `**/parser.c` can include it directly. The `linguist-generated` attribute
+  takes precedence over filename and header heuristics.
+- `unanalyzable_source` flags recognized unsupported sources that may contain
+  a requested name, including files whose contents could not be checked.
+  Unknown extensions can go unreported. A scope of only unsupported files can
+  return `UNSUPPORTED_LANGUAGE`, while a glob matching nothing can succeed.
+  Check `astro-sight doctor`, inspect relevant files directly and report gaps.
+  Do not retry a zero-hit identifier search with grep or rg.
+
+## Choose the diff
+
+| Intended review | Command |
+|---|---|
+| Current changes since HEAD | `astro-sight review --dir . --git` |
+| Index only | `astro-sight review --dir . --git --staged` |
+| Changes since a known commit | `astro-sight review --dir . --git --base HEAD~3` |
+| A supplied patch | `astro-sight review --dir . --diff-file changes.patch` |
+
+For a committed PR, use a clean checkout of the PR head and the merge base
+with its actual target. For a PR targeting `origin/main`, run the following
+in Bash with an up-to-date target ref.
 
 ```bash
-astro-sight refs --name <name> --dir .
-# Make the intended change.
-astro-sight context --dir . --git
-# Update affected code and validate behavior.
-astro-sight impact --dir . --git
-astro-sight review --dir . --git
+base=$(git merge-base origin/main HEAD) &&
+  astro-sight review --dir . --git --base "$base"
 ```
 
-Review contracts/types, implementation, callers, and tests in dependency order.
-Verify findings against source and a concrete failing scenario before changing
-code. An informational classification or a caller on an edited line is not a
-substitute for a type check or relevant behavioral validation.
+- `--git` compares the base (default `HEAD`) with the working tree. This includes
+  staged and unstaged edits **and eligible untracked source files**. Check
+  `truncations` for oversized files and other omissions. Changing `--base` still
+  includes local edits.
+- For an index-only review, prefer `review --git --staged`, which normally
+  uses an index snapshot for impact, API and dead-code analysis. If you see
+  `staged_snapshot_unavailable`, read the fallback details before relying on
+  the result, especially when the working tree differs from the index.
+- `review` and `context` also accept `--diff`, `--diff-file` or stdin. Match
+  the checkout, `--dir` and base to the patch. `impact` takes `--git` or stdin.
+- With `review`, `context` or `impact`, use `--rust-type-evidence <file>` only
+  for a matching `--git` working-tree diff and Cargo build. Regenerate evidence
+  if the base, working tree or build inputs change.
+- Outside a Git worktree or before the first commit, a Git analysis can skip
+  with exit 0. Check normal `review` for `skipped.reason` if a hook is silent.
 
-### Select the actual diff
+## Triage the results
 
-- `--git` compares `HEAD` with the working tree, including staged changes. A clean
-  tree has no diff; untracked files are not part of Git's ordinary diff.
-- `--git --base <rev>` compares that revision with the working tree. For example,
-  `HEAD~3` includes the last three commits **plus uncommitted changes**. Select the
-  intended PR base explicitly rather than assuming `--git` reviews committed work.
-- `--git --staged` selects the index. `review` analyzes an index snapshot; read
-  `staged_snapshot_unavailable` if it falls back. Do not interpret a fallback with
-  divergent working-tree files as a complete staged-only proof.
-- `context` and `review` also accept `--diff-file changes.patch`, `--diff`, or stdin.
-  Keep `--dir`, source checkout, and `--base` consistent with the patch, especially
-  for deletions. `impact` accepts `--git` or stdin, not `--diff-file` / `--diff`.
+Read `impact.changes` in `review` or `changes` in `context`. Connect
+`affected_symbols` and `signature_changes` to `impacted_callers`. Inspect
+`low_confidence_callers` and `informational_callers` separately. Check the
+actual arguments even in changed files, where stale calls can remain.
+Cross-file scans exclude vendor and build trees by default but count callers
+in generated files within scope. `--exclude-dir` and `--exclude-glob` further
+narrow evidence and also affect dead-code detection in `review`. Report
+relevant exclusions.
 
-### Interpret review and hook results
+- **Public API.** Read `api_changes`, including `reason`, `unverified`,
+  `contract_change` and `compatibility` when present. Check aliases, re-exports
+  and external consumers before declaring compatibility. `rename_candidates`
+  are possible matches. In `added_reference_summary`, `in_diff` and
+  `outside_diff` group name matches by **file**, even for unchanged lines.
+- **Dead exports.** For each candidate in `dead_symbols`, check
+  `reference_evidence`, `test_only_symbols`, `unverified_symbols`,
+  `external_entry_symbols` and coverage before deleting anything. Generated
+  code counts as a consumer even when its declarations are skipped as
+  candidates. `--include-generated` includes those candidates too.
+  `--framework` affects dead detection only. Verify host registrations in
+  manifests or `.astro-sight/entrypoints.json` separately from API compatibility.
+- **Related files.** Treat `missing_cochanges` and `expected_with` as historical
+  associations. Check `interpretation` and current dependencies before editing.
+  For empty results, read `cochange_diagnostics` (`review`) or `diagnostics`
+  (`cochange`) for missing history, failed scans or filtering. Minimum shared
+  samples default to 3 in review and 2 in standalone cochange. `confidence` is
+  a frequency ratio. The smoothed score ranks candidates.
 
-Normal `review` returns `impact`, `api_changes`, `dead_symbols`, and
-`missing_cochanges`, with diagnostics and additional informational fields when
-applicable. Inspect `impacted_callers`, `low_confidence_callers`, and
-`informational_callers` separately: import/re-export occurrences and bare-name
-matches are not equivalent to verified affected calls.
+### Status and output streams
 
-API changes may be blocking removals/modifications or informational categories
-such as compatible changes, moves, dead cleanup, and changes closed within the
-diff. Read each entry's `reason`, `unverified`, `contract_change`, or
-`compatibility` when present. Compatibility proofs have bounded language and
-repository scopes; aliases, ambiguous ownership, incomplete parsing, and external
-consumers can remain unproven. In particular, an optional-prop removal classified
-compatible within the repository does not prove compatibility for external JSX
-consumers. Do not reproduce classifier rules manually or demote an unverified
-finding because all matching lines changed.
+| Command | How to interpret success and failure |
+|---|---|
+| `review` | Read stdout even on exit 0. The report can contain blocking findings. |
+| `review --hook` | Read compact JSON on stderr when present. `blocking_categories` lists reasons for exit 1. An empty list means informational output. |
+| `impact` | Unresolved callers or an incomplete caller scan produce text on stderr and exit 1. A clean run is normally silent. `--hook` adds a triage hint. |
 
-- Normal `review` can exit 0 while reporting findings. Use `review --hook` when
-  the command must signal blocking findings through its exit status.
-- `review --hook` emits compact JSON to stderr when it has findings or coverage
-  notices.
-  `blocking_categories` identifies the buckets responsible for exit 1; an empty
-  array means informational output. No findings or notices can mean no output.
-- `--strict-public-const-values` promotes value-only const/static and callback-body
-  categories to blocking; `--strict-public-type-annotations` independently blocks
-  unverified annotation-only changes. A callback-body category does not prove the
-  returned public shape stayed compatible.
-- Hook dead scope defaults to `touched-symbols` and omits newly added exports;
-  `--include-wip-dead` restores those warnings. Normal review defaults to `all`
-  within the diff-selected files. Use `dead-code --dir .` for a project-wide scan.
-- `impact` normally stays silent and exits 0 when no unresolved callers remain.
-  Findings go to stderr with exit 1; `--hook` adds a triage hint. Errors can also
-  exit 1, so inspect both streams. It is not a structured review JSON command.
-- Persistent Git input changes make `review --git` return `REVIEW_INPUT_CHANGED`
-  on stdout and exit 2 after bounded retries. Stabilize the index/worktree and
-  rerun. Neither exit 0 nor an empty blocking list establishes complete coverage;
-  read `truncations`, errors, and skip notices as well.
+Check stdout for `{"error":{...}}` as well. Errors can also exit 1.
+An `impact_scan_incomplete` notice means some callers could not be checked.
+It blocks `review --hook` under `impacts.incomplete`.
+`REVIEW_INPUT_CHANGED` exits 2 when Git inputs keep changing during review.
+Wait for the index and working tree to stabilize and rerun.
 
-### Dead code and co-change evidence
+In `review --hook`, dead-code detection defaults to `touched-symbols` and omits
+new exports. `--include-wip-dead` restores those warnings. Normal review
+defaults to `all` within changed files.
 
-Dead-code results are candidates based on observed references. Read
-`unverified_symbols`, `truncations`, `generated_candidates_skipped`, and
-`test_only_symbols` when present. Missing parsers, read/parse failures, framework
-entrypoints, and consumers outside the repository limit deletion decisions.
-Generated files are excluded as dead candidates by default, but their references
-within the scan are counted because generated code can call handwritten code.
-`--include-generated` also makes their symbols candidates. `--framework` adjusts
-dead-symbol conventions; it does not establish API compatibility.
+In hooks, `--strict-public-const-values` makes value-only and
+callback-body categories blocking. `--strict-public-type-annotations`
+independently blocks unverified annotation-only changes.
 
-Read `external_entry_symbols` and their registration evidence alongside
-`unverified_symbols`. Verified host entries do not block as dead code; host
-registration and API compatibility are separate evidence. VS Code entries need
-manifest and source-mapping evidence; unsupported mappings remain unverified.
-Other hosts can declare an exact file, named export, and reason in
-`.astro-sight/entrypoints.json`; invalid or stale declarations fail explicitly.
+## Read dependency metrics
 
-`missing_cochanges` and `expected_with` are legacy names for historical
-associations. Their `interpretation`, frequency ratios, and ranking scores do not
-prove that a change is required or complete. Even `verification_target` or a
-recent-change resolution is a prompt to compare current dependencies with prior
-work, not a requirement to edit or proof of correctness. Unknown interpretation
-values remain unassessed. Check source/import evidence before acting.
+`metrics` uses file components by default. This example groups files by up to
+two parent directories and compares the working tree with a commit.
 
-Read `cochange_diagnostics` (review) or `diagnostics` (cochange), especially for
-empty results: no history, new files, filtering, and failed commit scans differ
-from evidence of no association. Standalone `cochange` can fall back from
-changed-line blame to file history (`evidence: history`). Its default
-`--min-samples` is 2; review's `--cochange-min-samples` is 3. Lower thresholds only
-when the evidence warrants it. `confidence` filters the raw frequency ratio;
-smoothed scores rank candidates and are not probabilities of a missing edit.
+```bash
+astro-sight metrics --dir . --component directory --component-depth 2 --base HEAD
+```
 
-## Structural queries and sessions
+Edges follow static local imports from importer to dependency. Grouping
+removes internal edges and recomputes cycles. `files` and `file_edges` keep
+the original detail. `cycle_evidence` shows one path per strongly connected
+group.
 
-`metrics` defaults to file components; `--component directory` groups by up to
-`--component-depth` parent segments relative to `--dir` (positive, default 1).
-Internal edges are removed and coupling/cycles recalculated after grouping.
-`files` / `file_edges` preserve file detail. CD includes self, CCD sums CD,
-ACD = CCD/N, and propagation cost = CCD/N² (all 0 for empty input).
-Dependencies are static local imports with bounded language/resolution coverage,
-not compiler-verified bindings. Rust uses declared module ownership and literal
-`#[path]`; JS/TS supports selected `baseUrl` / `paths` and relative `extends`
-rules. Read `resolution_summary`, `external_dependencies`,
-`unresolved_dependencies`, `diagnostics`, `truncations`, `skipped`, and
-`limitations`; an empty `cycles` does not prove the project acyclic. Edge
-`evidence` retains source files and zero-based lines; `cycle_evidence` gives one
-real representative path per SCC, not all cycles or necessarily all its members.
+An empty `cycles` list can reflect gaps in dependency resolution. Check
+`resolution_summary`, `unresolved_dependencies`, `external_dependencies`,
+`diagnostics`, `truncations`, `skipped` and `limitations`. Resolution counts
+static import targets. A grouped Rust import can contribute several targets
+to one evidence record.
 
-`--base <rev>` remeasures a raw commit snapshot with the same options and compares
-it with the working tree, including selected untracked files. Inspect the full
-`comparison.baseline`, `delta`, `normalization_changed` (N), `coverage_changed`,
-and `assessment`; partial coverage or a changed denominator can change ACD/PC
-without establishing improvement. Cycle-group differences compare SCC member
-sets. Function changes retain ambiguous name groups rather than guessing overload
-identity. Snapshot budget/path failures are errors; omitted links/submodules are
-diagnosed. `--glob` narrows the graph inventory and metadata is read only inside
-`--dir`. Session accepts
-`{"command":"metrics","dir":".","component":"directory","component_depth":2,"base":"HEAD"}`;
-MCP exposes `metrics_analyze` with the same options.
+CCD sums reachable component counts including self. For N components,
+ACD = CCD/N and propagation cost = CCD/N² (all zero for empty input).
+Changing the scope can lower these ratios by changing N. Check
+`comparison.baseline`, `delta`, `coverage_changed`, `normalization_changed`
+and `assessment` before claiming improvement. `--glob` changes the graph
+and `--dir` limits metadata discovery.
 
-For multiple queries, send one JSON request per line to `session`. Each response
-is a JSON line, possibly containing an error; inspect every response, not just
-the process exit code. The examples use an existing source path; substitute paths
-for the current project.
+## Batch and session queries
 
-Bash:
+For one operation on multiple paths, use `--paths a.rs,b.rs` or
+`--paths-file files.txt` with `ast`, `symbols`, `calls`, `imports`, `lint` or
+`sequence`. For mixed requests, send one JSON object per line to `session`.
 
 ```bash
 printf '%s\n' \
@@ -257,8 +232,6 @@ printf '%s\n' \
   | astro-sight session
 ```
 
-PowerShell:
-
 ```powershell
 @(
   '{"command":"symbols","path":"src/main.rs"}'
@@ -266,53 +239,37 @@ PowerShell:
 ) | astro-sight session
 ```
 
-Session commands: `ast`, `symbols`, `doctor`, `calls`, `refs`, `context`,
-`imports`, `lint`, `sequence`, `cochange`, `metrics`, `scan_symbols`, and `split_identifier`. `review`, `impact`, and `dead-code`
-are CLI-only. Session fields are not CLI flags: use `column` rather than `col`,
-`context_lines` rather than `context`, and arrays for `names` / `source_files`.
-Session `symbols` needs a file `path`; it does not provide CLI `symbols --dir`.
-Session `context` needs the actual diff in `diff`; it does not run `--git`.
-Session `cochange` needs nonempty `source_files`, even when a base is supplied.
+Inspect every response for `error`, even on process exit 0. Session responses
+are NDJSON. A multi-name `refs` request returns one array on one line.
 
-Set `ASTRO_SIGHT_WORKSPACE` to restrict session requests to that directory and
-resolve relative paths from it. An invalid value prevents the session from starting.
-Do not work around `PATH_OUT_OF_BOUNDS`; use the intended workspace.
+- Use a file `path` for `symbols`, `column` and `context_lines` for `ast`, and
+  arrays for `names` and `source_files`. Session `context` needs the actual
+  patch in `diff`. The session ignores `"git":true`, so omitting `diff`
+  can yield empty changes. `cochange` requires nonempty `source_files` even
+  with `base`.
+- Session also supports `imports`, `sequence`, `lint`, `doctor`, `metrics`,
+  `scan_symbols` and `split_identifier`. Use the CLI for `review`, `impact`
+  and `dead-code`.
+- `ASTRO_SIGHT_WORKSPACE` confines session paths to that root and resolves
+  relative paths from it. An invalid root prevents startup. MCP uses its
+  launch directory. Respect `PATH_OUT_OF_BOUNDS`.
 
-Most file-oriented CLI commands also accept `--paths a.rs,b.rs` or
-`--paths-file files.txt`. Batch by that mechanism when repeating one command.
-For command-specific schemas or less common options, consult `--help` instead
-of transferring flags between commands.
+## Output and troubleshooting
 
-## Output and operational notes
+For scripts, request `--format json` and check every batch record for errors.
+Compact JSON is the default unless configured otherwise. File batches and
+`refs --names` emit NDJSON in compact JSON mode. `--pretty` indents JSON and
+also changes the schema for `calls`. Use `--full` for the full `ast` or
+`symbols` schema and `symbols --doc` for docstrings.
 
-- JSON locations (`ln` / `line`, `col` / `column`) and `ast --line` / `--col`
-  inputs are zero-based; tree-sitter columns count UTF-8 bytes. Human-readable
-  `impact` stderr locations are one-based. For `refs` and `symbols`, use `ln + 1`
-  as a Read offset or the line number in a `file:line` citation. Use the original
-  JSON coordinates for `ast --line` and `--col`.
-- Compact JSON is the default unless config selects another format. `--format
-  json|toon|auto` overrides config. `--pretty` formats JSON; `symbols --full`
-  requests its legacy full schema and `--doc` includes docstrings.
-- JSON batch results are normally NDJSON; TOON batches are one root-array document.
-  `auto` uses an estimate, sampling streamed batches; it does not guarantee the
-  fewest tokens for a particular model. Use explicit JSON when parsing output.
-- `session`, hook protocols, and `{"error":{...}}` errors stay JSON. Explicit TOON
-  is rejected for JSON-only commands; config defaults fall back and `auto` uses
-  JSON. `impact` findings themselves remain stderr text.
-- Supported tree-sitter languages: Rust, C, C++, Python, JavaScript, TypeScript,
-  TSX, Go, PHP, Java, Kotlin, Swift, C#, Bash, Ruby, Zig. Unsupported embedded
-  formats need separate inspection. `doctor` can check installed capabilities.
-- Cross-file impact scans exclude vendor/build trees by default; generated files
-  otherwise selected remain callers. Extra `--exclude-dir` / `--exclude-glob`
-  filters on `context`, `impact`, or `review` narrow evidence. On review they also
-  affect dead candidates; `--framework` affects dead candidates only. Report
-  exclusions that matter to the conclusion.
-- For large repositories, prefer targeted queries first. `review` has no `--glob`;
-  `refs`, `symbols --dir`, and `dead-code` do. Narrowing `--dir` can lose callers
-  outside that subtree; `--base` changes the diff, not the cross-file parse scope.
-  Report that tradeoff. `ASTRO_SIGHT_PARSE_BUDGET_MIB` controls large-file parse
-  concurrency (default 32; 0 serializes large files) without narrowing results.
-- If an update appears ineffective, check `astro-sight --version` and executable
-  resolution (`command -v astro-sight` in Bash; `Get-Command astro-sight` in
-  PowerShell). For a mise shim, use `mise which astro-sight`. When installing from
-  source, set `INSTALL_PATH` to the intended executable directory if necessary.
+`--format toon` emits a single root array for batches. `--format auto`
+estimates token cost. Session, review hooks and error records use JSON.
+Omit explicit TOON for JSON-only protocols and `impact`.
+
+- On large scans, reduce `ASTRO_SIGHT_BATCH_WORKERS` or use
+  `ASTRO_SIGHT_PARSE_BUDGET_MIB` to limit concurrent large parses.
+  Narrowing the workspace can hide callers. `review` has no `--glob`.
+- If behavior differs from this guide, check `astro-sight <command> --help`,
+  `astro-sight --version` and `command -v astro-sight` (PowerShell
+  `Get-Command astro-sight`). For a mise shim, check `mise which astro-sight`
+  and, if inactive, inspect other PATH entries with `type -a astro-sight` in Bash.
